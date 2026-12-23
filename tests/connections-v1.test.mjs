@@ -27,6 +27,11 @@ import {
   toolsRowSubtitle,
   toolsAttentionSummary,
   toolsDefaultSelection,
+  toolsIsManagedInternal,
+  toolsCanWrite,
+  toolsIsPaused,
+  toolsIsCleanupPending,
+  toolsIsDisconnectedPause,
   toolsIsMultiAccount,
   toolsConnectWay,
   toolsTakesKey,
@@ -1454,13 +1459,13 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   const opened = [];
   const connections = [
     {
-      id: "conn-warehouse",
+      id: "conn-sharepoint",
       businessId: "harbor",
-      catalogId: "catalog-warehouse",
-      connectorName: "data-warehouse",
-      displayName: "Black 4 Data Warehouse",
+      catalogId: "catalog-sharepoint",
+      connectorName: "microsoft-sharepoint",
+      displayName: "Microsoft SharePoint",
       status: "active",
-      connectedAccountLabel: "harbor-snowflake",
+      connectedAccountLabel: "harbor-docs",
       access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
       connectionView: {
         version: 1,
@@ -1528,7 +1533,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.equal(summary.brokenCount, 0);
   assert.equal(summary.checkCount, 2);
   assert.equal(summary.title, "2 tools need a quick check");
-  assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-warehouse" });
+  assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-sharepoint" });
 
   // Desktop split view auto-selects first tool, never renders "Choose a tool", never says "stopped working",
   // never shows inline Reconnect inside list rows, labels Tag Manager as "Choose account", and links "Your accounts".
@@ -1543,7 +1548,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.match(text, /harbor-seo\.example/);
   assert.doesNotMatch(text, /This account is connected\. Check access for each action\./);
   assert.doesNotMatch(text, /Choose a tool/);
-  assert.match(text, /Black 4 Data Warehouse status hasn't been checked yet/);
+  assert.match(text, /Microsoft SharePoint status hasn't been checked yet/);
   assert.match(text, /Check now/);
 
   // No inline Reconnect button anywhere on this screen (unknown standing uses Check now in detail, not Reconnect in rail).
@@ -1553,4 +1558,396 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
 
   await screen.click("Your accounts");
   assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
+});
+
+test("ToolsView keeps managed warehouse out of generic verify/reconnect, separates Paused from Connected, honors reads_off/verification_failed intents, and never auto-loads Tag Manager resources on cold open", async () => {
+  const calls = [];
+  const opened = [];
+  const connections = [
+    {
+      id: "conn-mdw",
+      businessId: "harbor",
+      catalogId: "catalog-mdw-warehouse",
+      connectorName: "mdw-warehouse",
+      runtimeProvider: "black4-managed",
+      displayName: "Black 4 Data Warehouse",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "unknown",
+        standingReason: "unverified",
+        reasonMessage: "Check this sign-in before using the account.",
+        nextAction: { label: "Check connection", responsibleRole: "black4_staff", intent: { kind: "run_verify", id: "conn-mdw" } },
+      },
+    },
+    {
+      id: "conn-reads-off",
+      businessId: "harbor",
+      catalogId: "catalog-hubspot",
+      connectorName: "hubspot",
+      displayName: "HubSpot",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "needs_attention",
+        standingReason: "reads_off",
+        reasonMessage: "Reading and writing are off.",
+        nextAction: { label: "Check access", responsibleRole: "business_admin", intent: { kind: "open_policy", id: "conn-reads-off" } },
+      },
+    },
+    {
+      id: "conn-verify-fail",
+      businessId: "harbor",
+      catalogId: "catalog-shopify",
+      connectorName: "shopify",
+      displayName: "Shopify",
+      status: "active",
+      access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "needs_attention",
+        standingReason: "verification_failed",
+        reasonMessage: "The last recorded check did not pass.",
+        nextAction: { label: "Check again", responsibleRole: "business_admin", intent: { kind: "run_verify", id: "conn-verify-fail" } },
+      },
+    },
+    {
+      id: "conn-paused",
+      businessId: "harbor",
+      catalogId: "catalog-stripe",
+      connectorName: "stripe",
+      displayName: "Stripe",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: { version: 1, slot: "business", standing: "paused", reasonMessage: "Access was turned off." },
+    },
+    {
+      id: "conn-live",
+      businessId: "harbor",
+      catalogId: "catalog-ahrefs",
+      connectorName: "ahrefs",
+      displayName: "Ahrefs",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: { version: 1, slot: "business", standing: "ready", reasonMessage: "This account is connected." },
+    },
+  ];
+  assert.equal(toolsIsManagedInternal(connections[0]), true);
+  assert.equal(toolsIsPaused(connections[3]), true);
+  assert.equal(toolsIsPaused(connections[4]), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") return { connections };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "verify_connection") return { status: "active" };
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // 1. Managed warehouse opens first, offers Open Data, NEVER shows Check now / Reconnect / Disconnect,
+  // and SignalSummary counts 1 Connected + 1 Paused separately (never 2 Connected).
+  const mdwScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: {}, openExternal: () => {}, openTab: (tab, opts) => opened.push([tab, opts]) },
+  );
+  const mdwText = await mdwScreen.text();
+  assert.match(mdwText, /Managed by Black 4/);
+  assert.match(mdwText, /Open Data/);
+  assert.doesNotMatch(mdwText, /Check now|Check connection|Reconnect|Sign in again|Disconnect|stopped working/);
+  assert.match(mdwText, /1 \| Connected \| 1 \| Paused/);
+
+  // 2. reads_off never prescribes Reconnect.
+  const readsOffScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-reads-off" }, openExternal: () => {} },
+  );
+  const readsOffText = await readsOffScreen.text();
+  assert.match(readsOffText, /HubSpot access is turned off/);
+  assert.doesNotMatch(readsOffText, /needs to be reconnected|Reconnect/);
+
+  // 3. verification_failed offers Check again (run_verify), NOT Reconnect.
+  const verifyFailScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-verify-fail" }, openExternal: () => {} },
+  );
+  const verifyFailText = await verifyFailScreen.text();
+  assert.match(verifyFailText, /Shopify check didn't pass/);
+  assert.match(verifyFailText, /Check again/);
+  assert.doesNotMatch(verifyFailText, /needs to be reconnected|Reconnect/);
+  await verifyFailScreen.click("Check again");
+  assert.ok(calls.some(([name, args]) => name === "verify_connection" && args?.connectionId === "conn-verify-fail"));
+
+  // 4. Tag Manager ranking first on cold open must NOT auto-load live Google resources until clicked.
+  const gtmCalls = [];
+  const gtmStore = toolsTabStore(async (name, args) => {
+    gtmCalls.push([name, args]);
+    if (name === "get_business_connections") return { connections: [] };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") {
+      if (args?.connectionId) return { resources: [{ id: "gtm-acc-1", name: "Harbor GTM" }] };
+      return { logins: [{ connectionId: "gtm-1", provider: "google-tag-manager", health: "ok", pinned: [] }] };
+    }
+    return {};
+  });
+  await gtmStore.load("harbor", { manage: true });
+  const gtmScreen = drawn(
+    (react) => toolsTabScreens(react, gtmStore, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: {}, openExternal: () => {} },
+  );
+  const gtmText = await gtmScreen.text();
+  assert.match(gtmText, /Load accounts/);
+  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), false);
+  await gtmScreen.click("Load accounts");
+  await gtmScreen.text();
+  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), true);
+});
+
+test("ToolDetail hides Read and edit for read-only Warehouse/SharePoint, removes contradictory Warehouse sign-in copy, and honors Reconnect on disconnected-paused rows while keeping signed-in pauses editable", async () => {
+  const calls = [];
+  const connections = [
+    {
+      id: "conn-mdw",
+      businessId: "harbor",
+      catalogId: "catalog-mdw-warehouse",
+      connectorName: "mdw-warehouse",
+      runtimeProvider: "black4-managed",
+      displayName: "Black 4 Data Warehouse",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "unknown",
+        standingReason: "unverified",
+        reasonMessage: "Check this sign-in before using the account.",
+        catalogCapabilitySummary: { draftStatus: "read_only" },
+      },
+    },
+    {
+      id: "conn-sp",
+      businessId: "harbor",
+      catalogId: "catalog-microsoft-sharepoint",
+      connectorName: "microsoft-sharepoint",
+      displayName: "SharePoint",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "ready",
+        reasonMessage: "This account is connected.",
+        catalogCapabilitySummary: { draftStatus: "unverified" },
+      },
+    },
+    {
+      id: "conn-disabled-pause",
+      businessId: "harbor",
+      catalogId: "catalog-shopify",
+      connectorName: "shopify",
+      displayName: "Shopify",
+      status: "disconnected",
+      disablement: { at: "2026-12-19T00:00:00Z", nango: "done" },
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "paused",
+        standingReason: "paused",
+        reasonMessage: "Access was turned off.",
+        nextAction: { label: "Reconnect", responsibleRole: "business_admin", intent: { kind: "open_setup", id: "conn-disabled-pause" } },
+      },
+    },
+    {
+      id: "conn-active-pause",
+      businessId: "harbor",
+      catalogId: "catalog-hubspot",
+      connectorName: "hubspot",
+      displayName: "HubSpot",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "paused",
+        standingReason: "paused",
+        reasonMessage: "Access was turned off.",
+      },
+    },
+  ];
+  assert.equal(toolsCanWrite(connections[0]), false);
+  assert.equal(toolsCanWrite(connections[1]), false);
+  assert.equal(toolsCanWrite(connections[3]), true);
+  assert.equal(toolsIsDisconnectedPause(connections[2]), true);
+  assert.equal(toolsIsDisconnectedPause(connections[3]), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") return { connections };
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [
+          { catalogId: "catalog-shopify", connectorName: "shopify", displayName: "Shopify", authType: "oauth2" },
+        ],
+      };
+    }
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-1", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
+    }
+    if (name === "set_connection_access") {
+      return { connection: { ...connections[3], access: { reads: args.reads, writes: args.writes, updatedAt: "2026-12-20T00:01:00Z" } } };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // 1. Warehouse hides Read and edit and never prints contradictory "Check this sign-in" above "no separate sign-in".
+  const mdwScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-mdw" }, openExternal: () => {}, openTab: () => {} },
+  );
+  const mdwText = await mdwScreen.text();
+  assert.match(mdwText, /Managed by Black 4/);
+  assert.match(mdwText, /Read only/);
+  assert.doesNotMatch(mdwText, /Read and edit|Check this sign-in|Inspect draft actions/);
+
+  // 2. SharePoint (even with draftStatus: "unverified") hides Read and edit.
+  const spScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-sp" }, openExternal: () => {} },
+  );
+  const spText = await spScreen.text();
+  assert.match(spText, /Read only/);
+  assert.doesNotMatch(spText, /Read and edit|Inspect draft actions/);
+
+  // 3. Disconnected-paused row honors Reconnect (open_setup), never shows Check now, and hides access edits.
+  const disabledScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-disabled-pause" }, openExternal: () => {} },
+  );
+  const disabledText = await disabledScreen.text();
+  assert.match(disabledText, /Reconnect to turn access back on/);
+  assert.doesNotMatch(disabledText, /Check now|What agents can do/);
+  await disabledScreen.click("Reconnect");
+  assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
+  assert.equal(calls.some(([name]) => name === "verify_connection"), false);
+  assert.equal(calls.some(([name]) => name === "set_connection_access"), false);
+
+  // 4. Ordinary signed-in paused row stays editable and emits access update when Read only is picked.
+  const activePauseScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-active-pause" }, openExternal: () => {} },
+  );
+  const activePauseText = await activePauseScreen.text();
+  assert.match(activePauseText, /What agents can do/);
+  assert.match(activePauseText, /Read only/);
+  await activePauseScreen.pick("Read only");
+  await activePauseScreen.settle();
+  assert.ok(calls.some(([name, args]) => name === "set_connection_access" && args?.connectionId === "conn-active-pause" && args?.reads === true && args?.writes === false));
+});
+
+test("ToolDetail handles cleanup_pending ahead of disconnected pause: refreshes status only, blocks edits, omits pause notice, and allows Reconnect once removal finishes", async () => {
+  const calls = [];
+  let connectionReads = 0;
+  const pendingShopify = {
+    id: "conn-shopify-cleanup",
+    businessId: "harbor",
+    catalogId: "catalog-shopify",
+    connectorName: "shopify",
+    displayName: "Shopify",
+    status: "disconnected",
+    access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "needs_attention",
+      standingReason: "cleanup_pending",
+      reasonMessage: "Black 4 is still finishing disconnecting this Shopify account.",
+      nextAction: { label: "Check removal", responsibleRole: "business_admin", intent: { kind: "open_policy", id: "conn-shopify-cleanup" } },
+    },
+  };
+  const completedShopify = {
+    id: "conn-shopify-cleanup",
+    businessId: "harbor",
+    catalogId: "catalog-shopify",
+    connectorName: "shopify",
+    displayName: "Shopify",
+    status: "disconnected",
+    access: { reads: false, writes: false, updatedAt: "2026-12-20T00:02:00Z" },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "disconnected",
+      standingReason: "disconnected",
+      reasonMessage: "Disconnected. Reconnect when ready.",
+      nextAction: { label: "Reconnect", responsibleRole: "business_admin", intent: { kind: "open_setup", id: "conn-shopify-cleanup" } },
+    },
+  };
+  assert.equal(toolsIsCleanupPending(pendingShopify), true);
+  assert.equal(toolsIsDisconnectedPause(pendingShopify), false);
+  assert.equal(toolsIsCleanupPending(completedShopify), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") {
+      connectionReads += 1;
+      // Reads 1 (initial load) and 2 (first Check removal click) remain pending; read 3 (second Check removal click) finishes removal.
+      return { connections: [connectionReads < 3 ? pendingShopify : completedShopify] };
+    }
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [
+          { catalogId: "catalog-shopify", connectorName: "shopify", displayName: "Shopify", authType: "oauth2" },
+        ],
+      };
+    }
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-shopify-2", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-shopify-cleanup" }, openExternal: () => {} },
+  );
+  let text = await screen.text();
+  assert.match(text, /Shopify removal is still finishing/);
+  assert.match(text, /Check removal/);
+  assert.doesNotMatch(text, /Reconnect to turn access back on|What agents can do|Disconnect/);
+
+  // Click 1 while removal is still pending: refreshes get_business_connections only (0 start_connection / verify_connection / set_connection_access).
+  await screen.click("Check removal");
+  await screen.settle();
+  assert.equal(connectionReads, 2);
+  assert.equal(calls.some(([name]) => name === "start_connection"), false);
+  assert.equal(calls.some(([name]) => name === "verify_connection"), false);
+  assert.equal(calls.some(([name]) => name === "set_connection_access"), false);
+  text = await screen.text();
+  assert.match(text, /Check removal/);
+  assert.doesNotMatch(text, /Reconnect to turn access back on|What agents can do/);
+
+  // Click 2 when removal completes: refreshes status, transitions to Reconnect (still 0 start_connection).
+  await screen.click("Check removal");
+  await screen.settle();
+  assert.equal(connectionReads, 3);
+  assert.equal(calls.some(([name]) => name === "start_connection"), false);
+  text = await screen.text();
+  assert.match(text, /Reconnect/);
+  assert.doesNotMatch(text, /Check removal|Reconnect to turn access back on|What agents can do/);
+
+  // Click 3 (deliberate Reconnect after removal completes): starts connection cleanly.
+  await screen.click("Reconnect");
+  await screen.settle();
+  assert.equal(calls.filter(([name]) => name === "start_connection").length, 1);
+  assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
 });

@@ -316,6 +316,69 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
 }
 
 const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
+const GENERIC_UNVERIFIED_SIGNIN = /^check this sign-in\b/i;
+const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger"]);
+const TOOLS_READ_ONLY_CONNECTORS = new Set([
+  "ahrefs",
+  "gitlab",
+  "jev",
+  "openai",
+  "mdw-warehouse",
+  "microsoft-sharepoint",
+  "google-email-intake",
+  "microsoft-mail-intake",
+  "google-drive-intake",
+  "microsoft-drive-intake",
+]);
+
+/** True for Black 4-managed runtime-native connections (e.g., Black 4 Data Warehouse, Work Ledger)
+ * whose credentials are brokered by Platform Control and must never use generic OAuth/verify controls. */
+export function toolsIsManagedInternal(connection) {
+  const name = String(connection?.connectorName ?? "").trim().toLowerCase();
+  return Boolean(
+    connection?.runtimeProvider === "black4-managed"
+    || TOOLS_MANAGED_INTERNAL.has(name)
+    || connection?.catalogId === "catalog-mdw-warehouse"
+    || connection?.catalogId === "catalog-platform-work-ledger",
+  );
+}
+
+/** False for connectors that only support read access (never offer Read and edit / writes:true). */
+export function toolsCanWrite(connection) {
+  if (toolsIsManagedInternal(connection)) return false;
+  const name = String(connection?.connectorName ?? "").trim().toLowerCase();
+  if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
+  if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  return true;
+}
+
+/** True when a connection is paused (standing === "paused" or both reads and writes turned off). */
+export function toolsIsPaused(connection) {
+  const standing = connectionStanding(connection);
+  if (standing.standing === "paused") return true;
+  return Boolean(connection?.access && connection.access.reads === false && connection.access.writes === false);
+}
+
+/** True when a connection is finishing remote removal/cleanup and cannot be edited or reconnected yet. */
+export function toolsIsCleanupPending(connection) {
+  if (!connection) return false;
+  const standing = connectionStanding(connection);
+  return standing.reason === "cleanup_pending";
+}
+
+/** True when a paused/disabled connection is disconnected (or carries an open_setup reconnect intent)
+ * and must be reconnected before business access can be changed. Ordinary signed-in pauses stay editable;
+ * connections with pending cleanup are handled separately and cannot reconnect yet. */
+export function toolsIsDisconnectedPause(connection) {
+  if (!connection || toolsIsManagedInternal(connection) || toolsIsCleanupPending(connection)) return false;
+  const standing = connectionStanding(connection);
+  const nextIntent = connectionNextIntent(connection?.connectionView ?? null);
+  return Boolean(
+    connection.status === "disconnected"
+    || connection.disablement
+    || (standing.standing === "paused" && nextIntent?.kind === "open_setup"),
+  );
+}
 
 /** Scannable one-line subtitle for a row in the narrow Tools list rail.
  * Prefers the real connected account/domain over generic healthy boilerplate so
@@ -324,6 +387,15 @@ export function toolsRowSubtitle(connection) {
   const status = toolsStatus(connection);
   const summary = connectionSummaryLine(connection);
   const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  if (toolsIsManagedInternal(connection)) {
+    if (account) return account;
+    return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)
+      ? summary
+      : "Managed by Black 4";
+  }
+  if (toolsIsCleanupPending(connection)) {
+    return summary || account || "Removal is still finishing.";
+  }
   if (status === "attention") {
     return summary || account || "Stopped working. Open to reconnect.";
   }
@@ -337,7 +409,8 @@ export function toolsRowSubtitle(connection) {
 }
 
 /** Honest breakdown of attention items: distinguishes broken sign-ins from
- * unverified/unknown status or Google products awaiting a resource selection. */
+ * unverified/unknown status, access-paused states (reads_off), failed checks
+ * (verification_failed / run_verify), or Google products awaiting a resource selection. */
 export function toolsAttentionSummary(groups, googleCards = []) {
   const attentionTools = Array.isArray(groups?.attention) ? groups.attention : [];
   const attentionGoogle = (Array.isArray(googleCards) ? googleCards : []).filter((card) => card.status === "attention");
@@ -345,7 +418,18 @@ export function toolsAttentionSummary(groups, googleCards = []) {
   let checkCount = 0;
   for (const conn of attentionTools) {
     const standing = connectionStanding(conn);
-    if (standing.standing === "unknown" || standing.standing === "waiting_on_it") checkCount += 1;
+    const nextIntent = connectionNextIntent(conn?.connectionView ?? null);
+    const checkOnly = (
+      toolsIsManagedInternal(conn)
+      || standing.standing === "unknown"
+      || standing.standing === "waiting_on_it"
+      || standing.reason === "reads_off"
+      || standing.reason === "verification_failed"
+      || standing.reason === "cleanup_pending"
+      || nextIntent?.kind === "run_verify"
+      || nextIntent?.kind === "open_policy"
+    );
+    if (checkOnly) checkCount += 1;
     else brokenCount += 1;
   }
   for (const card of attentionGoogle) {
@@ -368,14 +452,14 @@ export function toolsAttentionSummary(groups, googleCards = []) {
       brokenCount,
       checkCount,
       title: `${brokenCount} stopped working · ${checkCount} need a check`,
-      detail: "Select a tool below to reconnect broken accounts or confirm setup.",
+      detail: "Select a tool below to reconnect broken accounts, adjust access, or confirm setup.",
     };
   }
   return {
     brokenCount,
     checkCount,
     title: checkCount === 1 ? "1 tool needs a quick check" : `${checkCount} tools need a quick check`,
-    detail: "Select a tool below to confirm its status or choose which accounts to use.",
+    detail: "Select a tool below to check status, adjust access, or choose which accounts to use.",
   };
 }
 
@@ -387,9 +471,11 @@ export function toolsDefaultSelection(groups, googleCards = []) {
     ...(Array.isArray(cards) ? cards : []).map((g) => ({ label: g.label, pick: { google: g.provider } })),
   ].sort((a, b) => a.label.localeCompare(b.label));
   const cards = Array.isArray(googleCards) ? googleCards : [];
+  const activeTools = Array.isArray(groups?.active) ? groups.active : [];
   const buckets = [
     ordered(groups?.attention, cards.filter((g) => g.status === "attention")),
-    ordered(groups?.active, cards.filter((g) => g.status === "active")),
+    ordered(activeTools.filter((c) => !toolsIsPaused(c)), cards.filter((g) => g.status === "active")),
+    ordered(activeTools.filter(toolsIsPaused), []),
     ordered(groups?.off, []),
   ];
   for (const bucket of buckets) {

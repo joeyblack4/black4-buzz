@@ -33938,6 +33938,69 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
 }
 
 const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
+const GENERIC_UNVERIFIED_SIGNIN = /^check this sign-in\b/i;
+const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger"]);
+const TOOLS_READ_ONLY_CONNECTORS = new Set([
+  "ahrefs",
+  "gitlab",
+  "jev",
+  "openai",
+  "mdw-warehouse",
+  "microsoft-sharepoint",
+  "google-email-intake",
+  "microsoft-mail-intake",
+  "google-drive-intake",
+  "microsoft-drive-intake",
+]);
+
+/** True for Black 4-managed runtime-native connections (e.g., Black 4 Data Warehouse, Work Ledger)
+ * whose credentials are brokered by Platform Control and must never use generic OAuth/verify controls. */
+export function toolsIsManagedInternal(connection) {
+  const name = String(connection?.connectorName ?? "").trim().toLowerCase();
+  return Boolean(
+    connection?.runtimeProvider === "black4-managed"
+    || TOOLS_MANAGED_INTERNAL.has(name)
+    || connection?.catalogId === "catalog-mdw-warehouse"
+    || connection?.catalogId === "catalog-platform-work-ledger",
+  );
+}
+
+/** False for connectors that only support read access (never offer Read and edit / writes:true). */
+export function toolsCanWrite(connection) {
+  if (toolsIsManagedInternal(connection)) return false;
+  const name = String(connection?.connectorName ?? "").trim().toLowerCase();
+  if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
+  if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  return true;
+}
+
+/** True when a connection is paused (standing === "paused" or both reads and writes turned off). */
+export function toolsIsPaused(connection) {
+  const standing = connectionStanding(connection);
+  if (standing.standing === "paused") return true;
+  return Boolean(connection?.access && connection.access.reads === false && connection.access.writes === false);
+}
+
+/** True when a connection is finishing remote removal/cleanup and cannot be edited or reconnected yet. */
+export function toolsIsCleanupPending(connection) {
+  if (!connection) return false;
+  const standing = connectionStanding(connection);
+  return standing.reason === "cleanup_pending";
+}
+
+/** True when a paused/disabled connection is disconnected (or carries an open_setup reconnect intent)
+ * and must be reconnected before business access can be changed. Ordinary signed-in pauses stay editable;
+ * connections with pending cleanup are handled separately and cannot reconnect yet. */
+export function toolsIsDisconnectedPause(connection) {
+  if (!connection || toolsIsManagedInternal(connection) || toolsIsCleanupPending(connection)) return false;
+  const standing = connectionStanding(connection);
+  const nextIntent = connectionNextIntent(connection?.connectionView ?? null);
+  return Boolean(
+    connection.status === "disconnected"
+    || connection.disablement
+    || (standing.standing === "paused" && nextIntent?.kind === "open_setup"),
+  );
+}
 
 /** Scannable one-line subtitle for a row in the narrow Tools list rail.
  * Prefers the real connected account/domain over generic healthy boilerplate so
@@ -33946,6 +34009,15 @@ export function toolsRowSubtitle(connection) {
   const status = toolsStatus(connection);
   const summary = connectionSummaryLine(connection);
   const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  if (toolsIsManagedInternal(connection)) {
+    if (account) return account;
+    return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)
+      ? summary
+      : "Managed by Black 4";
+  }
+  if (toolsIsCleanupPending(connection)) {
+    return summary || account || "Removal is still finishing.";
+  }
   if (status === "attention") {
     return summary || account || "Stopped working. Open to reconnect.";
   }
@@ -33959,7 +34031,8 @@ export function toolsRowSubtitle(connection) {
 }
 
 /** Honest breakdown of attention items: distinguishes broken sign-ins from
- * unverified/unknown status or Google products awaiting a resource selection. */
+ * unverified/unknown status, access-paused states (reads_off), failed checks
+ * (verification_failed / run_verify), or Google products awaiting a resource selection. */
 export function toolsAttentionSummary(groups, googleCards = []) {
   const attentionTools = Array.isArray(groups?.attention) ? groups.attention : [];
   const attentionGoogle = (Array.isArray(googleCards) ? googleCards : []).filter((card) => card.status === "attention");
@@ -33967,7 +34040,18 @@ export function toolsAttentionSummary(groups, googleCards = []) {
   let checkCount = 0;
   for (const conn of attentionTools) {
     const standing = connectionStanding(conn);
-    if (standing.standing === "unknown" || standing.standing === "waiting_on_it") checkCount += 1;
+    const nextIntent = connectionNextIntent(conn?.connectionView ?? null);
+    const checkOnly = (
+      toolsIsManagedInternal(conn)
+      || standing.standing === "unknown"
+      || standing.standing === "waiting_on_it"
+      || standing.reason === "reads_off"
+      || standing.reason === "verification_failed"
+      || standing.reason === "cleanup_pending"
+      || nextIntent?.kind === "run_verify"
+      || nextIntent?.kind === "open_policy"
+    );
+    if (checkOnly) checkCount += 1;
     else brokenCount += 1;
   }
   for (const card of attentionGoogle) {
@@ -33990,14 +34074,14 @@ export function toolsAttentionSummary(groups, googleCards = []) {
       brokenCount,
       checkCount,
       title: `${brokenCount} stopped working · ${checkCount} need a check`,
-      detail: "Select a tool below to reconnect broken accounts or confirm setup.",
+      detail: "Select a tool below to reconnect broken accounts, adjust access, or confirm setup.",
     };
   }
   return {
     brokenCount,
     checkCount,
     title: checkCount === 1 ? "1 tool needs a quick check" : `${checkCount} tools need a quick check`,
-    detail: "Select a tool below to confirm its status or choose which accounts to use.",
+    detail: "Select a tool below to check status, adjust access, or choose which accounts to use.",
   };
 }
 
@@ -34009,9 +34093,11 @@ export function toolsDefaultSelection(groups, googleCards = []) {
     ...(Array.isArray(cards) ? cards : []).map((g) => ({ label: g.label, pick: { google: g.provider } })),
   ].sort((a, b) => a.label.localeCompare(b.label));
   const cards = Array.isArray(googleCards) ? googleCards : [];
+  const activeTools = Array.isArray(groups?.active) ? groups.active : [];
   const buckets = [
     ordered(groups?.attention, cards.filter((g) => g.status === "attention")),
-    ordered(groups?.active, cards.filter((g) => g.status === "active")),
+    ordered(activeTools.filter((c) => !toolsIsPaused(c)), cards.filter((g) => g.status === "active")),
+    ordered(activeTools.filter(toolsIsPaused), []),
     ordered(groups?.off, []),
   ];
   for (const bucket of buckets) {
@@ -34379,7 +34465,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
 
   return {
-    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
+    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -34835,13 +34921,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
     const attentionGoogle = google.filter((g) => g.status === "attention");
     const activeGoogle = google.filter((g) => g.status === "active");
+    const pausedTools = groups.active.filter(toolsIsPaused);
+    const connectedTools = groups.active.filter((c) => !toolsIsPaused(c));
     const attention = list(groups.attention, attentionGoogle);
-    const active = list(groups.active, activeGoogle);
+    const connected = list(connectedTools, activeGoogle);
+    const paused = list(pausedTools, []);
     const off = list(groups.off, []);
     const attentionCount = groups.attention.length + attentionGoogle.length;
-    const activeCount = groups.active.length + activeGoogle.length;
+    const pausedCount = pausedTools.length;
+    const connectedCount = connectedTools.length + activeGoogle.length;
     const offCount = groups.off.length;
-    const total = attentionCount + activeCount + offCount;
+    const total = attentionCount + connectedCount + pausedCount + offCount;
     const attentionBanner = toolsAttentionSummary(groups, google);
     if (!total) {
       return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
@@ -34853,7 +34943,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         label: "Connected tools status",
         items: [
           { tone: "attention", label: "Needs attention", count: attentionCount },
-          { tone: "good", label: "Connected", count: activeCount },
+          { tone: "good", label: "Connected", count: connectedCount },
+          { tone: "off", label: "Paused", count: pausedCount },
           { tone: "off", label: "Disconnected", count: offCount },
         ],
       }) : null,
@@ -34866,8 +34957,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
-      active.length ? h(ui.ListGroup, { label: "Connected", count: active.length }, ...active) : null,
-      wanted && !attention.length && !active.length && !off.length ? ui.Caption(`No tool matches “${query.trim()}”.`) : null,
+      connected.length ? h(ui.ListGroup, { label: "Connected", count: connected.length }, ...connected) : null,
+      paused.length ? h(ui.ListGroup, { label: "Paused", count: paused.length }, ...paused) : null,
+      wanted && !attention.length && !connected.length && !paused.length && !off.length ? ui.Caption(`No tool matches “${query.trim()}”.`) : null,
       off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Disconnected (${off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...off)) : null);
   }
 
@@ -35049,28 +35141,65 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
     const fundingExplanation = connectionFundingExplanation(view);
     const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
+    const managedInternal = toolsIsManagedInternal(connection);
+    const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
+    const canWrite = toolsCanWrite(connection);
+    const cleanupPending = toolsIsCleanupPending(connection);
+    const disconnectedPause = toolsIsDisconnectedPause(connection);
+    const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
+    const accessOptions = canWrite ? ACCESS : ACCESS.filter((choice) => !choice.writes);
+    const policyIssue = standing.reason === "reads_off" || cleanupPending || nextIntent?.kind === "open_policy";
+    const verifyIssue = standing.reason === "verification_failed" || standing.standing === "unknown" || nextIntent?.kind === "run_verify";
+    const headerAction = !permissions.manage ? undefined
+      : managedInternal
+        ? (isManagedWarehouse && openTab ? small("Open Data", () => openTab("data", { businessId }), { disabled: busy }) : undefined)
+      : cleanupPending
+        ? small(nextIntent?.label || "Check removal", () => store.refreshConnections(businessId), { variant: "prominent", disabled: busy || state.loading, loading: state.loading })
+      : nextIntent?.kind === "open_secure_web"
+        ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
+      : nextIntent?.kind === "open_setup" || disconnectedPause
+        ? small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` })
+      : nextIntent?.kind === "run_verify" || standing.reason === "verification_failed"
+        ? small(nextIntent?.label || "Check again", () => store.verify(businessId, connection), { variant: "prominent", disabled: busy, loading: state.busy === `verify:${connection.id}` })
+      : policyIssue
+        ? undefined
+      : (status === "active" || standing.standing === "unknown")
+        ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "prominent" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
+      : small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` });
+    const detailLine = managedInternal
+      ? (summaryLine && !/^check this sign-in\b/i.test(summaryLine) ? summaryLine : "Managed by Black 4.")
+      : (summaryLine
+        || (cleanupPending ? "Removal is still finishing. Agents can't use it."
+          : status === "off" ? "Disconnected. Agents can't use it."
+          : status === "attention" && !policyIssue && !verifyIssue ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked));
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
         title: connection.connectedAccountLabel || label,
         status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
-        detail: summaryLine
-          || (status === "off" ? "Disconnected. Agents can't use it."
-            : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked),
-        action: !permissions.manage ? undefined : nextIntent?.kind === "open_secure_web"
-          ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
-          : (status === "active" || standing.standing === "unknown")
-            ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "prominent" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
-            : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
+        detail: detailLine,
+        action: headerAction,
       }),
       handoff
-        ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage ? () => store.verify(businessId, connection) : null })
+        ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage && !managedInternal && !cleanupPending ? () => store.verify(businessId, connection) : null })
+        : managedInternal
+          ? h(ui.Notice, { title: `Managed by Black 4` }, ui.Line("Platform Control brokers access for this connection automatically — no separate sign-in or reconnect is needed."))
         : status === "attention" ? h(ui.Callout, {
             tone: "attention",
-            title: standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} needs to be reconnected`,
-            detail: summaryLine || (standing.standing === "unknown"
-              ? `Run a quick check to confirm ${label} is ready before agents rely on it.`
-              : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
+            title: cleanupPending
+              ? `${label} removal is still finishing`
+              : policyIssue
+                ? `${label} access is turned off`
+                : verifyIssue
+                  ? (standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} check didn't pass`)
+                  : `${label} needs to be reconnected`,
+            detail: summaryLine || (cleanupPending
+              ? `Black 4 is finishing removing ${label}. Check removal again in a moment before reconnecting.`
+              : policyIssue
+                ? `Adjust what agents can do in ${label} below.`
+                : verifyIssue
+                  ? `Run a check to confirm ${label} is working before reconnecting.`
+                  : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
           }) : null,
       view?.usage || fundingExplanation
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
@@ -35084,13 +35213,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
       effects ? h(EffectsPanel, { effects }) : null,
-      status === "off" ? null : h(ui.Stack, { gap: 2 },
+      !accessEditable
+        ? (disconnectedPause && !cleanupPending && status !== "off"
+          ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
+          : null)
+        : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
         permissions.manage
-          ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
-              onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
+          ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: accessOptions.map(({ id, title, description }) => ({ id, title, description })),
+              onChange: (id) => { const next = accessOptions.find((choice) => choice.id === id); if (!next) return; void store.setAccess(businessId, connection, { reads: next.reads, writes: canWrite ? next.writes : false }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`),
-        draftCap ? h(ui.Group, null,
+        canWrite && draftCap ? h(ui.Group, null,
           h(ui.SwitchRow, {
             label: "Create drafts without review",
             description: access === "edit"
@@ -35107,7 +35240,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               });
             },
           })) : null,
-        h(ui.Disclosure, {
+        canWrite ? h(ui.Disclosure, {
           title: draftCap ? "Why drafts skip review & which actions allow it" : "Inspect draft actions",
           summary: draftCap ? draftCap.summary : "See which actions are drafts vs. Review-gated",
           onToggle: (open) => {
@@ -35154,10 +35287,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                   description: item.evidence,
                 })))) : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
-            h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null))),
-      status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      status === "off" ? null : h(People, { businessId, state, connection, openTab }),
-      !permissions.manage || status === "off" ? null : leaving
+            h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
+      status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
+      status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
             ...(disconnectGuard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },
@@ -35167,8 +35300,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               small("Disconnect", () => { setLeaving(false); void store.disconnect(businessId, connection); }, { variant: "destructive", disabled: busy }),
               small("Keep it", () => setLeaving(false)))))
         : h(ui.Actions, null,
-            status === "active" ? small(takesKey ? "Replace the key" : "Sign in again", () => reconnect(connection), { disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) : null,
-            small("Disconnect", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+            !managedInternal && status === "active" ? small(takesKey ? "Replace the key" : "Sign in again", () => reconnect(connection), { disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) : null,
+            !managedInternal ? small("Disconnect", () => setLeaving(true), { variant: "ghost", disabled: busy }) : null));
   }
 
   function GooglePicker({ businessId, state, card, login }) {
@@ -35193,13 +35326,13 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", disabled: !changed || !!state.busy, loading: state.busy === `resources:${login.connectionId}`,
         onClick: () => store.chooseGoogle(businessId, login.connectionId, [...chosen]) }, "Save")));
   }
-  function GoogleDetail({ businessId, state, card, connectGoogle }) {
+  function GoogleDetail({ businessId, state, card, connectGoogle, open, autoSelected = false }) {
     const starting = state.busy === `google:${card.provider}`;
     const signIn = (label, variant = "outline") => small(label, () => connectGoogle(card), { variant, disabled: !!state.busy, loading: starting });
     const usable = card.logins.filter((login) => toolsLoginWorks(login) && login.canManageResources !== false);
     const broken = card.logins.some((login) => !toolsLoginWorks(login));
-    const gTone = !card.logins.length ? "off" : broken ? "attention" : "good";
-    const gLabel = !card.logins.length ? "Not signed in" : broken ? "Needs reconnect" : "Connected";
+    const gTone = !card.logins.length ? "off" : broken ? "attention" : card.needsSelection ? "attention" : "good";
+    const gLabel = !card.logins.length ? "Not signed in" : broken ? "Needs reconnect" : card.needsSelection ? "Choose account" : "Connected";
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: gTone, label: gLabel }, mark(card.provider, card.label, card.provider)),
@@ -35208,8 +35341,13 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         detail: card.summary ?? card.what,
         action: !card.logins.length ? signIn("Sign in", "prominent") : broken ? signIn("Reconnect", "prominent") : signIn("Sign in again"),
       }),
-      // A saved change remounts the picker, so it starts from what was saved.
-      ...usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
+      // Do not trigger live Google resource fetches automatically on cold open before the person selects this card.
+      autoSelected && usable.length
+        ? h(ui.Stack, { gap: 2 },
+            ui.Paragraph(card.needsSelection ? `Select which ${card.units} agents may use for this business.` : `Review or change which ${card.units} agents use.`),
+            h(ui.Actions, null, small(`Load ${card.units}`, () => open({ google: card.provider }), { variant: card.needsSelection ? "prominent" : "outline" })))
+        // A saved change remounts the picker, so it starts from what was saved.
+        : usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
       card.logins.length && !usable.length && card.logins.some(toolsLoginWorks)
         ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
   }
@@ -35303,7 +35441,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               const detailBody = (activeGoogleProvider && !state.google && !state.googleOff && !state.googleError)
                 ? h(ui.Skeleton, { layout: "list" })
                 : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })
-                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
+                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card, autoSelected: !place.google })
                 : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "See what agents can do with it, or sign in again.", frame: "none" });
               return h(ui.Subview, {
                 header: (connection || card)

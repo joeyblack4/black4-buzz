@@ -183,14 +183,16 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
     const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
-    // A thread in a private conversation has no channel name here, so it is never offered.
+    // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
     const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
-    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...shown.moving].filter(untied).map((item) => [item.id, item]) : []);
+    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...shown.moving].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
     const chosen = [...new Set([...pushable.keys(), ...linkable.keys()])].filter((id) => ticked.has(id)).slice(0, MY_WORK_PUSH);
     const toPush = chosen.map((id) => pushable.get(id)).filter(Boolean), toLink = chosen.map((id) => linkable.get(id)).filter(Boolean);
     const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; if (!ticked.size) state.view.linkTo = null; tick(); };
     // `linkTo`: null until they ask to link, then the job picked ("" for none yet).
-    const linkOne = (id) => { ticked.clear(); ticked.add(id); Object.assign(state.view, { confirm: false, linkTo: "" }); tick(); };
+    const linkOne = (id) => { ticked.clear(); ticked.add(id); Object.assign(state.view, { confirm: false, linkTo: "", linkAlone: true }); tick(); };
+    // Asked for from one item's menu, nothing had been picked, so nothing stays picked.
+    const linkCancel = () => { if (state.view.linkAlone) ticked.clear(); Object.assign(state.view, { linkTo: null, linkAlone: false }); tick(); };
     const link = async (job) => {
       const linked = await act.linkJob(toLink, job);
       for (const id of linked) ticked.delete(id);
@@ -293,11 +295,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         : state.view.linkTo !== null && toLink.length
           ? h(ui.DecisionBar, { stacked: true, status: `Link ${toLink.length} ${toLink.length === 1 ? "item" : "items"} to a job. Your team and agents will see the link on the job.` },
             h(ui.Popup, { label: "Job to link", value: state.view.linkTo, placeholder: "Choose a job", disabled: state.linking, options: linkJobs.map((job) => ({ id: job.id, label: job.name })), onChange: (id) => { state.view.linkTo = id; tick(); } }),
-            h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", disabled: state.linking, onClick: () => { state.view.linkTo = null; tick(); } }, "Cancel"),
+            h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", disabled: state.linking, onClick: linkCancel }, "Cancel"),
               h(ui.Button, { size: "sm", disabled: state.linking || !linkJobs.some((job) => job.id === state.view.linkTo), onClick: () => link(linkJobs.find((job) => job.id === state.view.linkTo)) }, state.linking ? "Linking" : "Link")))
           : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
             h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"),
-            toLink.length ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { state.view.linkTo = ""; tick(); } }, toLink.length === chosen.length ? "Link to job" : `Link ${toLink.length} to job`) : null,
+            toLink.length ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { Object.assign(state.view, { linkTo: "", linkAlone: false }); tick(); } }, toLink.length === chosen.length ? "Link to job" : `Link ${toLink.length} to job`) : null,
             toPush.length ? h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, toPush.length === chosen.length ? "Push forward →" : `Push ${toPush.length} forward →`) : null));
   }
   return { MyWorkView };

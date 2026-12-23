@@ -640,12 +640,13 @@ test("compact shows one line each, opens the detail in place, and is remembered"
 
 const linkUrl = (root) => `buzz://message?channel=sales&id=${hex(root)}`;
 /** Three threads: one on a job, two on none, with the jobs Black 4 lists. */
-async function linking(over = {}) {
+async function linking({ channel: about = {}, ...over } = {}) {
+  const channel = { id: "sales", name: "sales", channelType: "stream", visibility: "public", ...about };
   const jobs = { goals: [], unlinkedJobs: [job("open", { name: "Spring launch" }), job("other", { name: "Fall offer" }), job("over", { name: "Old one", status: "done" }), job("mine", { name: "Mine alone", private: true })] };
   const rows = [row("tied", { title: "Which price?", jobId: "open", thread: thread(hex("c")) }), row("one", { title: "First ask", thread: thread(hex("d")) }), row("two", { title: "Second ask", thread: thread(hex("e")) }),
     row("dm", { title: "Hello", thread: thread("dm", "dm") }), row("lost", { title: "Hidden job", jobId: "gone", thread: thread(hex("8")) })];
   const made = rig(rows, over); await made.store.load("larkfield");
-  return { ...made, ...screen(made.store, { goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: jobs }) } }) };
+  return { ...made, ...screen(made.store, { session: () => ({ ...buzz([]), channels: { list: () => ({ channels: [channel] }), get: () => channel } }), goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: jobs }) } }) };
 }
 const tickBox = async (page, label) => checks(await page.settle()).find((box) => box["aria-label"] === label).onClick({ stopPropagation() {} });
 
@@ -677,6 +678,22 @@ test("threads with no job are picked and linked to one together, and only their 
   assert.deepEqual(named("record_job_activity"), [{ standingWorkId: "open", threadUrl: linkUrl("d") }, { standingWorkId: "open", threadUrl: linkUrl("e") }]);
   assert.equal(calls.at(-1)[0], "get_my_work", "the list is read again");
   assert.doesNotMatch(await page.text(), /selected|Link 2 items/);
+});
+
+test("only a thread in a channel everyone can open is offered for linking", async () => {
+  for (const about of [{ visibility: "private" }, { private: true }, { hidden: true }, { cached: true }, { metadataPending: true }, { metadataCached: true }, { channelType: "solo" }, { channelType: "dm" }, { visibility: undefined }]) {
+    const { page } = await linking({ channel: about });
+    assert.equal(checks(await page.settle()).length, 0, JSON.stringify(about)); assert.doesNotMatch(await page.text(), /Link to a job/, JSON.stringify(about));
+  }
+});
+
+test("Cancel leaves nothing picked when linking began on one item, and keeps picks made by hand", async () => {
+  const { page } = await linking();
+  (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes("Link to a job")).props.onClick();
+  assert.match(await page.text(), /Link 1 item to a job/);
+  await page.click("Cancel"); assert.doesNotMatch(await page.text(), /1 selected|Link 1 item/);
+  await tickBox(page, "Pick First ask"); await page.click("Link to job"); await page.click("Cancel");
+  assert.match(await page.text(), /1 selected/);
 });
 
 test("a link Black 4 refuses says so and keeps the pick, and only open jobs anyone may see are offered", async () => {

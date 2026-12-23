@@ -345,6 +345,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   ];
   function ToolDetail({ businessId, state, connection, reconnect, openTab, openExternal, copyText, entering = false, show, signIn }) {
     const [leaving, setLeaving] = React.useState(false);
+    const refreshedMismatchRef = React.useRef(null);
     const label = toolsName(connection.displayName), status = toolsStatus(connection), standing = connectionStanding(connection), busy = !!state.busy;
     const view = connection.connectionView ?? null;
     const handoff = connectionHandoff(view);
@@ -352,7 +353,26 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const disconnectGuard = connectionDisconnectGuard(view);
     const nextIntent = connectionNextIntent(view);
     const summaryLine = connectionSummaryLine(connection);
+    const draftInspection = state.drafts?.get(connection.id) ?? null;
+    const verifiedDraftValue = draftInspection?.value
+      && typeof draftInspection.value.businessId === "string" && draftInspection.value.businessId.trim() === businessId
+      && typeof draftInspection.value.connectionId === "string" && draftInspection.value.connectionId.trim() === connection.id
+      ? draftInspection.value
+      : null;
+    const draftIdentityError = draftInspection?.value && !verifiedDraftValue
+      ? "Black 4 couldn't verify which connection these actions belong to. Try again."
+      : null;
+    const switchableTools = toolsSwitchableActions(verifiedDraftValue);
+    const directAccessCheck = verifiedDraftValue ? toolsDirectToolAccess(businessId, connection, verifiedDraftValue) : null;
+    const mismatchKey = directAccessCheck && (directAccessCheck.code === "revision_mismatch" || directAccessCheck.code === "inspection_mismatch")
+      ? `${businessId}:${connection.id}:${connection.access?.updatedAt ?? ""}:${verifiedDraftValue?.toolAccess?.updatedAt ?? ""}`
+      : null;
     React.useEffect(() => { if (permissions.manage) void store.loadCatalog(businessId); }, [businessId]);
+    React.useEffect(() => {
+      if (!mismatchKey || draftInspection?.loading || refreshedMismatchRef.current === mismatchKey) return;
+      refreshedMismatchRef.current = mismatchKey;
+      void store.refreshDraftPermissions(businessId, connection.id);
+    }, [mismatchKey, draftInspection?.loading, businessId, connection.id]);
     const entry = state.catalog?.find((item) => item.catalogId === connection.catalogId), takesKey = store.canTakeKeys && toolsTakesKey(entry);
     if (entering && permissions.manage) {
       const others = h(React.Fragment, null,
@@ -366,7 +386,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
     const draftCap = toolsDraftCapability(connection);
     const draftsWithoutReview = toolsDraftsWithoutReview(connection);
-    const draftInspection = state.drafts?.get(connection.id) ?? null;
+    const enabledSwitchableCount = switchableTools.filter((item) => item.autoAllowed === true).length;
+    const canToggleDraftsWithoutReview = typeof connection.access?.reads === "boolean" && typeof connection.access?.writes === "boolean" && connection.access.writes === true;
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
     const detailTone = standing.authoritative ? standing.tone : status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
     const detailLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
@@ -418,12 +439,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               ? draftCap.whyTooltip
               : "Choose Read and edit above so agents can stage drafts and publish approved Reviews.",
             checked: draftsWithoutReview,
-            disabled: !permissions.manage || busy || access !== "edit",
-            onCheckedChange: (next) => void store.setAccess(businessId, connection, {
-              reads: connection.access?.reads ?? true,
-              writes: connection.access?.writes ?? true,
-              draftsWithoutReview: next,
-            }),
+            disabled: !permissions.manage || busy || !canToggleDraftsWithoutReview,
+            onCheckedChange: (next) => {
+              if (!canToggleDraftsWithoutReview) return;
+              void store.setAccess(businessId, connection, {
+                reads: connection.access.reads,
+                writes: connection.access.writes,
+                draftsWithoutReview: next,
+              });
+            },
           })) : null,
         h(ui.Disclosure, {
           title: draftCap ? "Why drafts skip review & which actions allow it" : "Inspect draft actions",
@@ -438,43 +462,41 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           draftCap ? ui.Caption(`Draft scope: ${draftCap.summary}.`) : null,
           draftCap ? ui.Caption(draftCap.publishNote) : null,
           draftInspection?.loading ? ui.Status("Inspecting connected actions…") : null,
-          draftInspection?.error ? h(ui.Failure, { message: draftInspection.error, retry: () => store.inspectDrafts(businessId, connection.id, { force: true }) }) : null,
-          draftInspection?.value ? h(ui.Stack, { gap: 2 },
-            ui.Caption(`${draftInspection.value.readOnlyActionsCount} read-only · ${draftInspection.value.verifiedDraftActions.length} verified draft · ${draftInspection.value.liveWriteActions.length} Review-gated`),
-            draftInspection.value.verifiedDraftActions.length ? h(ui.Group, null,
-              ...draftInspection.value.verifiedDraftActions.map((item) => h(ui.Row, {
+          (draftInspection?.error || draftIdentityError) ? h(ui.Failure, { message: draftInspection?.error || draftIdentityError, retry: () => store.refreshDraftPermissions(businessId, connection.id) }) : null,
+          verifiedDraftValue ? h(ui.Stack, { gap: 2 },
+            ui.Caption(`${verifiedDraftValue.readOnlyActionsCount} read-only · ${verifiedDraftValue.verifiedDraftActions.length} verified draft · ${verifiedDraftValue.liveWriteActions.length} Review-gated`),
+            verifiedDraftValue.verifiedDraftActions.length ? h(ui.Group, null,
+              ...verifiedDraftValue.verifiedDraftActions.map((item) => h(ui.Row, {
                 key: item.id,
                 title: item.label,
                 description: `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
               }))) : null,
-            draftInspection.value.directActions?.length ? h(ui.Stack, { gap: 1 },
-              ui.Caption(`Runs without a Review (${draftInspection.value.directActions.filter((item) => item.autoAllowed).length} of ${draftInspection.value.directActions.length})`),
+            switchableTools.length ? h(ui.Stack, { gap: 1 },
+              ui.Caption(`Runs without a Review (${enabledSwitchableCount} of ${switchableTools.length})`),
               ui.Caption("Turn a tool on to let agents run it directly. Publishing, sending, deleting, ads and billing always need a Review."),
-              !draftInspection.value.toolAccess ? ui.Caption("Refresh inspection to load current tool permissions before changing them.") : null,
+              !directAccessCheck?.ok ? ui.Caption(directAccessCheck?.reason || "Refresh permissions to load current tool permissions before changing them.") : null,
               h(ui.Group, null,
-                ...draftInspection.value.directActions.map((item) => h(ui.SwitchRow, {
+                ...switchableTools.map((item) => h(ui.SwitchRow, {
                   key: item.name,
                   label: item.name,
                   description: item.description || undefined,
                   checked: item.autoAllowed === true,
-                  disabled: !permissions.manage || busy || access !== "edit" || !draftInspection.value.toolAccess || (Boolean(draftCap) && !draftsWithoutReview),
+                  disabled: !permissions.manage || busy || Boolean(draftInspection?.loading) || Boolean(draftInspection?.error) || !directAccessCheck?.ok,
                   onCheckedChange: (next) => void store.setDirectTool(businessId, connection, {
                     toolName: item.name,
                     enabled: next,
-                    currentToolsWithoutReview: draftInspection.value.toolAccess?.toolsWithoutReview ?? [],
-                    expectedUpdatedAt: draftInspection.value.toolAccess?.updatedAt ?? connection.access?.updatedAt,
                   }),
                 }))))
-            : draftInspection.value.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
+            : verifiedDraftValue.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
               ui.Caption("Detected draft-capable actions (stay Review-gated until verified):"),
               h(ui.Group, null,
-                ...draftInspection.value.candidateDraftActions.map((item) => h(ui.Row, {
+                ...verifiedDraftValue.candidateDraftActions.map((item) => h(ui.Row, {
                   key: item.name,
                   title: item.name,
                   description: item.evidence,
                 })))) : null,
-            draftInspection.value.liveProbeNote ? ui.Caption(draftInspection.value.liveProbeNote) : null,
-            h(ui.Actions, null, small("Refresh inspection", () => store.inspectDrafts(businessId, connection.id, { force: true }), { disabled: busy }))) : null))),
+            verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
+            h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null))),
       status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       status === "off" ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" ? null : leaving

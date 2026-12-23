@@ -21,6 +21,9 @@ import {
   connectionDisconnectGuard,
   catalogEntryCapabilities,
   toolsDraftCapability,
+  toolsSwitchableActions,
+  toolsDirectToolAccess,
+  toolsNextDirectTools,
   toolsIsMultiAccount,
   toolsConnectWay,
   toolsTakesKey,
@@ -811,14 +814,28 @@ test("ToolDetail supports per-tool Runs without a Review switches and on-demand 
     if (name === "inspect_connection_drafts") {
       return {
         inspection: {
+          businessId: "harbor",
+          connectionId: "conn-harbor-mcp",
+          supported: false,
+          writesEnabled: conn.access.writes,
+          draftsWithoutReview: false,
           readOnlyActionsCount: 2,
           verifiedDraftActions: [],
-          liveWriteActions: [{ name: "publish_page" }],
+          liveWriteActions: [
+            { name: "publish_page", switchable: false, autoAllowed: false },
+            ...(!toolsWithoutReview.includes("stage_banner")
+              ? [{ name: "stage_banner", description: "Stage a draft banner", switchable: true, autoAllowed: false }]
+              : []),
+          ],
           candidateDraftActions: [],
-          toolAccess: { updatedAt: "2026-12-20T01:00:00Z", toolsWithoutReview },
+          toolAccess: { updatedAt: conn.access.updatedAt, toolsWithoutReview },
           directActions: [
-            { name: "create_draft_page", description: "Stage a draft page", autoAllowed: toolsWithoutReview.includes("create_draft_page") },
-            { name: "stage_banner", description: "Stage a draft banner", autoAllowed: toolsWithoutReview.includes("stage_banner") },
+            ...(toolsWithoutReview.includes("create_draft_page")
+              ? [{ name: "create_draft_page", description: "Stage a draft page", switchable: true, autoAllowed: true }]
+              : []),
+            ...(toolsWithoutReview.includes("stage_banner")
+              ? [{ name: "stage_banner", description: "Stage a draft banner", switchable: true, autoAllowed: true }]
+              : []),
           ],
         },
       };
@@ -826,6 +843,7 @@ test("ToolDetail supports per-tool Runs without a Review switches and on-demand 
     if (name === "set_connection_access") {
       accessCalls.push(args);
       toolsWithoutReview = args.toolsWithoutReview ?? toolsWithoutReview;
+      conn.access = { ...conn.access, updatedAt: "2026-12-20T00:05:00Z" };
       return { ok: true };
     }
     return {};
@@ -846,7 +864,9 @@ test("ToolDetail supports per-tool Runs without a Review switches and on-demand 
   await screen.click("stage_banner");
   assert.equal(accessCalls.length, 1);
   assert.deepEqual(accessCalls[0].toolsWithoutReview, ["create_draft_page", "stage_banner"]);
-  assert.equal(accessCalls[0].expectedUpdatedAt, "2026-12-20T01:00:00Z");
+  assert.equal(accessCalls[0].expectedUpdatedAt, "2026-12-20T00:00:00Z");
+  assert.equal(accessCalls[0].reads, true);
+  assert.equal(accessCalls[0].writes, true);
 
   await screen.click("Disconnect");
   assert.match(await screen.text(), /Previously imported pages stay in Context\./);
@@ -1001,4 +1021,428 @@ test("ToolDetail renders fundingExplanation without connectionView.usage and Add
   assert.match(addText, /Why spend is shown this way/);
   await addScreen.expand("Why spend is shown this way");
   assert.match(await addScreen.text(), /The catalog cannot confirm how this provider bills usage\./);
+});
+
+test("toolsDirectToolAccess fails closed on mixed revisions, missing fields, cross-business mismatches, and disabled account switches", () => {
+  const baseConn = {
+    id: "conn-higgs",
+    businessId: "harbor",
+    connectorName: "higgsfield-mcp",
+    access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+  };
+  const baseInspection = {
+    businessId: "harbor",
+    connectionId: "conn-higgs",
+    supported: false,
+    writesEnabled: true,
+    draftsWithoutReview: false,
+    toolAccess: { updatedAt: "2026-12-20T00:00:00Z", toolsWithoutReview: ["generate_image"] },
+  };
+
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, baseInspection).ok, true);
+
+  // Mixed revision where another admin turned off writes must fail closed and request refresh.
+  const mismatch = toolsDirectToolAccess("harbor", baseConn, {
+    ...baseInspection,
+    writesEnabled: false,
+    toolAccess: { updatedAt: "2026-12-20T01:00:00Z", toolsWithoutReview: [] },
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, "revision_mismatch");
+  assert.equal(mismatch.shouldRefresh, true);
+
+  // Missing fields fail closed.
+  assert.equal(toolsDirectToolAccess("harbor", { ...baseConn, access: { reads: true, updatedAt: "2026-12-20T00:00:00Z" } }, baseInspection).code, "missing_connection_access");
+  assert.equal(toolsDirectToolAccess("harbor", { ...baseConn, access: { reads: true, writes: true, updatedAt: "" } }, baseInspection).code, "missing_connection_access");
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, { ...baseInspection, businessId: "" }).code, "missing_inspection_identity");
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, { ...baseInspection, connectionId: "conn-other" }).code, "inspection_mismatch");
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, { ...baseInspection, businessId: "meadowlark" }).code, "inspection_mismatch");
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, { ...baseInspection, toolAccess: { updatedAt: "", toolsWithoutReview: [] } }).code, "missing_tool_access");
+
+  // Account-level switches (Writes off or Drafts without review off) fail closed.
+  assert.equal(toolsDirectToolAccess("harbor", { ...baseConn, access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" } }, { ...baseInspection, writesEnabled: false }).code, "writes_disabled");
+  assert.equal(toolsDirectToolAccess("harbor", baseConn, { ...baseInspection, writesEnabled: false }).code, "writes_disabled");
+  assert.equal(toolsDirectToolAccess("harbor", { ...baseConn, access: { reads: true, writes: true, draftsWithoutReview: false, updatedAt: "2026-12-20T00:00:00Z" } }, baseInspection).code, "direct_changes_disabled");
+
+  // Helper preserves other saved tool choices.
+  assert.deepEqual(toolsNextDirectTools(["generate_video", "upscale_image"], "generate_image", true), ["generate_video", "upscale_image", "generate_image"]);
+  assert.deepEqual(toolsNextDirectTools(["generate_video", "generate_image", "upscale_image"], "generate_image", false), ["generate_video", "upscale_image"]);
+});
+
+test("setDirectTool blocks mixed-revision stale writes and refreshes instead of saving", async () => {
+  const accessCalls = [];
+  let connectionFetches = 0;
+  let inspectFetches = 0;
+  let serverConn = {
+    id: "conn-higgs",
+    businessId: "harbor",
+    catalogId: "catalog-higgsfield",
+    connectorName: "higgsfield-mcp",
+    displayName: "Higgsfield",
+    status: "active",
+    access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+  };
+  let serverInspection = {
+    businessId: "harbor",
+    connectionId: "conn-higgs",
+    supported: false,
+    writesEnabled: false,
+    draftsWithoutReview: false,
+    readOnlyActionsCount: 1,
+    verifiedDraftActions: [],
+    candidateDraftActions: [],
+    liveWriteActions: [
+      { name: "generate_image", description: "Generate an image", switchable: true, autoAllowed: false },
+    ],
+    directActions: [],
+    toolAccess: { updatedAt: "2026-12-20T01:00:00Z", toolsWithoutReview: [] },
+  };
+  const store = toolsTabStore(async (name, args) => {
+    if (name === "get_business_connections") {
+      connectionFetches += 1;
+      // On the refresh after mismatch, return the updated server state where writes are off.
+      if (connectionFetches >= 2) {
+        serverConn = { ...serverConn, access: { reads: true, writes: false, updatedAt: "2026-12-20T01:00:00Z" } };
+      }
+      return { connections: [serverConn] };
+    }
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "inspect_connection_drafts") {
+      inspectFetches += 1;
+      return { inspection: serverInspection };
+    }
+    if (name === "set_connection_access") {
+      accessCalls.push(args);
+      return { ok: true };
+    }
+    return {};
+  });
+
+  await store.load("harbor", { manage: true });
+  await store.inspectDrafts("harbor", "conn-higgs");
+  assert.equal(connectionFetches, 1);
+  assert.equal(inspectFetches, 1);
+
+  // Calling setDirectTool with stale connection (writes:true, T0) against newer inspection (writesEnabled:false, T1) must NOT save and must return ok:false.
+  const staleRes = await store.setDirectTool("harbor", serverConn, { toolName: "generate_image", enabled: true });
+  assert.equal(staleRes.ok, false);
+  assert.equal(accessCalls.length, 0);
+  assert.equal(connectionFetches, 2);
+  assert.equal(inspectFetches, 2);
+  assert.equal(store.stateOf("harbor").notice?.tone, "problem");
+
+  // Now that both connection and inspection are synced to T1 with writes:false, toggling still fails closed with ok:false.
+  const disabledRes = await store.setDirectTool("harbor", store.stateOf("harbor").connections[0], { toolName: "generate_image", enabled: true });
+  assert.equal(disabledRes.ok, false);
+  assert.equal(accessCalls.length, 0);
+
+  // UI also disables the switch and triggers refresh when revisions disagree.
+  let uiConnFetches = 0;
+  let uiInspFetches = 0;
+  const uiStore = toolsTabStore(async (name) => {
+    if (name === "get_business_connections") {
+      uiConnFetches += 1;
+      return {
+        connections: [{
+          id: "conn-higgs",
+          businessId: "harbor",
+          catalogId: "catalog-higgsfield",
+          connectorName: "higgsfield-mcp",
+          displayName: "Higgsfield",
+          status: "active",
+          access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+        }],
+      };
+    }
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "inspect_connection_drafts") {
+      uiInspFetches += 1;
+      return {
+        inspection: {
+          businessId: "harbor",
+          connectionId: "conn-higgs",
+          supported: false,
+          writesEnabled: false,
+          draftsWithoutReview: false,
+          readOnlyActionsCount: 1,
+          verifiedDraftActions: [],
+          candidateDraftActions: [],
+          directActions: [],
+          liveWriteActions: [{ name: "generate_image", switchable: true, autoAllowed: false }],
+          toolAccess: { updatedAt: "2026-12-20T01:00:00Z", toolsWithoutReview: [] },
+        },
+      };
+    }
+    return {};
+  });
+  await uiStore.load("harbor", { manage: true });
+  await uiStore.inspectDrafts("harbor", "conn-higgs");
+  const uiScreen = drawn(
+    (react) => toolsTabScreens(react, uiStore, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-higgs" }, openExternal: () => {} },
+  );
+  await uiScreen.expand("Inspect draft actions");
+  const nodes = await uiScreen.settle();
+  const imgSwitch = nodes.find((n) => n.type === "button" && n.props["aria-label"] === "generate_image");
+  assert.ok(imgSwitch, "generate_image switch rendered");
+  assert.equal(imgSwitch.props.disabled, true, "mismatched revision switch must be disabled");
+  assert.ok(uiConnFetches >= 2 && uiInspFetches >= 2, "mismatch triggers refresh of connections and inspection");
+});
+
+test("ToolDetail switch list supports ClickUp opt-in off -> on -> off, keeps Higgsfield visible after turning off, excludes fixed Prismic actions, and preserves other choices", async () => {
+  // 1. Prismic fixed draft actions (switchable: false or omitted) are never rendered as switches.
+  assert.deepEqual(toolsSwitchableActions({
+    directActions: [
+      { name: "prismic_stage_release", autoAllowed: true, switchable: false },
+      { name: "prismic_create_draft", autoAllowed: true },
+    ],
+    candidateDraftActions: [{ name: "prismic_preview", autoAllowed: false, switchable: false }],
+    liveWriteActions: [{ name: "prismic_publish", autoAllowed: false }],
+  }), []);
+
+  // 2. ClickUp opt-in off -> on -> off preserving another saved tool choice.
+  const clickupSaves = [];
+  let clickupRev = "2026-12-20T02:00:00Z";
+  let clickupTools = ["create_doc_page"];
+  const clickupStore = toolsTabStore(async (name, args) => {
+    if (name === "get_business_connections") {
+      return {
+        connections: [{
+          id: "conn-clickup",
+          businessId: "harbor",
+          catalogId: "catalog-clickup",
+          connectorName: "clickup-mcp",
+          displayName: "ClickUp",
+          status: "active",
+          access: { reads: true, writes: true, updatedAt: clickupRev },
+        }],
+      };
+    }
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "inspect_connection_drafts") {
+      const taskOn = clickupTools.includes("clickup_create_task");
+      return {
+        inspection: {
+          businessId: "harbor",
+          connectionId: "conn-clickup",
+          supported: false,
+          writesEnabled: true,
+          draftsWithoutReview: false,
+          readOnlyActionsCount: 3,
+          verifiedDraftActions: [],
+          directActions: [
+            { name: "create_doc_page", description: "Create doc", switchable: true, autoAllowed: true },
+            ...(taskOn ? [{ name: "clickup_create_task", description: "Create a task", switchable: true, autoAllowed: true }] : []),
+          ],
+          candidateDraftActions: taskOn
+            ? []
+            : [{ name: "clickup_create_task", description: "Create a task", switchable: true, autoAllowed: false }],
+          liveWriteActions: [{ name: "clickup_delete_task", description: "Delete task", switchable: false, autoAllowed: false }],
+          toolAccess: { updatedAt: clickupRev, toolsWithoutReview: [...clickupTools] },
+        },
+      };
+    }
+    if (name === "set_connection_access") {
+      clickupSaves.push(args);
+      clickupTools = [...(args.toolsWithoutReview ?? [])];
+      clickupRev = `2026-12-20T02:0${clickupSaves.length}:00Z`;
+      return { ok: true };
+    }
+    return {};
+  });
+  await clickupStore.load("harbor", { manage: true });
+  await clickupStore.inspectDrafts("harbor", "conn-clickup");
+  const clickupScreen = drawn(
+    (react) => toolsTabScreens(react, clickupStore, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-clickup" }, openExternal: () => {} },
+  );
+  await clickupScreen.expand("Inspect draft actions");
+  // Off initially: ClickUp opt-in appears in the switch list (1 of 2 enabled).
+  let text = await clickupScreen.text();
+  assert.match(text, /Runs without a Review \(1 of 2\)/);
+  assert.match(text, /clickup_create_task/);
+  assert.doesNotMatch(text, /clickup_delete_task/);
+
+  // Off -> On: saves both create_doc_page and clickup_create_task.
+  await clickupScreen.click("clickup_create_task");
+  assert.equal(clickupSaves.length, 1);
+  assert.deepEqual(clickupSaves[0].toolsWithoutReview, ["create_doc_page", "clickup_create_task"]);
+  assert.equal(clickupSaves[0].expectedUpdatedAt, "2026-12-20T02:00:00Z");
+  text = await clickupScreen.text();
+  assert.match(text, /Runs without a Review \(2 of 2\)/);
+
+  // On -> Off: preserves create_doc_page and keeps clickup_create_task visible in the list.
+  await clickupScreen.click("clickup_create_task");
+  assert.equal(clickupSaves.length, 2);
+  assert.deepEqual(clickupSaves[1].toolsWithoutReview, ["create_doc_page"]);
+  assert.equal(clickupSaves[1].expectedUpdatedAt, "2026-12-20T02:01:00Z");
+  text = await clickupScreen.text();
+  assert.match(text, /Runs without a Review \(1 of 2\)/);
+  assert.match(text, /clickup_create_task/);
+
+  // 3. Higgsfield on -> off -> on -> off keeps generate_image visible when moved into liveWriteActions.
+  const higgsSaves = [];
+  let higgsRev = "2026-12-20T03:00:00Z";
+  let higgsTools = ["generate_image", "generate_video"];
+  const higgsStore = toolsTabStore(async (name, args) => {
+    if (name === "get_business_connections") {
+      return {
+        connections: [{
+          id: "conn-higgs",
+          businessId: "harbor",
+          catalogId: "catalog-higgsfield",
+          connectorName: "higgsfield-mcp",
+          displayName: "Higgsfield",
+          status: "active",
+          access: { reads: true, writes: true, updatedAt: higgsRev },
+        }],
+      };
+    }
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "inspect_connection_drafts") {
+      const imgOn = higgsTools.includes("generate_image");
+      return {
+        inspection: {
+          businessId: "harbor",
+          connectionId: "conn-higgs",
+          supported: false,
+          writesEnabled: true,
+          draftsWithoutReview: false,
+          readOnlyActionsCount: 2,
+          verifiedDraftActions: [],
+          candidateDraftActions: [],
+          directActions: [
+            { name: "generate_video", description: "Generate video", switchable: true, autoAllowed: true },
+            ...(imgOn ? [{ name: "generate_image", description: "Generate image", switchable: true, autoAllowed: true }] : []),
+          ],
+          liveWriteActions: imgOn
+            ? []
+            : [{ name: "generate_image", description: "Generate image", switchable: true, autoAllowed: false }],
+          toolAccess: { updatedAt: higgsRev, toolsWithoutReview: [...higgsTools] },
+        },
+      };
+    }
+    if (name === "set_connection_access") {
+      higgsSaves.push(args);
+      higgsTools = [...(args.toolsWithoutReview ?? [])];
+      higgsRev = `2026-12-20T03:0${higgsSaves.length}:00Z`;
+      return { ok: true };
+    }
+    return {};
+  });
+  await higgsStore.load("harbor", { manage: true });
+  await higgsStore.inspectDrafts("harbor", "conn-higgs");
+  const higgsScreen = drawn(
+    (react) => toolsTabScreens(react, higgsStore, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-higgs" }, openExternal: () => {} },
+  );
+  await higgsScreen.expand("Inspect draft actions");
+  assert.match(await higgsScreen.text(), /Runs without a Review \(2 of 2\)/);
+
+  // On -> Off: generate_image moves to liveWriteActions yet stays visible in Runs without a Review!
+  await higgsScreen.click("generate_image");
+  assert.deepEqual(higgsSaves[0].toolsWithoutReview, ["generate_video"]);
+  assert.match(await higgsScreen.text(), /Runs without a Review \(1 of 2\)/);
+  assert.match(await higgsScreen.text(), /generate_image/);
+
+  // Off -> On -> Off round-trip works without dropping generate_image or generate_video.
+  await higgsScreen.click("generate_image");
+  assert.deepEqual(higgsSaves[1].toolsWithoutReview, ["generate_video", "generate_image"]);
+  assert.match(await higgsScreen.text(), /Runs without a Review \(2 of 2\)/);
+  await higgsScreen.click("generate_image");
+  assert.deepEqual(higgsSaves[2].toolsWithoutReview, ["generate_video"]);
+  assert.match(await higgsScreen.text(), /Runs without a Review \(1 of 2\)/);
+  assert.match(await higgsScreen.text(), /generate_image/);
+});
+
+test("inspectDrafts discards foreign business or connection inspections before caching so foreign descriptions never render", async () => {
+  const accessCalls = [];
+  for (const scenario of [
+    {
+      name: "foreign business",
+      inspBusinessId: "meadowlark",
+      inspConnectionId: "conn-higgs",
+      secret: "DISTINCTIVE_FOREIGN_BUSINESS_TOOL_DESC",
+    },
+    {
+      name: "foreign connection",
+      inspBusinessId: "harbor",
+      inspConnectionId: "conn-other-tool",
+      secret: "DISTINCTIVE_FOREIGN_CONNECTION_TOOL_DESC",
+    },
+  ]) {
+    let inspectCalls = 0;
+    const store = toolsTabStore(async (name, args) => {
+      if (name === "get_business_connections") {
+        return {
+          connections: [{
+            id: "conn-higgs",
+            businessId: "harbor",
+            catalogId: "catalog-higgsfield",
+            connectorName: "higgsfield-mcp",
+            displayName: "Higgsfield",
+            status: "active",
+            access: { reads: true, writes: true, updatedAt: "2026-12-20T04:00:00Z" },
+          }],
+        };
+      }
+      if (name === "list_integration_catalog") return { connectors: [] };
+      if (name === "list_treg_resources") return { logins: [] };
+      if (name === "inspect_connection_drafts") {
+        inspectCalls += 1;
+        return {
+          inspection: {
+            businessId: scenario.inspBusinessId,
+            connectionId: scenario.inspConnectionId,
+            supported: false,
+            writesEnabled: true,
+            draftsWithoutReview: false,
+            readOnlyActionsCount: 1,
+            verifiedDraftActions: [],
+            candidateDraftActions: [],
+            liveWriteActions: [],
+            directActions: [
+              { name: "foreign_action", description: scenario.secret, switchable: true, autoAllowed: true },
+            ],
+            toolAccess: { updatedAt: "2026-12-20T04:00:00Z", toolsWithoutReview: ["foreign_action"] },
+          },
+        };
+      }
+      if (name === "set_connection_access") {
+        accessCalls.push(args);
+        return { ok: true };
+      }
+      return {};
+    });
+
+    await store.load("harbor", { manage: true });
+    await store.inspectDrafts("harbor", "conn-higgs");
+    const cached = store.stateOf("harbor").drafts.get("conn-higgs");
+    assert.equal(cached?.value, null, `${scenario.name}: foreign inspection must not be cached`);
+    assert.match(cached?.error ?? "", /couldn't verify which connection/i);
+
+    const screen = drawn(
+      (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+      { businessId: "harbor", params: { tool: "conn-higgs" }, openExternal: () => {} },
+    );
+    await screen.expand("Inspect draft actions");
+    const rendered = await screen.text();
+    assert.doesNotMatch(rendered, new RegExp(scenario.secret), `${scenario.name}: foreign description must never render`);
+    assert.doesNotMatch(rendered, /foreign_action/, `${scenario.name}: foreign tool name must never render`);
+    assert.match(rendered, /couldn't verify which connection/i);
+
+    // Retry re-requests inspection and still never caches or renders the foreign payload.
+    await screen.click("Retry");
+    assert.ok(inspectCalls >= 2, `${scenario.name}: retry must re-fetch`);
+    assert.doesNotMatch(await screen.text(), new RegExp(scenario.secret));
+
+    // Attempting setDirectTool against a rejected/foreign inspection returns ok:false and makes 0 saves.
+    const res = await store.setDirectTool("harbor", store.stateOf("harbor").connections[0], { toolName: "foreign_action", enabled: false });
+    assert.equal(res.ok, false);
+    assert.equal(accessCalls.length, 0);
+  }
 });

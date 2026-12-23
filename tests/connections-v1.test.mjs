@@ -27,6 +27,8 @@ import {
   toolsRowSubtitle,
   toolsAttentionSummary,
   toolsDefaultSelection,
+  toolsIsManagedInternal,
+  toolsIsPaused,
   toolsIsMultiAccount,
   toolsConnectWay,
   toolsTakesKey,
@@ -1454,13 +1456,13 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   const opened = [];
   const connections = [
     {
-      id: "conn-warehouse",
+      id: "conn-sharepoint",
       businessId: "harbor",
-      catalogId: "catalog-warehouse",
-      connectorName: "data-warehouse",
-      displayName: "Black 4 Data Warehouse",
+      catalogId: "catalog-sharepoint",
+      connectorName: "microsoft-sharepoint",
+      displayName: "Microsoft SharePoint",
       status: "active",
-      connectedAccountLabel: "harbor-snowflake",
+      connectedAccountLabel: "harbor-docs",
       access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
       connectionView: {
         version: 1,
@@ -1528,7 +1530,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.equal(summary.brokenCount, 0);
   assert.equal(summary.checkCount, 2);
   assert.equal(summary.title, "2 tools need a quick check");
-  assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-warehouse" });
+  assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-sharepoint" });
 
   // Desktop split view auto-selects first tool, never renders "Choose a tool", never says "stopped working",
   // never shows inline Reconnect inside list rows, labels Tag Manager as "Choose account", and links "Your accounts".
@@ -1543,7 +1545,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.match(text, /harbor-seo\.example/);
   assert.doesNotMatch(text, /This account is connected\. Check access for each action\./);
   assert.doesNotMatch(text, /Choose a tool/);
-  assert.match(text, /Black 4 Data Warehouse status hasn't been checked yet/);
+  assert.match(text, /Microsoft SharePoint status hasn't been checked yet/);
   assert.match(text, /Check now/);
 
   // No inline Reconnect button anywhere on this screen (unknown standing uses Check now in detail, not Reconnect in rail).
@@ -1553,4 +1555,153 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
 
   await screen.click("Your accounts");
   assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
+});
+
+test("ToolsView keeps managed warehouse out of generic verify/reconnect, separates Paused from Connected, honors reads_off/verification_failed intents, and never auto-loads Tag Manager resources on cold open", async () => {
+  const calls = [];
+  const opened = [];
+  const connections = [
+    {
+      id: "conn-mdw",
+      businessId: "harbor",
+      catalogId: "catalog-mdw-warehouse",
+      connectorName: "mdw-warehouse",
+      runtimeProvider: "black4-managed",
+      displayName: "Black 4 Data Warehouse",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "unknown",
+        standingReason: "unverified",
+        reasonMessage: "Check this sign-in before using the account.",
+        nextAction: { label: "Check connection", responsibleRole: "black4_staff", intent: { kind: "run_verify", id: "conn-mdw" } },
+      },
+    },
+    {
+      id: "conn-reads-off",
+      businessId: "harbor",
+      catalogId: "catalog-hubspot",
+      connectorName: "hubspot",
+      displayName: "HubSpot",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "needs_attention",
+        standingReason: "reads_off",
+        reasonMessage: "Reading and writing are off.",
+        nextAction: { label: "Check access", responsibleRole: "business_admin", intent: { kind: "open_policy", id: "conn-reads-off" } },
+      },
+    },
+    {
+      id: "conn-verify-fail",
+      businessId: "harbor",
+      catalogId: "catalog-shopify",
+      connectorName: "shopify",
+      displayName: "Shopify",
+      status: "active",
+      access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "needs_attention",
+        standingReason: "verification_failed",
+        reasonMessage: "The last recorded check did not pass.",
+        nextAction: { label: "Check again", responsibleRole: "business_admin", intent: { kind: "run_verify", id: "conn-verify-fail" } },
+      },
+    },
+    {
+      id: "conn-paused",
+      businessId: "harbor",
+      catalogId: "catalog-stripe",
+      connectorName: "stripe",
+      displayName: "Stripe",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: { version: 1, slot: "business", standing: "paused", reasonMessage: "Access was turned off." },
+    },
+    {
+      id: "conn-live",
+      businessId: "harbor",
+      catalogId: "catalog-ahrefs",
+      connectorName: "ahrefs",
+      displayName: "Ahrefs",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: { version: 1, slot: "business", standing: "ready", reasonMessage: "This account is connected." },
+    },
+  ];
+  assert.equal(toolsIsManagedInternal(connections[0]), true);
+  assert.equal(toolsIsPaused(connections[3]), true);
+  assert.equal(toolsIsPaused(connections[4]), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") return { connections };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "verify_connection") return { status: "active" };
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // 1. Managed warehouse opens first, offers Open Data, NEVER shows Check now / Reconnect / Disconnect,
+  // and SignalSummary counts 1 Connected + 1 Paused separately (never 2 Connected).
+  const mdwScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: {}, openExternal: () => {}, openTab: (tab, opts) => opened.push([tab, opts]) },
+  );
+  const mdwText = await mdwScreen.text();
+  assert.match(mdwText, /Managed by Black 4/);
+  assert.match(mdwText, /Open Data/);
+  assert.doesNotMatch(mdwText, /Check now|Check connection|Reconnect|Sign in again|Disconnect|stopped working/);
+  assert.match(mdwText, /1 \| Connected \| 1 \| Paused/);
+
+  // 2. reads_off never prescribes Reconnect.
+  const readsOffScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-reads-off" }, openExternal: () => {} },
+  );
+  const readsOffText = await readsOffScreen.text();
+  assert.match(readsOffText, /HubSpot access is turned off/);
+  assert.doesNotMatch(readsOffText, /needs to be reconnected|Reconnect/);
+
+  // 3. verification_failed offers Check again (run_verify), NOT Reconnect.
+  const verifyFailScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-verify-fail" }, openExternal: () => {} },
+  );
+  const verifyFailText = await verifyFailScreen.text();
+  assert.match(verifyFailText, /Shopify check didn't pass/);
+  assert.match(verifyFailText, /Check again/);
+  assert.doesNotMatch(verifyFailText, /needs to be reconnected|Reconnect/);
+  await verifyFailScreen.click("Check again");
+  assert.ok(calls.some(([name, args]) => name === "verify_connection" && args?.connectionId === "conn-verify-fail"));
+
+  // 4. Tag Manager ranking first on cold open must NOT auto-load live Google resources until clicked.
+  const gtmCalls = [];
+  const gtmStore = toolsTabStore(async (name, args) => {
+    gtmCalls.push([name, args]);
+    if (name === "get_business_connections") return { connections: [] };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") {
+      if (args?.connectionId) return { resources: [{ id: "gtm-acc-1", name: "Harbor GTM" }] };
+      return { logins: [{ connectionId: "gtm-1", provider: "google-tag-manager", health: "ok", pinned: [] }] };
+    }
+    return {};
+  });
+  await gtmStore.load("harbor", { manage: true });
+  const gtmScreen = drawn(
+    (react) => toolsTabScreens(react, gtmStore, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: {}, openExternal: () => {} },
+  );
+  const gtmText = await gtmScreen.text();
+  assert.match(gtmText, /Load accounts/);
+  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), false);
+  await gtmScreen.click("Load accounts");
+  await gtmScreen.text();
+  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), true);
 });

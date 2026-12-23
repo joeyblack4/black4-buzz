@@ -28343,11 +28343,12 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
 }
 
 /** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
-function contextPlatformUrl(businessId, { docId, brand = false, source = false } = {}) {
+function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = false } = {}) {
   if (!businessId) return CONTEXT_HOME;
   const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
   if (brand) return `${base}/brand`;
   if (source) return `${base}?source=1`;
+  if (folders) return `${base}?inbox=sharepoint`;
   if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
   return base;
 }
@@ -29805,7 +29806,7 @@ function contextSourceScreens(React, store, helpers = {}) {
 
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
-        title: "Connect SharePoint",
+        title: "Move Context to SharePoint",
         subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
       }),
 
@@ -29984,7 +29985,7 @@ function contextSourceScreens(React, store, helpers = {}) {
           mark: h(ui.GlyphTile, { glyph: standing.where === "sharepoint" ? "link" : "bulb", label: standing.title }),
           title: standing.title,
           detail: standing.where === "black4"
-            ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
+            ? "Black 4 keeps your context by default. To let agents read files you already have in SharePoint, link their folder."
             : standing.detail || undefined,
           status: h(ui.SignalPill, { tone: standingToneVal }, standing.word),
           action: m && permissions.sync ? small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }) : undefined,
@@ -30023,17 +30024,29 @@ function contextSourceScreens(React, store, helpers = {}) {
           ].filter(Boolean).join(" "),
         }) : null,
 
+        // Linking a folder is what most people came for. The sign-in is Microsoft's, so it happens in the browser.
+        permissions.connect && openExternal ? h(ui.Group, null,
+          h(ui.Row, {
+            title: "Link a SharePoint folder",
+            description: "Read only. Sign in with Microsoft or approve one site, then choose the folder. Opens Black 4 in your browser.",
+            trailing: small("Link a folder", () => openExternal(contextPlatformUrl(businessId, { folders: true })), { variant: "prominent" }),
+          })) : null,
+
         standing.where === "sharepoint"
           ? h(ConnectedSteps, { source })
           : permissions.connect
-            ? h(ConnectSteps, {
+            ? h(ui.Disclosure, {
+                title: "Move Context to SharePoint instead",
+                summary: "Black 4 also writes to the folder",
+                defaultOpen: Boolean(source?.switch),
+              }, h(ConnectSteps, {
                 businessId,
                 source,
                 onConnected: setJustConnected,
                 onOpenReview,
                 openExternal,
                 onCopy: onCopyLink,
-              })
+              }))
             : h(ui.Stack, { gap: 2 },
                 source?.switch ? h(SwitchNotice, { review: source.switch, folder: source.switch.folderPath, businessId, onOpenReview, openExternal }) : null,
                 h(ui.Notice, { title: "Connect SharePoint" },

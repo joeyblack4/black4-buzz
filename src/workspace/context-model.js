@@ -103,11 +103,12 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
 }
 
 /** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
-function contextPlatformUrl(businessId, { docId, brand = false, source = false } = {}) {
+function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = false } = {}) {
   if (!businessId) return CONTEXT_HOME;
   const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
   if (brand) return `${base}/brand`;
   if (source) return `${base}?source=1`;
+  if (folders) return `${base}?inbox=sharepoint`;
   if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
   return base;
 }

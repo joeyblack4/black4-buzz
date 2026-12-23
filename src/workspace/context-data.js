@@ -327,6 +327,9 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
     const args = { businessId };
+    if (input.read) args.read = String(input.read).trim();
+    if (input.via) args.via = String(input.via).trim();
+    if (input.setupVersion) args.setupVersion = String(input.setupVersion).trim();
     if (input.tenantId) args.tenantId = String(input.tenantId).trim();
     if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
     if (input.folderPath) args.folderPath = String(input.folderPath).trim();

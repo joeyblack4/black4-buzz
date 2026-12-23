@@ -29188,6 +29188,9 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
     const args = { businessId };
+    if (input.read) args.read = String(input.read).trim();
+    if (input.via) args.via = String(input.via).trim();
+    if (input.setupVersion) args.setupVersion = String(input.setupVersion).trim();
     if (input.tenantId) args.tenantId = String(input.tenantId).trim();
     if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
     if (input.folderPath) args.folderPath = String(input.folderPath).trim();
@@ -29722,7 +29725,24 @@ function contextSourceScreens(React, store, helpers = {}) {
     const [connected, setConnected] = React.useState(null);
     const [busy, setBusy] = React.useState(null);
     const [errors, setErrors] = React.useState({});
+    const [resumable, setResumable] = React.useState(null);
     const siteUrlRef = React.useRef("");
+
+    React.useEffect(() => {
+      let alive = true;
+      void store.connectSharePoint(businessId, { read: "links" })
+        .then((res) => {
+          if (!alive) return;
+          const saved = res?.read?.resumableSetup ?? null;
+          setResumable(saved);
+          if (saved?.savedTarget && !siteUrlRef.current.trim()) {
+            siteUrlRef.current = saved.savedTarget;
+            setSiteUrl(saved.savedTarget);
+          }
+        })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, [businessId]);
 
     const changeSiteUrl = (value) => {
       siteUrlRef.current = value;
@@ -29798,6 +29818,55 @@ function contextSourceScreens(React, store, helpers = {}) {
       }
     };
 
+    const runResume = async () => {
+      if (!resumable?.savedTarget) return;
+      setBusy("resume");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, {
+          read: "link",
+          siteUrl: resumable.savedTarget,
+          via: resumable.chosenMethod || "app",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        if (res?.step === "folder" || res?.step === "connected") {
+          setResumable(null);
+          setChecked({ url: resumable.savedTarget, result: res });
+        } else {
+          const refreshed = await store.connectSharePoint(businessId, { read: "links" }).catch(() => null);
+          if (refreshed?.read && "resumableSetup" in refreshed.read) {
+            setResumable(refreshed.read.resumableSetup ?? null);
+          }
+          setChecked({ url: resumable.savedTarget, result: res });
+        }
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runDiscardResumable = async () => {
+      if (!resumable) return;
+      setBusy("discard");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        await store.connectSharePoint(businessId, {
+          read: "discard",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        setResumable(null);
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const resumableHandoff = resumable?.handoff && typeof connectionHandoff === "function"
+      ? connectionHandoff({ resumableSetup: resumable })
+      : null;
+
     const pickedFolderLabel = review?.folderPath
       || folders.find((f) => f.name === folderPath.trim())?.path
       || folderPath.trim()
@@ -29808,6 +29877,23 @@ function contextSourceScreens(React, store, helpers = {}) {
         title: "Connect SharePoint",
         subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
       }),
+      resumable ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${resumableHandoff?.whoCanHelp || "Your SharePoint Admin"}`,
+          title: resumableHandoff?.headline || "Saved SharePoint setup waiting on IT",
+          detail: [
+            resumableHandoff?.explanation || `Waiting on approval for ${resumable.savedTarget}.`,
+            resumable.savedTarget ? `Saved target: ${resumable.savedTarget}` : null,
+          ].filter(Boolean).join(" "),
+          action: h(ui.Actions, null,
+            resumableHandoff?.forwardableMessage ? h(CopyAction, { text: resumableHandoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null,
+            small("Check again", runResume, { variant: "prominent", loading: busy === "resume", disabled: Boolean(busy) }),
+            small("Discard saved setup", runDiscardResumable, { variant: "ghost", loading: busy === "discard", disabled: Boolean(busy) })),
+        }),
+        resumableHandoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Technical steps for IT", defaultOpen: false },
+          h(ui.Stack, { gap: 2 },
+            ...resumableHandoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null) : null,
 
       // Step 1: Approve Black 4 in Microsoft
       h(ui.Group, null,
@@ -34477,12 +34563,23 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
+      const guide = picked.setupSpec?.setupGuide ?? null;
+      const guideSteps = Array.isArray(guide?.steps) ? guide.steps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
+      const lowerName = String(picked.name ?? picked.provider ?? picked.catalogId ?? "").toLowerCase();
+      const scopeHint = picked.provider || lowerName.includes("google") || lowerName.includes("youtube")
+        ? "Shared with authorized agents for this business. Separate from your personal Google account (Gmail, Calendar, Drive, Docs, Sheets, Slides) in You."
+        : lowerName.includes("microsoft") || lowerName.includes("sharepoint") || lowerName.includes("outlook")
+          ? "Shared with authorized agents for this business. Separate from your personal Microsoft 365 account (Outlook, Calendar, OneDrive) in You."
+          : "Shared with authorized agents for this business.";
+      const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
           description: caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
-          capabilityLine ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) }) : null),
+          h(ui.Row, { title: "For this business", description: scopeHint }),
+          capabilityLine || caps.publishBoundary ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
+          guide?.whoCanCreate ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
-        question?.setup ? null : h(Steps, { setup: picked.setup }),
+        question?.setup ? null : h(Steps, { setup: fallbackSetup }),
         !question || state.signIn ? null : question.choices
           ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: question.label }),
               h(ui.ChoiceCards, { label: question.label, value: given, options: question.choices, disabled: !!state.busy, onChange: setGiven }))
@@ -36573,9 +36670,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     return h(ui.Section, { title: "Where your data lives", glyph: "server" }, h(ui.ListGroup, null,
       h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
         subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
-      ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
-        subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
-        onOpen: () => open({ place: c.name }) }); }),
+      ...connections.map((c) => {
+        const check = state.checks.get(c.name);
+        const view = check?.connectionView ?? c.connectionView ?? null;
+        const subtitle = check
+          ? check.signed_in
+            ? (view?.reasonMessage || "Connected. Black 4 reads it and never changes it.")
+            : (view?.reasonMessage || "Couldn't sign in")
+          : (view?.reasonMessage || [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place");
+        return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c), subtitle, onOpen: () => open({ place: c.name }) });
+      }),
       permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null));
   }
 
@@ -36642,15 +36746,38 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function PlaceDetail({ businessId, state, connection, open, copyText }) {
-    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false);
+    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false), [copiedHandoff, setCopiedHandoff] = React.useState(false);
     const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
     const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const view = check?.connectionView ?? connection.connectionView ?? null;
+    const handoff = typeof connectionHandoff === "function" ? connectionHandoff(view) : null;
     const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
+    const statusDescription = !connection.available
+      ? "Black 4 can't use this kind of warehouse right now."
+      : check?.signed_in
+        ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.`
+        : check
+          ? (view?.reasonMessage || "Black 4 couldn't sign in.")
+          : (view?.reasonMessage || "Black 4 reads this and never changes it.");
+    const copyHandoff = async () => {
+      if (!handoff?.forwardableMessage || !copyText) return;
+      try { await copyText(handoff.forwardableMessage); setCopiedHandoff(true); } catch { setCopiedHandoff(false); }
+    };
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: rowMark(connection.engine, label), title: label,
-        description: !connection.available ? "Black 4 can't use this kind of warehouse right now." : check?.signed_in ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.` : check ? "Black 4 couldn't sign in." : "Black 4 reads this and never changes it.",
+        description: statusDescription,
         trailing: checkButton(setup || check ? "outline" : "prominent") })),
-      check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
+      handoff ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+          title: handoff.headline,
+          detail: handoff.explanation || undefined,
+          action: copyText && handoff.forwardableMessage ? small(copiedHandoff ? "Copied" : "Copy message for IT", copyHandoff, { variant: "prominent" }) : undefined,
+        }),
+        handoff.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT / DBA" }, h(ui.Stack, { gap: 2 },
+          ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null)
+        : check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
       setup && !check?.signed_in && permissions.manage ? h(SnowflakeKey, { setup, copyText }) : null,
       check?.signed_in ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Metrics Black 4 can read" }),
         check.metrics_problem ? ui.Paragraph(`Black 4 signed in but couldn't list the metrics. ${check.metrics_problem}`)

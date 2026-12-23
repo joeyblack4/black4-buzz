@@ -29,8 +29,8 @@ import {
 } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "conn-v1-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { toolsTabStore, toolsTabScreens, youTabStore, youTabScreens };`);
-const { toolsTabStore, toolsTabScreens, youTabStore, youTabScreens } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { toolsTabStore, toolsTabScreens, youTabStore, youTabScreens, dataTabStore, dataTabScreens, contextSourceScreens };`);
+const { toolsTabStore, toolsTabScreens, youTabStore, youTabScreens, dataTabStore, dataTabScreens, contextSourceScreens } = await import(pathToFileURL(copy));
 
 const FIXTURES = JSON.parse(readFileSync(new URL("./fixtures/connections-v1-locked.json", import.meta.url), "utf8"));
 
@@ -423,4 +423,154 @@ test("YouView lists all six Google personal services and distinguishes provider 
   assert.match(rendered, /Google asks for read and edit permissions up front/);
   assert.match(rendered, /Black 4 starts read-only until you turn changes on here/);
   assert.match(rendered, /does not connect company Google tools/);
+});
+
+test("ToolsView AddTool shows For this business scope preview and setupSpec guide before sign-in", async () => {
+  const store = toolsTabStore(async (name) => {
+    if (name === "get_business_connections") return { connections: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [{
+          catalogId: "catalog-google-workspace",
+          name: "google-workspace",
+          displayName: "Google Workspace",
+          category: "productivity",
+          authType: "oauth2",
+          providerConfigured: true,
+          catalogCapabilitySummary: {
+            draftStatus: "unverified",
+            spendModel: "unknown",
+            plainSummary: "Reads company docs and calendars.",
+            publishBoundary: "Changes require Review.",
+          },
+          setupSpec: {
+            modes: ["oauth_redirect"],
+            capacity: { kind: "single", maxInstances: 1 },
+            setupGuide: {
+              whoCanCreate: "A business admin with Google Workspace access",
+              steps: ["Sign in with the company Google account.", "Approve requested workspace scopes."],
+            },
+          },
+        }],
+      };
+    }
+    return {};
+  });
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false, staff: false } }).ToolsView,
+    { businessId: "meadowlark", params: { view: "add" }, openExternal: () => {} },
+  );
+  await screen.text();
+  await screen.click("Google Workspace");
+  const rendered = await screen.text();
+  assert.match(rendered, /For this business/);
+  assert.match(rendered, /Separate from your personal Google account/);
+  assert.match(rendered, /Draft support unverified/);
+  assert.match(rendered, /A business admin with Google Workspace access/);
+  assert.match(rendered, /Sign in with the company Google account/);
+});
+
+test("DataView PlaceDetail surfaces warehouse connectionView reasonMessage and DBA handoff copy button", async () => {
+  const copied = [];
+  const store = dataTabStore(async (name, args) => {
+    if (name === "inspect_warehouse" && args.operation === "connections") {
+      return {
+        result: {
+          home: { engine: "bigquery", provisioned: true },
+          connections: [{
+            name: "snowflake_prod",
+            engine: "snowflake",
+            available: true,
+            secrets_held: ["private_key"],
+            connection: { account: "ORG-ACC", user: "BLACK4_SVC", role: "BLACK4_READER", warehouse: "WH", database: "ANALYTICS", schema: "PUBLIC" },
+            connectionView: {
+              version: 1,
+              slot: "business",
+              standing: "needs_attention",
+              reasonMessage: "Snowflake rejected the public key for BLACK4_SVC.",
+              nextAction: {
+                label: "Ask DBA",
+                responsibleRole: "dba",
+                handoff: {
+                  responsibleRole: "dba",
+                  failedStage: "key_auth",
+                  plainHeadline: "Ask your DBA to install Black 4's Snowflake public key",
+                  plainExplanation: "Snowflake did not match the public key on BLACK4_SVC.",
+                  forwardableMessage: "Hi DBA — please run ALTER USER BLACK4_SVC SET RSA_PUBLIC_KEY in Snowflake.",
+                  adminSteps: ["Sign in as SECURITYADMIN.", "Run the ALTER USER statement."],
+                },
+              },
+            },
+          }],
+        },
+      };
+    }
+    return { sources: [] };
+  });
+  const screen = drawn(
+    (react) => dataTabScreens(react, store, { permissions: { loading: false, places: true, manage: true, staff: false } }).DataView,
+    { businessId: "meadowlark", params: { place: "snowflake_prod" }, copyText: async (text) => { copied.push(text); } },
+  );
+  const rendered = await screen.text();
+  assert.match(rendered, /Snowflake rejected the public key/);
+  assert.match(rendered, /Who can help: Your database administrator/);
+  assert.match(rendered, /Ask your DBA to install Black 4's Snowflake public key/);
+  await screen.click("Copy message for IT");
+  assert.equal(copied[0], "Hi DBA — please run ALTER USER BLACK4_SVC SET RSA_PUBLIC_KEY in Snowflake.");
+});
+
+test("ContextSourceView loads resumable SharePoint setup, resumes with setupVersion, and discards", async () => {
+  const calls = [];
+  const copied = [];
+  const targetUrl = "https://meadowlark.sharepoint.com/sites/Operations";
+  let listeners = new Set();
+  const fakeStore = {
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    revision: 1,
+    businessState: () => ({ source: { mode: "black4", steps: [] }, sourceLoading: false, sourceError: null }),
+    loadSource: async () => {},
+    connectSharePoint: async (_businessId, input) => {
+      calls.push(input);
+      if (input.read === "links") {
+        return {
+          step: "folder",
+          read: {
+            links: [],
+            resumableSetup: {
+              savedTarget: targetUrl,
+              chosenMethod: "app",
+              version: "sp-v9",
+              handoff: {
+                responsibleRole: "it_sharepoint_admin",
+                failedStage: "grant",
+                plainHeadline: "Ask IT to grant the Operations site",
+                plainExplanation: "SharePoint blocked Black 4 from reading Operations.",
+                forwardableMessage: "Please approve Black 4 on the Operations SharePoint site.",
+                adminSteps: ["Grant Sites.Selected on Operations."],
+              },
+            },
+          },
+        };
+      }
+      if (input.read === "link") {
+        return { step: "grant", grant: { siteUrl: targetUrl } };
+      }
+      return { step: "folder", read: { links: [] } };
+    },
+    syncSource: async () => {},
+  };
+  const screen = drawn(
+    (react) => contextSourceScreens(react, fakeStore).ContextSourceView,
+    { businessId: "meadowlark", businessName: "Meadowlark", permissions: { view: true, connect: true, sync: true }, onCopyLink: async (text) => { copied.push(text); } },
+  );
+  const rendered = await screen.text();
+  assert.match(rendered, /Ask IT to grant the Operations site/);
+  assert.match(rendered, /Your SharePoint Admin/);
+  await screen.click("Copy message for IT");
+  assert.equal(copied[0], "Please approve Black 4 on the Operations SharePoint site.");
+  await screen.click("Check again");
+  assert.ok(calls.some((c) => c.read === "link" && c.siteUrl === targetUrl && c.via === "app" && c.setupVersion === "sp-v9"));
+  await screen.click("Discard saved setup");
+  assert.ok(calls.some((c) => c.read === "discard" && c.setupVersion === "sp-v9"));
 });

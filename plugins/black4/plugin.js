@@ -33934,8 +33934,8 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     return once(`catalog:${businessId}`, force, async () => {
       s.catalogError = null; emit();
       try {
-        // The catalog is Black 4's own and belongs to no business, so the call names none.
-        const data = await ask("list_integration_catalog", {});
+        // Scope the catalog to this business so private MCP servers for other businesses never appear.
+        const data = await ask("list_integration_catalog", { businessId });
         if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
         s.catalog = data.connectors;
       } catch (error) { s.catalogError = toolsProblem(error); }
@@ -41754,9 +41754,10 @@ export function workspaceCall(scope, current, invoke) {
     if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
     if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
-    // Black 4's own list of connectors: it belongs to no business and takes no input.
+    // Scope the catalog to the business on screen so private MCP servers never bleed across businesses.
     if (name === "list_integration_catalog") {
-      const catalog = await invoke(name, {});
+      if (args.businessId !== businessId) throw stale();
+      const catalog = await invoke(name, { businessId });
       if (!scope.valid(current)) throw stale();
       return catalog;
     }

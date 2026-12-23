@@ -40,7 +40,7 @@
     "save_roadmap_item": { "tabs": ["roadmap"], "sends": ["businessId", "id", "title", "details", "stage", "kind", "waitingOn", "visibility", "workstream", "decisionOutcome", "archived"] },
     "list_agent_bindings": { "tabs": ["you", "company"], "sends": ["businessId", "personEmail", "includeRevoked"] },
     "get_business_connections": { "tabs": ["tools"], "sends": ["businessId"] },
-    "list_integration_catalog": { "tabs": ["tools"], "sends": [] },
+    "list_integration_catalog": { "tabs": ["tools"], "sends": ["businessId"] },
     "list_customer_access": { "tabs": ["jobs", "tools", "company"], "sends": ["businessId"] },
     "start_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "connectionId", "salesforceEnvironment", "salesforceAuthFlow", "agent", "model", "requestedBy"] },
     "finalize_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "externalConnectionId", "connectionId", "jiraSiteUrl", "prismicRepository", "agent", "model", "requestedBy"] },

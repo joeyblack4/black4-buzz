@@ -641,6 +641,63 @@ test("YouView shows partial Google serviceAccess cleanly without saying stopped 
   assert.match(detailText, /Available Black 4 tools/);
   assert.match(detailText, /Gmail.*Available/);
   assert.match(detailText, /Docs.*Not granted/);
+  assert.match(detailText, /including sending mail/);
   assert.match(detailText, /resets your access switch below to read-only/);
   assert.doesNotMatch(detailText, /Stopped working/);
+});
+
+test("YouView Calendar-only Google grant matches Read and edit description to Calendar without promising mail or files", async () => {
+  const calendarOnlyProfile = {
+    email: "pat@meadowlark.example",
+    connections: [{
+      provider: "google",
+      email: "pat@meadowlark.example",
+      writesEnabled: false,
+      writeScopesGranted: true,
+      needsReconnect: false,
+    }],
+    pendingConnections: [],
+    pendingCleanupProviders: [],
+    apps: [],
+    connectionViews: {
+      google: {
+        version: 1,
+        slot: "personal",
+        standing: "needs_attention",
+        state: "partial",
+        standingReason: "partial_consent",
+        reasonMessage: "Black 4 allows read-only access to Calendar. Reconnect to add other services.",
+        serviceAccess: [
+          { name: "gmail", label: "Gmail", granted: false },
+          { name: "calendar", label: "Calendar", granted: true },
+          { name: "drive", label: "Drive", granted: false },
+          { name: "docs", label: "Docs", granted: false },
+          { name: "sheets", label: "Sheets", granted: false },
+          { name: "slides", label: "Slides", granted: false },
+        ],
+        nextAction: {
+          label: "Choose Google services",
+          responsibleRole: "self",
+          handoff: null,
+          intent: { kind: "open_setup", action: "personal.reconnect" },
+        },
+      },
+    },
+  };
+  const store = youTabStore(async (name) => {
+    if (name === "whoami") return { email: "pat@meadowlark.example", name: "Pat Doe", kind: "customer", businesses: [] };
+    if (name === "get_my_profile") return calendarOnlyProfile;
+    if (name === "list_agent_owner_keys") return { links: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    return {};
+  }, { email: "pat@meadowlark.example" });
+  const detail = drawn(
+    (react) => youTabScreens(react, store).YouView,
+    { businessId: "meadowlark", params: { account: "google" }, openExternal: () => {}, copyText: async () => {} },
+  );
+  const rendered = await detail.text();
+  assert.match(rendered, /Calendar.*Available/);
+  assert.match(rendered, /Gmail.*Not granted/);
+  assert.match(rendered, /make changes through the checked tools \(Calendar\)\./);
+  assert.doesNotMatch(rendered, /send mail|edit files/i);
 });

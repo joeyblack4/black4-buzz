@@ -21,6 +21,9 @@ import {
   connectionDisconnectGuard,
   catalogEntryCapabilities,
   toolsDraftCapability,
+  toolsIsMultiAccount,
+  toolsConnectWay,
+  toolsTakesKey,
   toolsStatus,
   toolsGroups,
   toolsAddable,
@@ -703,4 +706,203 @@ test("YouView Calendar-only Google grant matches Read and edit description to Ca
   assert.match(rendered, /Gmail.*Not granted/);
   assert.match(rendered, /make changes through the checked tools \(Calendar\)\./);
   assert.doesNotMatch(rendered, /send mail|edit files/i);
+});
+
+test("setupSpec capacity and modes take precedence over hardcoded connector IDs", () => {
+  const dynamicMulti = {
+    catalogId: "catalog-harbor-social",
+    name: "harbor-social",
+    authType: "api_key",
+    setupSpec: {
+      modes: ["oauth_redirect", "credential_form"],
+      capacity: { kind: "multi_account", maxInstances: 5 },
+    },
+  };
+  assert.equal(toolsIsMultiAccount(dynamicMulti), true);
+  assert.equal(toolsConnectWay(dynamicMulti), "signin");
+  assert.equal(toolsTakesKey(dynamicMulti), true);
+
+  const declaredSingle = {
+    catalogId: "catalog-linkedin-social",
+    setupSpec: { capacity: { kind: "single", maxInstances: 1 }, modes: ["credential_form"] },
+  };
+  assert.equal(toolsIsMultiAccount(declaredSingle), false);
+  assert.equal(toolsConnectWay(declaredSingle), "key");
+
+  const declarativeDraftConn = {
+    id: "conn-new-cms",
+    connectorName: "harbor-cms",
+    displayName: "Harbor CMS",
+    status: "active",
+    connectionView: {
+      catalogCapabilitySummary: {
+        draftStatus: "verified_drafts",
+        plainSummary: "Unpublished Harbor CMS drafts",
+        publishBoundary: "Publishing live pages requires Review.",
+      },
+    },
+  };
+  const cap = toolsDraftCapability(declarativeDraftConn);
+  assert.equal(cap?.supported, true);
+  assert.equal(cap?.summary, "Unpublished Harbor CMS drafts");
+});
+
+test("ToolDetail supports per-tool Runs without a Review switches and on-demand explanations", async () => {
+  const accessCalls = [];
+  let toolsWithoutReview = ["create_draft_page"];
+  const conn = {
+    id: "conn-harbor-mcp",
+    catalogId: "catalog-harbor-mcp",
+    connectorName: "harbor-mcp",
+    displayName: "Harbor CMS",
+    status: "active",
+    connectedAccountLabel: "harbor-main",
+    access: { reads: true, writes: true, draftsWithoutReview: true, updatedAt: "2026-12-20T00:00:00Z" },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "ready",
+      fundingOwner: "black4",
+      fundingExplanation: {
+        code: "black4_funded",
+        reason: "Usage is covered under Black 4's studio plan.",
+        responsibleRole: "black4_staff",
+        nextStep: "Connect a company key to bill Harbor Supply directly.",
+      },
+      usage: {
+        payer: "Black 4",
+        period: "2026-12",
+        calls: 5,
+        coverage: "pending",
+        explanation: {
+          code: "receipts_pending",
+          reason: "Provider cost receipts are still settling.",
+          responsibleRole: "black4_staff",
+          nextStep: "Check back after the hourly billing sync.",
+        },
+      },
+      allowedEffects: {
+        nativeDrafts: [{
+          id: "draft-1",
+          label: "Create draft page",
+          mode: "allowed",
+          verifiedState: "verified",
+          explanation: {
+            code: "verified_draft",
+            reason: "Draft pages stay unpublished until approved.",
+            nextStep: "Toggle off Drafts without review to gate drafts.",
+          },
+        }],
+      },
+      disconnectEffects: {
+        retainsLoadedData: true,
+        explanation: {
+          code: "history_retained",
+          reason: "Previously imported pages stay in Context.",
+          nextStep: "Archive them separately if needed.",
+        },
+      },
+    },
+  };
+  const store = toolsTabStore(async (name, args) => {
+    if (name === "get_business_connections") return { connections: [conn] };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "inspect_connection_drafts") {
+      return {
+        inspection: {
+          readOnlyActionsCount: 2,
+          verifiedDraftActions: [],
+          liveWriteActions: [{ name: "publish_page" }],
+          candidateDraftActions: [],
+          toolAccess: { updatedAt: "2026-12-20T01:00:00Z", toolsWithoutReview },
+          directActions: [
+            { name: "create_draft_page", description: "Stage a draft page", autoAllowed: toolsWithoutReview.includes("create_draft_page") },
+            { name: "stage_banner", description: "Stage a draft banner", autoAllowed: toolsWithoutReview.includes("stage_banner") },
+          ],
+        },
+      };
+    }
+    if (name === "set_connection_access") {
+      accessCalls.push(args);
+      toolsWithoutReview = args.toolsWithoutReview ?? toolsWithoutReview;
+      return { ok: true };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+  await store.inspectDrafts("harbor", "conn-harbor-mcp");
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-harbor-mcp" }, openExternal: () => {} },
+  );
+  const rendered = await screen.text();
+  assert.match(rendered, /Why spend is shown this way/);
+  await screen.expand("Why spend is shown this way");
+  assert.match(await screen.text(), /Provider cost receipts are still settling\./);
+
+  await screen.expand("Inspect draft actions");
+  assert.match(await screen.text(), /Runs without a Review \(1 of 2\)/);
+  await screen.click("stage_banner");
+  assert.equal(accessCalls.length, 1);
+  assert.deepEqual(accessCalls[0].toolsWithoutReview, ["create_draft_page", "stage_banner"]);
+  assert.equal(accessCalls[0].expectedUpdatedAt, "2026-12-20T01:00:00Z");
+
+  await screen.click("Disconnect");
+  assert.match(await screen.text(), /Previously imported pages stay in Context\./);
+});
+
+test("AddTool offers a one-click jump to You for personal Google/Microsoft tools and shows on-demand explanations", async () => {
+  const opened = [];
+  const store = toolsTabStore(async (name) => {
+    if (name === "get_business_connections") return { connections: [] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [{
+          catalogId: "catalog-google-workspace",
+          name: "google-workspace",
+          displayName: "Google Workspace",
+          category: "productivity",
+          authType: "oauth2",
+          providerConfigured: true,
+          catalogCapabilitySummary: {
+            draftStatus: "verified_drafts",
+            plainSummary: "Reads company docs and stages Gmail drafts.",
+            draftExplanation: {
+              code: "gmail_drafts",
+              reason: "Unsent Gmail drafts never leave the mailbox until approved.",
+              nextStep: "Connect first, then adjust draft controls.",
+            },
+          },
+          setupSpec: {
+            modes: ["oauth_redirect"],
+            capacity: { kind: "single", maxInstances: 1 },
+            setupGuide: {
+              whoCanCreate: "A business admin",
+              steps: ["Sign in with the company Google account."],
+              explanation: {
+                code: "company_admin_recommended",
+                reason: "A shared admin account avoids disconnects when staff change.",
+              },
+            },
+          },
+        }],
+      };
+    }
+    return {};
+  });
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { view: "add" }, openExternal: () => {}, openTab: (tab, opts) => opened.push([tab, opts]) },
+  );
+  await screen.text();
+  await screen.click("Google Workspace");
+  const rendered = await screen.text();
+  assert.match(rendered, /Open your accounts/);
+  assert.match(rendered, /Why draft access works this way/);
+  await screen.expand("Why draft access works this way");
+  assert.match(await screen.text(), /Unsent Gmail drafts never leave the mailbox until approved\./);
+  await screen.click("Open your accounts");
+  assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
 });

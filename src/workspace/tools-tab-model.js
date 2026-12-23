@@ -124,6 +124,18 @@ export function toolsDraftCapability(connection) {
   if (connection?.draftCapability?.supported === false) return null;
   const declaredStatus = connection?.connectionView?.catalogCapabilitySummary?.draftStatus;
   if (declaredStatus === "no_drafts" || declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
+  if (declaredStatus === "verified_drafts") {
+    const summary = connection?.connectionView?.catalogCapabilitySummary?.plainSummary?.trim();
+    const publishNote = connection?.connectionView?.catalogCapabilitySummary?.publishBoundary?.trim();
+    if (summary) {
+      return {
+        supported: true,
+        summary,
+        publishNote: publishNote || "Publishing live changes always requires an approved Review.",
+        whyTooltip: TOOLS_DRAFT_TOOLTIP,
+      };
+    }
+  }
   const key = String(connection?.connectorName ?? "").trim().toLowerCase();
   const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
   return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
@@ -181,10 +193,36 @@ export function toolsGoogleCards(logins) {
   });
 }
 
-/** Whether a tool can be connected with a key someone types. */
-export const toolsTakesKey = (connector) => !!connector && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
-/** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page. */
+/** Whether a connector holds one connection per account (preferring server `setupSpec.capacity.kind`). */
+export function toolsIsMultiAccount(connectorOrId) {
+  if (connectorOrId && typeof connectorOrId === "object") {
+    const kind = connectorOrId.setupSpec?.capacity?.kind ?? connectorOrId.connectionView?.setupSpec?.capacity?.kind;
+    if (kind === "multi_account") return true;
+    if (kind === "single" || kind === "multi_site") return false;
+    return TOOLS_BY_ACCOUNT.has(connectorOrId.catalogId);
+  }
+  return TOOLS_BY_ACCOUNT.has(connectorOrId);
+}
+
+/** Whether a tool can be connected with a key someone types (preferring server `setupSpec.modes`). */
+export function toolsTakesKey(connector) {
+  if (!connector) return false;
+  const modes = connector.setupSpec?.modes;
+  if (Array.isArray(modes) && modes.length) {
+    if (modes.includes("credential_form") || modes.includes("api_key")) return true;
+    if (modes.includes("oauth_redirect") && !connector.credentialEntry) return false;
+  }
+  return connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? "");
+}
+
+/** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page.
+ * Prefers server `setupSpec.modes` over legacy hardcoded IDs. */
 export function toolsConnectWay(connector) {
+  const modes = Array.isArray(connector?.setupSpec?.modes) ? connector.setupSpec.modes : [];
+  if (modes.length) {
+    if (modes.includes("oauth_redirect")) return "signin";
+    if (modes.includes("credential_form") || modes.includes("api_key")) return "key";
+  }
   if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
   if (toolsTakesKey(connector)) return "key";
   return /^oauth/.test(connector.authType ?? "") ? "signin" : "web";

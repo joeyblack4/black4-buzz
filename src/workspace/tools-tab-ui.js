@@ -47,6 +47,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
+  function ExplanationNote({ explanation, title = "Why" }) {
+    if (!explanation) return null;
+    return h(ui.Disclosure, { title },
+      h(ui.Stack, { gap: 1 },
+        explanation.reason ? ui.Paragraph(explanation.reason) : null,
+        explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
+        explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
+  }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
   function EffectsPanel({ effects }) {
     if (!effects?.buckets?.length) return null;
@@ -73,14 +81,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             item.spendWarning,
             item.payer ? `Paid by ${item.payer}` : null,
             item.verifiedState !== "verified" ? `Status: ${item.verifiedState}` : null,
+            item.explanation?.reason,
+            item.explanation?.nextStep ? `Next: ${item.explanation.nextStep}` : null,
           ].filter(Boolean).join(" · ") || undefined,
           trailing: h(ui.SignalPill, { tone: item.modeTone }, item.modeLabel),
         })))))));
   }
   /** Honest usage & spend section: unknown/pending spend never shows as $0. */
-  function UsagePanel({ usage }) {
+  function UsagePanel({ usage, fundingExplanation = null }) {
     const info = connectionUsageSummary(usage);
     if (!info) return null;
+    const explain = info.explanation ?? fundingExplanation;
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Usage & billing" }),
       h(ui.Group, null,
@@ -88,7 +99,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           title: info.payer,
           description: [info.period, info.activity].filter(Boolean).join(" · ") || undefined,
           trailing: h(ui.SignalPill, { tone: info.tone }, info.spendText),
-        })));
+        })),
+      h(ExplanationNote, { explanation: explain, title: "Why spend is shown this way" }));
   }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
@@ -99,7 +111,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Actions, null,
           small("Check now", () => store.check(businessId), { loading: !!signIn.checking }),
           small("Open the page again", () => openExternal(signIn.link)),
-          TOOLS_BY_ACCOUNT.has(signIn.catalogId) && !signIn.connectionId ? h(CopyLink, { key: signIn.link, link: signIn.link }) : null,
+          (signIn.multiAccount || TOOLS_BY_ACCOUNT.has(signIn.catalogId)) && !signIn.connectionId ? h(CopyLink, { key: signIn.link, link: signIn.link }) : null,
           small("Cancel", () => store.cancelSignIn(businessId), { variant: "ghost" }))));
   }
   function Messages({ businessId, state, openExternal, onChoose, onOpen }) {
@@ -224,7 +236,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       h(ui.Actions, null, h(ui.Button, { type: "submit", variant: "prominent", disabled: !ready || !!state.busy, loading: saving }, connectionId ? "Save the new key" : `Connect ${tool.label}`), other));
   }
 
-  function AddTool({ businessId, state, open, show, connect, connectGoogle, openExternal }) {
+  function AddTool({ businessId, state, open, show, connect, connectGoogle, openExternal, openTab }) {
     const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState(""), [worksAs, setWorksAs] = React.useState("");
     React.useEffect(() => { void store.loadCatalog(businessId); }, [businessId]);
     if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
@@ -245,6 +257,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const guide = picked.setupSpec?.setupGuide ?? null;
       const guideSteps = Array.isArray(guide?.steps) ? guide.steps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
       const lowerName = String(picked.name ?? picked.provider ?? picked.catalogId ?? "").toLowerCase();
+      const personalEcosystem = Boolean(picked.provider || lowerName.includes("google") || lowerName.includes("youtube") || lowerName.includes("microsoft") || lowerName.includes("sharepoint") || lowerName.includes("outlook"));
       const scopeHint = picked.provider || lowerName.includes("google") || lowerName.includes("youtube")
         ? "Shared with authorized agents for this business. Separate from your personal Google account (Gmail, Calendar, Drive, Docs, Sheets, Slides) in You."
         : lowerName.includes("microsoft") || lowerName.includes("sharepoint") || lowerName.includes("outlook")
@@ -254,9 +267,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
           description: caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
-          h(ui.Row, { title: "For this business", description: scopeHint }),
+          h(ui.Row, {
+            title: "For this business",
+            description: scopeHint,
+            trailing: personalEcosystem && openTab ? small("Open your accounts", () => openTab("you", { businessId })) : undefined,
+          }),
           capabilityLine || caps.publishBoundary ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
           guide?.whoCanCreate ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
+        h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
+        h(ExplanationNote, { explanation: caps.spendExplanation, title: "Why spend is shown this way" }),
+        h(ExplanationNote, { explanation: caps.guideExplanation, title: "Why this setup is required" }),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
         question?.setup ? null : h(Steps, { setup: fallbackSetup }),
         !question || state.signIn ? null : question.choices
@@ -352,7 +372,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             title: `${label} needs to be reconnected`,
             detail: summaryLine || `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
           }) : null,
-      view?.usage ? h(UsagePanel, { usage: view.usage }) : null,
+      view?.usage ? h(UsagePanel, { usage: view.usage, fundingExplanation: connectionFundingExplanation(view) }) : null,
       effects ? h(EffectsPanel, { effects }) : null,
       status === "off" ? null : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
@@ -396,7 +416,25 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 title: item.label,
                 description: `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
               }))) : null,
-            draftInspection.value.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
+            draftInspection.value.directActions?.length ? h(ui.Stack, { gap: 1 },
+              ui.Caption(`Runs without a Review (${draftInspection.value.directActions.filter((item) => item.autoAllowed).length} of ${draftInspection.value.directActions.length})`),
+              ui.Caption("Turn a tool on to let agents run it directly. Publishing, sending, deleting, ads and billing always need a Review."),
+              !draftInspection.value.toolAccess ? ui.Caption("Refresh inspection to load current tool permissions before changing them.") : null,
+              h(ui.Group, null,
+                ...draftInspection.value.directActions.map((item) => h(ui.SwitchRow, {
+                  key: item.name,
+                  label: item.name,
+                  description: item.description || undefined,
+                  checked: item.autoAllowed === true,
+                  disabled: !permissions.manage || busy || access !== "edit" || !draftInspection.value.toolAccess || (Boolean(draftCap) && !draftsWithoutReview),
+                  onCheckedChange: (next) => void store.setDirectTool(businessId, connection, {
+                    toolName: item.name,
+                    enabled: next,
+                    currentToolsWithoutReview: draftInspection.value.toolAccess?.toolsWithoutReview ?? [],
+                    expectedUpdatedAt: draftInspection.value.toolAccess?.updatedAt ?? connection.access?.updatedAt,
+                  }),
+                }))))
+            : draftInspection.value.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
               ui.Caption("Detected draft-capable actions (stay Review-gated until verified):"),
               h(ui.Group, null,
                 ...draftInspection.value.candidateDraftActions.map((item) => h(ui.Row, {
@@ -413,6 +451,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
             ...(disconnectGuard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },
               disconnectGuard.widensInheritedAccess && warning.startsWith("Warning:") ? ui.ErrorLine(warning) : ui.Caption(warning))),
+            disconnectGuard?.explanation ? ui.Caption([disconnectGuard.explanation.reason, disconnectGuard.explanation.nextStep ? `Next: ${disconnectGuard.explanation.nextStep}` : null].filter(Boolean).join(" ")) : null,
             h(ui.Actions, null,
               small("Disconnect", () => { setLeaving(false); void store.disconnect(businessId, connection); }, { variant: "destructive", disabled: busy }),
               small("Keep it", () => setLeaving(false)))))
@@ -488,7 +527,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
-    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer, worksAs: tool.worksAs }));
+    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer, worksAs: tool.worksAs, setupSpec: tool.setupSpec }));
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
@@ -496,8 +535,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
-      if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !TOOLS_BY_ACCOUNT.has(c.catalogId))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
-      return connect({ catalogId: c.catalogId, connectionId: c.id, label });
+      if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !toolsIsMultiAccount(entry ?? c))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
+      return connect({ catalogId: c.catalogId, connectionId: c.id, label, setupSpec: entry?.setupSpec ?? c.connectionView?.setupSpec ?? null });
     };
     const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;
     const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;

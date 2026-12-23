@@ -45,7 +45,7 @@
     "start_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "connectionId", "salesforceEnvironment", "salesforceAuthFlow", "agent", "model", "requestedBy"] },
     "finalize_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "externalConnectionId", "connectionId", "jiraSiteUrl", "prismicRepository", "agent", "model", "requestedBy"] },
     "verify_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
-    "set_connection_access": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "reads", "writes", "draftsWithoutReview", "expectedUpdatedAt", "agent", "model", "requestedBy"] },
+    "set_connection_access": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "reads", "writes", "draftsWithoutReview", "toolsWithoutReview", "expectedUpdatedAt", "agent", "model", "requestedBy"] },
     "inspect_connection_drafts": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "live"] },
     "get_tool_settings": { "tabs": ["tools"], "sends": ["businessId", "connectionId"] },
     "save_tool_settings": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "social", "websites", "websitesSeen", "gitlabGroups"] },

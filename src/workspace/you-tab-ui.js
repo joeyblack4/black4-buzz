@@ -108,6 +108,18 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const actionLabel = account.partialConsent
       ? (account.connectionView?.nextAction?.label || "Choose Google services")
       : "Reconnect";
+    const grantedServices = Array.isArray(account.serviceAccess)
+      ? account.serviceAccess.filter((s) => s.granted)
+      : null;
+    const partialServices = Boolean(account.partialConsent || account.serviceAccess?.some((s) => !s.granted));
+    const hasGmail = grantedServices ? grantedServices.some((s) => s.name === "gmail") : true;
+    const editDescription = partialServices
+      ? (grantedServices?.length
+        ? `Approved apps and agents can make changes through the checked tools (${grantedServices.map((s) => s.label).join(", ")})${hasGmail ? ", including sending mail" : ""}. Adding tools resets access to read-only.`
+        : "No services are currently granted. Choose Google services above to allow changes.")
+      : (account.canWrite
+        ? "Approved apps and agents can draft, send mail, and edit files directly."
+        : `Approved apps and agents can draft, send mail, and edit files directly. ${account.label} asks you to approve write permissions.`);
     return h(ui.Stack, { gap: 4 }, leftover,
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: acctTone, label: account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : "Connected" }, logo(account)),
@@ -127,7 +139,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
           { id: "read", title: "Read only", description: "Black 4 blocks changes. Approved apps and agents can look things up only." },
-          { id: "edit", title: "Read and edit", description: account.canWrite ? "Approved apps and agents can draft, send mail, and edit files directly." : `Approved apps and agents can draft, send mail, and edit files directly. ${account.label} asks you to approve write permissions.` }] }),
+          { id: "edit", title: "Read and edit", description: editDescription }] }),
         account.providerPermission ? ui.Line(account.providerPermission) : null),
       h(Approval, { account, copyText, email: account.email }),
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));

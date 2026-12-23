@@ -315,6 +315,89 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
   return groups;
 }
 
+const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
+
+/** Scannable one-line subtitle for a row in the narrow Tools list rail.
+ * Prefers the real connected account/domain over generic healthy boilerplate so
+ * every connected row doesn't repeat the same sentence. */
+export function toolsRowSubtitle(connection) {
+  const status = toolsStatus(connection);
+  const summary = connectionSummaryLine(connection);
+  const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  if (status === "attention") {
+    return summary || account || "Stopped working. Open to reconnect.";
+  }
+  if (status === "off") {
+    if (account) return account;
+    return summary && !GENERIC_CONNECTED_SUMMARY.test(summary) ? summary : undefined;
+  }
+  if (account) return account;
+  if (summary && !GENERIC_CONNECTED_SUMMARY.test(summary)) return summary;
+  return undefined;
+}
+
+/** Honest breakdown of attention items: distinguishes broken sign-ins from
+ * unverified/unknown status or Google products awaiting a resource selection. */
+export function toolsAttentionSummary(groups, googleCards = []) {
+  const attentionTools = Array.isArray(groups?.attention) ? groups.attention : [];
+  const attentionGoogle = (Array.isArray(googleCards) ? googleCards : []).filter((card) => card.status === "attention");
+  let brokenCount = 0;
+  let checkCount = 0;
+  for (const conn of attentionTools) {
+    const standing = connectionStanding(conn);
+    if (standing.standing === "unknown" || standing.standing === "waiting_on_it") checkCount += 1;
+    else brokenCount += 1;
+  }
+  for (const card of attentionGoogle) {
+    const hasBrokenLogin = Array.isArray(card.logins) && card.logins.some((login) => !toolsLoginWorks(login));
+    if (hasBrokenLogin) brokenCount += 1;
+    else checkCount += 1;
+  }
+  const total = brokenCount + checkCount;
+  if (!total) return null;
+  if (brokenCount > 0 && checkCount === 0) {
+    return {
+      brokenCount,
+      checkCount,
+      title: brokenCount === 1 ? "1 tool stopped working" : `${brokenCount} tools stopped working`,
+      detail: "Select a tool below to reconnect it so agents and scheduled jobs can keep running.",
+    };
+  }
+  if (brokenCount > 0 && checkCount > 0) {
+    return {
+      brokenCount,
+      checkCount,
+      title: `${brokenCount} stopped working · ${checkCount} need a check`,
+      detail: "Select a tool below to reconnect broken accounts or confirm setup.",
+    };
+  }
+  return {
+    brokenCount,
+    checkCount,
+    title: checkCount === 1 ? "1 tool needs a quick check" : `${checkCount} tools need a quick check`,
+    detail: "Select a tool below to confirm its status or choose which accounts to use.",
+  };
+}
+
+/** First tool in reading order (attention -> connected -> disconnected) for desktop split view
+ * so opening Tools shows real detail instead of an empty right pane. */
+export function toolsDefaultSelection(groups, googleCards = []) {
+  const ordered = (tools, cards) => [
+    ...(Array.isArray(tools) ? tools : []).map((c) => ({ label: toolsName(c.displayName), pick: { tool: c.id } })),
+    ...(Array.isArray(cards) ? cards : []).map((g) => ({ label: g.label, pick: { google: g.provider } })),
+  ].sort((a, b) => a.label.localeCompare(b.label));
+  const cards = Array.isArray(googleCards) ? googleCards : [];
+  const buckets = [
+    ordered(groups?.attention, cards.filter((g) => g.status === "attention")),
+    ordered(groups?.active, cards.filter((g) => g.status === "active")),
+    ordered(groups?.off, []),
+  ];
+  for (const bucket of buckets) {
+    if (bucket.length) return bucket[0].pick;
+  }
+  return null;
+}
+
 /** A property or site as a person names it, without Google's own prefixes. */
 export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domain:/, "").replace(/^https?:\/\//, "").replace(/\/$/, "");
 const toolsLoginWorks = (login) => login.health === "ok" || login.health === "unknown";
@@ -329,7 +412,8 @@ export function toolsGoogleCards(logins) {
     const names = [...chosen.values()], broken = mine.filter((login) => !toolsLoginWorks(login));
     const problem = !mine.length ? null : broken.length === mine.length ? "Google sign-in stopped working"
       : broken.length ? "One of its sign-ins stopped working" : !names.length ? `Choose which ${product.unit} to use` : null;
-    return { ...product, logins: mine, chosen: [...chosen].map(([id, name]) => ({ id, name })), problem,
+    const needsSelection = Boolean(mine.length && !broken.length && !names.length);
+    return { ...product, logins: mine, chosen: [...chosen].map(([id, name]) => ({ id, name })), problem, needsSelection,
       status: !mine.length ? "none" : problem ? "attention" : "active",
       summary: problem ?? (names.length ? `${toolsPlural(names.length, product.unit, product.units)}: ${names.join(", ")}` : null) };
   });

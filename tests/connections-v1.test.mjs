@@ -138,8 +138,19 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
   assert.equal(connectionRoleLabel("folder_owner"), "The SharePoint folder owner");
   assert.equal(connectionRoleLabel("dba"), "Your database administrator");
 
-  assert.equal(catalogEntryCapabilities({ catalogCapabilitySummary: { draftStatus: "verified_drafts" } }).draftLabel, "Supports drafts");
-  assert.equal(catalogEntryCapabilities({ catalogCapabilitySummary: { draftStatus: "not_applicable" } }).draftLabel, "No native drafts");
+  assert.deepEqual(
+    ["verified_drafts", "no_drafts", "read_only", "unverified", "not_applicable"].map((draftStatus) => [
+      draftStatus,
+      catalogEntryCapabilities({ catalogCapabilitySummary: { draftStatus } }).draftLabel,
+    ]),
+    [
+      ["verified_drafts", "Supports drafts"],
+      ["no_drafts", "No native drafts"],
+      ["read_only", "Read only"],
+      ["unverified", "Draft support unverified"],
+      ["not_applicable", "No native drafts"],
+    ],
+  );
 
   const guideHandoff = connectionHandoff({
     version: 1,
@@ -248,6 +259,15 @@ test("regression: explicit server draftCapability.supported === false never fall
     connectionView: { catalogCapabilitySummary: { draftStatus: "read_only" } },
   };
   assert.equal(toolsDraftCapability(declaredReadOnly), null);
+
+  const declaredNoDrafts = {
+    id: "wp-2",
+    connectorName: "wordpress",
+    displayName: "WordPress",
+    status: "active",
+    connectionView: { catalogCapabilitySummary: { draftStatus: "no_drafts" } },
+  };
+  assert.equal(toolsDraftCapability(declaredNoDrafts), null);
 
   const legacyHubSpot = { id: "hs-legacy", connectorName: "hubspot", displayName: "HubSpot", status: "active" };
   assert.equal(toolsDraftCapability(legacyHubSpot)?.supported, true);

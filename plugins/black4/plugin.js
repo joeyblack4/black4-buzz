@@ -33253,6 +33253,7 @@ const CONNECTION_V1_STANDING_META = Object.freeze({
 
 const CONNECTION_V1_DRAFT_LABELS = Object.freeze({
   verified_drafts: "Supports drafts",
+  no_drafts: "No native drafts",
   read_only: "Read only",
   not_applicable: "No native drafts",
   unverified: "Draft support unverified",
@@ -33673,7 +33674,7 @@ export function toolsDraftCapability(connection) {
   }
   if (connection?.draftCapability?.supported === false) return null;
   const declaredStatus = connection?.connectionView?.catalogCapabilitySummary?.draftStatus;
-  if (declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
+  if (declaredStatus === "no_drafts" || declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
   const key = String(connection?.connectorName ?? "").trim().toLowerCase();
   const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
   return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;

@@ -36,6 +36,7 @@ const CONNECTION_V1_STANDING_META = Object.freeze({
 
 const CONNECTION_V1_DRAFT_LABELS = Object.freeze({
   verified_drafts: "Supports drafts",
+  no_drafts: "No native drafts",
   read_only: "Read only",
   not_applicable: "No native drafts",
   unverified: "Draft support unverified",

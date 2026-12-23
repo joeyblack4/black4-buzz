@@ -123,7 +123,7 @@ export function toolsDraftCapability(connection) {
   }
   if (connection?.draftCapability?.supported === false) return null;
   const declaredStatus = connection?.connectionView?.catalogCapabilitySummary?.draftStatus;
-  if (declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
+  if (declaredStatus === "no_drafts" || declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
   const key = String(connection?.connectorName ?? "").trim().toLowerCase();
   const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
   return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;

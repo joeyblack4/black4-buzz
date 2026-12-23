@@ -28,14 +28,16 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   function Accounts({ accounts, apps, open }) {
     const { profile, profileError, signIn } = store.state;
     const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in"
+      : a.status === "partial" ? (a.reasonMessage || `${a.email ?? a.label} has partial access. Reconnect to add other services.`)
       : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
       : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
     const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
-    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : a.status === "attention" ? "attention" : a.status === "active" ? "good" : "off");
+    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : (a.status === "attention" || a.status === "partial") ? "attention" : a.status === "active" ? "good" : "off");
     const accountPill = (a) => (signIn?.provider === a.provider || a.unfinished
       ? h(ui.SignalPill, { tone: "moving" }, "Signing in")
+      : a.status === "partial" ? h(ui.SignalPill, { tone: "attention" }, "Partial access")
       : a.status === "attention" ? h(ui.SignalPill, { tone: "attention" }, "Needs reconnect")
       : a.status === "active" ? h(ui.SignalPill, { tone: "good" }, a.access)
       : h(ui.SignalPill, { tone: "off" }, "Connect"));
@@ -43,7 +45,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.SectionTitle, { title: "Your own accounts", subtitle: "Your own email, calendar and files. Admins at your company never see them." }),
       part(profile, profileError, () => h(ui.Stack, { gap: 4 },
         h(ui.ListGroup, null, ...accounts.map((a) => h(ui.SelectRow, { key: a.provider,
-          avatar: h(ui.Marked, { tone: accountTone(a), label: a.status === "attention" ? "Needs reconnect" : a.status === "active" ? "Connected" : "Not connected" }, logo(a)),
+          avatar: h(ui.Marked, { tone: accountTone(a), label: a.status === "partial" ? "Partial access" : a.status === "attention" ? "Needs reconnect" : a.status === "active" ? "Connected" : "Not connected" }, logo(a)),
           title: a.label, subtitle: says(a), meta: accountPill(a), onOpen: () => open({ account: a.provider }) }))),
         asking.length ? h(ui.ListGroup, { label: "Asking to use them", count: asking.length, tone: "attention" }, ...asking.map(appRow)) : null,
         asked.length ? h(ui.ListGroup, { label: "Who can use them" }, ...asked.map(appRow)) : asking.length ? null : ui.Line("No AI app or agent has used them yet. Each one that does shows here, and you can turn it off."))));
@@ -96,15 +98,32 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
       h(Approval, { account, copyText, email: address }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
-    const acctTone = account.status === "attention" ? "attention" : "good";
+    const acctTone = (account.status === "attention" || account.status === "partial") ? "attention" : "good";
+    const statusLabel = account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : account.access;
+    const headerDetail = account.status === "partial"
+      ? (account.reasonMessage || "Some tools were not granted during sign-in. Reconnect to add them.")
+      : account.status === "attention"
+        ? (account.reasonMessage || "Stopped working. Sign in again to fix it.")
+        : account.what;
+    const actionLabel = account.partialConsent
+      ? (account.connectionView?.nextAction?.label || "Choose Google services")
+      : "Reconnect";
     return h(ui.Stack, { gap: 4 }, leftover,
       h(ui.StatusHeader, {
-        mark: h(ui.Marked, { tone: acctTone, label: account.status === "attention" ? "Needs reconnect" : "Connected" }, logo(account)),
+        mark: h(ui.Marked, { tone: acctTone, label: account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : "Connected" }, logo(account)),
         title: account.email,
-        detail: account.status === "attention" ? "Stopped working. Sign in again to fix it." : account.what,
-        status: h(ui.SignalPill, { tone: acctTone }, account.status === "attention" ? "Needs reconnect" : account.access),
-        action: small("Reconnect", () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { variant: account.status === "attention" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
+        detail: headerDetail,
+        status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
+        action: small(actionLabel, () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { variant: account.status === "attention" || account.status === "partial" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
       }),
+      account.serviceAccess?.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Available Black 4 tools" }),
+        h(ui.Group, null, ...account.serviceAccess.map((service) => h(ui.Row, {
+          key: service.name,
+          title: service.label,
+          trailing: h(ui.SignalPill, { tone: service.granted ? "good" : "off" }, service.granted ? "Available" : "Not granted"),
+        }))),
+        account.partialConsent ? ui.Line("Reconnecting to add more services resets your access switch below to read-only.") : null) : null,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
           { id: "read", title: "Read only", description: "Black 4 blocks changes. Approved apps and agents can look things up only." },

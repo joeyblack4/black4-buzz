@@ -79,13 +79,24 @@ export function youAccounts(profile) {
     const held = of(profile?.connections, account.provider), unfinished = of(profile?.pendingConnections, account.provider);
     const connectionView = views?.[account.provider] ?? null;
     const standing = connectionView?.standing ?? null;
-    const status = standing === "needs_attention" ? "attention"
+    const standingReason = connectionView?.standingReason ?? null;
+    const partialConsent = standingReason === "partial_consent";
+    const serviceAccess = Array.isArray(connectionView?.serviceAccess)
+      ? connectionView.serviceAccess
+          .filter((s) => s && typeof s.name === "string" && typeof s.label === "string")
+          .map((s) => ({ name: s.name, label: s.label, granted: s.granted === true }))
+      : null;
+    const status = partialConsent ? "partial"
+      : standing === "needs_attention" ? "attention"
       : standing === "ready" || standing === "paused" ? "active"
       : !held ? "none" : held.needsReconnect ? "attention" : "active";
     return {
       ...account,
       email: held?.email ?? connectionView?.account ?? null,
       status,
+      standingReason,
+      partialConsent,
+      serviceAccess,
       writes: !!held?.writesEnabled,
       canWrite: !!held?.writeScopesGranted,
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),

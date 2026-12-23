@@ -97,7 +97,24 @@ function contextSourceScreens(React, store, helpers = {}) {
     const [connected, setConnected] = React.useState(null);
     const [busy, setBusy] = React.useState(null);
     const [errors, setErrors] = React.useState({});
+    const [resumable, setResumable] = React.useState(null);
     const siteUrlRef = React.useRef("");
+
+    React.useEffect(() => {
+      let alive = true;
+      void store.connectSharePoint(businessId, { read: "links" })
+        .then((res) => {
+          if (!alive) return;
+          const saved = res?.read?.resumableSetup ?? null;
+          setResumable(saved);
+          if (saved?.savedTarget && !siteUrlRef.current.trim()) {
+            siteUrlRef.current = saved.savedTarget;
+            setSiteUrl(saved.savedTarget);
+          }
+        })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, [businessId]);
 
     const changeSiteUrl = (value) => {
       siteUrlRef.current = value;
@@ -173,6 +190,55 @@ function contextSourceScreens(React, store, helpers = {}) {
       }
     };
 
+    const runResume = async () => {
+      if (!resumable?.savedTarget) return;
+      setBusy("resume");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, {
+          read: "link",
+          siteUrl: resumable.savedTarget,
+          via: resumable.chosenMethod || "app",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        if (res?.step === "folder" || res?.step === "connected") {
+          setResumable(null);
+          setChecked({ url: resumable.savedTarget, result: res });
+        } else {
+          const refreshed = await store.connectSharePoint(businessId, { read: "links" }).catch(() => null);
+          if (refreshed?.read && "resumableSetup" in refreshed.read) {
+            setResumable(refreshed.read.resumableSetup ?? null);
+          }
+          setChecked({ url: resumable.savedTarget, result: res });
+        }
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runDiscardResumable = async () => {
+      if (!resumable) return;
+      setBusy("discard");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        await store.connectSharePoint(businessId, {
+          read: "discard",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        setResumable(null);
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const resumableHandoff = resumable?.handoff && typeof connectionHandoff === "function"
+      ? connectionHandoff({ resumableSetup: resumable })
+      : null;
+
     const pickedFolderLabel = review?.folderPath
       || folders.find((f) => f.name === folderPath.trim())?.path
       || folderPath.trim()
@@ -183,6 +249,23 @@ function contextSourceScreens(React, store, helpers = {}) {
         title: "Move Context to SharePoint",
         subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
       }),
+      resumable ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${resumableHandoff?.whoCanHelp || "Your SharePoint Admin"}`,
+          title: resumableHandoff?.headline || "Saved SharePoint setup waiting on IT",
+          detail: [
+            resumableHandoff?.explanation || `Waiting on approval for ${resumable.savedTarget}.`,
+            resumable.savedTarget ? `Saved target: ${resumable.savedTarget}` : null,
+          ].filter(Boolean).join(" "),
+          action: h(ui.Actions, null,
+            resumableHandoff?.forwardableMessage ? h(CopyAction, { text: resumableHandoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null,
+            small("Check again", runResume, { variant: "prominent", loading: busy === "resume", disabled: Boolean(busy) }),
+            small("Discard saved setup", runDiscardResumable, { variant: "ghost", loading: busy === "discard", disabled: Boolean(busy) })),
+        }),
+        resumableHandoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Technical steps for IT", defaultOpen: false },
+          h(ui.Stack, { gap: 2 },
+            ...resumableHandoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null) : null,
 
       // Step 1: Approve Black 4 in Microsoft
       h(ui.Group, null,
@@ -239,11 +322,24 @@ function contextSourceScreens(React, store, helpers = {}) {
           }),
         })),
       errors.check ? ui.ErrorLine(errors.check) : null,
-      grant ? h(ui.Notice, { title: "Site grant needed" },
-        h(ui.Stack, { gap: 3 },
-          ui.Line(`Black 4 Context can't see ${grant.siteUrl} yet. A SharePoint Administrator grants it write on this one site using either method below, then press Check again.`),
-          grant.graphExplorer ? h(GrantBlock, { title: "Graph Explorer (signed in as SharePoint Administrator)", text: grant.graphExplorer, onCopy }) : null,
-          grant.pnp ? h(GrantBlock, { title: "Or PnP PowerShell", text: grant.pnp, onCopy }) : null)) : null,
+      grant ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: "Who can help: Your SharePoint Administrator",
+          title: "Ask IT to grant access to this SharePoint site",
+          detail: `Black 4 Context can't see ${grant.siteUrl} yet. Copy the message below for your SharePoint Administrator, then press Check again once they confirm.`,
+          action: h(ui.Actions, null,
+            h(CopyAction, {
+              text: `Hi IT team — we're connecting our SharePoint folder on ${grant.siteUrl} to Black 4 Context (Sites.Selected). Could a SharePoint Administrator grant the Black 4 Context app write access to that one site and let me know when I can check again?`,
+              label: "Copy message for IT",
+              onCopy,
+            }),
+            small("Check again", runCheck, { loading: busy === "check", disabled: Boolean(busy) })),
+        }),
+        h(ui.Disclosure, { title: "Technical steps for IT (Graph Explorer / PnP PowerShell)", defaultOpen: false },
+          h(ui.Stack, { gap: 3 },
+            grant.graphExplorer ? h(GrantBlock, { title: "Graph Explorer (signed in as SharePoint Administrator)", text: grant.graphExplorer, onCopy }) : null,
+            grant.pnp ? h(GrantBlock, { title: "Or PnP PowerShell", text: grant.pnp, onCopy }) : null))) : null,
 
       // Step 3: Pick the folder
       h(ui.Group, null,

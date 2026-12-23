@@ -9,7 +9,7 @@ const WORKSPACE_ROWS = [
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company", "you"]);
+export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -375,7 +375,7 @@ export function workspaceCall(scope, current, invoke) {
       change_my_profile: () => ({
         start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
-        app: () => only("action", "clientId", "allow") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+        app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");

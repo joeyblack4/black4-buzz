@@ -29189,6 +29189,9 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
     const args = { businessId };
+    if (input.read) args.read = String(input.read).trim();
+    if (input.via) args.via = String(input.via).trim();
+    if (input.setupVersion) args.setupVersion = String(input.setupVersion).trim();
     if (input.tenantId) args.tenantId = String(input.tenantId).trim();
     if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
     if (input.folderPath) args.folderPath = String(input.folderPath).trim();
@@ -29723,7 +29726,24 @@ function contextSourceScreens(React, store, helpers = {}) {
     const [connected, setConnected] = React.useState(null);
     const [busy, setBusy] = React.useState(null);
     const [errors, setErrors] = React.useState({});
+    const [resumable, setResumable] = React.useState(null);
     const siteUrlRef = React.useRef("");
+
+    React.useEffect(() => {
+      let alive = true;
+      void store.connectSharePoint(businessId, { read: "links" })
+        .then((res) => {
+          if (!alive) return;
+          const saved = res?.read?.resumableSetup ?? null;
+          setResumable(saved);
+          if (saved?.savedTarget && !siteUrlRef.current.trim()) {
+            siteUrlRef.current = saved.savedTarget;
+            setSiteUrl(saved.savedTarget);
+          }
+        })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, [businessId]);
 
     const changeSiteUrl = (value) => {
       siteUrlRef.current = value;
@@ -29799,6 +29819,55 @@ function contextSourceScreens(React, store, helpers = {}) {
       }
     };
 
+    const runResume = async () => {
+      if (!resumable?.savedTarget) return;
+      setBusy("resume");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, {
+          read: "link",
+          siteUrl: resumable.savedTarget,
+          via: resumable.chosenMethod || "app",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        if (res?.step === "folder" || res?.step === "connected") {
+          setResumable(null);
+          setChecked({ url: resumable.savedTarget, result: res });
+        } else {
+          const refreshed = await store.connectSharePoint(businessId, { read: "links" }).catch(() => null);
+          if (refreshed?.read && "resumableSetup" in refreshed.read) {
+            setResumable(refreshed.read.resumableSetup ?? null);
+          }
+          setChecked({ url: resumable.savedTarget, result: res });
+        }
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runDiscardResumable = async () => {
+      if (!resumable) return;
+      setBusy("discard");
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        await store.connectSharePoint(businessId, {
+          read: "discard",
+          ...(resumable.version ? { setupVersion: resumable.version } : {}),
+        });
+        setResumable(null);
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const resumableHandoff = resumable?.handoff && typeof connectionHandoff === "function"
+      ? connectionHandoff({ resumableSetup: resumable })
+      : null;
+
     const pickedFolderLabel = review?.folderPath
       || folders.find((f) => f.name === folderPath.trim())?.path
       || folderPath.trim()
@@ -29809,6 +29878,23 @@ function contextSourceScreens(React, store, helpers = {}) {
         title: "Move Context to SharePoint",
         subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
       }),
+      resumable ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${resumableHandoff?.whoCanHelp || "Your SharePoint Admin"}`,
+          title: resumableHandoff?.headline || "Saved SharePoint setup waiting on IT",
+          detail: [
+            resumableHandoff?.explanation || `Waiting on approval for ${resumable.savedTarget}.`,
+            resumable.savedTarget ? `Saved target: ${resumable.savedTarget}` : null,
+          ].filter(Boolean).join(" "),
+          action: h(ui.Actions, null,
+            resumableHandoff?.forwardableMessage ? h(CopyAction, { text: resumableHandoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null,
+            small("Check again", runResume, { variant: "prominent", loading: busy === "resume", disabled: Boolean(busy) }),
+            small("Discard saved setup", runDiscardResumable, { variant: "ghost", loading: busy === "discard", disabled: Boolean(busy) })),
+        }),
+        resumableHandoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Technical steps for IT", defaultOpen: false },
+          h(ui.Stack, { gap: 2 },
+            ...resumableHandoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null) : null,
 
       // Step 1: Approve Black 4 in Microsoft
       h(ui.Group, null,
@@ -29865,11 +29951,24 @@ function contextSourceScreens(React, store, helpers = {}) {
           }),
         })),
       errors.check ? ui.ErrorLine(errors.check) : null,
-      grant ? h(ui.Notice, { title: "Site grant needed" },
-        h(ui.Stack, { gap: 3 },
-          ui.Line(`Black 4 Context can't see ${grant.siteUrl} yet. A SharePoint Administrator grants it write on this one site using either method below, then press Check again.`),
-          grant.graphExplorer ? h(GrantBlock, { title: "Graph Explorer (signed in as SharePoint Administrator)", text: grant.graphExplorer, onCopy }) : null,
-          grant.pnp ? h(GrantBlock, { title: "Or PnP PowerShell", text: grant.pnp, onCopy }) : null)) : null,
+      grant ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: "Who can help: Your SharePoint Administrator",
+          title: "Ask IT to grant access to this SharePoint site",
+          detail: `Black 4 Context can't see ${grant.siteUrl} yet. Copy the message below for your SharePoint Administrator, then press Check again once they confirm.`,
+          action: h(ui.Actions, null,
+            h(CopyAction, {
+              text: `Hi IT team — we're connecting our SharePoint folder on ${grant.siteUrl} to Black 4 Context (Sites.Selected). Could a SharePoint Administrator grant the Black 4 Context app write access to that one site and let me know when I can check again?`,
+              label: "Copy message for IT",
+              onCopy,
+            }),
+            small("Check again", runCheck, { loading: busy === "check", disabled: Boolean(busy) })),
+        }),
+        h(ui.Disclosure, { title: "Technical steps for IT (Graph Explorer / PnP PowerShell)", defaultOpen: false },
+          h(ui.Stack, { gap: 3 },
+            grant.graphExplorer ? h(GrantBlock, { title: "Graph Explorer (signed in as SharePoint Administrator)", text: grant.graphExplorer, onCopy }) : null,
+            grant.pnp ? h(GrantBlock, { title: "Or PnP PowerShell", text: grant.pnp, onCopy }) : null))) : null,
 
       // Step 3: Pick the folder
       h(ui.Group, null,
@@ -33215,6 +33314,340 @@ function reportsScreens(React, store, helpers = {}) {
   return { ReportsView };
 }
 
+// ---- Black 4 Connections v1: shared additive view-model for Tools, You & Context ----
+// Zero React, zero network. Consumes the additive `connectionView`, `setupSpec`,
+// `catalogCapabilitySummary`, and `usageByConnection` shapes when present, and falls
+// back safely for older servers.
+
+const CONNECTION_V1_SLOTS = new Set(["personal", "business", "black4_staff"]);
+const CONNECTION_V1_INTENTS = new Set([
+  "open_setup",
+  "open_handoff",
+  "open_resource_picker",
+  "run_verify",
+  "open_policy",
+  "activate_slot",
+  "open_secure_web",
+]);
+
+const CONNECTION_V1_ROLES = Object.freeze({
+  self: "You",
+  business_admin: "A business admin",
+  it_global_admin: "Your IT / Microsoft 365 Global Admin",
+  it_sharepoint_admin: "Your SharePoint Admin",
+  sharepoint_admin: "Your SharePoint Admin",
+  folder_owner: "The SharePoint folder owner",
+  dba: "Your database administrator",
+  black4_staff: "Black 4 staff",
+});
+
+const CONNECTION_V1_STANDING_META = Object.freeze({
+  ready: { group: "active", tone: "good", label: "Ready" },
+  needs_attention: { group: "attention", tone: "attention", label: "Needs attention" },
+  paused: { group: "active", tone: "off", label: "Paused" },
+  disconnected: { group: "off", tone: "off", label: "Disconnected" },
+  archived: { group: "archived", tone: "off", label: "Archived" },
+  unknown: { group: "attention", tone: "off", label: "Status unknown" },
+});
+
+const CONNECTION_V1_DRAFT_LABELS = Object.freeze({
+  verified_drafts: "Supports drafts",
+  no_drafts: "No native drafts",
+  read_only: "Read only",
+  not_applicable: "No native drafts",
+  unverified: "Draft support unverified",
+});
+
+const CONNECTION_V1_SPEND_LABELS = Object.freeze({
+  credits: "Uses credits",
+  per_call: "Pay per call",
+  compute: "Uses compute",
+});
+
+const CONNECTION_V1_EFFECT_MODE_LABELS = Object.freeze({
+  allowed: { label: "Allowed", tone: "good" },
+  review: { label: "Ask first", tone: "attention" },
+  blocked: { label: "Blocked", tone: "attention" },
+  unknown: { label: "Unknown", tone: "off" },
+  automatic: { label: "Allowed", tone: "good" },
+  approval_required: { label: "Ask first", tone: "attention" },
+  disabled: { label: "Off", tone: "off" },
+});
+
+/** Plain-English label for who can unblock or complete a connection step. */
+export function connectionRoleLabel(role) {
+  return CONNECTION_V1_ROLES[role] ?? "An administrator";
+}
+
+/** Whether a record is a Black 4 staff-only slot, preferring server `connectionView.slot`. */
+export function connectionSlot(record) {
+  const viewSlot = record?.connectionView?.slot ?? record?.slot;
+  if (CONNECTION_V1_SLOTS.has(viewSlot)) return viewSlot;
+  if (record?.staffOnly === true || record?.fundingOwner === "black4") return "black4_staff";
+  if (/^connection-staff:/.test(String(record?.id ?? ""))) return "black4_staff";
+  return "business";
+}
+
+/** True when a connection belongs to Black 4 staff rather than a customer business slot. */
+export function isStaffSlotConnection(record) {
+  return connectionSlot(record) === "black4_staff";
+}
+
+/** Standing badge and list bucket for a connection, preferring authoritative `connectionView.standing`. */
+export function connectionStanding(record) {
+  const view = record?.connectionView ?? (record?.version === 1 && record?.standing ? record : null);
+  if (view?.standing && Object.hasOwn(CONNECTION_V1_STANDING_META, view.standing)) {
+    const meta = CONNECTION_V1_STANDING_META[view.standing];
+    return {
+      standing: view.standing,
+      reason: view.standingReason ?? view.reason ?? null,
+      group: meta.group,
+      tone: meta.tone,
+      label: view.standing === "ready" && record?.access ? toolsAccessWords(record.access) : meta.label,
+      authoritative: true,
+    };
+  }
+  if (record?.status === "archived") {
+    return { standing: "archived", reason: null, group: "archived", tone: "off", label: "Archived", authoritative: false };
+  }
+  if (record?.status === "disconnected") {
+    return { standing: "disconnected", reason: null, group: "off", tone: "off", label: "Disconnected", authoritative: false };
+  }
+  if (record?.authFailure || record?.status !== "active") {
+    return { standing: "needs_attention", reason: null, group: "attention", tone: "attention", label: "Needs reconnect", authoritative: false };
+  }
+  if (record?.access && !record.access.reads && !record.access.writes) {
+    return { standing: "paused", reason: null, group: "active", tone: "off", label: "Paused", authoritative: false };
+  }
+  return {
+    standing: "ready",
+    reason: null,
+    group: "active",
+    tone: record?.access?.writes ? "good" : record?.access?.reads ? "moving" : "good",
+    label: record?.access ? toolsAccessWords(record.access) : "Connected",
+    authoritative: false,
+  };
+}
+
+/** Plain-English status detail for a connection, preferring server `connectionView.reasonMessage`. */
+export function connectionSummaryLine(record) {
+  const view = record?.connectionView ?? (record?.version === 1 && record?.standing ? record : null);
+  const message = String(view?.reasonMessage ?? "").trim();
+  if (message) return message;
+  const headline = String(view?.nextAction?.handoff?.plainHeadline ?? "").trim();
+  if (headline) return headline;
+  return null;
+}
+
+/**
+ * Frozen 7-kind intent resolver for `connectionView.nextAction`.
+ * Treats `intent` strictly as navigation/UI routing only; unknown kinds fail closed to `open_secure_web`.
+ */
+export function connectionNextIntent(view) {
+  const next = view?.nextAction ?? null;
+  if (!next || typeof next !== "object") return null;
+  const rawKind = next.intent?.kind;
+  const known = typeof rawKind === "string" && CONNECTION_V1_INTENTS.has(rawKind);
+  const kind = known ? rawKind : "open_secure_web";
+  return {
+    kind,
+    isFallback: !known,
+    label: String(next.label ?? "").trim() || (known ? "Continue" : "Open in Black 4 web"),
+    responsibleRole: next.responsibleRole ?? null,
+    responsibleRoleLabel: connectionRoleLabel(next.responsibleRole),
+    handoff: next.handoff ?? null,
+  };
+}
+
+/** Structured IT handoff view-model from `nextAction.handoff`, `resumableSetup.handoff`, or `setupSpec.setupGuide.handoff`. */
+export function connectionHandoff(view) {
+  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? view?.setupSpec?.setupGuide?.handoff ?? null;
+  if (!raw || typeof raw !== "object") return null;
+  const steps = Array.isArray(raw.adminSteps) ? raw.adminSteps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
+  const headline = String(raw.plainHeadline ?? "").trim();
+  const explanation = String(raw.plainExplanation ?? "").trim();
+  const forwardableMessage = String(raw.forwardableMessage ?? "").trim();
+  if (!headline && !explanation && !forwardableMessage) return null;
+  return {
+    responsibleRole: raw.responsibleRole ?? view?.nextAction?.responsibleRole ?? null,
+    whoCanHelp: connectionRoleLabel(raw.responsibleRole ?? view?.nextAction?.responsibleRole),
+    failedStage: raw.failedStage ?? null,
+    headline: headline || "Help needed from your IT team",
+    explanation,
+    forwardableMessage,
+    adminSteps: steps,
+    requestedAccess: raw.requestedAccess ? String(raw.requestedAccess).trim() : null,
+    technicalDetails: raw.technicalDetails ?? null,
+    savedTarget: view?.resumableSetup?.savedTarget ?? null,
+    chosenMethod: view?.resumableSetup?.chosenMethod ?? null,
+    expiresAt: view?.resumableSetup?.expiresAt ?? null,
+  };
+}
+
+/** Fallback plain-English IT message for personal Microsoft 365 consent on older servers without `connectionView`. */
+export function youMicrosoftHandoffMessage(approval, email) {
+  const who = String(email ?? "").trim();
+  const accountLine = who ? ` for ${who}` : "";
+  return `Hi IT team — I'm trying to connect my Microsoft 365 account${accountLine} to Black 4 (read-only by default so I can use Outlook, Calendar, and OneDrive). Microsoft says an admin needs to approve the app first. Could you review and approve the Black 4 app for our Microsoft 365 tenant, then let me know when I can sign in again?`;
+}
+
+/** 5-bucket effect summary from `connectionView.allowedEffects` — never hides destructive or paid actions. */
+export function connectionEffectsSummary(record) {
+  const effects = record?.connectionView?.allowedEffects ?? (record?.version === 1 ? record?.allowedEffects : null);
+  if (!effects || typeof effects !== "object") return null;
+  const norm = (list) => (Array.isArray(list) ? list : []).filter((item) => item && typeof item === "object").map((item) => {
+    const modeMeta = CONNECTION_V1_EFFECT_MODE_LABELS[item.mode] ?? { label: String(item.mode ?? "Unknown"), tone: "off" };
+    return {
+      id: item.id,
+      label: String(item.label ?? item.id ?? "Action"),
+      kind: item.kind ?? null,
+      target: item.target ?? null,
+      mode: item.mode ?? "unknown",
+      modeLabel: modeMeta.label,
+      modeTone: item.destructive && (item.mode === "allowed" || item.mode === "automatic") ? "attention" : modeMeta.tone,
+      switchable: item.switchable === true,
+      destructive: item.destructive === true,
+      lockedReason: item.lockedReason ?? null,
+      lockedMessage: item.lockedMessage ?? null,
+      verifiedState: item.verifiedState ?? "unverified",
+      expectedUpdatedAt: item.expectedUpdatedAt ?? null,
+      spendWarning: item.spendWarning ?? null,
+      payer: item.payer ?? null,
+    };
+  });
+  const read = norm(effects.read);
+  const nativeDrafts = norm(effects.nativeDrafts);
+  const directOrPaidActions = norm(effects.directOrPaidActions);
+  const reviewGatedActions = norm(effects.reviewGatedActions);
+  const destructiveActions = norm(effects.destructiveActions);
+  const all = [...read, ...nativeDrafts, ...directOrPaidActions, ...reviewGatedActions, ...destructiveActions];
+  if (!all.length) return null;
+  const unverifiedCount = all.filter((item) => item.verifiedState !== "verified").length;
+  return {
+    buckets: [
+      { key: "read", title: "Read", items: read },
+      { key: "nativeDrafts", title: "Native drafts", items: nativeDrafts },
+      { key: "directOrPaidActions", title: "Direct or paid actions", items: directOrPaidActions },
+      { key: "reviewGatedActions", title: "Review-gated actions", items: reviewGatedActions },
+      { key: "destructiveActions", title: "Destructive actions", items: destructiveActions },
+    ].filter((b) => b.items.length > 0),
+    counts: {
+      read: read.length,
+      nativeDrafts: nativeDrafts.length,
+      directOrPaidActions: directOrPaidActions.length,
+      reviewGatedActions: reviewGatedActions.length,
+      destructiveActions: destructiveActions.length,
+      unverified: unverifiedCount,
+    },
+    hasDestructive: destructiveActions.length > 0,
+    hasDirectOrPaid: directOrPaidActions.length > 0,
+    hasUnverified: unverifiedCount > 0,
+  };
+}
+
+/** Format micro-USD as plain dollars; null/non-finite stays null (never "$0.00"). */
+export function connectionFormatUsdMicro(micro) {
+  if (typeof micro !== "number" || !Number.isFinite(micro)) return null;
+  const dollars = micro / 1_000_000;
+  return dollars > 0 && dollars < 0.01 ? "<$0.01" : `$${dollars.toFixed(2)}`;
+}
+
+/** Honest usage and spend summary: unknown/pending costs are never rendered as $0. */
+export function connectionUsageSummary(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const coverage = usage.coverage ?? "unknown";
+  const confirmed = connectionFormatUsdMicro(usage.confirmedUsdMicro);
+  const total = connectionFormatUsdMicro(usage.totalUsdMicro);
+  const activity = [
+    typeof usage.calls === "number" ? `${usage.calls} ${usage.calls === 1 ? "call" : "calls"}` : null,
+    typeof usage.otherReceipts === "number" && usage.otherReceipts > 0 ? `${usage.otherReceipts} other ${usage.otherReceipts === 1 ? "receipt" : "receipts"}` : null,
+    typeof usage.units === "number" ? `${usage.units}${usage.unit ? ` ${usage.unit}` : ""}` : null,
+  ].filter(Boolean).join(" · ");
+  let spendText;
+  let tone = "off";
+  if (coverage === "complete" && (total || confirmed)) {
+    spendText = `${total ?? confirmed} total`;
+    tone = "good";
+  } else if (coverage === "partial" && confirmed) {
+    spendText = `${confirmed} confirmed (partial — other spend pending or unpriced)`;
+    tone = "attention";
+  } else if (coverage === "pending") {
+    spendText = "Cost pending";
+    tone = "moving";
+  } else {
+    spendText = "Spend unknown";
+    tone = "off";
+  }
+  return {
+    payer: usage.payer ? String(usage.payer) : "Payer unknown",
+    period: usage.period ? String(usage.period) : null,
+    activity: activity || null,
+    coverage,
+    confirmedText: confirmed,
+    totalText: total,
+    spendText,
+    tone,
+  };
+}
+
+/** Honest disconnect guard warnings from `connectionView.disconnectEffects`. */
+export function connectionDisconnectGuard(view) {
+  const fx = view?.disconnectEffects ?? null;
+  if (!fx || typeof fx !== "object") return null;
+  const warnings = [];
+  const stops = Array.isArray(fx.stopsDependencies) ? fx.stopsDependencies.filter(Boolean) : [];
+  if (stops.length) warnings.push(`Stops: ${stops.join(", ")}.`);
+  if (fx.dependencyCoverage === "unknown") {
+    warnings.push("Other jobs or automations may also depend on this connection.");
+  } else if (fx.dependencyCoverage === "partial") {
+    warnings.push("Only some dependent jobs could be checked.");
+  }
+  if (fx.retainsProviderGrant === true) {
+    warnings.push("The provider's own app permission stays active until you revoke it there.");
+  } else if (fx.retainsProviderGrant === null) {
+    warnings.push("Provider app permission may remain until revoked in the provider.");
+  }
+  if (fx.retainsLoadedData === true) {
+    warnings.push("Data already loaded into Black 4 stays until removed separately.");
+  }
+  if (fx.cleanupState === "pending" || fx.cleanupState === "failed") {
+    warnings.push("A previous removal still needs cleanup in Black 4.");
+  }
+  if (fx.widensInheritedAccess === true) {
+    const parent = fx.wideningDetail?.parentLabel;
+    const audience = fx.wideningDetail?.parentAudience;
+    warnings.push(parent
+      ? `Warning: disconnecting this may widen inherited access via ${parent}${audience ? ` (${audience})` : ""}.`
+      : "Warning: disconnecting this may widen inherited access for other users or agents.");
+  }
+  return {
+    warnings,
+    widensInheritedAccess: fx.widensInheritedAccess === true,
+    wideningDetail: fx.wideningDetail ?? null,
+    cleanupState: fx.cleanupState ?? "none",
+  };
+}
+
+/** Pre-connect capability badges and setup capacity from catalog `catalogCapabilitySummary` & `setupSpec`. */
+export function catalogEntryCapabilities(entry) {
+  const summary = entry?.catalogCapabilitySummary ?? null;
+  const spec = entry?.setupSpec ?? null;
+  const draftStatus = summary?.draftStatus ?? null;
+  const spendModel = summary?.spendModel ?? null;
+  const capacityKind = spec?.capacity?.kind ?? null;
+  return {
+    draftStatus,
+    draftLabel: draftStatus ? (CONNECTION_V1_DRAFT_LABELS[draftStatus] ?? null) : null,
+    spendModel,
+    spendLabel: spendModel ? (CONNECTION_V1_SPEND_LABELS[spendModel] ?? null) : null,
+    plainSummary: summary?.plainSummary ?? null,
+    publishBoundary: summary?.publishBoundary ?? null,
+    capacityKind,
+    supportsMultiInstance: capacityKind === "multi_account" || capacityKind === "multi_site",
+    supportsStaffSignIn: entry?.supportsStaffSignIn === true,
+  };
+}
+
 // ---- Black 4 Tools: what a business's connections say, in a person's words ----
 // Zero React, zero network. Platform Control decides who may read or change a
 // connection; this only chooses what to show and which sign-ins start in Buzz.
@@ -33327,9 +33760,10 @@ const TOOLS_DRAFT_FALLBACK = Object.freeze({
   webflow: { summary: "Unpublished CMS collection item drafts", publishNote: "Publishing live items or editing published content always requires an approved Review." },
 });
 
-/** Draft-staging capability for a connection, from Platform Control or the known fallback list. */
+/** Draft-staging capability for a connection, from Platform Control or the known fallback list.
+ * Never overrides an explicit server declaration that drafts are not supported. */
 export function toolsDraftCapability(connection) {
-  if (connection?.draftCapability?.supported) {
+  if (connection?.draftCapability?.supported === true) {
     return {
       supported: true,
       summary: connection.draftCapability.summary,
@@ -33337,6 +33771,9 @@ export function toolsDraftCapability(connection) {
       whyTooltip: connection.draftCapability.whyTooltip || TOOLS_DRAFT_TOOLTIP,
     };
   }
+  if (connection?.draftCapability?.supported === false) return null;
+  const declaredStatus = connection?.connectionView?.catalogCapabilitySummary?.draftStatus;
+  if (declaredStatus === "no_drafts" || declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
   const key = String(connection?.connectorName ?? "").trim().toLowerCase();
   const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
   return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
@@ -33347,18 +33784,25 @@ export function toolsDraftsWithoutReview(connection) {
   return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
 }
 
-/** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
+/** active, attention or off. Prefers authoritative `connectionView.standing` when present. */
 export function toolsStatus(connection) {
+  if (connection?.connectionView?.standing) {
+    const standing = connectionStanding(connection);
+    return standing.group === "archived" ? "off" : standing.group;
+  }
   if (connection?.status === "disconnected") return "off";
   return connection?.authFailure || connection?.status !== "active" ? "attention" : "active";
 }
 
 /** A business's connections in reading order: what needs a person, what works, what is off.
+ * Staff-only Black 4 tool slots are kept out of customer business lists by default.
  * Google's four products sign in separately, so the connection that carries them is not a tool of its own. */
-export function toolsGroups(connections, { google = null } = {}) {
+export function toolsGroups(connections, { google = null, includeStaff = false } = {}) {
   const groups = { attention: [], active: [], off: [] };
   for (const connection of Array.isArray(connections) ? connections : []) {
     if (!connection?.id || ["planned", "archived"].includes(connection.status)) continue;
+    if (connection?.connectionView?.standing === "archived") continue;
+    if (!includeStaff && isStaffSlotConnection(connection)) continue;
     if (connection.connectorName === "google-marketing" && connection.transport === "treg" && google) continue;
     groups[toolsStatus(connection)].push(connection);
   }
@@ -33412,15 +33856,30 @@ export function toolsKeyProblem(setup, text) {
   return hint?.fix ? `${said} ${hint.fix}` : said;
 }
 
-/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken. */
+/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken.
+ * Black 4 staff-only slots never block a customer from connecting their own business account. */
 export function toolsAddable(catalog, connections = []) {
-  const active = new Set((connections ?? []).filter((c) => ["active", "warning"].includes(c.status)).map((c) => c.catalogId));
+  const active = new Set(
+    (connections ?? [])
+      .filter((c) => !isStaffSlotConnection(c) && ["active", "warning"].includes(c.status))
+      .map((c) => c.catalogId),
+  );
   return (Array.isArray(catalog) ? catalog : [])
     // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
     .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
       && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
-    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId))
-    .map((c) => ({ ...c, label: toolsName(c.displayName), group: TOOLS_CATEGORIES[c.category] ?? "More", way: toolsConnectWay(c), another: active.has(c.catalogId) }))
+    .filter((c) => {
+      const caps = catalogEntryCapabilities(c);
+      return !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId) || caps.supportsMultiInstance;
+    })
+    .map((c) => ({
+      ...c,
+      label: toolsName(c.displayName),
+      group: TOOLS_CATEGORIES[c.category] ?? "More",
+      way: toolsConnectWay(c),
+      another: active.has(c.catalogId),
+      capabilities: catalogEntryCapabilities(c),
+    }))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
@@ -33894,6 +34353,77 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       try { await globalThis.navigator.clipboard.writeText(link); setSaid("Copied"); } catch { setSaid("Couldn't copy"); }
     });
   }
+  function CopyNoteButton({ text, label = "Copy message for IT", copyText, variant = "prominent" }) {
+    const [said, setSaid] = React.useState(null);
+    return small(said ?? label, async () => {
+      try {
+        if (typeof copyText === "function") await copyText(text);
+        else await globalThis.navigator.clipboard.writeText(text);
+        setSaid("Copied");
+      } catch { setSaid("Couldn't copy"); }
+    }, { variant });
+  }
+  /** Plain-English IT handoff card from `connectionView.nextAction.handoff` / `resumableSetup.handoff`. */
+  function HandoffCard({ handoff, copyText, onVerify, busy }) {
+    if (!handoff) return null;
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Callout, {
+        tone: "attention",
+        eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+        title: handoff.headline,
+        detail: handoff.explanation || undefined,
+        action: h(ui.Actions, null,
+          handoff.forwardableMessage ? h(CopyNoteButton, { text: handoff.forwardableMessage, copyText }) : null,
+          onVerify ? small("Check again", onVerify, { disabled: busy }) : null),
+      }),
+      handoff.adminSteps.length ? h(ui.Disclosure, { title: "Steps for IT" },
+        h(ui.Stack, { gap: 2 },
+          handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
+          ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
+  }
+  /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
+  function EffectsPanel({ effects }) {
+    if (!effects?.buckets?.length) return null;
+    const summaryParts = [
+      effects.counts.read ? `${effects.counts.read} read` : null,
+      effects.counts.nativeDrafts ? `${effects.counts.nativeDrafts} draft` : null,
+      effects.counts.directOrPaidActions ? `${effects.counts.directOrPaidActions} direct/paid` : null,
+      effects.counts.reviewGatedActions ? `${effects.counts.reviewGatedActions} review-gated` : null,
+      effects.counts.destructiveActions ? `${effects.counts.destructiveActions} destructive` : null,
+    ].filter(Boolean).join(" · ");
+    return h(ui.Disclosure, {
+      title: "Allowed actions & guardrails",
+      summary: summaryParts || undefined,
+      defaultOpen: effects.hasDestructive || effects.hasDirectOrPaid,
+    }, h(ui.Stack, { gap: 3 },
+      effects.hasUnverified ? ui.Caption("Some actions are not yet verified on this connection.") : null,
+      ...effects.buckets.map((bucket) => h(ui.Stack, { key: bucket.key, gap: 1 },
+        h(ui.SectionTitle, { title: bucket.title }),
+        h(ui.Group, null, ...bucket.items.map((item) => h(ui.Row, {
+          key: item.id ?? item.label,
+          title: item.destructive ? `${item.label} (destructive)` : item.label,
+          description: [
+            item.lockedMessage,
+            item.spendWarning,
+            item.payer ? `Paid by ${item.payer}` : null,
+            item.verifiedState !== "verified" ? `Status: ${item.verifiedState}` : null,
+          ].filter(Boolean).join(" · ") || undefined,
+          trailing: h(ui.SignalPill, { tone: item.modeTone }, item.modeLabel),
+        })))))));
+  }
+  /** Honest usage & spend section: unknown/pending spend never shows as $0. */
+  function UsagePanel({ usage }) {
+    const info = connectionUsageSummary(usage);
+    if (!info) return null;
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Usage & billing" }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: info.payer,
+          description: [info.period, info.activity].filter(Boolean).join(" · ") || undefined,
+          trailing: h(ui.SignalPill, { tone: info.tone }, info.spendText),
+        })));
+  }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
     return h(ui.Notice, { title: `Finish signing in to ${signIn.label}` },
@@ -33922,20 +34452,23 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const groups = toolsGroups(state.connections, { google: state.google });
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
-    const statusPill = (c, status) => {
+    const statusPill = (c, status, standing) => {
+      if (standing?.authoritative) return h(ui.SignalPill, { tone: standing.tone }, standing.label);
       if (status === "attention") return h(ui.SignalPill, { tone: "attention" }, "Needs reconnect");
       if (status === "off") return h(ui.SignalPill, { tone: "off" }, "Disconnected");
       const tone = c.access?.writes ? "good" : c.access?.reads ? "moving" : "off";
       return h(ui.SignalPill, { tone }, toolsAccessWords(c.access));
     };
     const toolRow = (c) => {
-      const label = toolsName(c.displayName), status = toolsStatus(c);
-      const markTone = status === "attention" ? "attention" : status === "off" ? "off" : c.access?.reads === false ? "off" : "good";
-      const markLabel = status === "attention" ? "Needs attention" : status === "off" ? "Disconnected" : "Connected";
+      const label = toolsName(c.displayName), status = toolsStatus(c), standing = connectionStanding(c);
+      const summary = connectionSummaryLine(c);
+      const markTone = standing.authoritative ? standing.tone : status === "attention" ? "attention" : status === "off" ? "off" : c.access?.reads === false ? "off" : "good";
+      const markLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs attention" : status === "off" ? "Disconnected" : "Connected";
+      const rowSubtitle = status === "attention" ? (summary || "Stopped working. Reconnect it to fix it.") : (summary || c.connectedAccountLabel || undefined);
       return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id,
         avatar: h(ui.Marked, { tone: markTone, label: markLabel }, mark(c.id, label, c.connectorName)), title: label,
-        subtitle: status === "attention" ? "Stopped working. Reconnect it to fix it." : c.connectedAccountLabel || undefined,
-        meta: statusPill(c, status), quiet: status === "off", selected: selectedTool === c.id,
+        subtitle: rowSubtitle,
+        meta: statusPill(c, status, standing), quiet: status === "off", selected: selectedTool === c.id,
         trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { variant: status === "attention" ? "prominent" : "outline", disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
@@ -34041,11 +34574,25 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
       const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
+      const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
+      const guide = picked.setupSpec?.setupGuide ?? null;
+      const guideSteps = Array.isArray(guide?.steps) ? guide.steps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
+      const lowerName = String(picked.name ?? picked.provider ?? picked.catalogId ?? "").toLowerCase();
+      const scopeHint = picked.provider || lowerName.includes("google") || lowerName.includes("youtube")
+        ? "Shared with authorized agents for this business. Separate from your personal Google account (Gmail, Calendar, Drive, Docs, Sheets, Slides) in You."
+        : lowerName.includes("microsoft") || lowerName.includes("sharepoint") || lowerName.includes("outlook")
+          ? "Shared with authorized agents for this business. Separate from your personal Microsoft 365 account (Outlook, Calendar, OneDrive) in You."
+          : "Shared with authorized agents for this business.";
+      const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") })),
+          description: caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
+          h(ui.Row, { title: "For this business", description: scopeHint }),
+          capabilityLine || caps.publishBoundary ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
+          guide?.whoCanCreate ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
-        question?.setup ? null : h(Steps, { setup: picked.setup }),
+        question?.setup ? null : h(Steps, { setup: fallbackSetup }),
         !question || state.signIn ? null : question.choices
           ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: question.label }),
               h(ui.ChoiceCards, { label: question.label, value: given, options: question.choices, disabled: !!state.busy, onChange: setGiven }))
@@ -34091,9 +34638,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     { id: "read", title: "Read only", description: "Agents can look things up, never change anything.", reads: true, writes: false },
     { id: "off", title: "Paused", description: "Agents can't use it. It stays signed in.", reads: false, writes: false },
   ];
-  function ToolDetail({ businessId, state, connection, reconnect, openTab, openExternal, entering = false, show, signIn }) {
+  function ToolDetail({ businessId, state, connection, reconnect, openTab, openExternal, copyText, entering = false, show, signIn }) {
     const [leaving, setLeaving] = React.useState(false);
-    const label = toolsName(connection.displayName), status = toolsStatus(connection), busy = !!state.busy;
+    const label = toolsName(connection.displayName), status = toolsStatus(connection), standing = connectionStanding(connection), busy = !!state.busy;
+    const view = connection.connectionView ?? null;
+    const handoff = connectionHandoff(view);
+    const effects = connectionEffectsSummary(connection);
+    const disconnectGuard = connectionDisconnectGuard(view);
+    const nextIntent = connectionNextIntent(view);
+    const summaryLine = connectionSummaryLine(connection);
     React.useEffect(() => { if (permissions.manage) void store.loadCatalog(businessId); }, [businessId]);
     const entry = state.catalog?.find((item) => item.catalogId === connection.catalogId), takesKey = store.canTakeKeys && toolsTakesKey(entry);
     if (entering && permissions.manage) {
@@ -34110,24 +34663,31 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const draftsWithoutReview = toolsDraftsWithoutReview(connection);
     const draftInspection = state.drafts?.get(connection.id) ?? null;
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
-    const detailTone = status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
-    const detailLabel = status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
+    const detailTone = standing.authoritative ? standing.tone : status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
+    const detailLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
         title: connection.connectedAccountLabel || label,
         status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
-        detail: status === "off" ? "Disconnected. Agents can't use it."
-          : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked,
-        action: !permissions.manage ? undefined : status === "active"
-          ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
-          : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
+        detail: summaryLine
+          || (status === "off" ? "Disconnected. Agents can't use it."
+            : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked),
+        action: !permissions.manage ? undefined : nextIntent?.kind === "open_secure_web"
+          ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
+          : status === "active"
+            ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
+            : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
       }),
-      status === "attention" ? h(ui.Callout, {
-        tone: "attention",
-        title: `${label} needs to be reconnected`,
-        detail: `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
-      }) : null,
+      handoff
+        ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage ? () => store.verify(businessId, connection) : null })
+        : status === "attention" ? h(ui.Callout, {
+            tone: "attention",
+            title: `${label} needs to be reconnected`,
+            detail: summaryLine || `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
+          }) : null,
+      view?.usage ? h(UsagePanel, { usage: view.usage }) : null,
+      effects ? h(EffectsPanel, { effects }) : null,
       status === "off" ? null : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
         permissions.manage
@@ -34185,6 +34745,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       !permissions.manage || status === "off" ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
+            ...(disconnectGuard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },
+              disconnectGuard.widensInheritedAccess && warning.startsWith("Warning:") ? ui.ErrorLine(warning) : ui.Caption(warning))),
             h(ui.Actions, null,
               small("Disconnect", () => { setLeaving(false); void store.disconnect(businessId, connection); }, { variant: "destructive", disabled: busy }),
               small("Keep it", () => setLeaving(false)))))
@@ -34236,7 +34798,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
   }
 
-  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
@@ -34248,9 +34810,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       registerCommands({ editing: false, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place]);
-    // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
+    // The sidebar row is the same for everyone; non-admins can still connect their own accounts under You.
     if (!permissions.view) {
-      return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "key", title: "Your role doesn't include connected tools", description: "An admin at your company can see and change them.", frame: "none" }));
+      return h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "key",
+        title: "Your role doesn't include business tools",
+        description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in You.",
+        frame: "none",
+        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
+      }));
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
@@ -34270,7 +34838,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const inApps = Boolean(apps && place.section === "apps");
     const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
     const inside = !!(place.tool || place.google || place.view);
-    const shared = { businessId, state, open, show: setPlace, reconnect, signIn: (c, label) => connect({ catalogId: c.catalogId, connectionId: c.id, label }), connect, connectGoogle, openExternal, openTab };
+    const shared = { businessId, state, open, show: setPlace, reconnect, signIn: (c, label) => connect({ catalogId: c.catalogId, connectionId: c.id, label }), connect, connectGoogle, openExternal, openTab, copyText };
     const loading = !state.connections && !state.error;
     const sectionBar = !apps || (compact && inside) ? null : h(ui.Toolbar, { flush: true },
       h(ui.Tabs, {
@@ -36115,9 +36683,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     return h(ui.Section, { title: "Where your data lives", glyph: "server" }, h(ui.ListGroup, null,
       h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
         subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
-      ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
-        subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
-        onOpen: () => open({ place: c.name }) }); }),
+      ...connections.map((c) => {
+        const check = state.checks.get(c.name);
+        const view = check?.connectionView ?? c.connectionView ?? null;
+        const subtitle = check
+          ? check.signed_in
+            ? (view?.reasonMessage || "Connected. Black 4 reads it and never changes it.")
+            : (view?.reasonMessage || "Couldn't sign in")
+          : (view?.reasonMessage || [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place");
+        return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c), subtitle, onOpen: () => open({ place: c.name }) });
+      }),
       permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null));
   }
 
@@ -36184,15 +36759,38 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function PlaceDetail({ businessId, state, connection, open, copyText }) {
-    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false);
+    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false), [copiedHandoff, setCopiedHandoff] = React.useState(false);
     const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
     const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const view = check?.connectionView ?? connection.connectionView ?? null;
+    const handoff = typeof connectionHandoff === "function" ? connectionHandoff(view) : null;
     const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
+    const statusDescription = !connection.available
+      ? "Black 4 can't use this kind of warehouse right now."
+      : check?.signed_in
+        ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.`
+        : check
+          ? (view?.reasonMessage || "Black 4 couldn't sign in.")
+          : (view?.reasonMessage || "Black 4 reads this and never changes it.");
+    const copyHandoff = async () => {
+      if (!handoff?.forwardableMessage || !copyText) return;
+      try { await copyText(handoff.forwardableMessage); setCopiedHandoff(true); } catch { setCopiedHandoff(false); }
+    };
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: rowMark(connection.engine, label), title: label,
-        description: !connection.available ? "Black 4 can't use this kind of warehouse right now." : check?.signed_in ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.` : check ? "Black 4 couldn't sign in." : "Black 4 reads this and never changes it.",
+        description: statusDescription,
         trailing: checkButton(setup || check ? "outline" : "prominent") })),
-      check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
+      handoff ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+          title: handoff.headline,
+          detail: handoff.explanation || undefined,
+          action: copyText && handoff.forwardableMessage ? small(copiedHandoff ? "Copied" : "Copy message for IT", copyHandoff, { variant: "prominent" }) : undefined,
+        }),
+        handoff.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT / DBA" }, h(ui.Stack, { gap: 2 },
+          ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null)
+        : check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
       setup && !check?.signed_in && permissions.manage ? h(SnowflakeKey, { setup, copyText }) : null,
       check?.signed_in ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Metrics Black 4 can read" }),
         check.metrics_problem ? ui.Paragraph(`Black 4 signed in but couldn't list the metrics. ${check.metrics_problem}`)
@@ -36336,18 +36934,45 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
 }
 
 const YOU_ACCOUNTS = Object.freeze([
-  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
-  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+  {
+    provider: "google",
+    label: "Google",
+    what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
+    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+  },
+  {
+    provider: "microsoft",
+    label: "Microsoft 365",
+    what: "Outlook mail, Calendar and OneDrive",
+    providerPermission: "For you only — does not connect company SharePoint. Microsoft asks for read-only permissions first, and only asks for edit and send permissions if you turn changes on here.",
+  },
 ]);
-/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from. */
+/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from.
+ * Consumes additive `profile.connectionViews.google` / `.microsoft` when present (including when disconnected). */
 export function youAccounts(profile) {
   const of = (list, provider) => (Array.isArray(list) ? list : []).find((c) => (c?.provider ?? c) === provider) ?? null;
+  const views = profile?.connectionViews && typeof profile.connectionViews === "object" ? profile.connectionViews : null;
   return YOU_ACCOUNTS.map((account) => {
     const held = of(profile?.connections, account.provider), unfinished = of(profile?.pendingConnections, account.provider);
-    return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
-      writes: !!held?.writesEnabled, canWrite: !!held?.writeScopesGranted, access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null,
+    const connectionView = views?.[account.provider] ?? null;
+    const standing = connectionView?.standing ?? null;
+    const status = standing === "needs_attention" ? "attention"
+      : standing === "ready" || standing === "paused" ? "active"
+      : !held ? "none" : held.needsReconnect ? "attention" : "active";
+    return {
+      ...account,
+      email: held?.email ?? connectionView?.account ?? null,
+      status,
+      writes: !!held?.writesEnabled,
+      canWrite: !!held?.writeScopesGranted,
+      access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
-      leftover: !!of(profile?.pendingCleanupProviders, account.provider), approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null };
+      leftover: !!of(profile?.pendingCleanupProviders, account.provider),
+      approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
+      connectionView,
+      reasonMessage: connectionView?.reasonMessage ?? null,
+      handoff: typeof connectionHandoff === "function" ? connectionHandoff(connectionView) : null,
+    };
   });
 }
 
@@ -36366,7 +36991,9 @@ export function youApps(profile, nameOf = () => null) {
   const order = ["pending", "allowed", "revoked"];
   return (Array.isArray(profile?.apps) ? profile.apps : []).filter((app) => app?.clientId && order.includes(app.state)).map((app) => {
     const agent = /^nostr:([0-9a-f]{64})$/i.exec(app.clientId)?.[1] ?? null;
-    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt };
+    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt,
+      // Only an agent someone else set up has this second yes, and only once the person allowed it at all.
+      scheduled: app.state === "allowed" && typeof app.scheduled === "boolean" ? app.scheduled : null };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.name.localeCompare(b.name));
 }
 export const youAppOfAgent = (key) => `nostr:${key}`;
@@ -36516,6 +37143,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
       await ask("change_my_profile", { action: "app", clientId: app.id, allow });
       return allow ? `${app.name} can use your accounts.` : `${app.name} can't use your accounts any more.`;
     }, async () => { await Promise.all([loadProfile(true), loadAgents(true)]); }),
+    setAppSchedule: (app, scheduled) => change(`schedule:${app.id}`, async () => {
+      await ask("change_my_profile", { action: "app", clientId: app.id, allow: true, scheduled });
+      return scheduled ? `${app.name} can read your accounts in your scheduled jobs.` : `${app.name} can't open your accounts in scheduled jobs any more.`;
+    }, () => loadProfile(true)),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";
@@ -36571,7 +37202,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 
   function Accounts({ accounts, apps, open }) {
     const { profile, profileError, signIn } = store.state;
-    const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in" : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.status === "active" ? a.email : a.what;
+    const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in"
+      : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
+      : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
     const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
@@ -36591,13 +37224,28 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         asked.length ? h(ui.ListGroup, { label: "Who can use them" }, ...asked.map(appRow)) : asking.length ? null : ui.Line("No AI app or agent has used them yet. Each one that does shows here, and you can turn it off."))));
   }
 
-  function Approval({ account, copyText }) {
+  function Approval({ account, copyText, email }) {
     const [copied, setCopied] = React.useState(null);
-    if (!account.approval || !copyText) return null;
-    const copy = (label, id, link) => small(copied === id ? "Copied" : label, () => { void Promise.resolve(copyText(link)).then(() => setCopied(id)).catch(() => {}); });
-    return h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
-      ui.Paragraph("Send one of these links to whoever runs Microsoft 365 at your company. Once they approve, come back and connect your account."),
-      h(ui.Actions, null, copy("Copy link: read only", "read", account.approval.readOnlyUrl), copy("Copy link: read and edit", "write", account.approval.readWriteUrl))));
+    const handoff = account.handoff;
+    if (!handoff && (!account.approval || !copyText)) return null;
+    const copy = (label, id, text, variant = "outline") => small(copied === id ? "Copied" : label, () => { void Promise.resolve(copyText?.(text)).then(() => setCopied(id)).catch(() => {}); }, { variant });
+    const message = handoff?.forwardableMessage || (account.approval ? youMicrosoftHandoffMessage(account.approval, email || account.email) : "");
+    return h(ui.Stack, { gap: 2 },
+      handoff ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+        title: handoff.headline,
+        detail: handoff.explanation || undefined,
+        action: copyText && message ? copy("Copy message for IT", "handoff", message, "prominent") : undefined,
+      }) : null,
+      handoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT" }, h(ui.Stack, { gap: 2 },
+        ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null,
+      account.approval && copyText ? h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
+        ui.Paragraph("Send a short note to whoever runs Microsoft 365 at your company, or share one of the direct approval links below. Once they approve, come back and connect your account."),
+        h(ui.Actions, null,
+          message ? copy("Copy message for IT", "note", message, "prominent") : null,
+          copy("Copy link: read only", "read", account.approval.readOnlyUrl),
+          copy("Copy link: read and edit", "write", account.approval.readWriteUrl)))) : null);
   }
 
   function AccountDetail({ account, openExternal, copyText, onDraft }) {
@@ -36617,10 +37265,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const leftover = account.leftover ? h(ui.Notice, { title: "One step left to remove your old sign-in" }, h(ui.Stack, { gap: 2 }, ui.Line("Nothing can use it any more. Black 4 still has to delete the saved sign-in."),
       h(ui.Actions, null, small("Finish removing it", () => { void store.cleanUp(account); }, { loading: busy === `cleanup:${account.provider}`, disabled: !!busy })))) : null;
     if (account.status === "none") return h(ui.Stack, { gap: 4 }, leftover,
-      ui.Paragraph(`Connect ${account.label} and your AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
+      ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
+      account.providerPermission ? ui.Line(account.providerPermission) : null,
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
-      h(Approval, { account, copyText }));
+      h(Approval, { account, copyText, email: address }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
     const acctTone = account.status === "attention" ? "attention" : "good";
     return h(ui.Stack, { gap: 4 }, leftover,
@@ -36633,9 +37282,10 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
-          { id: "read", title: "Read only", description: "They can look things up and never change anything." },
-          { id: "edit", title: "Read and edit", description: account.canWrite ? "They can also draft, send and change things for you." : `They can also draft, send and change things for you. ${account.label} asks you to approve this.` }] })),
-      h(Approval, { account, copyText }),
+          { id: "read", title: "Read only", description: "Black 4 blocks changes. Approved apps and agents can look things up only." },
+          { id: "edit", title: "Read and edit", description: account.canWrite ? "Approved apps and agents can draft, send mail, and edit files directly." : `Approved apps and agents can draft, send mail, and edit files directly. ${account.label} asks you to approve write permissions.` }] }),
+        account.providerPermission ? ui.Line(account.providerPermission) : null),
+      h(Approval, { account, copyText, email: account.email }),
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 
@@ -36689,6 +37339,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           })
         : h(React.Fragment, null,
             ui.Paragraph(summaryText),
+            app.scheduled === null ? null : h(ui.Stack, { gap: 2 },
+              h(ui.SectionTitle, { title: "In your scheduled jobs" }),
+              ui.Paragraph(app.scheduled ? "It can read your email, calendar and files in your own private jobs, even when you haven't asked. It can't send or change anything in them."
+                : "It can't open your accounts in a scheduled job yet. Allow it to read your email, calendar and files in jobs you make private to you. Someone else runs this agent, so allow it only if you trust them with that."),
+              h(ui.Actions, null, small(app.scheduled ? "Stop in scheduled jobs" : "Allow in scheduled jobs", () => { void store.setAppSchedule(app, !app.scheduled); }, { disabled: busy, loading: store.state.busy === `schedule:${app.id}` }))),
             app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
               : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
   }
@@ -40710,7 +41365,7 @@ const WORKSPACE_ROWS = [
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company", "you"]);
+export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -41076,7 +41731,7 @@ export function workspaceCall(scope, current, invoke) {
       change_my_profile: () => ({
         start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
-        app: () => only("action", "clientId", "allow") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+        app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");

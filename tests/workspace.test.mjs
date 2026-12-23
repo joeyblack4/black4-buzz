@@ -229,13 +229,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents", "how-agents-work"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "You", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "workspace", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "how-agents-work"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "workspace", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -709,12 +709,13 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "You", "Team Agents", "How it works"]);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
   assert.equal(workspaceCanSee(staff, b.businessId), true);
-  for (const tab of ["tools", "team", "data", "company", "you"]) {
+  for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, "you"), true, "customer always sees You");
+  for (const tab of ["tools", "team", "data", "company"]) {
     assert.equal(workspaceCanSee(staff, b.businessId, tab), true, `staff: ${tab}`);
     for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, tab), false, `customer: ${tab}`);
   }
@@ -764,7 +765,7 @@ test("a customer who lands on a screen that isn't out yet is told so and sent to
   const scope = installWorkspace(ctx, { ...sim, lookup: () => undefined, call: async () => ({ businesses: [a,b] }), sections: { registerCard() {} } });
   await tick();
   assert.equal(scope.snapshot().current, a);
-  for (const tab of ["tools", "team", "data", "company", "you"]) {
+  for (const tab of ["tools", "team", "data", "company"]) {
     const node = page.component({ route: { params: { tab, business: a.businessId } } });
     assert.equal(node.props.title, "This screen isn’t in Buzz yet", tab);
     assert.equal(node.props.action.children[0], "Open Black 4 on the web");

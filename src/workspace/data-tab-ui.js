@@ -66,9 +66,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     return h(ui.Section, { title: "Where your data lives", glyph: "server" }, h(ui.ListGroup, null,
       h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
         subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
-      ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
-        subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
-        onOpen: () => open({ place: c.name }) }); }),
+      ...connections.map((c) => {
+        const check = state.checks.get(c.name);
+        const view = check?.connectionView ?? c.connectionView ?? null;
+        const subtitle = check
+          ? check.signed_in
+            ? (view?.reasonMessage || "Connected. Black 4 reads it and never changes it.")
+            : (view?.reasonMessage || "Couldn't sign in")
+          : (view?.reasonMessage || [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place");
+        return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c), subtitle, onOpen: () => open({ place: c.name }) });
+      }),
       permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null));
   }
 
@@ -135,15 +142,38 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function PlaceDetail({ businessId, state, connection, open, copyText }) {
-    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false);
+    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false), [copiedHandoff, setCopiedHandoff] = React.useState(false);
     const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
     const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const view = check?.connectionView ?? connection.connectionView ?? null;
+    const handoff = typeof connectionHandoff === "function" ? connectionHandoff(view) : null;
     const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
+    const statusDescription = !connection.available
+      ? "Black 4 can't use this kind of warehouse right now."
+      : check?.signed_in
+        ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.`
+        : check
+          ? (view?.reasonMessage || "Black 4 couldn't sign in.")
+          : (view?.reasonMessage || "Black 4 reads this and never changes it.");
+    const copyHandoff = async () => {
+      if (!handoff?.forwardableMessage || !copyText) return;
+      try { await copyText(handoff.forwardableMessage); setCopiedHandoff(true); } catch { setCopiedHandoff(false); }
+    };
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: rowMark(connection.engine, label), title: label,
-        description: !connection.available ? "Black 4 can't use this kind of warehouse right now." : check?.signed_in ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.` : check ? "Black 4 couldn't sign in." : "Black 4 reads this and never changes it.",
+        description: statusDescription,
         trailing: checkButton(setup || check ? "outline" : "prominent") })),
-      check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
+      handoff ? h(ui.Stack, { gap: 2 },
+        h(ui.Callout, {
+          tone: "attention",
+          eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+          title: handoff.headline,
+          detail: handoff.explanation || undefined,
+          action: copyText && handoff.forwardableMessage ? small(copiedHandoff ? "Copied" : "Copy message for IT", copyHandoff, { variant: "prominent" }) : undefined,
+        }),
+        handoff.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT / DBA" }, h(ui.Stack, { gap: 2 },
+          ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null)
+        : check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
       setup && !check?.signed_in && permissions.manage ? h(SnowflakeKey, { setup, copyText }) : null,
       check?.signed_in ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Metrics Black 4 can read" }),
         check.metrics_problem ? ui.Paragraph(`Black 4 signed in but couldn't list the metrics. ${check.metrics_problem}`)

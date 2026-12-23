@@ -57,18 +57,45 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
 }
 
 const YOU_ACCOUNTS = Object.freeze([
-  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
-  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+  {
+    provider: "google",
+    label: "Google",
+    what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
+    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+  },
+  {
+    provider: "microsoft",
+    label: "Microsoft 365",
+    what: "Outlook mail, Calendar and OneDrive",
+    providerPermission: "For you only — does not connect company SharePoint. Microsoft asks for read-only permissions first, and only asks for edit and send permissions if you turn changes on here.",
+  },
 ]);
-/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from. */
+/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from.
+ * Consumes additive `profile.connectionViews.google` / `.microsoft` when present (including when disconnected). */
 export function youAccounts(profile) {
   const of = (list, provider) => (Array.isArray(list) ? list : []).find((c) => (c?.provider ?? c) === provider) ?? null;
+  const views = profile?.connectionViews && typeof profile.connectionViews === "object" ? profile.connectionViews : null;
   return YOU_ACCOUNTS.map((account) => {
     const held = of(profile?.connections, account.provider), unfinished = of(profile?.pendingConnections, account.provider);
-    return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
-      writes: !!held?.writesEnabled, canWrite: !!held?.writeScopesGranted, access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null,
+    const connectionView = views?.[account.provider] ?? null;
+    const standing = connectionView?.standing ?? null;
+    const status = standing === "needs_attention" ? "attention"
+      : standing === "ready" || standing === "paused" ? "active"
+      : !held ? "none" : held.needsReconnect ? "attention" : "active";
+    return {
+      ...account,
+      email: held?.email ?? connectionView?.account ?? null,
+      status,
+      writes: !!held?.writesEnabled,
+      canWrite: !!held?.writeScopesGranted,
+      access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
-      leftover: !!of(profile?.pendingCleanupProviders, account.provider), approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null };
+      leftover: !!of(profile?.pendingCleanupProviders, account.provider),
+      approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
+      connectionView,
+      reasonMessage: connectionView?.reasonMessage ?? null,
+      handoff: typeof connectionHandoff === "function" ? connectionHandoff(connectionView) : null,
+    };
   });
 }
 
@@ -87,7 +114,9 @@ export function youApps(profile, nameOf = () => null) {
   const order = ["pending", "allowed", "revoked"];
   return (Array.isArray(profile?.apps) ? profile.apps : []).filter((app) => app?.clientId && order.includes(app.state)).map((app) => {
     const agent = /^nostr:([0-9a-f]{64})$/i.exec(app.clientId)?.[1] ?? null;
-    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt };
+    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt,
+      // Only an agent someone else set up has this second yes, and only once the person allowed it at all.
+      scheduled: app.state === "allowed" && typeof app.scheduled === "boolean" ? app.scheduled : null };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.name.localeCompare(b.name));
 }
 export const youAppOfAgent = (key) => `nostr:${key}`;

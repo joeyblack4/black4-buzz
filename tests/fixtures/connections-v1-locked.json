@@ -1,0 +1,5431 @@
+[
+  {
+    "version": 1,
+    "standing": "disconnected",
+    "standingReason": "connect",
+    "id": "personal",
+    "slot": "personal",
+    "businessId": null,
+    "provider": "Google",
+    "account": null,
+    "purpose": "My Gmail",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "connect",
+    "resources": [
+      {
+        "id": "my-gmail",
+        "label": "My Gmail",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "self",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "My Gmail",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "My Gmail",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-personal-r1",
+        "id": "personal"
+      },
+      "label": "Connect an account",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "connect",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "No account is connected yet."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-workspace",
+    "catalogId": "catalog-google-workspace",
+    "reasonMessage": "No account is connected yet."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "approval",
+    "id": "personal-consent",
+    "slot": "personal",
+    "businessId": null,
+    "provider": "Microsoft",
+    "account": null,
+    "purpose": "My Outlook",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "approval",
+    "resources": [
+      {
+        "id": "my-outlook",
+        "label": "My Outlook",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "self",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "approval",
+            "message": "Microsoft needs an administrator to approve the app before setup can continue."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "My Outlook",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "My Outlook",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-personal-consent-r1",
+        "id": "personal-consent"
+      },
+      "label": "Ask IT to approve the app",
+      "responsibleRole": "it_global_admin",
+      "handoff": {
+        "responsibleRole": "it_global_admin",
+        "failedStage": "approval",
+        "plainHeadline": "Ask IT to approve the app",
+        "plainExplanation": "Microsoft needs an administrator to approve the app before setup can continue.",
+        "forwardableMessage": "Please review Microsoft approval for my personal Black 4 connection to Outlook, calendar and files. Let me know when I can sign in again.",
+        "adminSteps": [
+          "Review the app, organization and requested permissions. Confirm approval without forwarding sign-in links.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": null,
+        "target": null,
+        "requestedAccess": "Personal mail, calendar and files · read",
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-personal-consent",
+      "savedTarget": "My Outlook",
+      "chosenMethod": "oauth_redirect",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "approval",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Microsoft needs administrator approval."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-personal",
+    "catalogId": "catalog-microsoft-personal",
+    "reasonMessage": "Microsoft needs administrator approval."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "owner-only",
+    "slot": "personal",
+    "businessId": null,
+    "provider": "Google",
+    "account": "My work account",
+    "purpose": "My Gmail",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "my-gmail",
+        "label": "My Gmail",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "self",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "My Gmail",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "My Gmail",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "send-all",
+          "label": "Send",
+          "kind": "send",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "not_allowed",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This action is unavailable."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-workspace",
+    "catalogId": "catalog-google-workspace",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "expired",
+    "id": "expired",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Salesforce",
+    "account": null,
+    "purpose": "Reports",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "expired",
+    "resources": [
+      {
+        "id": "reports",
+        "label": "Reports",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_account",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Environment",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Client secret",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Reports",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Reports",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-expired-r1",
+        "id": "expired"
+      },
+      "label": "Sign in again",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": {
+      "id": "demo-expired",
+      "savedTarget": "Reports",
+      "chosenMethod": "oauth_redirect",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "expired",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Please sign in again."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "salesforce",
+    "catalogId": "catalog-salesforce",
+    "reasonMessage": "Please sign in again."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "address",
+    "id": "wrong-site",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "WordPress",
+    "account": null,
+    "purpose": "Site pages",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "address",
+    "resources": [
+      {
+        "id": "site-pages",
+        "label": "Site pages",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_site",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Site address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Application password",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Site pages",
+      "draftStatus": "verified_drafts",
+      "spendModel": "unknown",
+      "plainSummary": "Site pages",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-wrong-site-r1",
+        "id": "wrong-site"
+      },
+      "label": "Check the site address",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": {
+      "id": "demo-wrong-site",
+      "savedTarget": "Site pages",
+      "chosenMethod": "credential_form",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "address",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The site address needs confirmation."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "wordpress",
+    "catalogId": "catalog-wordpress",
+    "reasonMessage": "The site address needs confirmation."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "scope",
+    "id": "restricted",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google",
+    "account": null,
+    "purpose": "Analytics",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "scope",
+    "resources": [
+      {
+        "id": "analytics",
+        "label": "Analytics",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Analytics",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Analytics",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-restricted-r1",
+        "id": "restricted"
+      },
+      "label": "Check provider permissions",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "scope",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The provider has restricted access."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-workspace",
+    "catalogId": "catalog-google-workspace",
+    "reasonMessage": "The provider has restricted access."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "approval",
+    "id": "admin",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Read a folder",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "approval",
+    "resources": [
+      {
+        "id": "read-a-folder",
+        "label": "Read a folder",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "approval",
+            "message": "Microsoft needs an administrator to approve the app before setup can continue."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Read a folder",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-admin-r1",
+        "id": "admin"
+      },
+      "label": "Ask IT to approve the app",
+      "responsibleRole": "it_global_admin",
+      "handoff": {
+        "responsibleRole": "it_global_admin",
+        "failedStage": "approval",
+        "plainHeadline": "Ask IT to approve the app",
+        "plainExplanation": "Microsoft needs an administrator to approve the app before setup can continue.",
+        "forwardableMessage": "Please review the Black 4 Context app for selected sites. The site itself needs a separate read grant.",
+        "adminSteps": [
+          "Review the app, organization and requested permissions. Confirm approval without forwarding sign-in links.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": null,
+        "target": null,
+        "requestedAccess": "Approve access to selected sites",
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-admin",
+      "savedTarget": "Marketing folder",
+      "chosenMethod": "it_assisted_grant",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "approval",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Microsoft needs administrator approval."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "Microsoft needs administrator approval."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "site",
+    "id": "site403",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Read a folder",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "site",
+    "resources": [
+      {
+        "id": "read-a-folder",
+        "label": "Read a folder",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "site",
+            "message": "Microsoft could not open the Marketing site. The folder has not been linked."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Read a folder",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-site403-r1",
+        "id": "site403"
+      },
+      "label": "Ask IT to check site access",
+      "responsibleRole": "it_sharepoint_admin",
+      "handoff": {
+        "responsibleRole": "it_sharepoint_admin",
+        "failedStage": "site",
+        "plainHeadline": "Ask IT to check the site",
+        "plainExplanation": "Microsoft could not open the Marketing site. The folder has not been linked.",
+        "forwardableMessage": "Please check Microsoft approval and site read access for Black 4 on the Marketing site. Reply when I can check again.",
+        "adminSteps": [
+          "Confirm the organization and the site address. Check tenant approval with a Global Administrator. A SharePoint Administrator who belongs to the site can grant site read access.",
+          "The approval app requests temporary full control to grant site read access. Confirm removal of the temporary sign-in.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": "Site lookup returned HTTP 403. Cause unconfirmed. Sites.Selected requires both app consent and a site grant.",
+        "target": "Marketing",
+        "requestedAccess": "Site read",
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-site403",
+      "savedTarget": "Marketing",
+      "chosenMethod": "it_assisted_grant",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "site",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Microsoft could not open this site."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "Microsoft could not open this site."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "folder",
+    "id": "personal-folder",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Read using my account",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "folder",
+    "resources": [
+      {
+        "id": "read-using-my-account",
+        "label": "Read using my account",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "folder",
+            "message": "Open this folder with the same work account first."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Read using my account",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-personal-folder-r1",
+        "id": "personal-folder"
+      },
+      "label": "Check with the folder owner",
+      "responsibleRole": "folder_owner",
+      "handoff": {
+        "responsibleRole": "folder_owner",
+        "failedStage": "folder",
+        "plainHeadline": "Check the folder with its owner",
+        "plainExplanation": "Open this folder with the same work account first.",
+        "forwardableMessage": "Please check the folder address and whether my work account can open it.",
+        "adminSteps": [
+          "Confirm the folder address and check that the person can open it. If it opens, ask IT to check the app policy.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": null,
+        "target": null,
+        "requestedAccess": null,
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-personal-folder",
+      "savedTarget": "Marketing folder",
+      "chosenMethod": "oauth_redirect",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "folder",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Your account could not open the folder."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-sharepoint",
+    "catalogId": "catalog-microsoft-sharepoint",
+    "reasonMessage": "Your account could not open the folder."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "listing",
+    "id": "no-file",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Check a folder",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "partial",
+    "reason": "listing",
+    "resources": [
+      {
+        "id": "listing",
+        "label": "Listing",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      },
+      {
+        "id": "file-contents",
+        "label": "File contents",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Check a folder",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "run_verify",
+        "action": "fixture-no-file-r1",
+        "id": "no-file"
+      },
+      "label": "Check a file",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": {
+      "id": "demo-no-file",
+      "savedTarget": "Marketing folder",
+      "chosenMethod": "it_assisted_grant",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-listing",
+          "label": "Read",
+          "kind": "read",
+          "target": "listing",
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        },
+        {
+          "id": "read-file-contents",
+          "label": "Read",
+          "kind": "read",
+          "target": "file-contents",
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "The folder was listed. A file still needs to be checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "consent_cleanup",
+    "id": "cleanup",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Temporary administrator sign-in",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "consent_cleanup",
+    "resources": [
+      {
+        "id": "temporary-administrator-sign-in",
+        "label": "Temporary administrator sign-in",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "consent_cleanup",
+            "message": "Removal of the temporary sign-in could not be confirmed."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Temporary administrator sign-in",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-cleanup-r1",
+        "id": "cleanup"
+      },
+      "label": "Check temporary access",
+      "responsibleRole": "it_sharepoint_admin",
+      "handoff": {
+        "responsibleRole": "it_sharepoint_admin",
+        "failedStage": "consent_cleanup",
+        "plainHeadline": "Check temporary administrator access",
+        "plainExplanation": "Removal of the temporary sign-in could not be confirmed.",
+        "forwardableMessage": "Please verify removal of the temporary approval sign-in before we continue.",
+        "adminSteps": [
+          "Have Black 4 verify removal of the temporary approval sign-in. Check the one-time grant with IT before retrying.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": null,
+        "target": null,
+        "requestedAccess": null,
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-cleanup",
+      "savedTarget": "Marketing folder",
+      "chosenMethod": "it_assisted_grant",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "consent_cleanup",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Temporary access removal is unconfirmed."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "failed",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "Temporary access removal is unconfirmed."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "folder-teams",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Read team files",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "marketing-team",
+        "label": "Marketing team",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Read team files",
+      "draftStatus": "not_applicable",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "marketing-team",
+          "label": "Marketing team",
+          "subtitle": null,
+          "kind": "folder",
+          "selected": true,
+          "reachable": true,
+          "audience": "teams",
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "share-marketing-team",
+          "label": "Share",
+          "kind": "share",
+          "target": "marketing-team",
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "manager_only",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Only managers can change sharing."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "move",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Move Context",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "move-context",
+        "label": "Move Context",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Move Context",
+      "draftStatus": "not_applicable",
+      "spendModel": "unknown",
+      "plainSummary": "Move Context and enable write-back.",
+      "publishBoundary": "Requires a separate human decision."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "move-context",
+          "label": "Move Context",
+          "subtitle": null,
+          "kind": "folder",
+          "selected": true,
+          "reachable": true,
+          "audience": "managers",
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "sync-all",
+          "label": "Start sync",
+          "kind": "sync",
+          "target": null,
+          "switchable": false,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": "approval_required",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "A person must approve this action."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": null,
+      "wideningDetail": null
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "select",
+    "id": "google-selection",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google Marketing",
+    "account": null,
+    "purpose": "Reports",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "select",
+    "resources": [
+      {
+        "id": "reports",
+        "label": "Reports",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "agency_link_check"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Verify the account invitation.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Reports",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Reports",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_resource_picker",
+        "action": "fixture-google-selection-r1",
+        "id": "google-selection"
+      },
+      "label": "Choose resources",
+      "responsibleRole": "business_admin",
+      "handoff": null
+    },
+    "resumableSetup": {
+      "id": "demo-google-selection",
+      "savedTarget": "Reports",
+      "chosenMethod": "agency_link_check",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "multi",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "select",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Choose the resources this connection may use."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-marketing",
+    "catalogId": "catalog-google-marketing",
+    "reasonMessage": "Choose the resources this connection may use."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "grant",
+    "id": "google-partial",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google Marketing",
+    "account": null,
+    "purpose": "Reports",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "partial",
+    "reason": "grant",
+    "resources": [
+      {
+        "id": "ads",
+        "label": "Ads",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      },
+      {
+        "id": "analytics",
+        "label": "Analytics",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      },
+      {
+        "id": "tag-manager",
+        "label": "Tag Manager",
+        "state": "failed",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "agency_link_check"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Verify the account invitation.",
+          "Check the selected resource."
+        ],
+        "errorHints": [
+          {
+            "code": "grant",
+            "message": "Some resources are working. Keep those connections in place."
+          }
+        ]
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Reports",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Reports",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_handoff",
+        "action": "fixture-google-partial-r1",
+        "id": "google-partial"
+      },
+      "label": "Request access",
+      "responsibleRole": "resource_owner",
+      "handoff": {
+        "responsibleRole": "resource_owner",
+        "failedStage": "grant",
+        "plainHeadline": "Check the selected resource",
+        "plainExplanation": "Some resources are working. Keep those connections in place.",
+        "forwardableMessage": "Please check my team’s access to the selected resource and tell me when I can retry.",
+        "adminSteps": [
+          "Check the selected resource and grant only the requested access.",
+          "Ask the original user to check again."
+        ],
+        "technicalDetails": null,
+        "target": "Tag Manager",
+        "requestedAccess": "Read selected resource",
+        "actionUrl": null,
+        "expiresAt": null
+      }
+    },
+    "resumableSetup": {
+      "id": "demo-google-partial",
+      "savedTarget": "Tag Manager",
+      "chosenMethod": "agency_link_check",
+      "expiresAt": "2026-12-23T17:00:00Z",
+      "version": "r1"
+    },
+    "resourcePicker": {
+      "mode": "multi",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "ads",
+          "label": "Ads",
+          "subtitle": null,
+          "kind": "resource",
+          "selected": true,
+          "reachable": true,
+          "audience": null,
+          "lockedReason": null
+        },
+        {
+          "id": "analytics",
+          "label": "Analytics",
+          "subtitle": null,
+          "kind": "resource",
+          "selected": true,
+          "reachable": true,
+          "audience": null,
+          "lockedReason": null
+        },
+        {
+          "id": "tag-manager",
+          "label": "Tag Manager",
+          "subtitle": null,
+          "kind": "resource",
+          "selected": true,
+          "reachable": false,
+          "audience": null,
+          "lockedReason": "access_required"
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-ads",
+          "label": "Read",
+          "kind": "read",
+          "target": "ads",
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        },
+        {
+          "id": "read-analytics",
+          "label": "Read",
+          "kind": "read",
+          "target": "analytics",
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        },
+        {
+          "id": "read-tag-manager",
+          "label": "Read",
+          "kind": "read",
+          "target": "tag-manager",
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "not_allowed",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This action is unavailable."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-marketing",
+    "catalogId": "catalog-google-marketing",
+    "reasonMessage": "Some selected resources need access."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "route",
+    "id": "transport",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google Marketing",
+    "account": null,
+    "purpose": "Tag Manager",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "route",
+    "resources": [
+      {
+        "id": "tag-manager",
+        "label": "Tag Manager",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "agency_link_check"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Verify the account invitation.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Tag Manager",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Tag Manager",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-transport-r1",
+        "id": "transport"
+      },
+      "label": "Check the connection method",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "multi",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "tag-manager",
+          "label": "Tag Manager",
+          "subtitle": null,
+          "kind": "resource",
+          "selected": true,
+          "reachable": null,
+          "audience": null,
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "stage-all",
+          "label": "Stage changes",
+          "kind": "stage",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-marketing",
+    "catalogId": "catalog-google-marketing",
+    "reasonMessage": "Connection methods disagree about draft support."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "read-only",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Snowflake",
+    "account": null,
+    "purpose": "Read sales views",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "read-sales-views",
+        "label": "Read sales views",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "warehouse_keypair"
+      ],
+      "capacity": {
+        "kind": "multi_account",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Account",
+          "phase": "start",
+          "type": "text"
+        },
+        {
+          "id": "field-1",
+          "label": "Warehouse",
+          "phase": "start",
+          "type": "text"
+        },
+        {
+          "id": "field-2",
+          "label": "Read role",
+          "phase": "start",
+          "type": "text"
+        },
+        {
+          "id": "field-3",
+          "label": "Database",
+          "phase": "start",
+          "type": "text"
+        },
+        {
+          "id": "field-4",
+          "label": "Schema",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Private key",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "dba",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Read sales views",
+      "draftStatus": "read_only",
+      "spendModel": "compute",
+      "plainSummary": "Query allowed views in place.",
+      "publishBoundary": "The database role controls reads. Compute can cost money."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "single",
+      "unitLabel": "view",
+      "unitPlural": "views",
+      "maxItems": 1,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "read-sales-views",
+          "label": "Read sales views",
+          "subtitle": null,
+          "kind": "view",
+          "selected": true,
+          "reachable": true,
+          "audience": null,
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "sync-all",
+          "label": "Start sync",
+          "kind": "sync",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "not_allowed",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This action is unavailable."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "black4.snowflake",
+    "catalogId": "catalog-black4.snowflake",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "partial",
+    "id": "partial-load",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Daily warehouse load",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "partial",
+    "reason": "partial",
+    "resources": [
+      {
+        "id": "contacts",
+        "label": "Contacts",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      },
+      {
+        "id": "deals",
+        "label": "Deals",
+        "state": "failed",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Daily warehouse load",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "run_verify",
+        "action": "fixture-partial-load-r1",
+        "id": "partial-load"
+      },
+      "label": "Check missing data",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [
+        "Sales report"
+      ],
+      "dependencyCoverage": "partial",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "Only some datasets have arrived."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "quota",
+    "id": "limit",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Ahrefs",
+    "account": null,
+    "purpose": "Monthly allowance",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "quota",
+    "resources": [
+      {
+        "id": "monthly-allowance",
+        "label": "Monthly allowance",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "API key",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Monthly allowance",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Monthly allowance",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-limit-r1",
+        "id": "limit"
+      },
+      "label": "Check the provider limit",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "url_list",
+      "unitLabel": "site",
+      "unitPlural": "sites",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "monthly-allowance",
+          "label": "Monthly allowance",
+          "subtitle": null,
+          "kind": "site",
+          "selected": true,
+          "reachable": null,
+          "audience": null,
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "ahrefs",
+    "catalogId": "catalog-ahrefs",
+    "reasonMessage": "Check the allowance before retrying."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "preference-on",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Marketing email",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "marketing-email",
+        "label": "Marketing email",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Marketing email",
+      "draftStatus": "verified_drafts",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "draft-all",
+          "label": "Create a draft",
+          "kind": "draft",
+          "target": null,
+          "switchable": true,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": null,
+          "verifiedState": "verified",
+          "expectedUpdatedAt": "2026-12-22T16:00:00Z",
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": null
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "send-all",
+          "label": "Send",
+          "kind": "send",
+          "target": null,
+          "switchable": false,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": "approval_required",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "A person must approve this action."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "preference-off",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Marketing email",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "marketing-email",
+        "label": "Marketing email",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Marketing email",
+      "draftStatus": "verified_drafts",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "draft-all",
+          "label": "Create a draft",
+          "kind": "draft",
+          "target": null,
+          "switchable": true,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": null,
+          "verifiedState": "verified",
+          "expectedUpdatedAt": "2026-12-22T16:00:00Z",
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": null
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "send-all",
+          "label": "Send",
+          "kind": "send",
+          "target": null,
+          "switchable": false,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": "approval_required",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "A person must approve this action."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "no_effect",
+    "id": "no-writes",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Marketing email",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "no_effect",
+    "resources": [
+      {
+        "id": "marketing-email",
+        "label": "Marketing email",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Marketing email",
+      "draftStatus": "verified_drafts",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": {
+      "responsibleRole": "business_admin",
+      "label": "Check access",
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-no-writes-r1",
+        "id": "no-writes"
+      },
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "draft-all",
+          "label": "Create a draft",
+          "kind": "draft",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "writes_off",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Writes are turned off."
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "send-all",
+          "label": "Send",
+          "kind": "send",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "writes_off",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Writes are turned off."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "No usable action has been confirmed."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "mixed-effects",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Prismic",
+    "account": null,
+    "purpose": "Documents",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "documents",
+        "label": "Documents",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Repository",
+          "phase": "finish",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Access token",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Documents",
+      "draftStatus": "verified_drafts",
+      "spendModel": "unknown",
+      "plainSummary": "Prepare unpublished documents.",
+      "publishBoundary": "Publishing a release requires approval. Verify archive and delete separately."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "draft-all",
+          "label": "Create a draft",
+          "kind": "draft",
+          "target": null,
+          "switchable": true,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": null,
+          "verifiedState": "verified",
+          "expectedUpdatedAt": "2026-12-22T16:00:00Z",
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": null
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [
+        {
+          "id": "publish-all",
+          "label": "Publish",
+          "kind": "publish",
+          "target": null,
+          "switchable": false,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": "approval_required",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "A person must approve this action."
+        }
+      ],
+      "destructiveActions": [
+        {
+          "id": "delete-all",
+          "label": "Delete release",
+          "kind": "delete",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": true,
+          "lockedReason": "current_staging_rule",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The current staging rule allows deletion. This can remove work."
+        }
+      ]
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "prismic-mcp",
+    "catalogId": "catalog-prismic-mcp",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "drift",
+    "id": "new-tool",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Sample MCP",
+    "account": null,
+    "purpose": "Newly discovered operation",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "drift",
+    "resources": [
+      {
+        "id": "newly-discovered-operation",
+        "label": "Newly discovered operation",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Workspace",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Newly discovered operation",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Newly discovered operation",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "run_verify",
+        "action": "fixture-new-tool-r1",
+        "id": "new-tool"
+      },
+      "label": "Recheck changed actions",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [
+        {
+          "id": "draft-all",
+          "label": "Create a draft",
+          "kind": "draft",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "stale",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "sample-mcp",
+    "catalogId": "catalog-sample-mcp",
+    "reasonMessage": "The provider changed its tools. Recheck affected actions."
+  },
+  {
+    "version": 1,
+    "standing": "disconnected",
+    "standingReason": "connect",
+    "id": "business-paid",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Higgsfield",
+    "account": null,
+    "purpose": "Create media",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "connect",
+    "resources": [
+      {
+        "id": "create-media",
+        "label": "Create media",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Create media",
+      "draftStatus": "not_applicable",
+      "spendModel": "credits",
+      "plainSummary": "Create media using the connected account’s credits.",
+      "publishBoundary": "Generating content can cost money. Publication is separate."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-business-paid-r1",
+        "id": "business-paid"
+      },
+      "label": "Connect an account",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "connect",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "No account is connected yet."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "higgsfield-mcp",
+    "catalogId": "catalog-higgsfield-mcp",
+    "reasonMessage": "No account is connected yet."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "staff-paid",
+    "slot": "black4_staff",
+    "businessId": "meadow",
+    "provider": "Higgsfield",
+    "account": "Black 4 Studio",
+    "purpose": "Create media",
+    "revision": "r1",
+    "fundingOwner": "black4",
+    "usage": {
+      "payer": "Black 4",
+      "calls": 12,
+      "units": 40,
+      "unit": "credits",
+      "period": "2026-12",
+      "confirmedUsdMicro": null,
+      "coverage": "pending",
+      "totalUsdMicro": null
+    },
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "create-media",
+        "label": "Create media",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "black4_staff",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Create media",
+      "draftStatus": "not_applicable",
+      "spendModel": "credits",
+      "plainSummary": "Create media using the connected account’s credits.",
+      "publishBoundary": "Generating content can cost money. Publication is separate."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [],
+      "directOrPaidActions": [
+        {
+          "id": "spend-all",
+          "label": "Create paid content",
+          "kind": "spend",
+          "target": null,
+          "switchable": true,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": null,
+          "verifiedState": "verified",
+          "expectedUpdatedAt": "2026-12-22T16:00:00Z",
+          "spendWarning": "May use paid credits.",
+          "payer": "black4",
+          "lockedMessage": null
+        }
+      ],
+      "reviewGatedActions": [
+        {
+          "id": "publish-all",
+          "label": "Publish",
+          "kind": "publish",
+          "target": null,
+          "switchable": false,
+          "mode": "review",
+          "destructive": false,
+          "lockedReason": "approval_required",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "A person must approve this action."
+        }
+      ],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "higgsfield-mcp",
+    "catalogId": "catalog-higgsfield-mcp",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "payer_unknown",
+    "id": "staff-unpriced",
+    "slot": "black4_staff",
+    "businessId": "meadow",
+    "provider": "Try Juice",
+    "account": null,
+    "purpose": "Create media",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": {
+      "payer": null,
+      "calls": 12,
+      "units": null,
+      "unit": null,
+      "period": "2026-12",
+      "confirmedUsdMicro": null,
+      "coverage": "unknown",
+      "totalUsdMicro": null
+    },
+    "state": "blocked",
+    "reason": "payer_unknown",
+    "resources": [
+      {
+        "id": "create-media",
+        "label": "Create media",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "black4_staff",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Create media",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Create media",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "responsibleRole": "black4_staff",
+      "label": "Confirm who pays",
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-staff-unpriced-r1",
+        "id": "staff-unpriced"
+      },
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [],
+      "directOrPaidActions": [
+        {
+          "id": "spend-all",
+          "label": "Create paid content",
+          "kind": "spend",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "payer_unknown",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": "May use paid credits.",
+          "payer": "unknown",
+          "lockedMessage": "Confirm who pays before using credits."
+        }
+      ],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "try-juice-mcp",
+    "catalogId": "catalog-try-juice-mcp",
+    "reasonMessage": "Confirm who pays before using credits."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "staff-treg",
+    "slot": "black4_staff",
+    "businessId": "meadow",
+    "provider": "Treg",
+    "account": null,
+    "purpose": "Reporting",
+    "revision": "r1",
+    "fundingOwner": "black4",
+    "usage": {
+      "payer": "Black 4",
+      "calls": 12,
+      "units": null,
+      "unit": null,
+      "period": "2026-12",
+      "confirmedUsdMicro": 212000,
+      "coverage": "partial",
+      "totalUsdMicro": null
+    },
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "reporting",
+        "label": "Reporting",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Project key",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "black4_staff",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Reporting",
+      "draftStatus": "unverified",
+      "spendModel": "per_call",
+      "plainSummary": "Reporting",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "treg",
+    "catalogId": "catalog-treg",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "account",
+    "id": "ambiguous",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Salesforce",
+    "account": null,
+    "purpose": "Select organization",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "account",
+    "resources": [
+      {
+        "id": "select-organization",
+        "label": "Select organization",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_account",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Environment",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Client secret",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Select organization",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Select organization",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_resource_picker",
+        "action": "fixture-ambiguous-r1",
+        "id": "ambiguous"
+      },
+      "label": "Choose the right account",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "account",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Choose an account to continue."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "salesforce",
+    "catalogId": "catalog-salesforce",
+    "reasonMessage": "Choose an account to continue."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "uncertain",
+    "id": "outcome-unknown",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Sample MCP",
+    "account": null,
+    "purpose": "Remote write",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "uncertain",
+    "resources": [
+      {
+        "id": "remote-write",
+        "label": "Remote write",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Workspace",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Remote write",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Remote write",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-outcome-unknown-r1",
+        "id": "outcome-unknown"
+      },
+      "label": "Check what happened",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [],
+      "directOrPaidActions": [
+        {
+          "id": "direct-all",
+          "label": "Make changes",
+          "kind": "direct",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "uncertain",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The last request may have completed. Check before retrying."
+        }
+      ],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "sample-mcp",
+    "catalogId": "catalog-sample-mcp",
+    "reasonMessage": "The last request may have completed. Check before retrying."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "changed",
+    "id": "replacement",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google",
+    "account": null,
+    "purpose": "Replacement sign-in",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "changed",
+    "resources": [
+      {
+        "id": "replacement-sign-in",
+        "label": "Replacement sign-in",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Replacement sign-in",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Replacement sign-in",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-replacement-r1",
+        "id": "replacement"
+      },
+      "label": "Confirm the changed account",
+      "responsibleRole": "black4_staff",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "changed",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The account changed since approval."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-workspace",
+    "catalogId": "catalog-google-workspace",
+    "reasonMessage": "The account changed since approval."
+  },
+  {
+    "version": 1,
+    "standing": "disconnected",
+    "standingReason": "revoked",
+    "id": "revoked",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Shopify",
+    "account": null,
+    "purpose": "Store access",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "revoked",
+    "resources": [
+      {
+        "id": "store-access",
+        "label": "Store access",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Store domain",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Store access",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Store access",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-revoked-r1",
+        "id": "revoked"
+      },
+      "label": "Reconnect this account",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "revoked",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "The previous grant ended."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "shopify",
+    "catalogId": "catalog-shopify",
+    "reasonMessage": "The previous grant ended."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "stale",
+    "id": "old-proof",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Google",
+    "account": null,
+    "purpose": "Marketing reports",
+    "revision": "r2",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "stale",
+    "resources": [
+      {
+        "id": "marketing-reports",
+        "label": "Marketing reports",
+        "state": "stale",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Marketing reports",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Marketing reports",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "run_verify",
+        "action": "fixture-old-proof-r2",
+        "id": "old-proof"
+      },
+      "label": "Check again",
+      "responsibleRole": "system",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r2",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "stale",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "google-workspace",
+    "catalogId": "catalog-google-workspace",
+    "reasonMessage": "The last check belongs to an older version."
+  },
+  {
+    "version": 1,
+    "standing": "unknown",
+    "standingReason": "fetch",
+    "id": "outage",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Sample provider",
+    "account": null,
+    "purpose": "Verify access",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "fetch",
+    "resources": [
+      {
+        "id": "verify-access",
+        "label": "Verify access",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Verify access",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Verify access",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "run_verify",
+        "action": "fixture-outage-r1",
+        "id": "outage"
+      },
+      "label": "Try the check again",
+      "responsibleRole": "system",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "sample-provider",
+    "catalogId": "catalog-sample-provider",
+    "reasonMessage": "We could not complete the check."
+  },
+  {
+    "version": 1,
+    "standing": "unknown",
+    "standingReason": "unknown",
+    "id": "new",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Sample provider",
+    "account": null,
+    "purpose": "Unrecognized status",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "unknown",
+    "resources": [
+      {
+        "id": "unrecognized-status",
+        "label": "Unrecognized status",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Unrecognized status",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Unrecognized status",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_secure_web",
+        "action": "fixture-new-r1",
+        "id": "new"
+      },
+      "label": "Continue in browser",
+      "responsibleRole": "business_admin",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "sample-provider",
+    "catalogId": "catalog-sample-provider",
+    "reasonMessage": "This connection still needs verification."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "unlink-blocked",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "SharePoint",
+    "account": null,
+    "purpose": "Restricted child folder",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "restricted-team-folder",
+        "label": "Restricted team folder",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "it_assisted_grant"
+      ],
+      "capacity": {
+        "kind": "per_resource",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Folder address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Restricted child folder",
+      "draftStatus": "not_applicable",
+      "spendModel": "unknown",
+      "plainSummary": "Check one selected folder.",
+      "publishBoundary": "Linking a folder does not turn on sync. Moving Context requires a separate decision."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "folder_link",
+      "unitLabel": "folder",
+      "unitPlural": "folders",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": [
+        {
+          "id": "restricted-team-folder",
+          "label": "Restricted team folder",
+          "subtitle": null,
+          "kind": "folder",
+          "selected": true,
+          "reachable": true,
+          "audience": "managers",
+          "lockedReason": null
+        }
+      ]
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": true,
+      "wideningDetail": {
+        "parentLabel": "Marketing",
+        "parentAudience": "everyone"
+      }
+    },
+    "providerKey": "microsoft-context",
+    "catalogId": "catalog-microsoft-context",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "disconnected",
+    "standingReason": "inactive",
+    "id": "staff-off",
+    "slot": "black4_staff",
+    "businessId": "meadow",
+    "provider": "Try Juice",
+    "account": null,
+    "purpose": "Activate for this business",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "inactive",
+    "resources": [
+      {
+        "id": "activate-for-this-business",
+        "label": "Activate for this business",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "black4_staff",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Activate for this business",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Activate for this business",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "responsibleRole": "black4_staff",
+      "label": "Activate for this business",
+      "intent": {
+        "kind": "activate_slot",
+        "action": "fixture-staff-off-r1",
+        "id": "staff-off"
+      },
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "connect",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "No account is connected yet."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "try-juice-mcp",
+    "catalogId": "catalog-try-juice-mcp",
+    "reasonMessage": "This tool is off for this business."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "paid-customer",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Higgsfield",
+    "account": null,
+    "purpose": "Company account",
+    "revision": "r1",
+    "fundingOwner": "business",
+    "usage": {
+      "payer": "Meadowlark",
+      "calls": 12,
+      "units": null,
+      "unit": null,
+      "period": "2026-12",
+      "confirmedUsdMicro": null,
+      "coverage": "unknown",
+      "totalUsdMicro": null
+    },
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "company-account",
+        "label": "Company account",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Company account",
+      "draftStatus": "not_applicable",
+      "spendModel": "credits",
+      "plainSummary": "Create media using the connected account’s credits.",
+      "publishBoundary": "Generating content can cost money. Publication is separate."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [],
+      "nativeDrafts": [],
+      "directOrPaidActions": [
+        {
+          "id": "spend-all",
+          "label": "Create paid content",
+          "kind": "spend",
+          "target": null,
+          "switchable": true,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": null,
+          "verifiedState": "verified",
+          "expectedUpdatedAt": "2026-12-22T16:00:00Z",
+          "spendWarning": "May use paid credits.",
+          "payer": "business",
+          "lockedMessage": null
+        }
+      ],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "higgsfield-mcp",
+    "catalogId": "catalog-higgsfield-mcp",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "ready",
+    "standingReason": "ok",
+    "id": "staff-complete",
+    "slot": "black4_staff",
+    "businessId": "meadow",
+    "provider": "Treg",
+    "account": null,
+    "purpose": "Confirmed tool charges",
+    "revision": "r1",
+    "fundingOwner": "black4",
+    "usage": {
+      "payer": "Black 4",
+      "calls": 12,
+      "units": null,
+      "unit": null,
+      "period": "2026-12",
+      "confirmedUsdMicro": 212000,
+      "coverage": "complete",
+      "totalUsdMicro": 212000
+    },
+    "state": "ready",
+    "reason": "ok",
+    "resources": [
+      {
+        "id": "confirmed-tool-charges",
+        "label": "Confirmed tool charges",
+        "state": "checked",
+        "checkedAt": "2026-12-22T17:00:00Z"
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Project key",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "black4_staff",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Confirmed tool charges",
+      "draftStatus": "unverified",
+      "spendModel": "per_call",
+      "plainSummary": "Confirmed tool charges",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "allowed",
+          "destructive": false,
+          "lockedReason": "fixed_policy",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This control follows the connection policy."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "treg",
+    "catalogId": "catalog-treg",
+    "reasonMessage": "The selected use was checked."
+  },
+  {
+    "version": 1,
+    "standing": "unknown",
+    "standingReason": "secure_setup",
+    "id": "setup-unknown",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Future service",
+    "account": null,
+    "purpose": "A new setup mode",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "unverified",
+    "reason": "secure_setup",
+    "resources": [
+      {
+        "id": "a-new-setup-mode",
+        "label": "A new setup mode",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "secure_web"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "A new setup mode",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "A new setup mode",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "responsibleRole": "business_admin",
+      "label": "Continue in browser",
+      "intent": {
+        "kind": "open_secure_web",
+        "action": "fixture-setup-unknown-r1",
+        "id": "setup-unknown"
+      },
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "unknown",
+          "destructive": false,
+          "lockedReason": "verify",
+          "verifiedState": "unverified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Verify this action before using it."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "future-service",
+    "catalogId": "catalog-future-service",
+    "reasonMessage": "Finish setup in your browser."
+  },
+  {
+    "version": 1,
+    "standing": "paused",
+    "standingReason": "paused",
+    "id": "paused",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Paused import",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "paused",
+    "resources": [
+      {
+        "id": "paused-import",
+        "label": "Paused import",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Paused import",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-paused-r1",
+        "id": "paused"
+      },
+      "label": "Check pause",
+      "responsibleRole": "business_admin",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "paused",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Loading is paused."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "Loading is paused."
+  },
+  {
+    "version": 1,
+    "standing": "archived",
+    "standingReason": "archived",
+    "id": "archived",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "Salesforce",
+    "account": null,
+    "purpose": "Account history",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "archived",
+    "resources": [
+      {
+        "id": "account-history",
+        "label": "Account history",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect",
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_account",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Environment",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Client secret",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Account history",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Account history",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": null,
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "archived",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "This account is kept for history."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "salesforce",
+    "catalogId": "catalog-salesforce",
+    "reasonMessage": "This account is kept for history."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "auth_failed",
+    "id": "auth-failed",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "WordPress",
+    "account": null,
+    "purpose": "Account check",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "auth_failed",
+    "resources": [
+      {
+        "id": "account-check",
+        "label": "Account check",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_site",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Site address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Application password",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Account check",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Account check",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-auth-failed-r1",
+        "id": "auth-failed"
+      },
+      "label": "Sign in again",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "auth_failed",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Your sign-in stopped working."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "wordpress",
+    "catalogId": "catalog-wordpress",
+    "reasonMessage": "Your sign-in stopped working."
+  },
+  {
+    "version": 1,
+    "standing": "needs_attention",
+    "standingReason": "disabled",
+    "id": "disabled",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "HubSpot",
+    "account": null,
+    "purpose": "Access turned off",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "blocked",
+    "reason": "disabled",
+    "resources": [
+      {
+        "id": "access-turned-off",
+        "label": "Access turned off",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "oauth_redirect"
+      ],
+      "capacity": {
+        "kind": "single",
+        "maxInstances": 1
+      },
+      "preAuthFields": [],
+      "credentialFields": [],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Choose an account.",
+          "Finish provider approval.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Access turned off",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Draft a marketing email.",
+      "publishBoundary": "Sending requires approval."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_policy",
+        "action": "fixture-disabled-r1",
+        "id": "disabled"
+      },
+      "label": "Check access",
+      "responsibleRole": "business_admin",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "disabled",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "Access is turned off."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "hubspot",
+    "catalogId": "catalog-hubspot",
+    "reasonMessage": "Access is turned off."
+  },
+  {
+    "version": 1,
+    "standing": "disconnected",
+    "standingReason": "connect",
+    "id": "missing-account",
+    "slot": "business",
+    "businessId": "meadow",
+    "provider": "WordPress",
+    "account": null,
+    "purpose": "Account setup",
+    "revision": "r1",
+    "fundingOwner": "unknown",
+    "usage": null,
+    "state": "off",
+    "reason": "connect",
+    "resources": [
+      {
+        "id": "account-setup",
+        "label": "Account setup",
+        "state": "unverified",
+        "checkedAt": null
+      }
+    ],
+    "setupSpec": {
+      "modes": [
+        "credential_form"
+      ],
+      "capacity": {
+        "kind": "multi_site",
+        "maxInstances": null
+      },
+      "preAuthFields": [
+        {
+          "id": "field-0",
+          "label": "Site address",
+          "phase": "start",
+          "type": "text"
+        }
+      ],
+      "credentialFields": [
+        {
+          "id": "secret-0",
+          "label": "Application password",
+          "entry": "secure_web"
+        }
+      ],
+      "setupGuide": {
+        "whoCanCreate": "business_admin",
+        "createUrlTemplate": null,
+        "steps": [
+          "Confirm the target.",
+          "Finish credentials in secure setup.",
+          "Check the selected resource."
+        ],
+        "errorHints": []
+      }
+    },
+    "catalogCapabilitySummary": {
+      "purpose": "Account setup",
+      "draftStatus": "unverified",
+      "spendModel": "unknown",
+      "plainSummary": "Account setup",
+      "publishBoundary": "Only the listed actions have been assessed."
+    },
+    "nextAction": {
+      "intent": {
+        "kind": "open_setup",
+        "action": "fixture-missing-account-r1",
+        "id": "missing-account"
+      },
+      "label": "Connect an account",
+      "responsibleRole": "self",
+      "handoff": null
+    },
+    "resumableSetup": null,
+    "resourcePicker": {
+      "mode": "none",
+      "unitLabel": "resource",
+      "unitPlural": "resources",
+      "maxItems": null,
+      "optimisticVersion": "r1",
+      "items": []
+    },
+    "allowedEffects": {
+      "read": [
+        {
+          "id": "read-all",
+          "label": "Read",
+          "kind": "read",
+          "target": null,
+          "switchable": false,
+          "mode": "blocked",
+          "destructive": false,
+          "lockedReason": "connect",
+          "verifiedState": "verified",
+          "expectedUpdatedAt": null,
+          "spendWarning": null,
+          "payer": null,
+          "lockedMessage": "No account is connected yet."
+        }
+      ],
+      "nativeDrafts": [],
+      "directOrPaidActions": [],
+      "reviewGatedActions": [],
+      "destructiveActions": []
+    },
+    "disconnectEffects": {
+      "stopsDependencies": [],
+      "dependencyCoverage": "unknown",
+      "retainsProviderGrant": null,
+      "retainsLoadedData": null,
+      "cleanupState": "none",
+      "widensInheritedAccess": false,
+      "wideningDetail": null
+    },
+    "providerKey": "wordpress",
+    "catalogId": "catalog-wordpress",
+    "reasonMessage": "No account is connected yet."
+  }
+]

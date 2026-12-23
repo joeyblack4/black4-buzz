@@ -73,6 +73,19 @@ test("apps waiting for an answer come first, and an agent goes by its own name",
   assert.deepEqual(list.map((a) => [a.name, a.words, a.agent]), [["Helper", "Waiting for you", hex("a")], ["codex", "Allowed", null], ["claude", "Turned off", null]]);
 });
 
+test("an agent someone else set up has a second yes for scheduled jobs, and nothing else does", async () => {
+  const id = `nostr:${hex("a")}`; let scheduled = false;
+  const s = screen({ get_my_profile: () => profile({ apps: [app(id, "allowed", { label: "Helper", scheduled }), app("codex", "allowed")] }), change_my_profile: (args) => { scheduled = args.scheduled; return { ok: true }; } }, { app: id });
+  assert.match(await s.text(), /can't open your accounts in a scheduled job yet.*Someone else runs this agent/s);
+  await s.click("Allow in scheduled jobs");
+  assert.match(await s.text(), /can't send or change anything in them/);
+  await s.click("Stop in scheduled jobs");
+  assert.match(await s.text(), /can't open your accounts in a scheduled job yet/);
+  assert.deepEqual(s.changes(), [true, false].map((on) => ({ action: "app", clientId: id, allow: true, scheduled: on })));
+  assert.doesNotMatch(await screen({ get_my_profile: profile({ apps: [app("codex", "allowed")] }) }, { app: "codex" }).text(), /scheduled jobs/);
+  assert.deepEqual(youApps(profile({ apps: [app(id, "pending", { scheduled: false }), app(id, "revoked", { scheduled: false })] })).map((a) => a.scheduled), [null, null]);
+});
+
 test("one title for one company; at several, each can have its own", () => {
   const at = (businessId, jobTitle, override) => ({ businessId, businessName: businessId, jobTitle, override });
   assert.deepEqual(youTitles(profile({ jobTitle: "Owner", businessJobTitles: [at("larkfield", "Owner", true)] })).map((t) => [t.businessId, t.title]), [[null, "Owner"]]);

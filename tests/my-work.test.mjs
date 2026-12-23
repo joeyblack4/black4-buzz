@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -636,6 +636,52 @@ test("compact shows one line each, opens the detail in place, and is remembered"
     await page.click("Detailed view");
     assert.equal(kept.get("ai.black4.work-density"), "detailed");
   } finally { if (was === undefined) delete globalThis.localStorage; else Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: was }); }
+});
+
+const linkUrl = (root) => `buzz://message?channel=sales&id=${hex(root)}`;
+/** Three threads: one on a job, two on none, with the jobs Black 4 lists. */
+async function linking(over = {}) {
+  const jobs = { goals: [], unlinkedJobs: [job("open", { name: "Spring launch" }), job("other", { name: "Fall offer" }), job("over", { name: "Old one", status: "done" }), job("mine", { name: "Mine alone", private: true })] };
+  const rows = [row("tied", { title: "Which price?", jobId: "open", thread: thread(hex("c")) }), row("one", { title: "First ask", thread: thread(hex("d")) }), row("two", { title: "Second ask", thread: thread(hex("e")) }),
+    row("dm", { title: "Hello", thread: thread("dm", "dm") }), row("lost", { title: "Hidden job", jobId: "gone", thread: thread(hex("8")) })];
+  const made = rig(rows, over); await made.store.load("larkfield");
+  return { ...made, ...screen(made.store, { goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: jobs }) } }) };
+}
+const tickBox = async (page, label) => checks(await page.settle()).find((box) => box["aria-label"] === label).onClick({ stopPropagation() {} });
+
+test("every thread says its job by name, in both views, or that it has none", async () => {
+  const kept = new Map(), was = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) } });
+  try {
+    const { page } = await linking();
+    for (const view of ["Compact view", "Detailed view"]) {
+      const text = await page.text();
+      assert.equal(text.split("Job: Spring launch").length - 1, 1, view); assert.equal(text.split("No job yet").length - 1, 2, "not a direct conversation, nor a job this person can't see");
+      await page.click(view);
+    }
+  } finally { if (was === undefined) delete globalThis.localStorage; else Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: was }); }
+});
+
+test("threads with no job are picked and linked to one together, and only their links are sent", async () => {
+  const { page, named, calls } = await linking();
+  assert.deepEqual(checks(await page.settle()).map((box) => box["aria-label"]).sort(), ["Pick First ask", "Pick Second ask"]);
+  await tickBox(page, "Pick First ask"); await tickBox(page, "Pick Second ask");
+  await page.click("Link to job");
+  assert.match(await page.text(), /Link 2 items to a job/);
+  assert.equal(named("record_job_activity").length, 0, "nothing is saved before Link");
+  await page.choose("Job to link", "Spring launch"); await page.click("Link"); await tick();
+  assert.deepEqual(named("record_job_activity"), [{ standingWorkId: "open", threadUrl: linkUrl("d") }, { standingWorkId: "open", threadUrl: linkUrl("e") }]);
+  assert.equal(calls.at(-1)[0], "get_my_work", "the list is read again");
+  assert.doesNotMatch(await page.text(), /selected|Link 2 items/);
+});
+
+test("a link Black 4 refuses says so and keeps the pick, and only open jobs anyone may see are offered", async () => {
+  const { page, named } = await linking({ fail: { record_job_activity: new Error("You can't change this job") } });
+  await tickBox(page, "Pick First ask"); await page.click("Link to job");
+  assert.deepEqual(myWorkLinkJobs({ unlinkedJobs: [job("b", { name: "B" }), job("a", { name: "A" }), job("check"), job("d", { status: "done" }), job("p", { private: true }), job("own", { personal: true }), job("many", { shared: true })] }, "check").map((one) => one.id), ["a", "b"]);
+  await page.choose("Job to link", "Fall offer"); await page.click("Link"); await tick();
+  assert.equal(named("record_job_activity").length, 1);
+  assert.match(await page.text(), /You can't change this job/); assert.match(await page.text(), /Link 1 item to a job/);
 });
 
 test("a reply or an ask goes from the list, a failed one keeps its words, and a Buzz that can't post offers neither", async () => {

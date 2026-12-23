@@ -5948,6 +5948,169 @@ class CloudAgentGovernance(Base):
         self.a.CALLER = email
         self.a.CALLER_ROLE = role
 
+    def billing_agent(self):
+        self.a.http_get_json = fake_qwencloud(self)
+        self.as_caller("alex@meadowlark.example", "member")
+        self.a.use_account(self.a.CALLER)
+        self.sign_in()
+        self.a.refresh_models("claude", wait=True)
+        made = self.req(op="provision", name="Cloud assistant", community="wss://meadowlark.communities.buzz.xyz",
+                        config={"harness": "claude", "pays": "subscription", "respondTo": "owner-only"})
+        d = self.a.AGENTS / made["pubkey"]
+        reply = self.req(op="activate", pubkey=d.name, auth=["auth", "1"*64, "0", "a"*128],
+                         community="wss://meadowlark.communities.buzz.xyz")
+        self.assertTrue(reply["ok"], reply)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", self.wait_env(d))
+        return d
+
+    def test_one_agent_billing_round_trip(self):
+        d = self.billing_agent()
+        sibling = self.billing_agent()
+        sibling_pid = self.a.running(sibling)
+        original = self.a.read_settings(d)
+        start = dict(op="login.start", billingFor=d.name, flows=["key"], pays="key")
+        self.assertFalse(self.req(**start)["ok"])
+        self.as_caller(OWNER, "admin")
+        before = self.req(op="status", pubkey=d.name)
+        opened = self.req(**start)
+        finish = dict(op="login.finish", billingFor=d.name, loginId=opened["loginId"], code=FAKE_ANTHROPIC_KEY)
+        self.as_caller("other@meadowlark.example", "admin")
+        self.assertFalse(self.req(**finish)["ok"])
+        self.as_caller(OWNER, "admin")
+        self.assertFalse(self.req(**{**finish, "billingFor": sibling.name})["ok"])
+        ready = self.req(**finish)
+        self.assertTrue(ready["ok"], ready)
+        self.assertNotIn(FAKE_ANTHROPIC_KEY, str(ready))
+        self.assertEqual(self.a.read_settings(d), original)
+        change = dict(revision=before["billing"]["revision"], source="dedicated", label="Meadowlark",
+                      pays="key", billingId=ready["billingId"])
+        def apply(**fields):
+            return self.req(op="settings.set", pubkey=d.name, billingChange={**change, **fields})
+        self.assertFalse(apply(revision="stale")["ok"])
+        self.assertFalse(apply(label=FAKE_ANTHROPIC_KEY)["ok"])
+        self.assertFalse(apply(source="someone@example.com")["ok"])
+        self.as_caller("alex@meadowlark.example", "member")
+        self.assertFalse(apply()["ok"])
+        self.as_caller(OWNER, "admin")
+        with mock.patch.object(self.a, "turns_in_flight", return_value=1):
+            self.assertIn("busy", apply()["error"])
+        with mock.patch.object(self.a, "offered", return_value=[]):
+            self.assertFalse(apply()["ok"])
+        self.assertEqual(self.a.read_settings(d), original)
+        (d / "work" / "env.json").unlink()
+        done = apply()
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(done["billing"]["label"], "Meadowlark")
+        env = self.wait_env(d)
+        self.assertEqual(env["ANTHROPIC_API_KEY"], FAKE_ANTHROPIC_KEY)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        settings = self.a.read_settings(d)
+        for key in ("auth", "createdBy", "respondTo", "businessId", "harness", "managers"):
+            self.assertEqual(settings.get(key), original.get(key))
+        self.assertEqual((settings["model"], settings["effort"]), (before["model"], before["effort"]))
+        self.assertFalse(self.req(op="settings.set", pubkey=d.name, pays="subscription")["ok"])
+        self.assertFalse(apply()["ok"])
+        self.assertEqual(self.a.running(sibling), sibling_pid)
+        (d / "work" / "env.json").unlink()
+        back = apply(source="creator", pays="subscription", revision=done["billing"]["revision"])
+        self.assertTrue(back["ok"], back)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", self.wait_env(d))
+        self.assertFalse(self.a.account_root(settings["billingProfile"]).exists())
+        self.assertEqual(self.a.running(sibling), sibling_pid)
+
+    def test_billing_pool_rollback_and_stopped_agent(self):
+        d = self.billing_agent()
+        self.as_caller(OWNER, "admin")
+        old = self.a.read_settings(d)
+        self.add_key("business-pool", "claude", FAKE_ANTHROPIC_KEY)
+        self.a.refresh_models("claude-key", wait=True)
+        revision = self.req(op="status", pubkey=d.name)["billing"]["revision"]
+        def apply():
+            return self.req(op="settings.set", pubkey=d.name,
+                            billingChange=dict(source="pool", pays="key", revision=revision))
+        backoff = {"count": 4, "delay": 120, "next": time.time() + 120}
+        self.a.write_private(d / "restarts.json", json.dumps(backoff))
+        with mock.patch.object(self.a, "_start", side_effect=[self.a.Fail("start failed"), 123]):
+            self.assertIn("restored", apply()["error"])
+        self.assertEqual(self.a.read_settings(d), old)
+        self.assertEqual(self.a.restarts(d), backoff)
+        self.a.stop(d)
+        self.assertTrue(apply()["ok"])
+        self.assertFalse((d / "restarts.json").exists())
+        self.assertFalse(self.a.running(d))
+        self.assertEqual(self.a.effective_account(self.a.read_settings(d)), "business-pool")
+
+    def test_qwen_model_discovery_after_signin(self):
+        models = [{"id": "qwen-test"}]
+        with mock.patch.object(self.a, "member_cred", return_value="test"), \
+             mock.patch.object(self.a, "cached_models", side_effect=[None, models, None]) as cached:
+            self.assertEqual(self.a.models_after_signin("qwen"), models)
+            self.assertEqual(cached.call_args_list, [mock.call("qwen"), mock.call("qwen", spawn=False)])
+            with mock.patch.object(self.a, "MODELS_WAIT", 0):
+                self.assertIsNone(self.a.models_after_signin("qwen"))
+
+    def test_dedicated_subscription_requires_approval_and_expires_on_cancel(self):
+        d = self.billing_agent()
+        self.as_caller(OWNER, "admin")
+        before = self.a.read_settings(d)
+        req = dict(op="login.start", billingFor=d.name, flows=["code"], pays="subscription")
+        start = self.req(**req)
+        draft = self.a.read_json(d / "billing-draft.json")
+        self.assertTrue(self.req(op="login.cancel", billingFor=d.name, loginId=start["loginId"])["ok"])
+        self.assertFalse(self.a.account_root(draft["profile"]).exists())
+        start = self.req(**req)
+        ready = self.req(op="login.finish", billingFor=d.name, loginId=start["loginId"], code=GOOD_CODE)
+        self.assertTrue(ready["ok"], ready)
+        self.assertEqual(self.a.read_settings(d), before)
+        (d / "work" / "env.json").unlink()
+        # Model discovery may still be running when login.finish succeeds.
+        # Hide only the new profile's first cache read, regardless of helper timing.
+        profile = self.a.ACCOUNT
+        cached_models = self.a.cached_models
+        def listing(slot, spawn=True):
+            if self.a.ACCOUNT == profile and slot == "claude":
+                if spawn and not polled: return None
+                if not spawn:
+                    polled.append(slot)
+                    self.a.refresh_models(slot, wait=True)
+            return cached_models(slot, spawn)
+        polled = []
+        with mock.patch.object(self.a, "cached_models", side_effect=listing):
+            result = self.req(op="settings.set", pubkey=d.name, billingChange={
+                "pays": "subscription", "source": "dedicated", "label": "Sam",
+                "revision": self.a.billing_view(before)["revision"], "billingId": ready["billingId"]})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(polled, ["claude"])
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", self.wait_env(d))
+        self.assertNotEqual(self.a.effective_account(self.a.read_settings(d)), before["createdBy"])
+        self.assertEqual(self.a.read_settings(d)["createdBy"], before["createdBy"])
+
+    def test_new_key_with_no_cached_thinking_levels_keeps_current_codex_and_grok_choices(self):
+        self.as_caller(OWNER, "admin")
+        self.a.http_get_json = fake_qwencloud(self)
+        for harness, cli, key, model in (("codex", FAKE_CODEX, FAKE_OPENAI_KEY, "gpt-6.2-astra"),
+                                        ("grok", FAKE_GROK, FAKE_XAI_KEY, "grok-4.7")):
+            write_exe(self.a.BIN / harness, cli)
+            if harness == "codex": write_exe(self.a.BIN / "codex-acp", "#!/bin/sh\nexit 0\n")
+            made = self.req(op="provision", name=harness + " Assistant", community="wss://meadowlark.communities.buzz.xyz",
+                            config=dict(harness=harness, pays="subscription", respondTo="owner-only", model=model, effort="high"))
+            self.assertTrue(made["ok"], made)
+            pk = made["pubkey"]
+            st = self.req(op="status", pubkey=pk)
+            opened = self.req(op="login.start", billingFor=pk, pays="key", flows=["key"])
+            ready = self.req(op="login.finish", billingFor=pk, loginId=opened["loginId"], code=key)
+            self.assertTrue(ready["ok"], ready)
+            change = dict(source="dedicated", pays="key", label="Meadowlark",
+                          revision=st["billing"]["revision"], billingId=ready["billingId"])
+            result = self.req(op="settings.set", pubkey=pk, billingChange=change)
+            self.assertTrue(result["ok"], result)
+            status = self.req(op="status", pubkey=pk)
+            self.assertNotIn("modelProblem", status)
+            self.assertEqual((status["model"], status["effort"]), (model, "high"))
+            self.assertFalse(self.req(op="settings.set", pubkey=pk, effort="ultra")["ok"])
+            with mock.patch.object(self.a, "offered", return_value=[dict(id=model, label=model, efforts=["low"])]):
+                self.assertIn("modelProblem", self.req(op="status", pubkey=pk))
+
     def test_business_pool_billing_and_admin_guard(self):
         # Non-admin member cannot sign into or sign out of business-pool.
         self.as_caller("alex@meadowlark.example", "member")

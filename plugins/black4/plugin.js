@@ -3633,6 +3633,8 @@ export function apply(ctx) {
     };
   };
 
+  const { CloudBilling } = cloudBillingViews(React, hardwareProxy);
+
   function Black4Settings() {
     const current = useBridgeState();
     const welcome = useWelcomeView();
@@ -3690,6 +3692,8 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        connected && current.account?.kind === "staff" && hardwareProxy
+          ? h(CloudBilling, { key: generation, hosts: resolvedHosts.filter(host => host.kind === "cloud") }) : null,
         connected && typeof ctx.agents?.create === "function" ? h(AssignedAssistants) : null,
         connected && typeof ctx.agents?.create === "function" ? h(FirstAgent, { staff: current.account?.kind === "staff" }) : null,
         connected ? h("section", { "aria-label": "Welcome guide" },
@@ -4905,7 +4909,10 @@ export function applyPick(models, harness, value, change) {
  * A key sign-in (flow "key": Qwen Code) shows the link to where a key is made
  * and takes the key in place of a code; a key the machine refuses leaves the
  * same sign-in open to paste again (state `flow: "key"`, no new link). */
-export function createLogin(ask, machine, harness, { pays = "subscription", onChange, onSignedIn, timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
+export function createLogin(ask, machine, harness, { pays = "subscription", billingFor, onChange, onSignedIn, timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
+  // A dedicated login never passes a harness to an old host. It must fail
+  // closed instead of replacing the administrator's personal credential.
+  const scope = billingFor ? { billingFor } : {};
   let state = Object.freeze({ step: "idle" });
   let loginId = null;
   let pending = null;
@@ -4918,7 +4925,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
     return text;
   };
   const cancelRemote = (id) => (id
-    ? askMachine(ask, machine, { op: "login.cancel", loginId: id }, { timeoutMs }).then(() => {}, () => {})
+    ? askMachine(ask, machine, { op: "login.cancel", ...scope, loginId: id }, { timeoutMs }).then(() => {}, () => {})
     : Promise.resolve());
   const track = (promise) => {
     const tracked = promise.finally(() => { if (pending === tracked) pending = null; });
@@ -4927,7 +4934,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
   };
   /** Asks for a new sign-in and shows its link; a reply for a cancelled or
    * replaced attempt is cancelled on the machine instead. */
-  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", harness, pays, flows: SIGN_IN_FLOWS }, { timeoutMs, approve: true })
+  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", ...(billingFor ? scope : { harness }), pays, flows: SIGN_IN_FLOWS }, { timeoutMs, approve: true })
     .then((reply) => {
       const id = typeof reply.loginId === "string" ? reply.loginId : null;
       if (disposed || mine !== generation) return cancelRemote(id);
@@ -4953,7 +4960,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
     while (!disposed && mine === generation && loginId === id) {
       let reply;
       try {
-        reply = await askMachine(ask, machine, { op: "login.finish", loginId: id }, { timeoutMs });
+        reply = await askMachine(ask, machine, { op: "login.finish", ...scope, loginId: id }, { timeoutMs });
       } catch (error) {
         if (disposed || mine !== generation || loginId !== id) return;
         loginId = null;
@@ -4971,7 +4978,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
    * status refresh that fails leaves the form idle, never stuck on "done". */
   const signedIn = async (mine, reply) => {
     set({ step: "done", account: typeof reply.account === "string" ? reply.account : null });
-    try { await onSignedIn?.(); } catch { /* the next status read shows it */ }
+    try { await onSignedIn?.(reply); } catch { /* the next status read shows it */ }
     if (mine === generation) set({ step: "idle" });
   };
   return {
@@ -4994,7 +5001,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
       const used = loginId;
       const url = state.url;
       set({ step: "finishing", url, needsCode: state.needsCode, ...(key ? { flow: "key" } : {}), ...(state.renewed ? { renewed: true } : {}) });
-      return track(askMachine(ask, machine, { op: "login.finish", loginId: used, ...(pasted ? { code: pasted } : {}) }, { timeoutMs })
+      return track(askMachine(ask, machine, { op: "login.finish", ...scope, loginId: used, ...(pasted ? { code: pasted } : {}) }, { timeoutMs })
         .then(async (reply) => {
           if (reply.signedIn === false) throw new Error("Sign-in did not finish.");
           if (loginId === used) loginId = null;
@@ -20557,6 +20564,235 @@ export const controlValue = (row, schema, id) => {
   return id === "" ? null : Array.isArray(schema?.values) ? id : Number(id);
 };
 
+function signInRowsFor(React, { ask, resolveMachine, statuses, modelLists }) {
+  const h = React.createElement;
+  const { Row, Button, Input, Spinner, Status, Alert, Code } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+  /** Sign-in for one harness on one machine, as rows of the card: its state,
+   * and the flow (a link to open, a code or key to paste) when one is under way. */
+  const SignInRows = ({ machineId, harness, status, disabled, pays = "subscription", shape, billingFor, onReady }) => {
+    const machine = resolveMachine(machineId);
+    const state = billingFor ? { kind: "signed-out" } : signInState(status, harness, pays);
+    const [login, setLogin] = React.useState({ step: "idle" });
+    const [code, setCode] = React.useState("");
+    const [copied, setCopied] = React.useState(false);
+    const flow = React.useRef(null);
+    const inputId = React.useId();
+    React.useEffect(() => {
+      const current = createLogin(ask, machine, harness, {
+        billingFor,
+        pays,
+        onChange: setLogin,
+        // A harness signed out lists no models; signed in, it does.
+        onSignedIn: billingFor ? onReady : () => Promise.all([statuses.read(machine.id, { force: true }), modelLists.read(machine.id, { force: true })]),
+      });
+      flow.current = current;
+      setLogin(current.state);
+      setCode("");
+      return () => { if (flow.current === current) flow.current = null; void current.dispose(); };
+    }, [machine.id, harness, pays, billingFor]);
+
+    const label = harnessLabel(harness) ?? harness;
+    const key = pays === "key";
+    const title = key ? "API key" : "Sign-in";
+    const row = (description, trailing) => h(Row, { title, description, trailing });
+    const button = (props, text) => h(Button, { size: "sm", shape, ...props }, text);
+    const cancel = (extra) => button({ onClick: () => { setCode(""); void flow.current?.cancel(); }, ...extra }, billingFor ? "Cancel sign-in" : "Cancel");
+    if (state.kind === "loading") return row(`Checking ${machine.label}…`, h(Spinner));
+    if (state.kind === "unreachable") return row(Alert(state.error || `Could not reach the ${machine.label}.`),
+      button({ disabled, onClick: () => void statuses.read(machine.id, { force: true }) }, "Try again"));
+    if (state.kind === "unsupported") return row(`The ${machine.label} cannot report sign-in yet.`);
+    if (state.kind === "not-installed") return row(Alert(`${label} is not installed on the ${machine.label}.`));
+    if (state.kind === "unavailable") return row(Alert(`${label} is unavailable: ${state.reason}`));
+    if (state.kind === "signed-in" && !["waiting", "finishing", "renewing"].includes(login.step))
+      return row(state.account ? `Signed in as ${state.account}` : key ? `${label} has an API key` : `${label} is signed in`);
+    const start = (busy) => button({ variant: "prominent", disabled: disabled || busy, loading: busy, onClick: () => void flow.current?.start() }, key ? "Add key" : "Sign in");
+    if (state.kind === "unknown" && login.step === "idle")
+      return row(login.error ? Alert(login.error) : key ? "API key status unknown" : "Sign-in status unknown", start(false));
+
+    // Not signed in, or a sign-in under way.
+    const busy = login.step === "starting" || login.step === "finishing" || login.step === "renewing";
+    if (login.step === "renewing") return row(Alert(login.error), Status("Getting a new link…"));
+    if (login.step === "idle" || login.step === "starting" || login.step === "done")
+      return row(login.error ? Alert(login.error)
+          : billingFor ? "Connect an account for this agent only." : login.step === "done" ? (key ? "Key saved. Checking…" : "Signed in. Checking…") : key ? `${label} has no API key` : `${label} is not signed in`,
+        h(React.Fragment, null, login.step !== "done" && start(busy), login.step === "starting" && cancel()));
+
+    const copy = () => {
+      Promise.resolve(globalThis.navigator?.clipboard?.writeText?.(login.url))
+        .then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }, () => {});
+    };
+    const pasteKey = login.flow === "key";
+    const link = (text) => h(Row, { title: text, trailing: h(React.Fragment, null,
+      button({ href: login.url }, "Open"), button({ onClick: copy }, copied ? "Copied" : "Copy link")) });
+    if (!login.needsCode) return h(React.Fragment, null,
+      row(login.error ? Alert(login.error) : login.step === "finishing" ? "Signing in…" : `Waiting for you to approve it. The ${machine.label} finishes by itself.`,
+        h(React.Fragment, null, h(Spinner), cancel())),
+      link(SIGN_IN_SITE[harness] ? `Open ${SIGN_IN_SITE[harness]}` : `Open ${label} sign-in`),
+      login.userCode && h(Row, { title: "Approve this code there", trailing: Code(login.userCode) }));
+    // A key (flow "key"): the link opens the page where an API key is made,
+    // and the key is pasted in place of a code. It goes to the machine once
+    // and is kept there; it is never shown or kept here.
+    const submit = () => {
+      const pasted = code;
+      setCode("");
+      void flow.current?.finish(pasted);
+    };
+    return h(React.Fragment, null,
+      row(login.error ? Alert(login.error) : pasteKey ? "The key goes to the machine once and stays there." : "Paste the code the page shows.", cancel()),
+      link(pasteKey ? "Open the API keys page" : login.renewed ? `Open new ${label} sign-in` : `Open ${label} sign-in`),
+      // Not a <form>: this sits inside Buzz's own Create agent form, and a
+      // nested form's submit goes to the outer one, which abandons the dialog.
+      h(Row, { title: pasteKey ? "Paste the key" : "Paste the code", controlId: inputId, trailing: h(React.Fragment, null,
+        h(Input, { id: inputId, type: "password", autoComplete: "off", spellCheck: false, controlSize: "sm", width: "11rem",
+          placeholder: pasteKey ? "API key" : "Code", value: code, disabled: busy, onChange: (event) => setCode(event.target.value),
+          onKeyDown: (event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); if (!busy && code.trim()) submit(); } } }),
+        button({ variant: "prominent", disabled: !code.trim(), loading: busy, onClick: submit }, pasteKey ? billingFor ? "Check key" : "Save key" : "Finish")) }));
+  };
+
+  return SignInRows;
+}
+
+export function cloudBillingViews(React, ask) {
+  const h = React.createElement;
+  const { SectionTitle, Row, Group, Pill, Button, Input, Actions, Alert, Status, Value } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+  const Login = signInRowsFor(React, { ask, resolveMachine: machine => machine });
+  const row = (title, description, trailing) => h(Row, { title, description, trailing });
+  const method = pays => pays === "key" ? "API key" : "Subscription";
+  const payer = agent => agent.billing?.source === "dedicated" ? agent.billing.label
+    : agent.billingAccount === "business-pool" ? "Company model pool" : agent.createdBy || "Unknown creator";
+  const summary = agent => [payer(agent), method(agent.pays)].join(" · ");
+  const request = (machine, payload) => askMachine(ask, machine, payload, { approve: payload.op === "settings.set" });
+  const errorText = error => String(error?.message ?? error);
+
+  function BillingEditor({ machine, pubkey, disabled, onSaved }) {
+    const [agent, setAgent] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+    const [revision, refresh] = React.useState(0);
+    const [editRevision, edit] = React.useState(null);
+    const [source, setSource] = React.useState("dedicated");
+    const [pays, setPays] = React.useState("key");
+    const [label, setLabel] = React.useState("");
+    const [ready, setReady] = React.useState(null);
+    const submitted = React.useRef(null);
+    const [saving, setSaving] = React.useState(false);
+    // A completed but unapplied login is still a draft on the host. Drop
+    // it when leaving the editor or changing selections. The host also
+    // expires drafts after a disconnect, and rejects cancellation after use.
+    React.useEffect(() => () => {
+      if (ready?.billingId && submitted.current !== ready.billingId) {
+        void request(machine, { op: "login.cancel", billingFor: pubkey, loginId: ready.billingId }).catch(() => {});
+      }
+    }, [machine, pubkey, ready]);
+    React.useEffect(() => {
+      let live = true;
+      setAgent(null);
+      setError("");
+      request(machine, { op: "status", pubkey }).then(reply => {
+        if (!live) return;
+        if (editRevision && editRevision !== reply.billing?.revision) {
+          edit(null); setReady(null);
+          setNotice("Billing changed. Review the current account before editing again.");
+        }
+        setAgent(reply);
+      }, reason => { if (live) setError(errorText(reason)); });
+      return () => { live = false; };
+    }, [machine, pubkey, revision]);
+    const reload = () => { setNotice(""); refresh(n => n + 1); };
+    const cancel = () => { edit(null); setReady(null); reload(); };
+    const retry = h(Button, { size: "sm", disabled: saving, onClick: reload }, "Refresh");
+    if (!agent) return row("Model billing", error ? Alert(error) : null, error ? retry : Status("Checking…"));
+    const billing = agent.billing;
+    const busy = disabled || saving;
+    const current = row("Model billing", summary(agent), billing?.canChange && billing.methods?.length > 0 && !editRevision
+      ? h(Button, { size: "sm", disabled: busy, onClick: () => {
+          setNotice(""); setError(""); setReady(null); setLabel(""); setSource("dedicated");
+          setPays(billing.methods.includes("key") ? "key" : "subscription"); edit(billing.revision);
+        } }, "Change billing") : null);
+    if (!billing?.canChange || !billing.methods?.length) return h(React.Fragment, null, current,
+      row("Billing unavailable", !billing ? "Update this cloud host to manage billing." : !billing.canChange
+        ? "A cloud administrator can change billing on supported hosts." : "This provider has no supported payment method.", retry));
+    if (!editRevision) return h(React.Fragment, null, current, notice && row("Billing updated", notice, retry));
+    const methods = PAYS.filter(item => billing.methods.includes(item.id) && (source !== "pool" || item.id === "key"));
+    const same = billing.source === source && agent.pays === pays && source !== "dedicated";
+    const apply = async () => {
+      setSaving(true); setError("");
+      submitted.current = ready?.billingId;
+      try {
+        const billingChange = { revision: billing.revision, source, pays,
+          ...(source === "dedicated" ? { billingId: ready.billingId, label: label.trim() } : {}) };
+        const done = await request(machine, { op: "settings.set", pubkey, billingChange });
+        const next = await request(machine, { op: "status", pubkey });
+        if (!done.billing?.revision || next.billing?.revision !== done.billing.revision ||
+            next.billing.source !== source || next.pays !== pays || next.model !== agent.model || next.effort !== agent.effort ||
+            (agent.running && !next.running)) throw new Error("Could not verify billing. Refresh before trying again.");
+        setAgent(next); setReady(null); edit(null);
+        setNotice(next.running ? "Running on the selected account." : "Saved for the next start.");
+        onSaved?.();
+      } catch (reason) { submitted.current = null; setError(errorText(reason)); }
+      finally { setSaving(false); }
+    };
+    return h(React.Fragment, null, current,
+      row("Who pays", null, h(Pill, { label: "Who pays", shape: "control", value: source, disabled: busy, options: [
+        { id: "dedicated", label: "New account" },
+        ...(agent.createdBy ? [{ id: "creator", label: "Agent creator", detail: agent.createdBy }] : []),
+        ...(billing.methods.includes("key") ? [{ id: "pool", label: "Company model pool" }] : []),
+      ], onChange: value => { setSource(value); setReady(null); setError(""); if (value === "pool") setPays("key"); } })),
+      row("Pays with", source === "creator" ? agent.createdBy : source === "pool" ? "Uses the existing company key on this host." : null,
+        h(Pill, { label: "Pays with", shape: "control", value: pays, options: methods, disabled: busy || methods.length === 1,
+          onChange: value => { setPays(value); setReady(null); setError(""); } })),
+      source === "dedicated" && h(React.Fragment, null,
+        row("Payer name", "For your records. The connected account pays.", h(Input, { value: label, "aria-label": "Payer name",
+          placeholder: "Person or company", maxLength: 80, disabled: busy, onChange: event => setLabel(event.target.value) })),
+        ready ? row(method(pays), ready.account || "Account connected for this change.", Value("Ready"))
+          : h(Login, { key: pays, machineId: machine, harness: agent.harness, pays, disabled: busy, billingFor: pubkey,
+              onReady: reply => { if (reply.billingId) setReady(reply); else setError("Update this cloud host and try again."); } })),
+      row("Keep current model", agent.model ? [harnessLabel(agent.harness), agent.model, agent.effort].filter(Boolean).join(" · ")
+        : Alert("Select a model in Identity first.")),
+      error && row("Billing change", Alert(error), retry),
+      row("Apply to this agent", same ? "Already in use." : billing.source === "dedicated"
+        ? "Replaces the previous agent-only sign-in." : agent.running ? "Apply when idle. Restarts this agent." : "Takes effect on the next start.",
+        h(Actions, null, h(Button, { size: "sm", disabled: saving, onClick: cancel }, "Cancel"),
+          h(Button, { size: "sm", variant: "prominent", loading: saving,
+            disabled: busy || same || !agent.model || (source === "dedicated" && (!ready || !label.trim())),
+            onClick: () => void apply() }, "Apply billing"))));
+  }
+
+  function CloudBilling({ hosts }) {
+    const [host, selectHost] = React.useState("");
+    const [pubkey, selectAgent] = React.useState("");
+    const [list, setList] = React.useState(null);
+    const [revision, refresh] = React.useState(0);
+    const machine = hosts.find(item => item.id === host);
+    React.useEffect(() => {
+      if (!machine) return;
+      let live = true;
+      request(machine, { op: "list" }).then(reply => {
+        if (live) setList({ machine, agents: (reply.agents || []).filter(item => item.pubkey)
+          .sort((a, b) => String(a.name).localeCompare(String(b.name))) });
+      }, error => { if (live) setList({ machine, error: errorText(error) }); });
+      return () => { live = false; };
+    }, [machine, revision]);
+    const reset = id => { selectHost(id); selectAgent(""); setList(null); refresh(n => n + 1); };
+    if (!hosts.length) return null;
+    const active = machine && list?.machine === machine && list;
+    return h("section", { "aria-label": "Cloud agent billing" },
+      h(SectionTitle, { title: "Cloud agent billing" }),
+      h(Group, null,
+        row("Cloud host", "Manage one agent at a time.", h(Pill, { label: "Cloud host", value: machine?.id || "",
+          options: [{ id: "", label: "Choose a host" }, ...hosts.map(item => ({ id: item.id, label: item.label, detail: item.businessName }))],
+          onChange: reset })),
+        machine && (!active ? row("Agent", null, Status("Loading…"))
+          : active.error || !active.agents.length ? row("Agent", active.error ? Alert(active.error) : "No agents on this host.",
+              h(Button, { size: "sm", onClick: () => reset(host) }, "Refresh"))
+          : row("Agent", null, h(Pill, { label: "Cloud agent", value: pubkey, onChange: selectAgent, options: [
+              { id: "", label: "Choose an agent" }, ...active.agents.map(item => ({ id: item.pubkey,
+                label: item.name || item.pubkey.slice(0, 12), detail: [item.harness, item.pubkey.slice(0, 8)].join(" · ") }))] }))),
+        active?.agents?.some(item => item.pubkey === pubkey) && h(BillingEditor, { key: host + pubkey, machine, pubkey })));
+  }
+  return { CloudBilling, BillingEditor };
+}
+
 /** Registers the "Black 4 hardware" agent type on `ctx`. `report(error)` hears
  * any failure of its components, so the plugin's Settings card can say so;
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
@@ -20732,86 +20968,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           onChange: (id) => onChange(row.id, controlValue(row, schema[row.id], id)) }) });
     }));
 
-  /** Sign-in for one harness on one machine, as rows of the card: its state,
-   * and the flow (a link to open, a code or key to paste) when one is under way. */
-  const SignInRows = ({ machineId, harness, status, disabled, pays = "subscription", shape }) => {
-    const machine = resolveMachine(machineId);
-    const state = signInState(status, harness, pays);
-    const [login, setLogin] = React.useState({ step: "idle" });
-    const [code, setCode] = React.useState("");
-    const [copied, setCopied] = React.useState(false);
-    const flow = React.useRef(null);
-    const inputId = React.useId();
-    React.useEffect(() => {
-      const current = createLogin(ask, machine, harness, {
-        pays,
-        onChange: setLogin,
-        // A harness signed out lists no models; signed in, it does.
-        onSignedIn: () => Promise.all([statuses.read(machine.id, { force: true }), modelLists.read(machine.id, { force: true })]),
-      });
-      flow.current = current;
-      setLogin(current.state);
-      setCode("");
-      return () => { if (flow.current === current) flow.current = null; void current.dispose(); };
-    }, [machine.id, harness, pays]);
-
-    const label = harnessLabel(harness) ?? harness;
-    const key = pays === "key";
-    const title = key ? "API key" : "Sign-in";
-    const row = (description, trailing) => h(Row, { title, description, trailing });
-    const button = (props, text) => h(Button, { size: "sm", shape, ...props }, text);
-    const cancel = (extra) => button({ onClick: () => { setCode(""); void flow.current?.cancel(); }, ...extra }, "Cancel");
-    if (state.kind === "loading") return row(`Checking ${machine.label}…`, h(Spinner));
-    if (state.kind === "unreachable") return row(Alert(state.error || `Could not reach the ${machine.label}.`),
-      button({ disabled, onClick: () => void statuses.read(machine.id, { force: true }) }, "Try again"));
-    if (state.kind === "unsupported") return row(`The ${machine.label} cannot report sign-in yet.`);
-    if (state.kind === "not-installed") return row(Alert(`${label} is not installed on the ${machine.label}.`));
-    if (state.kind === "unavailable") return row(Alert(`${label} is unavailable: ${state.reason}`));
-    if (state.kind === "signed-in" && !["waiting", "finishing", "renewing"].includes(login.step))
-      return row(state.account ? `Signed in as ${state.account}` : key ? `${label} has an API key` : `${label} is signed in`);
-    const start = (busy) => button({ variant: "prominent", disabled: disabled || busy, loading: busy, onClick: () => void flow.current?.start() }, key ? "Add key" : "Sign in");
-    if (state.kind === "unknown" && login.step === "idle")
-      return row(login.error ? Alert(login.error) : key ? "API key status unknown" : "Sign-in status unknown", start(false));
-
-    // Not signed in, or a sign-in under way.
-    const busy = login.step === "starting" || login.step === "finishing" || login.step === "renewing";
-    if (login.step === "renewing") return row(Alert(login.error), Status("Getting a new link…"));
-    if (login.step === "idle" || login.step === "starting" || login.step === "done")
-      return row(login.error ? Alert(login.error)
-          : login.step === "done" ? (key ? "Key saved. Checking…" : "Signed in. Checking…") : key ? `${label} has no API key` : `${label} is not signed in`,
-        h(React.Fragment, null, login.step !== "done" && start(busy), login.step === "starting" && cancel()));
-
-    const copy = () => {
-      Promise.resolve(globalThis.navigator?.clipboard?.writeText?.(login.url))
-        .then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }, () => {});
-    };
-    const pasteKey = login.flow === "key";
-    const link = (text) => h(Row, { title: text, trailing: h(React.Fragment, null,
-      button({ href: login.url }, "Open"), button({ onClick: copy }, copied ? "Copied" : "Copy link")) });
-    if (!login.needsCode) return h(React.Fragment, null,
-      row(login.error ? Alert(login.error) : login.step === "finishing" ? "Signing in…" : `Waiting for you to approve it. The ${machine.label} finishes by itself.`,
-        h(React.Fragment, null, h(Spinner), cancel())),
-      link(SIGN_IN_SITE[harness] ? `Open ${SIGN_IN_SITE[harness]}` : `Open ${label} sign-in`),
-      login.userCode && h(Row, { title: "Approve this code there", trailing: Code(login.userCode) }));
-    // A key (flow "key"): the link opens the page where an API key is made,
-    // and the key is pasted in place of a code. It goes to the machine once
-    // and is kept there; it is never shown or kept here.
-    const submit = () => {
-      const pasted = code;
-      setCode("");
-      void flow.current?.finish(pasted);
-    };
-    return h(React.Fragment, null,
-      row(login.error ? Alert(login.error) : pasteKey ? "The key goes to the machine once and stays there." : "Paste the code the page shows.", cancel()),
-      link(pasteKey ? "Open the API keys page" : login.renewed ? `Open new ${label} sign-in` : `Open ${label} sign-in`),
-      // Not a <form>: this sits inside Buzz's own Create agent form, and a
-      // nested form's submit goes to the outer one, which abandons the dialog.
-      h(Row, { title: pasteKey ? "Paste the key" : "Paste the code", controlId: inputId, trailing: h(React.Fragment, null,
-        h(Input, { id: inputId, type: "password", autoComplete: "off", spellCheck: false, controlSize: "sm", width: "11rem",
-          placeholder: pasteKey ? "API key" : "Code", value: code, disabled: busy, onChange: (event) => setCode(event.target.value),
-          onKeyDown: (event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); if (!busy && code.trim()) submit(); } } }),
-        button({ variant: "prominent", disabled: !code.trim(), loading: busy, onClick: submit }, pasteKey ? "Save key" : "Finish")) }));
-  };
+  const SignInRows = signInRowsFor(React, { ask, resolveMachine, statuses, modelLists });
+  const { BillingEditor } = cloudBillingViews(React, ask);
 
   /** The one step before an agent here can use Black 4 as its owner: the
    * Agent access link from Settings → Black 4, offered in place. */
@@ -21024,6 +21182,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience,
             dmRespondTo: typeof reply.dmRespondTo === "string" ? reply.dmRespondTo : "owner-only",
             billingAccount: typeof reply.billingAccount === "string" ? reply.billingAccount : "",
+            billing: reply.billing,
             pays,
             access: reply.access === "platform" ? "platform" : "full",
             createdBy: typeof reply.createdBy === "string" ? reply.createdBy : null, yours: reply.yours !== false,
@@ -21157,16 +21316,18 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         h(Group, null,
           h(Row, { title: "Runs on", trailing: Value(machine.label) }),
           h(Row, { title: "Runs", trailing: Value(harnessLabel(harness) ?? (run.loading ? "…" : "Unknown")) }),
-          // How it pays: a change restarts it on the other sign-in, with that one's default model.
-          run.pays && takesKey(status, harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", shape, value: run.pays, options: PAYS, disabled: busy,
-            onChange: (pays) => void pick({ pays, model: "", effort: "" }, "machine") }) }),
-          // It runs on its billing account (company pool or creator): yours shows here to manage;
-          // someone else's or company-pool agent names whose credentials it runs on.
-          harness && (run.billingAccount === "business-pool"
-            ? h(Row, { title: "Model billing", trailing: Value("Company model pool") })
-            : run.yours === false
-              ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
-              : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
+          machine.kind === "cloud" && (run.billing?.canChange || run.billing?.source === "dedicated")
+            ? h(BillingEditor, { key: machine.id + pubkey, machine, pubkey, disabled: busy, onSaved: () => setRevision(value => value + 1) })
+            : h(React.Fragment, null,
+                run.pays && takesKey(status, harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", shape, value: run.pays, options: PAYS, disabled: busy,
+                  onChange: (pays) => void pick({ pays, model: "", effort: "" }, "machine") }) }),
+                // It runs on its billing account (company pool or creator): yours shows here to manage;
+                // someone else's or company-pool agent names whose credentials it runs on.
+                harness && (run.billingAccount === "business-pool"
+                  ? h(Row, { title: "Model billing", trailing: Value("Company model pool") })
+                  : run.yours === false
+                    ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
+                    : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape }))),
           run.signin && h(SigninRow, { machine, pubkey, signin: run.signin, owner: run.owner, shape, onDone: () => setRevision((value) => value + 1) }),
           h(Row, { title: "Status", description: run.error ? Alert(run.error) : undefined, trailing: h(React.Fragment, null,
             run.loading ? Status("Checking…") : Value(run.running ? "Running" : run.activated === false ? "Not set up" : "Stopped"),

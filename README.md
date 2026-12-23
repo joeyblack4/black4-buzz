@@ -134,11 +134,33 @@ Terminal, Node, Tailscale or an SSH key.
   hardware agent type mints passes. Buzz's agents never can, not even through
   `call_tool`.
 
-Each person signs each harness in to their own subscription (or adds their
-own API key). Your agents on the machine run only on your sign-ins, never on
-anyone else's: an agent whose creator has not signed its harness in does not
-start, and the Create agent form shows your own sign-in, with **Sign in** when
-you have none. Signing out removes only yours:
+### Change billing for one cloud agent
+
+In **Settings → Black 4 → Cloud agent billing**, staff can pick any authorized
+cloud host and one agent, including stopped agents and those outside the open
+community. Cloud administrators can also use **Settings → Machine → Change
+billing** on the agent. The host must support agent billing and the provider
+must offer the current model. The legacy customer-facing Claude runner is
+subscription-only.
+
+- **New account** lets the payer sign in or supply an API key just for that
+  agent. Enter a payer name for your records. The actual provider account
+  determines charges. Only use an account approved for this workload.
+- **Agent creator** uses the creator’s existing sign-in or key on that host.
+  **Company model pool** uses the host’s existing shared API key.
+- **Apply billing** checks the destination and restarts only the selected
+  running agent. Retry after any active turn finishes. A stopped agent picks
+  up the change at its next start. The agent keeps its identity, audience,
+  provider, model and thinking level. An incompatible model blocks the change.
+  Replacing an agent-only sign-in removes its private credential directory
+  after success. Returning to it requires signing in again. Abandoned sign-ins
+  expire on the host. Provider-side revocation is separate.
+
+### Provider sign-ins
+
+An agent billed to its creator uses the creator’s own subscription or API
+key. The Create agent form shows your own sign-in, with **Sign in** when
+you have none. Signing out removes only yours.
 
 Each harness has two ways to pay, a **subscription** and an **API key**, and
 each agent chooses one (**Pays with** in the form and in its Settings). A new

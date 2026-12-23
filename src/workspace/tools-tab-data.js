@@ -261,35 +261,82 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
     }),
-    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview, toolsWithoutReview, expectedUpdatedAt }) => change(businessId, `access:${connection.id}`, async () => {
+    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview, toolsWithoutReview, expectedUpdatedAt }) => change(businessId, `access:${connection.id}`, async (s) => {
       const stamp = expectedUpdatedAt ?? connection.access?.updatedAt;
       try {
         await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
           ...(typeof draftsWithoutReview === "boolean" ? { draftsWithoutReview } : {}),
           ...(Array.isArray(toolsWithoutReview) ? { toolsWithoutReview } : {}),
           ...(stamp ? { expectedUpdatedAt: stamp } : {}) });
-      } finally { await loadConnections(businessId, { force: true }); }
-    }),
-    /** Toggles one switchable MCP tool's "Runs without a Review" permission, matching Web BusinessAccessControl. */
-    setDirectTool: (businessId, connection, { toolName, enabled, currentToolsWithoutReview, expectedUpdatedAt }) => change(businessId, `direct:${connection.id}:${toolName}`, async (s) => {
-      const current = new Set(Array.isArray(currentToolsWithoutReview) ? currentToolsWithoutReview : []);
-      if (enabled) current.add(toolName);
-      else current.delete(toolName);
-      const stamp = expectedUpdatedAt ?? connection.access?.updatedAt;
-      try {
-        await ask("set_connection_access", {
-          businessId,
-          connectionId: connection.id,
-          reads: connection.access?.reads ?? true,
-          writes: connection.access?.writes ?? true,
-          ...(typeof connection.access?.draftsWithoutReview === "boolean" ? { draftsWithoutReview: connection.access.draftsWithoutReview } : {}),
-          toolsWithoutReview: [...current].sort(),
-          ...(stamp ? { expectedUpdatedAt: stamp } : {}),
-        });
       } finally {
         await Promise.all([
           loadConnections(businessId, { force: true }),
           s.drafts.has(connection.id) ? inspectDrafts(businessId, connection.id, { force: true }) : null,
+        ]);
+      }
+    }),
+    /** Reloads both the connection access record and its draft inspection so revisions stay aligned. */
+    refreshDraftPermissions: (businessId, connectionId) => Promise.all([
+      loadConnections(businessId, { force: true }),
+      inspectDrafts(businessId, connectionId, { force: true }),
+    ]),
+    /** Toggles one switchable MCP tool's "Runs without a Review" permission, matching Web BusinessAccessControl.
+     * Requires matching nonempty revisions for the same business and connection and fails closed on missing fields,
+     * mismatched revisions, non-switchable tools, or disabled account-level switches. */
+    setDirectTool: (businessId, connection, { toolName, enabled, inspection: passedInspection, expectedUpdatedAt } = {}) => change(businessId, `direct:${connection?.id ?? "unknown"}:${toolName ?? ""}`, async (s) => {
+      const connId = typeof connection?.id === "string" ? connection.id.trim() : "";
+      const name = typeof toolName === "string" ? toolName.trim() : "";
+      const liveConnection = connId && Array.isArray(s.connections)
+        ? s.connections.find((candidate) => candidate.id === connId) ?? null
+        : null;
+      const staleCallerConnection = Boolean(
+        liveConnection
+        && connection?.access?.updatedAt
+        && liveConnection.access?.updatedAt
+        && connection.access.updatedAt !== liveConnection.access.updatedAt,
+      );
+      const effectiveConnection = liveConnection ?? connection;
+      const effectiveInspection = passedInspection ?? (connId ? s.drafts.get(connId)?.value ?? null : null);
+      const check = staleCallerConnection
+        ? { ok: false, code: "revision_mismatch", reason: "Permissions changed since this list loaded. Refreshed the latest settings.", shouldRefresh: true, access: null }
+        : toolsDirectToolAccess(businessId, effectiveConnection, effectiveInspection);
+      const callerStampMismatch = Boolean(
+        check.ok
+        && expectedUpdatedAt !== undefined
+        && String(expectedUpdatedAt ?? "").trim() !== check.access.updatedAt,
+      );
+      const switchable = check.ok ? toolsSwitchableActions(effectiveInspection) : [];
+      const isSwitchable = Boolean(name && typeof enabled === "boolean" && switchable.some((item) => item.name === name));
+      if (!check.ok || callerStampMismatch || !isSwitchable) {
+        const message = callerStampMismatch
+          ? "Permissions changed since this list loaded. Refreshed the latest settings."
+          : !check.ok
+            ? check.reason
+            : "This tool action can't be switched directly here.";
+        s.notice = { tone: "problem", text: message };
+        if ((check.shouldRefresh || callerStampMismatch) && connId) {
+          await Promise.all([
+            loadConnections(businessId, { force: true }),
+            inspectDrafts(businessId, connId, { force: true }),
+          ]);
+        }
+        return;
+      }
+      const nextTools = toolsNextDirectTools(check.access.toolsWithoutReview, name, enabled);
+      try {
+        await ask("set_connection_access", {
+          businessId,
+          connectionId: effectiveConnection.id,
+          reads: check.access.reads,
+          writes: check.access.writes,
+          ...(typeof check.access.draftsWithoutReview === "boolean" ? { draftsWithoutReview: check.access.draftsWithoutReview } : {}),
+          toolsWithoutReview: nextTools,
+          expectedUpdatedAt: check.access.updatedAt,
+        });
+      } finally {
+        await Promise.all([
+          loadConnections(businessId, { force: true }),
+          inspectDrafts(businessId, effectiveConnection.id, { force: true }),
         ]);
       }
     }),

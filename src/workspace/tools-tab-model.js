@@ -146,6 +146,148 @@ export function toolsDraftsWithoutReview(connection) {
   return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
 }
 
+/** Switchable MCP tools from a draft inspection, combining direct, candidate and live lists
+ * and filtering strictly on `switchable === true` so opt-in tools stay visible off -> on -> off
+ * and fixed draft actions (such as Prismic) are never offered as switches. */
+export function toolsSwitchableActions(inspection) {
+  if (!inspection || typeof inspection !== "object") return [];
+  const combined = [
+    ...(Array.isArray(inspection.directActions) ? inspection.directActions : []),
+    ...(Array.isArray(inspection.candidateDraftActions) ? inspection.candidateDraftActions : []),
+    ...(Array.isArray(inspection.liveWriteActions) ? inspection.liveWriteActions : []),
+  ];
+  const seen = new Set();
+  return combined
+    .filter((action) => action && action.switchable === true && typeof action.name === "string" && action.name.trim().length > 0)
+    .filter((action) => {
+      if (seen.has(action.name)) return false;
+      seen.add(action.name);
+      return true;
+    })
+    .sort((left, right) => left.name.localeCompare(right.name));
+}
+
+/** Single-source guard deciding whether per-tool "Runs without a Review" switches can be saved.
+ * Fails closed on missing fields, cross-business/connection mismatches, mismatched revisions,
+ * or account-level switches that have writes or direct changes turned off. */
+export function toolsDirectToolAccess(businessId, connection, inspection) {
+  const biz = typeof businessId === "string" ? businessId.trim() : "";
+  const connId = typeof connection?.id === "string" ? connection.id.trim() : "";
+  if (!biz || !connId) {
+    return { ok: false, code: "missing_identity", reason: "Missing business or connection identity.", shouldRefresh: false, access: null };
+  }
+  const connBiz = typeof connection.businessId === "string" ? connection.businessId.trim() : "";
+  if (connBiz && connBiz !== biz) {
+    return { ok: false, code: "business_mismatch", reason: "This connection belongs to a different business.", shouldRefresh: true, access: null };
+  }
+  const connAccess = connection.access;
+  const connRev = typeof connAccess?.updatedAt === "string" ? connAccess.updatedAt.trim() : "";
+  if (!connAccess || typeof connAccess.reads !== "boolean" || typeof connAccess.writes !== "boolean" || !connRev) {
+    return {
+      ok: false,
+      code: "missing_connection_access",
+      reason: "Refresh permissions to load the connection's current access revision before changing tool switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  if (!inspection || typeof inspection !== "object") {
+    return {
+      ok: false,
+      code: "missing_inspection",
+      reason: "Refresh permissions to inspect this tool's current actions before changing switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  const inspBiz = typeof inspection.businessId === "string" ? inspection.businessId.trim() : "";
+  const inspConn = typeof inspection.connectionId === "string" ? inspection.connectionId.trim() : "";
+  if (!inspBiz || !inspConn) {
+    return {
+      ok: false,
+      code: "missing_inspection_identity",
+      reason: "Refresh permissions to verify which connection was inspected before changing tool switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  if (inspBiz !== biz || inspConn !== connId) {
+    return {
+      ok: false,
+      code: "inspection_mismatch",
+      reason: "Loaded tool actions belong to a different connection or business. Refresh before changing tool switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  const toolAccess = inspection.toolAccess;
+  const inspRev = typeof toolAccess?.updatedAt === "string" ? toolAccess.updatedAt.trim() : "";
+  const savedTools = Array.isArray(toolAccess?.toolsWithoutReview)
+    && toolAccess.toolsWithoutReview.every((item) => typeof item === "string" && item.trim().length > 0)
+    ? toolAccess.toolsWithoutReview
+    : null;
+  if (!toolAccess || !inspRev || !savedTools) {
+    return {
+      ok: false,
+      code: "missing_tool_access",
+      reason: "Refresh permissions to load current tool settings before changing switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  if (connRev !== inspRev) {
+    return {
+      ok: false,
+      code: "revision_mismatch",
+      reason: "Permissions changed since this list loaded. Refresh before changing tool switches.",
+      shouldRefresh: true,
+      access: null,
+    };
+  }
+  if (connAccess.writes !== true || inspection.writesEnabled !== true) {
+    return {
+      ok: false,
+      code: "writes_disabled",
+      reason: "Turn on Read and edit above before changing tool switches.",
+      shouldRefresh: false,
+      access: null,
+    };
+  }
+  const draftCap = toolsDraftCapability(connection);
+  if (
+    connAccess.draftsWithoutReview === false
+    || ((inspection.supported === true || Boolean(draftCap)) && inspection.draftsWithoutReview === false)
+  ) {
+    return {
+      ok: false,
+      code: "direct_changes_disabled",
+      reason: "Direct changes without review are turned off for this connection.",
+      shouldRefresh: false,
+      access: null,
+    };
+  }
+  return {
+    ok: true,
+    code: "ready",
+    reason: "Connection and inspection revisions match.",
+    shouldRefresh: false,
+    access: {
+      reads: connAccess.reads,
+      writes: connAccess.writes,
+      ...(typeof connAccess.draftsWithoutReview === "boolean" ? { draftsWithoutReview: connAccess.draftsWithoutReview } : {}),
+      updatedAt: connRev,
+      toolsWithoutReview: [...savedTools],
+    },
+  };
+}
+
+/** Updates one switchable tool in `toolsWithoutReview` while preserving all other saved choices. */
+export function toolsNextDirectTools(currentToolsWithoutReview, toolName, enabled) {
+  const selected = Array.isArray(currentToolsWithoutReview) ? currentToolsWithoutReview : [];
+  if (enabled) return [...new Set([...selected, toolName])];
+  return selected.filter((name) => name !== toolName);
+}
+
 /** active, attention or off. Prefers authoritative `connectionView.standing` when present. */
 export function toolsStatus(connection) {
   if (connection?.connectionView?.standing) {

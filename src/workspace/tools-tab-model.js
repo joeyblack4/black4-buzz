@@ -316,7 +316,20 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
 }
 
 const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
+const GENERIC_UNVERIFIED_SIGNIN = /^check this sign-in\b/i;
 const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger"]);
+const TOOLS_READ_ONLY_CONNECTORS = new Set([
+  "ahrefs",
+  "gitlab",
+  "jev",
+  "openai",
+  "mdw-warehouse",
+  "microsoft-sharepoint",
+  "google-email-intake",
+  "microsoft-mail-intake",
+  "google-drive-intake",
+  "microsoft-drive-intake",
+]);
 
 /** True for Black 4-managed runtime-native connections (e.g., Black 4 Data Warehouse, Work Ledger)
  * whose credentials are brokered by Platform Control and must never use generic OAuth/verify controls. */
@@ -330,11 +343,33 @@ export function toolsIsManagedInternal(connection) {
   );
 }
 
+/** False for connectors that only support read access (never offer Read and edit / writes:true). */
+export function toolsCanWrite(connection) {
+  if (toolsIsManagedInternal(connection)) return false;
+  const name = String(connection?.connectorName ?? "").trim().toLowerCase();
+  if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
+  if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  return true;
+}
+
 /** True when a connection is paused (standing === "paused" or both reads and writes turned off). */
 export function toolsIsPaused(connection) {
   const standing = connectionStanding(connection);
   if (standing.standing === "paused") return true;
   return Boolean(connection?.access && connection.access.reads === false && connection.access.writes === false);
+}
+
+/** True when a paused/disabled connection is disconnected (or carries an open_setup reconnect intent)
+ * and must be reconnected before business access can be changed. Ordinary signed-in pauses stay editable. */
+export function toolsIsDisconnectedPause(connection) {
+  if (!connection || toolsIsManagedInternal(connection)) return false;
+  const standing = connectionStanding(connection);
+  const nextIntent = connectionNextIntent(connection?.connectionView ?? null);
+  return Boolean(
+    connection.status === "disconnected"
+    || connection.disablement
+    || (standing.standing === "paused" && nextIntent?.kind === "open_setup"),
+  );
 }
 
 /** Scannable one-line subtitle for a row in the narrow Tools list rail.
@@ -344,6 +379,12 @@ export function toolsRowSubtitle(connection) {
   const status = toolsStatus(connection);
   const summary = connectionSummaryLine(connection);
   const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  if (toolsIsManagedInternal(connection)) {
+    if (account) return account;
+    return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)
+      ? summary
+      : "Managed by Black 4";
+  }
   if (status === "attention") {
     return summary || account || "Stopped working. Open to reconnect.";
   }

@@ -28,7 +28,9 @@ import {
   toolsAttentionSummary,
   toolsDefaultSelection,
   toolsIsManagedInternal,
+  toolsCanWrite,
   toolsIsPaused,
+  toolsIsDisconnectedPause,
   toolsIsMultiAccount,
   toolsConnectWay,
   toolsTakesKey,
@@ -1704,4 +1706,148 @@ test("ToolsView keeps managed warehouse out of generic verify/reconnect, separat
   await gtmScreen.click("Load accounts");
   await gtmScreen.text();
   assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), true);
+});
+
+test("ToolDetail hides Read and edit for read-only Warehouse/SharePoint, removes contradictory Warehouse sign-in copy, and honors Reconnect on disconnected-paused rows while keeping signed-in pauses editable", async () => {
+  const calls = [];
+  const connections = [
+    {
+      id: "conn-mdw",
+      businessId: "harbor",
+      catalogId: "catalog-mdw-warehouse",
+      connectorName: "mdw-warehouse",
+      runtimeProvider: "black4-managed",
+      displayName: "Black 4 Data Warehouse",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "unknown",
+        standingReason: "unverified",
+        reasonMessage: "Check this sign-in before using the account.",
+        catalogCapabilitySummary: { draftStatus: "read_only" },
+      },
+    },
+    {
+      id: "conn-sp",
+      businessId: "harbor",
+      catalogId: "catalog-microsoft-sharepoint",
+      connectorName: "microsoft-sharepoint",
+      displayName: "SharePoint",
+      status: "active",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "ready",
+        reasonMessage: "This account is connected.",
+        catalogCapabilitySummary: { draftStatus: "unverified" },
+      },
+    },
+    {
+      id: "conn-disabled-pause",
+      businessId: "harbor",
+      catalogId: "catalog-shopify",
+      connectorName: "shopify",
+      displayName: "Shopify",
+      status: "disconnected",
+      disablement: { at: "2026-12-19T00:00:00Z", nango: "done" },
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "paused",
+        standingReason: "paused",
+        reasonMessage: "Access was turned off.",
+        nextAction: { label: "Reconnect", responsibleRole: "business_admin", intent: { kind: "open_setup", id: "conn-disabled-pause" } },
+      },
+    },
+    {
+      id: "conn-active-pause",
+      businessId: "harbor",
+      catalogId: "catalog-hubspot",
+      connectorName: "hubspot",
+      displayName: "HubSpot",
+      status: "active",
+      access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "paused",
+        standingReason: "paused",
+        reasonMessage: "Access was turned off.",
+      },
+    },
+  ];
+  assert.equal(toolsCanWrite(connections[0]), false);
+  assert.equal(toolsCanWrite(connections[1]), false);
+  assert.equal(toolsCanWrite(connections[3]), true);
+  assert.equal(toolsIsDisconnectedPause(connections[2]), true);
+  assert.equal(toolsIsDisconnectedPause(connections[3]), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") return { connections };
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [
+          { catalogId: "catalog-shopify", connectorName: "shopify", displayName: "Shopify", authType: "oauth2" },
+        ],
+      };
+    }
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-1", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
+    }
+    if (name === "set_connection_access") {
+      return { connection: { ...connections[3], access: { reads: args.reads, writes: args.writes, updatedAt: "2026-12-20T00:01:00Z" } } };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // 1. Warehouse hides Read and edit and never prints contradictory "Check this sign-in" above "no separate sign-in".
+  const mdwScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-mdw" }, openExternal: () => {}, openTab: () => {} },
+  );
+  const mdwText = await mdwScreen.text();
+  assert.match(mdwText, /Managed by Black 4/);
+  assert.match(mdwText, /Read only/);
+  assert.doesNotMatch(mdwText, /Read and edit|Check this sign-in|Inspect draft actions/);
+
+  // 2. SharePoint (even with draftStatus: "unverified") hides Read and edit.
+  const spScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-sp" }, openExternal: () => {} },
+  );
+  const spText = await spScreen.text();
+  assert.match(spText, /Read only/);
+  assert.doesNotMatch(spText, /Read and edit|Inspect draft actions/);
+
+  // 3. Disconnected-paused row honors Reconnect (open_setup), never shows Check now, and hides access edits.
+  const disabledScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-disabled-pause" }, openExternal: () => {} },
+  );
+  const disabledText = await disabledScreen.text();
+  assert.match(disabledText, /Reconnect to turn access back on/);
+  assert.doesNotMatch(disabledText, /Check now|What agents can do/);
+  await disabledScreen.click("Reconnect");
+  assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
+  assert.equal(calls.some(([name]) => name === "verify_connection"), false);
+  assert.equal(calls.some(([name]) => name === "set_connection_access"), false);
+
+  // 4. Ordinary signed-in paused row stays editable and emits access update when Read only is picked.
+  const activePauseScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-active-pause" }, openExternal: () => {} },
+  );
+  const activePauseText = await activePauseScreen.text();
+  assert.match(activePauseText, /What agents can do/);
+  assert.match(activePauseText, /Read only/);
+  await activePauseScreen.pick("Read only");
+  await activePauseScreen.settle();
+  assert.ok(calls.some(([name, args]) => name === "set_connection_access" && args?.connectionId === "conn-active-pause" && args?.reads === true && args?.writes === false));
 });

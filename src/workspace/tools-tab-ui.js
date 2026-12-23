@@ -401,6 +401,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
     const managedInternal = toolsIsManagedInternal(connection);
     const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
+    const canWrite = toolsCanWrite(connection);
+    const disconnectedPause = toolsIsDisconnectedPause(connection);
+    const accessEditable = status !== "off" && !disconnectedPause;
+    const accessOptions = canWrite ? ACCESS : ACCESS.filter((choice) => !choice.writes);
     const policyIssue = standing.reason === "reads_off" || standing.reason === "cleanup_pending" || nextIntent?.kind === "open_policy";
     const verifyIssue = standing.reason === "verification_failed" || standing.standing === "unknown" || nextIntent?.kind === "run_verify";
     const headerAction = !permissions.manage ? undefined
@@ -408,6 +412,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ? (isManagedWarehouse && openTab ? small("Open Data", () => openTab("data", { businessId }), { disabled: busy }) : undefined)
       : nextIntent?.kind === "open_secure_web"
         ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
+      : nextIntent?.kind === "open_setup" || disconnectedPause
+        ? small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` })
       : nextIntent?.kind === "run_verify" || standing.reason === "verification_failed"
         ? small(nextIntent?.label || "Check again", () => store.verify(businessId, connection), { variant: "prominent", disabled: busy, loading: state.busy === `verify:${connection.id}` })
       : policyIssue
@@ -415,14 +421,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       : (status === "active" || standing.standing === "unknown")
         ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "prominent" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
       : small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` });
+    const detailLine = managedInternal
+      ? (summaryLine && !/^check this sign-in\b/i.test(summaryLine) ? summaryLine : "Managed by Black 4.")
+      : (summaryLine
+        || (status === "off" ? "Disconnected. Agents can't use it."
+          : status === "attention" && !policyIssue && !verifyIssue ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked));
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
         title: connection.connectedAccountLabel || label,
         status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
-        detail: summaryLine
-          || (status === "off" ? "Disconnected. Agents can't use it."
-            : status === "attention" && !managedInternal && !policyIssue && !verifyIssue ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked),
+        detail: detailLine,
         action: headerAction,
       }),
       handoff
@@ -454,13 +463,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
       effects ? h(EffectsPanel, { effects }) : null,
-      status === "off" ? null : h(ui.Stack, { gap: 2 },
+      !accessEditable
+        ? (disconnectedPause
+          ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
+          : null)
+        : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
         permissions.manage
-          ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
-              onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
+          ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: accessOptions.map(({ id, title, description }) => ({ id, title, description })),
+              onChange: (id) => { const next = accessOptions.find((choice) => choice.id === id); if (!next) return; void store.setAccess(businessId, connection, { reads: next.reads, writes: canWrite ? next.writes : false }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`),
-        draftCap ? h(ui.Group, null,
+        canWrite && draftCap ? h(ui.Group, null,
           h(ui.SwitchRow, {
             label: "Create drafts without review",
             description: access === "edit"
@@ -477,7 +490,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               });
             },
           })) : null,
-        h(ui.Disclosure, {
+        canWrite ? h(ui.Disclosure, {
           title: draftCap ? "Why drafts skip review & which actions allow it" : "Inspect draft actions",
           summary: draftCap ? draftCap.summary : "See which actions are drafts vs. Review-gated",
           onToggle: (open) => {
@@ -524,10 +537,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                   description: item.evidence,
                 })))) : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
-            h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null))),
-      status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      status === "off" ? null : h(People, { businessId, state, connection, openTab }),
-      !permissions.manage || status === "off" ? null : leaving
+            h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
+      status === "off" || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
+      status === "off" || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      !permissions.manage || status === "off" || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
             ...(disconnectGuard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },

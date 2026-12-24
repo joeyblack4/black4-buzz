@@ -45,6 +45,17 @@ function fixture() {
       exited: Promise.resolve(0), kill: async () => {},
      };
     }
+    if (args.includes('stream-json')) {
+     let finish;
+     const exited = new Promise(resolve => { finish = resolve; });
+     return {
+      write: async line => {
+       const req = JSON.parse(line);
+       onStdout(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { models: [{ value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] }] } } }) + '\n');
+      },
+      end: async () => finish(0), kill: async () => finish(0), exited,
+     };
+    }
     let finish;
     const exited = new Promise(resolve => { finish = resolve; });
     const launch = {

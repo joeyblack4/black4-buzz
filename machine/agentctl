@@ -4227,7 +4227,7 @@ def compact_levers(harness, model, compact_at, work):
 # one, and status says so (`modelNote`).
 
 DEFAULTS = {  # harness -> (models to try, most capable first; effort, None for a harness with no effort lever)
-    "claude": (("claude-fable-5-2", "fable", "opus"), "high"),
+    "claude": (("claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5-6", "fable", "opus"), "high"),
     "codex": (("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"), "high"),
     "grok": (("grok-4.7", "grok-4.6"), "high"),
     # Never qwen4-max-preview: it retires on 2026-11-25.
@@ -4345,11 +4345,23 @@ def grok_models(home=None):
     return out
 
 
+CLAUDE_PROBED_MODELS = ("claude-fable-5-2",)
+CLAUDE_LEGACY_ALIASES = frozenset(("opus", "sonnet", "fable", "haiku"))
+
+
 def claude_label(model_id):
-    """claude-fable-5-2 -> Fable 5.2."""
-    parts = model_id.split("-")
+    """claude-fable-5-2 -> Fable 5.2, claude-opus-5[1m] -> Opus 5 (1M), claude-haiku-4-5-20251001 -> Haiku 4.5."""
+    ctx = ""
+    base = model_id
+    m = re.search(r"\[([0-9]+[kKmM])\]$", base)
+    if m:
+        ctx = f" ({m.group(1).upper()})"
+        base = base[:m.start()]
+    parts = base.split("-")
     if parts[:1] != ["claude"] or len(parts) < 3: return model_id
-    return parts[1].capitalize() + " " + ".".join(parts[2:])
+    ver = parts[2:]
+    if len(ver) > 1 and re.fullmatch(r"\d{8}", ver[-1]): ver = ver[:-1]
+    return parts[1].capitalize() + " " + ".".join(ver) + ctx
 
 
 def claude_efforts(cli):
@@ -4360,6 +4372,68 @@ def claude_efforts(cli):
         return []
     found = re.search(r"--effort <level>[^(]*\(([a-z, ]+)\)", done.stdout)
     return effort_sorted(found.group(1).replace(" ", "").split(",")) if found else []
+
+
+def claude_stream_models(cli, token):
+    """Ask Claude Code's stream-json initialize for the exact resolved models
+    and effort levels this sign-in offers (zero LLM turns). Returns None when
+    the CLI does not answer with a model list."""
+    env = base_env()
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    try:
+        proc = subprocess.Popen(
+            [cli, "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
+             "--tools", "", "--strict-mcp-config", "--no-session-persistence"],
+            cwd=private_dir(RUN / "check"), env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    lines = PipeLines(proc.stdout)
+    deadline = time.time() + 15
+    models = None
+    try:
+        proc.stdin.write(json.dumps({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}) + "\n")
+        proc.stdin.flush()
+        while time.time() < deadline:
+            line = lines.next(0.5)
+            if line is None: continue
+            if not line: break
+            try: msg = json.loads(line)
+            except ValueError: continue
+            if msg.get("type") == "control_response" and (msg.get("response") or {}).get("request_id") == "init":
+                resp = msg.get("response") or {}
+                if resp.get("subtype") == "success":
+                    found = (resp.get("response") or {}).get("models")
+                    if isinstance(found, list): models = found
+                break
+    except OSError:
+        return None
+    finally:
+        try: proc.kill(); proc.wait(5)
+        except Exception: pass
+        for f in (proc.stdin, proc.stdout):
+            try: f.close()
+            except Exception: pass
+    if not models: return None
+    fallback_efforts = None
+    rows, seen = [], set()
+    for item in models:
+        if not isinstance(item, dict) or item.get("value") == "default": continue
+        mid = item.get("resolvedModel") or item.get("value")
+        if not isinstance(mid, str) or not MODEL_ID.match(mid) or mid in seen: continue
+        seen.add(mid)
+        if isinstance(item.get("supportedEffortLevels"), list):
+            efforts = effort_sorted(item["supportedEffortLevels"])
+        elif item.get("supportsEffort"):
+            if fallback_efforts is None: fallback_efforts = claude_efforts(cli)
+            efforts = fallback_efforts
+        else:
+            efforts = []
+        lbl = claude_label(mid)
+        if lbl == mid and isinstance(item.get("displayName"), str) and item["displayName"].strip():
+            lbl = item["displayName"].strip()
+        rows.append({"id": mid, "label": lbl, "efforts": efforts})
+    return rows or None
 
 
 def claude_answers(cli, token, model):
@@ -4387,12 +4461,29 @@ def judge_model_answer(result, model):
 
 
 def list_claude_models():
-    """The models Claude Code offers on the stored sign-in: the adapter's own
-    listing (`buzz-acp models`, aliases such as fable and opus), then each
-    default full id that the listing lacks and that answers a one-line call.
-    None when it cannot tell (signed out, offline)."""
+    """The exact models Claude Code offers on the stored sign-in: first from
+    Claude Code's own stream-json initialize (exact resolvedModel ids and
+    per-model efforts, zero LLM turns for discovery), verified for the default
+    model; falling back to buzz-acp models only on older CLIs that do not
+    return models from initialize. None when it cannot tell (signed out, offline)."""
     token, cli = claude_token(), claude_cli()
-    if not token or not cli or not (BIN / "buzz-acp").exists(): return None
+    if not token or not cli: return None
+    rows = claude_stream_models(cli, token)
+    if rows is not None:
+        by_id = {r["id"]: r for r in rows}
+        efforts = None
+        for model in CLAUDE_PROBED_MODELS:
+            answered = claude_answers(cli, token, model)
+            if answered is None: return None
+            if answered and model not in by_id:
+                if efforts is None: efforts = claude_efforts(cli)
+                by_id[model] = {"id": model, "label": claude_label(model), "efforts": efforts}
+            elif not answered and model in by_id:
+                by_id.pop(model, None)
+        tries = [m for m in DEFAULTS["claude"][0] if m in by_id]
+        rest = [r["id"] for r in rows if r["id"] in by_id and r["id"] not in tries]
+        return [by_id[m] for m in tries + rest]
+    if not (BIN / "buzz-acp").exists(): return None
     env = base_env()
     env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     try:
@@ -4410,7 +4501,7 @@ def list_claude_models():
             for o in options if isinstance(o["value"], str) and MODEL_ID.match(o["value"])]
     listed = {r["id"] for r in rows}
     extra = []
-    for model in DEFAULTS["claude"][0]:
+    for model in CLAUDE_PROBED_MODELS:
         if model in listed or not model.startswith("claude-"): continue
         answered = claude_answers(cli, token, model)
         if answered is None: return None
@@ -4563,7 +4654,7 @@ def find_model(models, model):
     return next((m for m in models if m["id"] == model), None)
 
 
-def choice(harness, settings, models=False):
+def choice(harness, settings, models=False, allow_legacy_alias=True):
     """The model and effort an agent runs with: {model, effort, note, problem}.
     `problem` (one sentence) when its own choice is not offered here; `note`
     when a default is not offered and another one stands in. model and effort
@@ -4581,7 +4672,14 @@ def choice(harness, settings, models=False):
     out = {"model": model, "effort": effort, "checked": True}
     if model:
         entry = find_model(models, model)
+        if not entry and allow_legacy_alias and harness == "claude" and model in CLAUDE_LEGACY_ALIASES:
+            prefix = f"claude-{model}-"
+            entry = next((m for m in models if m["id"].startswith(prefix)), None) or (models[0] if models else None)
+            if entry:
+                out["note"] = f"{model} is a rolling alias; choose an exact model id such as {entry['id']} so this agent stays pinned."
         if not entry:
+            if harness == "claude" and model in CLAUDE_LEGACY_ALIASES:
+                return {**out, "problem": f"{label} alias {model} is rolling and cannot be pinned. Choose an exact model id for this agent."}
             return {**out, "problem": f"{label} does not offer the model {model} on this machine. Choose another model for this agent."}
     else:
         entry = next((find_model(models, m) for m in tries if find_model(models, m)), None) or (models[0] if models else None)
@@ -4681,7 +4779,7 @@ def checked_choice(harness, model, effort, pays="subscription"):
     if effort and not EFFORT_ID.match(effort): fail("effort is not an effort level")
     if (model or effort) and harness not in DEFAULTS:
         fail(f"{LABEL.get(harness, harness)} takes its model from the machine; it has no model or effort to choose.")
-    picked = choice(harness, {"model": model, "effort": effort, "pays": pays})
+    picked = choice(harness, {"model": model, "effort": effort, "pays": pays}, allow_legacy_alias=False)
     if picked.get("problem"): fail(picked["problem"])
     return model, effort
 

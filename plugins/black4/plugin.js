@@ -4879,9 +4879,9 @@ export function modelChoices(models, harness, value = {}) {
 }
 
 /** The model and effort to store after the person picks one (`change` is
- * `{ model }` or `{ effort }`): "" for the machine's default, so the agent
- * keeps following it; an effort the new model does not take goes back to
- * that model's default. */
+ * `{ model }` or `{ effort }`): always stores the exact picked model id so
+ * the agent stays pinned when machine defaults change; an effort the new
+ * model does not take goes back to that model's default. */
 export function applyPick(models, harness, value, change) {
   const next = { model: value?.model ?? "", effort: value?.effort ?? "", ...change }; // what is stored, never what is shown
   const before = modelChoices(models, harness, next);
@@ -4889,7 +4889,7 @@ export function applyPick(models, harness, value, change) {
   if ("model" in change && next.effort && !before.efforts.some((entry) => entry.id === next.effort && !entry.unavailable)) next.effort = "";
   const after = modelChoices(models, harness, next);
   return {
-    model: after.model === after.defaultModel ? "" : after.model,
+    model: "model" in change ? after.model : next.model,
     effort: !next.effort || next.effort === after.defaultEffort ? "" : next.effort,
   };
 }
@@ -20910,6 +20910,14 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       if (status?.kind === "ok" && usable.length && !usable.some((entry) => entry.id === value.harness))
         onChange({ ...value, harness: usable[0].id, model: "", effort: "" }, { suggested: true });
     }, [status, value.harness]);
+    // Pin the exact model shown in the dropdown on creation so new agents never
+    // drift silently when machine defaults change.
+    const resolvedModel = modelChoices(models, value.harness, { ...value, pays });
+    const pinnedModel = resolvedModel?.model && !resolvedModel.models.find((entry) => entry.id === resolvedModel.model)?.unavailable ? resolvedModel.model : "";
+    React.useEffect(() => {
+      if (!value.model && pinnedModel)
+        onChange({ ...value, model: pinnedModel }, { suggested: true });
+    }, [pinnedModel, value.harness, pays, value.model]);
     const { signedOut, needsApproval } = useBlack4();
     const isReady = !signedOut && !needsApproval && readyToCreate(state) && (status?.kind !== "ok" || usable.some((entry) => entry.id === value.harness));
     React.useEffect(() => { onReadyChange?.(isReady); }, [onReadyChange, isReady]);

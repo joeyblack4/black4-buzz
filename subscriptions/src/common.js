@@ -7,12 +7,11 @@ const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[s
 const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
 let observedQuota = null, readingQuota = null;
-let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
-// The model the account runs when an agent names none: Antigravity's own pick
-// for it (its session's current model), known once the account is checked.
-// Plans list different models, so a new Gemini agent names none.
+let choices = [];
+// The model the account runs when an agent names none: discovered from the
+// provider's own account catalog once checked.
 let accountModel = '';
-const unnamedModel = () => ['gemini','codex'].includes(spec.provider) ? '' : spec.defaultModel;
+const unnamedModel = () => ['claude','gemini','codex'].includes(spec.provider) ? '' : spec.defaultModel;
 // The subscription pays, never a key or a cloud project that happens to be in the environment.
 const env = {claude:{ANTHROPIC_API_KEY:null,ANTHROPIC_AUTH_TOKEN:null,ANTHROPIC_BASE_URL:null,CLAUDE_CODE_OAUTH_TOKEN:null,CLAUDE_CODE_USE_BEDROCK:null,CLAUDE_CODE_USE_VERTEX:null,CLAUDE_CODE_USE_FOUNDRY:null},
  grok:{XAI_API_KEY:null,GROK_API_KEY:null},
@@ -121,6 +120,59 @@ function geminiChoices(session){
  return (option?.options||[]).filter(o=>typeof o?.value==='string').map(o=>({id:o.value,label:o.name||o.value,
   efforts:ids.filter(i=>i.startsWith(o.value+'-')).map(i=>i.slice(o.value.length+1)).filter(e=>order.includes(e)).sort((a,b)=>order.indexOf(a)-order.indexOf(b))}));
 }
+function claudeLabel(id){
+ let base=String(id||''),ctx='';
+ const m=/\[([0-9]+[kKmM])\]$/.exec(base);
+ if(m){ctx=' ('+m[1].toUpperCase()+')';base=base.slice(0,m.index);}
+ const parts=base.split('-');
+ if(parts[0]!=='claude'||parts.length<3)return id;
+ const ver=parts.slice(2);
+ if(ver.length>1&&/^\d{8}$/.test(ver[ver.length-1]))ver.pop();
+ return parts[1][0].toUpperCase()+parts[1].slice(1)+' '+ver.join('.')+ctx;
+}
+/** Exact resolved models from Claude Code's stream-json initialize response,
+ * never rolling aliases like `opus` or `sonnet`. */
+function claudeChoices(models){
+ const order=['minimal','low','medium','high','xhigh','max'];
+ const out=[],seen=new Set();
+ let defaultId='';
+ for(const m of Array.isArray(models)?models:[]){
+  if(!m||typeof m!=='object')continue;
+  const id=typeof m.resolvedModel==='string'&&m.resolvedModel?m.resolvedModel:(typeof m.value==='string'?m.value:'');
+  if(m.value==='default'){if(id&&id!=='default')defaultId=id;continue;}
+  if(!id||seen.has(id))continue;
+  seen.add(id);
+  const efforts=Array.isArray(m.supportedEffortLevels)
+   ? m.supportedEffortLevels.filter(e=>order.includes(e)).sort((a,b)=>order.indexOf(a)-order.indexOf(b))
+   : (m.supportsEffort?['low','medium','high','xhigh','max']:[]);
+  const lbl=claudeLabel(id);
+  out.push({id,label:lbl===id&&typeof m.displayName==='string'&&m.displayName.trim()?m.displayName.trim():lbl,efforts});
+ }
+ return {choices:out,defaultId:out.some(m=>m.id===defaultId)?defaultId:(out[0]?.id||'')};
+}
+async function readClaudeCatalog(){
+ let buf='',done,timer,proc;
+ const found=new Promise(resolve=>{done=resolve;});
+ proc=await spawn(['--output-format','stream-json','--input-format','stream-json','--verbose','--tools','','--strict-mcp-config','--no-session-persistence'],{
+  onStdout:chunk=>{
+   buf+=chunk;if(buf.length>8000000){done(null);void proc?.kill();return;}
+   let i;while((i=buf.indexOf('\n'))>=0){
+    const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;
+    try{
+     const msg=JSON.parse(line);
+     if(msg.type==='control_response'&&msg.response?.request_id==='buzz-models'){
+      done(msg.response.subtype==='success'?msg.response.response?.models:null);
+     }
+    }catch{done(null);}
+   }
+  }
+ });
+ timer=setTimeout(()=>done(null),15000);
+ try{
+  await proc.write(JSON.stringify({type:'control_request',request_id:'buzz-models',request:{subtype:'initialize'}})+'\n');
+  return await Promise.race([found,proc.exited.then(()=>null)]);
+ }finally{clearTimeout(timer);await proc.kill().catch(()=>{});}
+}
 async function checkAccount(){
  if(checking)return checking;
  publish({state:'checking',message:'Checking your account…'});
@@ -128,6 +180,10 @@ async function checkAccount(){
   if(spec.provider==='claude'){
    const result=JSON.parse(await command(['auth','status','--json']));
    if(!result.loggedIn || result.authMethod!=='claude.ai')throw new Error('Sign in with your Claude subscription.');
+   const parsed=claudeChoices(await readClaudeCatalog());
+   if(!parsed.choices.length)throw new Error('Claude listed no models for this subscription.');
+   choices=parsed.choices;
+   accountModel=parsed.defaultId;
    publish({state:'ready',message:'Connected to your Claude subscription'+(result.email?' · '+result.email:'')});
   }else if(spec.provider==='codex'){
    // `login status` succeeds only when signed in; the catalog lists the models this sign-in offers.
@@ -3289,13 +3345,24 @@ function CodeRows({url,submitted,disabled}){
    h(Button,{size:'sm',variant:'prominent',disabled:disabled||submitted||!code.trim(),loading:submitted,onClick:submit},'Finish'))}));
 }
 /** The Model control (Buzz puts it in its own Model row). Reports readiness. */
-function Model({config,onChange,disabled,onReadyChange}){
+function Model({config,onChange,disabled,onReadyChange,pinDefault}){
  const state=useAccount();
+ const current=modelOf(config);
  R.useEffect(()=>{onReadyChange?.(readyFor(state,config));},[state,onReadyChange,config?.model,config?.effort]);
+ R.useEffect(()=>{
+  if(pinDefault&&state.state==='ready'&&!config?.model&&current&&choices.some(m=>m.id===current)){
+   onChange?.({...config,model:current});
+  }
+ },[pinDefault,state.state,config?.model,current]);
  R.useEffect(()=>()=>onReadyChange?.(false),[onReadyChange]);
- return h(Pill,{label:'Model',value:modelOf(config),disabled:disabled||!choices.length,placeholder:'Sign in first',
-  options:choices.map(m=>({id:m.id,label:m.label})),onChange:model=>onChange({...config,model,effort:''})});
+ const options=choices.map(m=>({id:m.id,label:m.label}));
+ if(current&&choices.length&&!choices.some(m=>m.id===current)){
+  options.unshift({id:current,label:current+' (choose exact model)'});
+ }
+ return h(Pill,{label:'Model',value:current,disabled:disabled||!choices.length,placeholder:'Sign in first',
+  options,onChange:model=>onChange({...config,model,effort:''})});
 }
+function CreateModel(props){return h(Model,{...props,pinDefault:true});}
 /** The Thinking control (Buzz puts it in its own Thinking row). */
 function Thinking({config,onChange,disabled}){
  useAccount();
@@ -3307,7 +3374,7 @@ function Thinking({config,onChange,disabled}){
 function Configuration(props){
  const {harnessControl,showEffort,rowsOnly}=props;
  const rows = [
-  h(Row,{key:'model',title:'Model',trailing:h(Model,props)}),
+  h(Row,{key:'model',title:'Model',trailing:h(CreateModel,props)}),
   showEffort!==false&&h(Row,{key:'thinking',title:'Thinking',trailing:h(Thinking,props)}),
  ];
  if (rowsOnly) return h(R.Fragment,null,h(SignInRow,props),...rows);
@@ -3376,7 +3443,7 @@ function Settings({agent,save,settingsContent,settingsHost,settingsSection}){
    h(Button,{type:'submit',variant:'prominent',loading:busy},busy?'Saving…':'Save')),
   runtime&&settingsContent);
 }
-function register(run){agents.register({id:spec.provider,title:spec.title,description:'Personal subscription agent on this computer.',Create,CreateConfiguration:Configuration,CreateModel:Model,createModelReportsReadiness:true,CreateThinking:Thinking,
+function register(run){agents.register({id:spec.provider,title:spec.title,description:'Personal subscription agent on this computer.',Create,CreateConfiguration:Configuration,CreateModel,createModelReportsReadiness:true,CreateThinking:Thinking,
  tabs:[{id:'settings',title:'Settings',role:'settings',splitSettings:true,component:Settings}],
  defaults:()=>({config:{instructions:'',model:unnamedModel(),effort:''}}),
  models:agent=>({current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id,label:id}))}))}),

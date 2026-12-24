@@ -275,10 +275,10 @@ test("Model and Effort start at the machine's defaults and follow the chosen mod
   assert.equal(modelChoices(listed, "grok", { model: "grok-4.7", effort: "turbo" }).efforts.at(-1).label, "turbo (unavailable)");
 });
 
-test("a pick stores '' for the machine's default, and an effort the new model lacks goes back to its default", () => {
-  assert.deepEqual(applyPick(listed, "claude", { model: "", effort: "" }, { model: "opus" }), { model: "opus", effort: "" });
-  assert.deepEqual(applyPick(listed, "claude", { model: "opus", effort: "" }, { effort: "max" }), { model: "opus", effort: "max" });
-  assert.deepEqual(applyPick(listed, "claude", { model: "opus", effort: "max" }, { model: "claude-fable-5-2" }), { model: "", effort: "max" });
+test("a pick always pins the exact model id, and an effort the new model lacks goes back to its default", () => {
+  assert.deepEqual(applyPick(listed, "claude", { model: "", effort: "" }, { model: "claude-opus-5-5" }), { model: "claude-opus-5-5", effort: "" });
+  assert.deepEqual(applyPick(listed, "claude", { model: "claude-opus-5-5", effort: "" }, { effort: "max" }), { model: "claude-opus-5-5", effort: "max" });
+  assert.deepEqual(applyPick(listed, "claude", { model: "claude-opus-5-5", effort: "max" }, { model: "claude-fable-5-2" }), { model: "claude-fable-5-2", effort: "max" });
   assert.deepEqual(applyPick(listed, "claude", { model: "", effort: "max" }, { effort: "high" }), { model: "", effort: "" });
   assert.deepEqual(applyPick(listed, "grok", { model: "", effort: "xhigh" }, { model: "grok-4.5" }), { model: "grok-4.5", effort: "" });
   assert.deepEqual(applyPick({ kind: "unsupported" }, "grok", { model: "", effort: "" }, { model: "x" }), { model: "x", effort: "" });
@@ -776,7 +776,7 @@ test("render: Settings shows the agent's own model and effort, and a change is s
   assert.deepEqual(pills.map((entry) => [entry.title, entry.value]), [["Model", "opus"], ["Thinking", "max"], ["Audience", "anyone"]]);
   pills[0].pick("claude-fable-5-2");
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(asked.find((request) => request.op === "settings.set"), { op: "settings.set", pubkey: PUBKEY, model: "", effort: "max" });
+  assert.deepEqual(asked.find((request) => request.op === "settings.set"), { op: "settings.set", pubkey: PUBKEY, model: "claude-fable-5-2", effort: "max" });
   assert.equal(pillsIn(tree).length, 3, "Model, Thinking, Audience; no Conversations card: this machine lists no levers");
   assert.deepEqual(buttonsIn(tree).map((button) => button.label), ["Opus 5.5", "Max", "Restart", "Everyone"], "the pills (showing their value), and Restart; Save shows once the instructions change");
 });

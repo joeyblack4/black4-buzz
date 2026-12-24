@@ -115,9 +115,45 @@ test("connecting an account: the sign-in opens, the screen keeps asking, then sh
   assert.equal(s.timers.at(-1).ms, 15000, "slower while the provider is down");
   finish = null; await s.tick();
   assert.match(await s.text(), /Google is connected\..*Read only/);
-  assert.deepEqual(s.changes()[0], { action: "start", provider: "google", email });
+  assert.deepEqual(s.changes()[0], { action: "start", provider: "google", email, googleTools: ["gmail", "calendar", "drive"] });
   assert.deepEqual(s.changes().at(-1), { action: "finish", provider: "google", id: "try-1" });
   assert.equal(s.timers.filter((t) => t.live).length, 0);
+});
+
+const access = (asked, granted = asked) => ["gmail", "calendar", "drive", "docs", "sheets", "slides"].map((name) => ({ name, label: name, asked: asked.includes(name), granted: granted.includes(name) }));
+const withTools = (rows, over = {}) => profile({ connections: [google()], connectionViews: { google: { standing: "ready", serviceAccess: rows, ...over } } });
+
+test("a person picks which Google tools to ask for, and the last one can't be turned off", async () => {
+  const s = screen({ change_my_profile: started() }, { account: "google" });
+  await s.click("Gmail"); await s.click("Drive");
+  assert.equal((await s.settle()).find((n) => n.props?.role === "switch" && n.props["aria-label"] === "Calendar").props.disabled, true);
+  await s.click("Continue to Google");
+  assert.deepEqual(s.changes()[0].googleTools, ["calendar"]);
+});
+
+test("a tool nobody picked is not a problem, and Change tools starts from what is on", async () => {
+  const s = screen({ get_my_profile: withTools(access(["calendar"])), change_my_profile: started() }, { account: "google" });
+  const text = await s.text();
+  assert.match(text, /Gmail \| Read, draft and send your email \| Not chosen/); assert.match(text, /Calendar \| See and book your events \| On/);
+  assert.doesNotMatch(text, /Not allowed|Partial|send mail/);
+  await s.click("Change tools"); assert.deepEqual(s.changes(), [], "nothing is asked until they continue");
+  await s.click("Gmail"); await s.click("Continue to Google");
+  assert.deepEqual(s.changes()[0], { action: "start", provider: "google", email, googleTools: ["gmail", "calendar"] });
+});
+
+test("the header names only the tools that are on, and turning changes on keeps the same tools", async () => {
+  const held = withTools(access(["calendar"]), { standingReason: "ok" });
+  held.connections = [google({ writeScopesGranted: false })];
+  const s = screen({ get_my_profile: held, change_my_profile: started({ requestWrites: true }) }, { account: "google" });
+  assert.equal((await s.text()).split("Gmail, Calendar, Drive").length, 1);
+  await s.pick("Read and edit");
+  assert.deepEqual(s.changes(), [{ action: "start", provider: "google", email, requestWrites: true, googleTools: ["calendar"] }]);
+});
+
+test("starting an unfinished Google sign-in again asks for the same tools", async () => {
+  const s = screen({ get_my_profile: profile({ pendingConnections: [{ id: "old", provider: "google", email, requestWrites: false, googleTools: ["drive"] }] }), change_my_profile: started() }, { account: "google" });
+  await s.click("Start again");
+  assert.deepEqual(s.changes()[0].googleTools, ["drive"]);
 });
 
 test("the wrong address, an expired link or a link that isn't a web page ends the sign-in and says why", async () => {
@@ -256,6 +292,8 @@ test("a profile change carries only its own fields, and an app must be one Black
   assert.equal(calls.length, 0);
   await call("change_my_profile", { action: "app", clientId: "codex", allow: true });
   assert.deepEqual(calls, [["change_my_profile", { action: "app", clientId: "codex", allow: true }]], "no agent is named as the one asking");
+  await call("change_my_profile", { action: "start", provider: "google", email, googleTools: ["gmail"] });
+  assert.deepEqual(calls.at(-1)[1].googleTools, ["gmail"], "the tools they picked go with the sign-in");
 });
 
 test("a change must name a key or an agent Black 4 just listed as theirs", async () => {

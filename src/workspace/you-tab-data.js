@@ -88,10 +88,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    async connect(account, address, { requestWrites = false } = {}) {
+    async connect(account, address, { requestWrites = false, googleTools = null } = {}) {
       let link = null;
       await change(`connect:${account.provider}`, async () => {
-        const { connect } = await ask("change_my_profile", { action: "start", provider: account.provider, email: address.trim(), ...(requestWrites ? { requestWrites: true } : {}) });
+        const { connect } = await ask("change_my_profile", { action: "start", provider: account.provider, email: address.trim(), ...(requestWrites ? { requestWrites: true } : {}), ...(googleTools?.length ? { googleTools } : {}) });
         if (!connect?.id || !/^https:\/\//.test(connect.connectLink ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again.");
         state.signIn?.cancel?.();
         link = connect.connectLink;

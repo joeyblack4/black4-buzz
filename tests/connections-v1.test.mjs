@@ -433,10 +433,10 @@ test("YouView lists all six Google personal services and distinguishes provider 
     { businessId: "meadowlark", params: { account: "google" }, openExternal: () => {}, copyText: async () => {} },
   );
   const rendered = await screen.text();
-  assert.match(rendered, /Gmail, Calendar, Drive, Docs, Sheets and Slides/);
-  assert.match(rendered, /Google asks for read and edit permissions up front/);
-  assert.match(rendered, /Black 4 starts read-only until you turn changes on here/);
-  assert.match(rendered, /does not connect company Google tools/);
+  assert.match(rendered, /Gmail \|.*Calendar \|.*Drive \| Your files, with Docs, Sheets and Slides/);
+  assert.match(rendered, /Google asks only for the ones you turn on/);
+  assert.match(rendered, /Black 4 only reads until you turn changes on here/);
+  assert.match(rendered, /doesn't connect your company's Google/);
 });
 
 test("ToolsView AddTool shows For this business scope preview and setupSpec guide before sign-in", async () => {
@@ -657,12 +657,12 @@ test("YouView shows partial Google serviceAccess cleanly without saying stopped 
   );
   const detailText = await detail.text();
   assert.match(detailText, /Partial access/);
-  assert.match(detailText, /Choose Google services/);
-  assert.match(detailText, /Available Black 4 tools/);
-  assert.match(detailText, /Gmail.*Available/);
-  assert.match(detailText, /Docs.*Not granted/);
+  assert.match(detailText, /Change tools/);
+  assert.match(detailText, /Your Google tools/);
+  assert.match(detailText, /Gmail \| Read, draft and send your email \| On/);
+  assert.match(detailText, /Google didn't allow Docs, Sheets, Slides\. \| Partly on/);
   assert.match(detailText, /including sending mail/);
-  assert.match(detailText, /resets your access switch below to read-only/);
+  assert.match(detailText, /tick every box on Google's page/);
   assert.doesNotMatch(detailText, /Stopped working/);
 });
 
@@ -716,9 +716,9 @@ test("YouView Calendar-only Google grant matches Read and edit description to Ca
     { businessId: "meadowlark", params: { account: "google" }, openExternal: () => {}, copyText: async () => {} },
   );
   const rendered = await detail.text();
-  assert.match(rendered, /Calendar.*Available/);
-  assert.match(rendered, /Gmail.*Not granted/);
-  assert.match(rendered, /make changes through the checked tools \(Calendar\)\./);
+  assert.match(rendered, /Calendar \| See and book your events \| On/);
+  assert.match(rendered, /Gmail \| Read, draft and send your email \| Not allowed/);
+  assert.match(rendered, /make changes through the tools that are on \(Calendar\)\./);
   assert.doesNotMatch(rendered, /send mail|edit files/i);
 });
 

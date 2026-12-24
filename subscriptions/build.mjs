@@ -10,7 +10,7 @@ const PROVIDERS = [
   // Claude Code installs with Anthropic's native installer (no Node.js): ~/.local/bin/claude on macOS and Linux,
   // %USERPROFILE%\.local\bin\claude.exe on Windows, which Buzz launches directly. npm's claude.cmd it cannot (and
   // npm itself is npm.cmd there). The Windows installer leaves PATH alone, so the command adds the folder for this user.
-  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "opus", windowsInstall: true,
+  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "", windowsInstall: true,
     install: { program: "bash", args: ["-c", "curl -fsSL https://claude.ai/install.sh | bash"] },
     installWindows: { program: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
       "$ErrorActionPreference = 'Stop'; irm https://claude.ai/install.ps1 | iex; $b = Join-Path $env:USERPROFILE '.local\\bin'; $p = [string][Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $b) { [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $b).TrimStart(';')), 'User') }"] },

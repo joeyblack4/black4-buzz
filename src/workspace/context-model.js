@@ -103,12 +103,13 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
 }
 
 /** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
-function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = false } = {}) {
+function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = null } = {}) {
   if (!businessId) return CONTEXT_HOME;
   const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
   if (brand) return `${base}/brand`;
   if (source) return `${base}?source=1`;
-  if (folders) return `${base}?inbox=sharepoint`;
+  // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
+  if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
   if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
   return base;
 }

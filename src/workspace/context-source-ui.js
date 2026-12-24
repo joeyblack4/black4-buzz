@@ -318,23 +318,28 @@ function contextSourceScreens(React, store, helpers = {}) {
         .catch(() => {});
       return () => { alive = false; };
     }, [businessId]);
-    const open = () => openExternal(contextPlatformUrl(businessId, { folders: true }));
+    const open = (from) => openExternal(contextPlatformUrl(businessId, { folders: from }));
     const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
-    if (saved) return h(ui.Callout, {
+    const drive = h(ui.Row, {
+      title: "Link a Google Drive folder",
+      description: "Read only. Share the folder with your business's own Black 4 address, then choose who can use it. Opens Black 4 in your browser.",
+      trailing: small("Link a Drive folder", () => open("google-drive"), { variant: saved ? "outline" : "prominent" }),
+    });
+    if (saved) return h(ui.Stack, { gap: 2 }, h(ui.Callout, {
       tone: "attention",
       eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
       title: handoff?.headline || "Finish linking your SharePoint folder",
       detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
       action: h(ui.Actions, null,
-        small("Continue", open, { variant: "prominent" }),
+        small("Continue", () => open("sharepoint"), { variant: "prominent" }),
         handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
-    });
+    }), h(ui.Group, null, drive));
     return h(ui.Group, null,
       h(ui.Row, {
         title: "Link a SharePoint folder",
         description: "Read only. Sign in with Microsoft or approve one site, then choose the folder. Opens Black 4 in your browser.",
-        trailing: small("Link a folder", open, { variant: "prominent" }),
-      }));
+        trailing: small("Link a folder", () => open("sharepoint"), { variant: "prominent" }),
+      }), drive);
   }
 
   function ContextSourceView({
@@ -405,7 +410,7 @@ function contextSourceScreens(React, store, helpers = {}) {
           mark: h(ui.GlyphTile, { glyph: standing.where === "sharepoint" ? "link" : "bulb", label: standing.title }),
           title: standing.title,
           detail: standing.where === "black4"
-            ? "Black 4 keeps your context by default. To let agents read files you already have in SharePoint, link their folder."
+            ? "Black 4 keeps your context by default. To let agents read files you already have in SharePoint or Google Drive, link their folder."
             : standing.detail || undefined,
           status: h(ui.SignalPill, { tone: standingToneVal }, standing.word),
           action: m && permissions.sync ? small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }) : undefined,

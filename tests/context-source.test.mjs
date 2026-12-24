@@ -364,7 +364,10 @@ test("ContextSourceView renders connected SharePoint status, late writes, and ad
   };
   assert.ok(press(first.tree, "Link a folder"));
   assert.deepEqual(first.opened, ["https://app.black4.ai/businesses/alpine/context?inbox=sharepoint"]);
-  assert.doesNotMatch(viewerText, /Link a SharePoint folder/);
+  assert.match(first.text, /Link a Google Drive folder/);
+  assert.ok(press(first.tree, "Link a Drive folder"));
+  assert.equal(first.opened[1], "https://app.black4.ai/businesses/alpine/context?inbox=google-drive");
+  assert.doesNotMatch(viewerText, /Link a (?:SharePoint|Google Drive) folder/);
 
   // A move already under way shows its steps straight away.
   const { text: adminText } = draw({ state: "awaiting_decision", folderPath: "Documents/Context", documents: 2, stays: 0 });

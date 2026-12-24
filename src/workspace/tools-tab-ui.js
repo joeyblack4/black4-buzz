@@ -275,8 +275,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); setWorksAs(""); } }, "Choose another");
       const typed = store.canTakeKeys && (picked.way === "key" || chosen?.key);
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
+      const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -408,6 +409,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const accessOptions = canWrite ? ACCESS : ACCESS.filter((choice) => !choice.writes);
     const policyIssue = standing.reason === "reads_off" || cleanupPending || nextIntent?.kind === "open_policy";
     const verifyIssue = standing.reason === "verification_failed" || standing.standing === "unknown" || nextIntent?.kind === "run_verify";
+    const folders = toolsFolderProduct(connection);
     const headerAction = !permissions.manage ? undefined
       : managedInternal
         ? (isManagedWarehouse && openTab ? small("Open Data", () => openTab("data", { businessId }), { disabled: busy }) : undefined)
@@ -440,7 +442,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       }),
       handoff
         ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage && !managedInternal && !cleanupPending ? () => store.verify(businessId, connection) : null })
-        : managedInternal
+        : managedInternal && !folders
           ? h(ui.Notice, { title: `Managed by Black 4` }, ui.Line("Platform Control brokers access for this connection automatically — no separate sign-in or reconnect is needed."))
         : status === "attention" ? h(ui.Callout, {
             tone: "attention",
@@ -459,6 +461,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                   ? `Run a check to confirm ${label} is working before reconnecting.`
                   : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
           }) : null,
+      folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
+        title: "Folders",
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
+        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+      })) : null,
       view?.usage || fundingExplanation
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
         : null,
@@ -638,7 +645,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
-      const label = toolsName(c.displayName);
+      const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
+      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });

@@ -1993,6 +1993,8 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
     const viewer = await screenFor([connection], { tool: connection.id }, false);
     assert.doesNotMatch(await viewer.text(), /Choose folders/);
   }
+  const add = await screenFor([], { view: "add" });
+  assert.match(await add.text(), /Google Drive/);
   const broken = await screenFor([{ ...sharepoint, status: "disconnected", connectionView: { version: 1, slot: "business", standing: "attention", nextIntent: { kind: "open_setup", label: "Reconnect" }, reasonMessage: "Sign in again." } }], { tool: "conn-sp" });
   await broken.click("Reconnect");
   assert.equal(opened.pop(), at("sharepoint"));

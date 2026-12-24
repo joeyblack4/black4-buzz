@@ -275,8 +275,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); setWorksAs(""); } }, "Choose another");
       const typed = store.canTakeKeys && (picked.way === "key" || chosen?.key);
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
+      const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -291,17 +292,18 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
+          description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
           h(ui.Row, {
             title: "For this business",
             description: scopeHint,
             trailing: personalEcosystem && openTab ? small("Open your accounts", () => openTab("you", { businessId })) : undefined,
           }),
-          capabilityLine || caps.publishBoundary ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
-          guide?.whoCanCreate ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
-        h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
-        h(ExplanationNote, { explanation: caps.spendExplanation, title: "Why spend is shown this way" }),
-        h(ExplanationNote, { explanation: caps.guideExplanation, title: "Why this setup is required" }),
+          !folders && (capabilityLine || caps.publishBoundary) ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
+          guide?.whoCanCreate && !folders ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
+        folders ? null : h(React.Fragment, null,
+          h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
+          h(ExplanationNote, { explanation: caps.spendExplanation, title: "Why spend is shown this way" }),
+          h(ExplanationNote, { explanation: caps.guideExplanation, title: "Why this setup is required" })),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
         question?.setup ? null : h(Steps, { setup: fallbackSetup }),
         !question || state.signIn ? null : question.choices
@@ -408,6 +410,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const accessOptions = canWrite ? ACCESS : ACCESS.filter((choice) => !choice.writes);
     const policyIssue = standing.reason === "reads_off" || cleanupPending || nextIntent?.kind === "open_policy";
     const verifyIssue = standing.reason === "verification_failed" || standing.standing === "unknown" || nextIntent?.kind === "run_verify";
+    const folders = toolsFolderProduct(connection);
     const headerAction = !permissions.manage ? undefined
       : managedInternal
         ? (isManagedWarehouse && openTab ? small("Open Data", () => openTab("data", { businessId }), { disabled: busy }) : undefined)
@@ -433,14 +436,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
-        title: connection.connectedAccountLabel || label,
+        title: folders === "google-drive" ? label : connection.connectedAccountLabel || label,
         status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
-        detail: detailLine,
+        detail: folders === "google-drive" && status === "active" ? "Files stay in Google Drive. Nothing is copied or changed." : detailLine,
         action: headerAction,
       }),
       handoff
         ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage && !managedInternal && !cleanupPending ? () => store.verify(businessId, connection) : null })
-        : managedInternal
+        : managedInternal && !folders
           ? h(ui.Notice, { title: `Managed by Black 4` }, ui.Line("Platform Control brokers access for this connection automatically — no separate sign-in or reconnect is needed."))
         : status === "attention" ? h(ui.Callout, {
             tone: "attention",
@@ -459,10 +462,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                   ? `Run a check to confirm ${label} is working before reconnecting.`
                   : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
           }) : null,
-      view?.usage || fundingExplanation
+      folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
+        title: "Folders",
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
+        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+      })) : null,
+      // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
+      !folders && (view?.usage || fundingExplanation)
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
         : null,
-      detailCaps?.spendLabel || detailCaps?.spendExplanation
+      !folders && (detailCaps?.spendLabel || detailCaps?.spendExplanation)
         ? h(ui.Stack, { gap: 2 },
             detailCaps.spendLabel ? h(ui.Group, null, h(ui.Row, {
               title: "Spend",
@@ -470,7 +479,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             })) : null,
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
-      effects ? h(EffectsPanel, { effects }) : null,
+      effects && !folders ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
@@ -546,8 +555,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 })))) : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
-      status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      folders || status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
+      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
@@ -638,7 +647,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
-      const label = toolsName(c.displayName);
+      const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
+      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });

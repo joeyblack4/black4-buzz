@@ -317,7 +317,7 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
 
 const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
 const GENERIC_UNVERIFIED_SIGNIN = /^check this sign-in\b/i;
-const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger"]);
+const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger", "google-drive-folders"]);
 const TOOLS_READ_ONLY_CONNECTORS = new Set([
   "ahrefs",
   "gitlab",
@@ -325,7 +325,14 @@ const TOOLS_READ_ONLY_CONNECTORS = new Set([
   "openai",
   "mdw-warehouse",
   "microsoft-sharepoint",
+  "google-drive-folders",
 ]);
+/** Tools whose folders are chosen on Black 4's one folder screen, and the name that screen opens by. */
+const TOOLS_FOLDERS = Object.freeze({ "microsoft-sharepoint": "sharepoint", "google-drive-folders": "google-drive" });
+export function toolsFolderProduct(tool) {
+  const name = String(tool?.connectorName ?? tool?.name ?? tool?.catalogId ?? "").trim().toLowerCase().replace(/^catalog-/, "");
+  return Object.hasOwn(TOOLS_FOLDERS, name) ? TOOLS_FOLDERS[name] : null;
+}
 
 /** True for Black 4-managed runtime-native connections (e.g., Black 4 Data Warehouse, Work Ledger)
  * whose credentials are brokered by Platform Control and must never use generic OAuth/verify controls. */
@@ -383,6 +390,8 @@ export function toolsRowSubtitle(connection) {
   const status = toolsStatus(connection);
   const summary = connectionSummaryLine(connection);
   const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  // Its account is the address folders are shared with, which means nothing in a list.
+  if (toolsFolderProduct(connection) === "google-drive") return status === "attention" && summary ? summary : "Shared folders";
   if (toolsIsManagedInternal(connection)) {
     if (account) return account;
     return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)
@@ -526,6 +535,8 @@ export function toolsTakesKey(connector) {
 /** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page.
  * Prefers server `setupSpec.modes` over legacy hardcoded IDs. */
 export function toolsConnectWay(connector) {
+  // Letting Black 4 in and choosing the folder happen together, on that one screen.
+  if (toolsFolderProduct(connector)) return "web";
   const modes = Array.isArray(connector?.setupSpec?.modes) ? connector.setupSpec.modes : [];
   if (modes.length) {
     if (modes.includes("oauth_redirect")) return "signin";
@@ -563,7 +574,7 @@ export function toolsAddable(catalog, connections = []) {
   return (Array.isArray(catalog) ? catalog : [])
     // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
     .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
-      && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
+      && c.catalogId !== "catalog-google-marketing" && (/^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? "") || toolsFolderProduct(c)))
     .filter((c) => {
       const caps = catalogEntryCapabilities(c);
       return !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId) || caps.supportsMultiInstance;

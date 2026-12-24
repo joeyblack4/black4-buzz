@@ -586,6 +586,9 @@ test("ContextSourceView shows a saved SharePoint setup and continues it on the o
   assert.equal(copied[0], "Please approve Black 4 on the Operations SharePoint site.");
   await screen.click("Continue");
   assert.deepEqual(opened, ["https://app.black4.ai/businesses/meadowlark/context?inbox=sharepoint"]);
+  // Google Drive needs nobody in IT, so a waiting SharePoint setup never hides it.
+  await screen.click("Link a Drive folder");
+  assert.equal(opened[1], "https://app.black4.ai/businesses/meadowlark/context?inbox=google-drive");
   assert.deepEqual(calls, [{ read: "links" }]);
 });
 
@@ -1950,4 +1953,50 @@ test("ToolDetail handles cleanup_pending ahead of disconnected pause: refreshes 
   await screen.settle();
   assert.equal(calls.filter(([name]) => name === "start_connection").length, 1);
   assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
+});
+
+test("SharePoint and Google Drive folders both open Black 4's one folder screen from Tools", async () => {
+  const opened = [], calls = [];
+  const row = (id, name, displayName, extra = {}) => ({ id, businessId: "harbor", catalogId: `catalog-${name}`, connectorName: name, displayName, status: "active",
+    access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" }, connectionView: { version: 1, slot: "business", standing: "ready", reasonMessage: "This account is connected." }, ...extra });
+  const drive = row("conn-drive", "google-drive-folders", "Google Drive");
+  const sharepoint = row("conn-sp", "microsoft-sharepoint", "Microsoft SharePoint");
+  const catalog = [
+    { catalogId: "catalog-google-drive-folders", name: "google-drive-folders", displayName: "Google Drive", category: "productivity", authType: "service-account", status: "active", providerConfigured: true },
+    { catalogId: "catalog-microsoft-sharepoint", name: "microsoft-sharepoint", displayName: "Microsoft SharePoint", category: "productivity", authType: "oauth2", status: "active", providerConfigured: true },
+    { catalogId: "catalog-microsoft-context", name: "microsoft-context", displayName: "Microsoft SharePoint (Context)", category: "productivity", authType: "service-account", status: "active", providerConfigured: true },
+  ];
+  assert.equal(toolsCanWrite(drive), false);
+  assert.equal(toolsRowSubtitle({ ...drive, connectedAccountLabel: "files-1a2b@black4-drive.example" }), "Shared folders");
+  // The storage connection behind an IT approval is not a tool to add; the two folder products are, by the same screen.
+  assert.deepEqual(toolsAddable(catalog, []).map((c) => [c.catalogId, c.way]), [["catalog-google-drive-folders", "web"], ["catalog-microsoft-sharepoint", "web"]]);
+  assert.deepEqual(toolsAddable(catalog, [drive]).map((c) => c.catalogId), ["catalog-microsoft-sharepoint"]);
+
+  const screenFor = async (connections, params, manage = true) => {
+    const store = toolsTabStore(async (name) => {
+      calls.push(name);
+      if (name === "get_business_connections") return { connections };
+      if (name === "list_integration_catalog") return { connectors: catalog };
+      return name === "list_treg_resources" ? { logins: [] } : {};
+    });
+    await store.load("harbor", { manage });
+    return drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage, people: false } }).ToolsView,
+      { businessId: "harbor", params, openExternal: (url) => opened.push(url), openTab: () => {} });
+  };
+  const at = (from) => `https://app.black4.ai/businesses/harbor/context?inbox=${from}`;
+  for (const [connection, from] of [[drive, "google-drive"], [sharepoint, "sharepoint"]]) {
+    const screen = await screenFor([connection], { tool: connection.id });
+    assert.doesNotMatch(await screen.text(), connection === drive ? /Read and edit|Platform Control brokers|Check now|Disconnect|sign in again/i : /Read and edit/);
+    assert.doesNotMatch(await screen.text(), /Payer|Pricing unknown|guardrails|Who can use it/, "each folder says who can use it, on that one screen");
+    await screen.click("Choose folders");
+    assert.equal(opened.pop(), at(from));
+    const viewer = await screenFor([connection], { tool: connection.id }, false);
+    assert.doesNotMatch(await viewer.text(), /Choose folders/);
+  }
+  const add = await screenFor([], { view: "add" });
+  assert.match(await add.text(), /Google Drive/);
+  const broken = await screenFor([{ ...sharepoint, status: "disconnected", connectionView: { version: 1, slot: "business", standing: "attention", nextIntent: { kind: "open_setup", label: "Reconnect" }, reasonMessage: "Sign in again." } }], { tool: "conn-sp" });
+  await broken.click("Reconnect");
+  assert.equal(opened.pop(), at("sharepoint"));
+  assert.ok(!calls.includes("start_connection"), "Buzz never starts a sign-in of its own for folders");
 });

@@ -435,9 +435,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
-        title: connection.connectedAccountLabel || label,
+        title: folders === "google-drive" ? label : connection.connectedAccountLabel || label,
         status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
-        detail: detailLine,
+        detail: folders === "google-drive" && status === "active" ? "Files stay in Google Drive. Nothing is copied or changed." : detailLine,
         action: headerAction,
       }),
       handoff
@@ -466,10 +466,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
         trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
       })) : null,
-      view?.usage || fundingExplanation
+      // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
+      !folders && (view?.usage || fundingExplanation)
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
         : null,
-      detailCaps?.spendLabel || detailCaps?.spendExplanation
+      !folders && (detailCaps?.spendLabel || detailCaps?.spendExplanation)
         ? h(ui.Stack, { gap: 2 },
             detailCaps.spendLabel ? h(ui.Group, null, h(ui.Row, {
               title: "Spend",
@@ -477,7 +478,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             })) : null,
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
-      effects ? h(EffectsPanel, { effects }) : null,
+      effects && !folders ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
@@ -553,8 +554,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 })))) : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
-      status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      folders || status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
+      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),

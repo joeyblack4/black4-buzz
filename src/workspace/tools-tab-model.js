@@ -317,7 +317,7 @@ export function toolsGroups(connections, { google = null, includeStaff = false }
 
 const GENERIC_CONNECTED_SUMMARY = /^this account is connected\.?(?:\s+check access for each action\.?)?$/i;
 const GENERIC_UNVERIFIED_SIGNIN = /^check this sign-in\b/i;
-const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger"]);
+const TOOLS_MANAGED_INTERNAL = new Set(["mdw-warehouse", "platform-work-ledger", "google-drive-folders"]);
 const TOOLS_READ_ONLY_CONNECTORS = new Set([
   "ahrefs",
   "gitlab",
@@ -390,6 +390,8 @@ export function toolsRowSubtitle(connection) {
   const status = toolsStatus(connection);
   const summary = connectionSummaryLine(connection);
   const account = String(connection?.connectedAccountLabel ?? "").trim() || null;
+  // Its account is the address folders are shared with, which means nothing in a list.
+  if (toolsFolderProduct(connection) === "google-drive") return status === "attention" && summary ? summary : "Shared folders";
   if (toolsIsManagedInternal(connection)) {
     if (account) return account;
     return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)

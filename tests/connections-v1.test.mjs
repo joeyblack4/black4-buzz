@@ -1959,7 +1959,7 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
   const opened = [], calls = [];
   const row = (id, name, displayName, extra = {}) => ({ id, businessId: "harbor", catalogId: `catalog-${name}`, connectorName: name, displayName, status: "active",
     access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" }, connectionView: { version: 1, slot: "business", standing: "ready", reasonMessage: "This account is connected." }, ...extra });
-  const drive = row("conn-drive", "google-drive-folders", "Google Drive", { runtimeProvider: "black4-managed" });
+  const drive = row("conn-drive", "google-drive-folders", "Google Drive");
   const sharepoint = row("conn-sp", "microsoft-sharepoint", "Microsoft SharePoint");
   const catalog = [
     { catalogId: "catalog-google-drive-folders", name: "google-drive-folders", displayName: "Google Drive", category: "productivity", authType: "service-account", status: "active", providerConfigured: true },
@@ -1967,6 +1967,7 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
     { catalogId: "catalog-microsoft-context", name: "microsoft-context", displayName: "Microsoft SharePoint (Context)", category: "productivity", authType: "service-account", status: "active", providerConfigured: true },
   ];
   assert.equal(toolsCanWrite(drive), false);
+  assert.equal(toolsRowSubtitle({ ...drive, connectedAccountLabel: "files-1a2b@black4-drive.example" }), "Shared folders");
   // The storage connection behind an IT approval is not a tool to add; the two folder products are, by the same screen.
   assert.deepEqual(toolsAddable(catalog, []).map((c) => [c.catalogId, c.way]), [["catalog-google-drive-folders", "web"], ["catalog-microsoft-sharepoint", "web"]]);
   assert.deepEqual(toolsAddable(catalog, [drive]).map((c) => c.catalogId), ["catalog-microsoft-sharepoint"]);
@@ -1985,7 +1986,8 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
   const at = (from) => `https://app.black4.ai/businesses/harbor/context?inbox=${from}`;
   for (const [connection, from] of [[drive, "google-drive"], [sharepoint, "sharepoint"]]) {
     const screen = await screenFor([connection], { tool: connection.id });
-    assert.doesNotMatch(await screen.text(), /Read and edit|Platform Control brokers/);
+    assert.doesNotMatch(await screen.text(), connection === drive ? /Read and edit|Platform Control brokers|Check now|Disconnect|sign in again/i : /Read and edit/);
+    assert.doesNotMatch(await screen.text(), /Payer|Pricing unknown|guardrails|Who can use it/, "each folder says who can use it, on that one screen");
     await screen.click("Choose folders");
     assert.equal(opened.pop(), at(from));
     const viewer = await screenFor([connection], { tool: connection.id }, false);

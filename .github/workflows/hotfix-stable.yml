@@ -144,10 +144,17 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
           cd "$RUNNER_TEMP/source"
           ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
-          if [ "$LANE" = feature ]; then
-            # Preserve the actual published subscription bundle, even across packer upgrades.
+          if [ "$LANE" = feature ] || { [ "$LANE" = hotfix ] && git -C "$GITHUB_WORKSPACE" diff --quiet origin/stable "$TARGET_SHA" -- plugins/subscriptions; }; then
+            # Preserve the actual published subscription bundle when unchanged, even across packer upgrades.
             file=black4-local-subscriptions.json
             digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-local-subscriptions.json") | .digest')
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$RUNNER_TEMP/stock" --clobber
+            test "sha256:$(sha256sum "$RUNNER_TEMP/stock/$file" | cut -d' ' -f1)" = "$digest"
+          fi
+          if [ "$LANE" = hotfix ] && git -C "$GITHUB_WORKSPACE" diff --quiet origin/stable "$TARGET_SHA" -- plugins/black4; then
+            # Preserve the actual published Core bundle when a hotfix only touches Local Subscriptions.
+            file=black4-core.json
+            digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-core.json") | .digest')
             gh release download --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$RUNNER_TEMP/stock" --clobber
             test "sha256:$(sha256sum "$RUNNER_TEMP/stock/$file" | cut -d' ' -f1)" = "$digest"
           fi

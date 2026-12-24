@@ -37523,12 +37523,28 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
   })).sort((a, b) => Number(b.here) - Number(a.here) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
 }
 
+/** The Google tools a person picks before signing in, as Black 4 names them. Docs, Sheets and Slides are files in Drive. */
+export const YOU_GOOGLE_TOOLS = Object.freeze([
+  { id: "gmail", label: "Gmail", what: "Read, draft and send your email", services: ["gmail"] },
+  { id: "calendar", label: "Calendar", what: "See and book your events", services: ["calendar"] },
+  { id: "drive", label: "Drive", what: "Your files, with Docs, Sheets and Slides", services: ["drive", "docs", "sheets", "slides"] },
+]);
+/** Each Google tool as the person left it: on, refused on Google's page, or never picked. Null before Black 4 says. */
+export function youGoogleTools(serviceAccess) {
+  if (!Array.isArray(serviceAccess) || !serviceAccess.length) return null;
+  return YOU_GOOGLE_TOOLS.map((tool) => {
+    const rows = serviceAccess.filter((service) => tool.services.includes(service.name)), asked = rows.filter((service) => service.asked);
+    const missing = asked.filter((service) => !service.granted);
+    return { ...tool, picked: asked.length > 0, on: asked.length > missing.length, missing: missing.map((service) => service.label) };
+  });
+}
+
 const YOU_ACCOUNTS = Object.freeze([
   {
     provider: "google",
     label: "Google",
     what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
-    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+    providerPermission: "For you only. This doesn't connect your company's Google. Black 4 only reads until you turn changes on here, even though Google's page asks for both.",
   },
   {
     provider: "microsoft",
@@ -37551,7 +37567,7 @@ export function youAccounts(profile) {
     const serviceAccess = Array.isArray(connectionView?.serviceAccess)
       ? connectionView.serviceAccess
           .filter((s) => s && typeof s.name === "string" && typeof s.label === "string")
-          .map((s) => ({ name: s.name, label: s.label, granted: s.granted === true }))
+          .map((s) => ({ name: s.name, label: s.label, granted: s.granted === true, asked: s.asked !== false }))
       : null;
     const status = partialConsent ? "partial"
       : standing === "needs_attention" ? "attention"
@@ -37564,10 +37580,11 @@ export function youAccounts(profile) {
       standingReason,
       partialConsent,
       serviceAccess,
+      tools: account.provider === "google" ? youGoogleTools(serviceAccess) : null,
       writes: !!held?.writesEnabled,
       canWrite: !!held?.writeScopesGranted,
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
-      unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
+      unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites, googleTools: Array.isArray(unfinished.googleTools) ? unfinished.googleTools : null } : null,
       leftover: !!of(profile?.pendingCleanupProviders, account.provider),
       approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
       connectionView,
@@ -37705,10 +37722,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    async connect(account, address, { requestWrites = false } = {}) {
+    async connect(account, address, { requestWrites = false, googleTools = null } = {}) {
       let link = null;
       await change(`connect:${account.provider}`, async () => {
-        const { connect } = await ask("change_my_profile", { action: "start", provider: account.provider, email: address.trim(), ...(requestWrites ? { requestWrites: true } : {}) });
+        const { connect } = await ask("change_my_profile", { action: "start", provider: account.provider, email: address.trim(), ...(requestWrites ? { requestWrites: true } : {}), ...(googleTools?.length ? { googleTools } : {}) });
         if (!connect?.id || !/^https:\/\//.test(connect.connectLink ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again.");
         state.signIn?.cancel?.();
         link = connect.connectLink;
@@ -37851,39 +37868,47 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           copy("Copy link: read and edit", "write", account.approval.readWriteUrl)))) : null);
   }
 
+  /** Which Google tools to ask for. The last one stays on: a sign-in to nothing isn't one. */
+  function GooglePicker({ picked, onChange }) {
+    return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which tools?", subtitle: "Google asks only for the ones you turn on." }),
+      h(ui.Group, null, ...YOU_GOOGLE_TOOLS.map((tool) => h(ui.SwitchRow, { key: tool.id, label: tool.label, description: tool.what, checked: picked.includes(tool.id),
+        disabled: !!store.state.busy || (picked.length === 1 && picked[0] === tool.id),
+        onCheckedChange: (on) => onChange(YOU_GOOGLE_TOOLS.map((one) => one.id).filter((id) => id === tool.id ? on : picked.includes(id))) }))));
+  }
   function AccountDetail({ account, openExternal, copyText, onDraft }) {
     const { me, signIn, busy } = store.state, waiting = signIn?.provider === account.provider ? signIn : null;
     const [address, setAddress] = React.useState(() => account.email ?? me?.email ?? ""), typed = address.trim().toLowerCase() !== String(account.email ?? me?.email ?? "").toLowerCase();
     React.useEffect(() => { onDraft(!waiting && account.status !== "active" && typed); return () => onDraft(false); }, [waiting, account.status, typed]);
+    const google = account.provider === "google", held = account.tools?.filter((tool) => tool.picked).map((tool) => tool.id);
+    const [picked, setPicked] = React.useState(() => held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)), [choosing, setChoosing] = React.useState(false);
     const connect = async (to, options) => { const link = await store.connect(account, to, options); if (link) openExternal(link); };
     const starting = busy === `connect:${account.provider}`;
     if (waiting || account.unfinished) {
       const asked = waiting ?? account.unfinished;
       return h(ui.Notice, { title: `Finish signing in to ${account.label}` }, h(ui.Stack, { gap: 2 },
         ui.Line(waiting ? `Sign in as ${asked.email} in your browser. This screen notices when you're done.` : `You started signing in as ${asked.email} and didn't finish.`),
-        h(ui.Actions, null, waiting ? small("Open sign-in again", () => openExternal(waiting.link)) : small("Start again", () => connect(asked.email, { requestWrites: asked.requestWrites }), { loading: starting, disabled: !!busy }),
+        h(ui.Actions, null, waiting ? small("Open sign-in again", () => openExternal(waiting.link)) : small("Start again", () => connect(asked.email, { requestWrites: asked.requestWrites, googleTools: asked.googleTools }), { loading: starting, disabled: !!busy }),
           waiting ? small("Check now", () => { void store.check(waiting); }, { loading: waiting.checking }) : small("I finished it", () => { void store.finish(account); }, { loading: busy === `finish:${account.provider}`, disabled: !!busy }),
           small("Cancel", () => { void store.cancelSignIn(account); }, { variant: "ghost", disabled: !!busy }))));
     }
     const leftover = account.leftover ? h(ui.Notice, { title: "One step left to remove your old sign-in" }, h(ui.Stack, { gap: 2 }, ui.Line("Nothing can use it any more. Black 4 still has to delete the saved sign-in."),
       h(ui.Actions, null, small("Finish removing it", () => { void store.cleanUp(account); }, { loading: busy === `cleanup:${account.provider}`, disabled: !!busy })))) : null;
     if (account.status === "none") return h(ui.Stack, { gap: 4 }, leftover,
-      ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
-      account.providerPermission ? ui.Line(account.providerPermission) : null,
+      ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${google ? "email, calendar or files" : account.what}. They can't change anything until you say so.`),
+      google ? h(GooglePicker, { picked, onChange: setPicked }) : account.providerPermission ? ui.Line(account.providerPermission) : null,
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address, google ? { googleTools: picked } : undefined); } }, `Continue to ${account.label}`)),
+      google ? ui.Line(account.providerPermission) : null,
       h(Approval, { account, copyText, email: address }));
-    const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
+    const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true, ...(google && held?.length ? { googleTools: held } : {}) }); else void store.setWrites(account, writes); };
     const acctTone = (account.status === "attention" || account.status === "partial") ? "attention" : "good";
     const statusLabel = account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : account.access;
     const headerDetail = account.status === "partial"
       ? (account.reasonMessage || "Some tools were not granted during sign-in. Reconnect to add them.")
       : account.status === "attention"
         ? (account.reasonMessage || "Stopped working. Sign in again to fix it.")
-        : account.what;
-    const actionLabel = account.partialConsent
-      ? (account.connectionView?.nextAction?.label || "Choose Google services")
-      : "Reconnect";
+        : account.tools ? account.tools.filter((tool) => tool.on).map((tool) => tool.label).join(", ") : account.what;
+    const actionLabel = google && account.status !== "attention" ? "Change tools" : "Reconnect";
     const grantedServices = Array.isArray(account.serviceAccess)
       ? account.serviceAccess.filter((s) => s.granted)
       : null;
@@ -37891,8 +37916,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const hasGmail = grantedServices ? grantedServices.some((s) => s.name === "gmail") : true;
     const editDescription = partialServices
       ? (grantedServices?.length
-        ? `Approved apps and agents can make changes through the checked tools (${grantedServices.map((s) => s.label).join(", ")})${hasGmail ? ", including sending mail" : ""}. Adding tools resets access to read-only.`
-        : "No services are currently granted. Choose Google services above to allow changes.")
+        ? `Approved apps and agents can make changes through the tools that are on (${grantedServices.map((s) => s.label).join(", ")})${hasGmail ? ", including sending mail" : ""}. Adding tools resets access to read-only.`
+        : "Google didn't allow any tool yet. Press Change tools above.")
       : (account.canWrite
         ? "Approved apps and agents can draft, send mail, and edit files directly."
         : `Approved apps and agents can draft, send mail, and edit files directly. ${account.label} asks you to approve write permissions.`);
@@ -37902,16 +37927,17 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         title: account.email,
         detail: headerDetail,
         status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
-        action: small(actionLabel, () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { variant: account.status === "attention" || account.status === "partial" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
+        action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
       }),
-      account.serviceAccess?.length ? h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Available Black 4 tools" }),
-        h(ui.Group, null, ...account.serviceAccess.map((service) => h(ui.Row, {
-          key: service.name,
-          title: service.label,
-          trailing: h(ui.SignalPill, { tone: service.granted ? "good" : "off" }, service.granted ? "Available" : "Not granted"),
-        }))),
-        account.partialConsent ? ui.Line("Reconnecting to add more services resets your access switch below to read-only.") : null) : null,
+      choosing ? h(ui.Stack, { gap: 3 }, h(GooglePicker, { picked, onChange: setPicked }),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Continue to Google"),
+          small("Cancel", () => { setPicked(held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)); setChoosing(false); }, { variant: "ghost", disabled: !!busy })),
+        account.writes ? ui.Line("This sets Google back to read only. You can turn changes on again after.") : null)
+        : account.tools ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your Google tools" }),
+          h(ui.Group, null, ...account.tools.map((tool) => h(ui.Row, { key: tool.id, title: tool.label,
+            description: tool.on && tool.missing.length ? `Google didn't allow ${tool.missing.join(", ")}.` : tool.what,
+            trailing: h(ui.SignalPill, { tone: !tool.picked ? "off" : tool.missing.length ? "attention" : "good" }, !tool.picked ? "Not chosen" : !tool.on ? "Not allowed" : tool.missing.length ? "Partly on" : "On") }))),
+          account.partialConsent ? ui.Line("To fix it, press Change tools and tick every box on Google's page.") : null) : null,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
           { id: "read", title: "Read only", description: "Black 4 blocks changes. Approved apps and agents can look things up only." },
@@ -42413,7 +42439,7 @@ export function workspaceCall(scope, current, invoke) {
         && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
       // Allowing an app opens the person's own mail to it, so it must be one Black 4 just showed them.
       change_my_profile: () => ({
-        start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
+        start: () => only("action", "provider", "email", "requestWrites", "googleTools"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
       })[args.action]?.() === true,

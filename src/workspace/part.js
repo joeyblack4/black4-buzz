@@ -373,7 +373,7 @@ export function workspaceCall(scope, current, invoke) {
         && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
       // Allowing an app opens the person's own mail to it, so it must be one Black 4 just showed them.
       change_my_profile: () => ({
-        start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
+        start: () => only("action", "provider", "email", "requestWrites", "googleTools"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
       })[args.action]?.() === true,

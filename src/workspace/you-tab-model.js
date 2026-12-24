@@ -56,12 +56,28 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
   })).sort((a, b) => Number(b.here) - Number(a.here) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
 }
 
+/** The Google tools a person picks before signing in, as Black 4 names them. Docs, Sheets and Slides are files in Drive. */
+export const YOU_GOOGLE_TOOLS = Object.freeze([
+  { id: "gmail", label: "Gmail", what: "Read, draft and send your email", services: ["gmail"] },
+  { id: "calendar", label: "Calendar", what: "See and book your events", services: ["calendar"] },
+  { id: "drive", label: "Drive", what: "Your files, with Docs, Sheets and Slides", services: ["drive", "docs", "sheets", "slides"] },
+]);
+/** Each Google tool as the person left it: on, refused on Google's page, or never picked. Null before Black 4 says. */
+export function youGoogleTools(serviceAccess) {
+  if (!Array.isArray(serviceAccess) || !serviceAccess.length) return null;
+  return YOU_GOOGLE_TOOLS.map((tool) => {
+    const rows = serviceAccess.filter((service) => tool.services.includes(service.name)), asked = rows.filter((service) => service.asked);
+    const missing = asked.filter((service) => !service.granted);
+    return { ...tool, picked: asked.length > 0, on: asked.length > missing.length, missing: missing.map((service) => service.label) };
+  });
+}
+
 const YOU_ACCOUNTS = Object.freeze([
   {
     provider: "google",
     label: "Google",
     what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
-    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+    providerPermission: "For you only. This doesn't connect your company's Google. Black 4 only reads until you turn changes on here, even though Google's page asks for both.",
   },
   {
     provider: "microsoft",
@@ -84,7 +100,7 @@ export function youAccounts(profile) {
     const serviceAccess = Array.isArray(connectionView?.serviceAccess)
       ? connectionView.serviceAccess
           .filter((s) => s && typeof s.name === "string" && typeof s.label === "string")
-          .map((s) => ({ name: s.name, label: s.label, granted: s.granted === true }))
+          .map((s) => ({ name: s.name, label: s.label, granted: s.granted === true, asked: s.asked !== false }))
       : null;
     const status = partialConsent ? "partial"
       : standing === "needs_attention" ? "attention"
@@ -97,10 +113,11 @@ export function youAccounts(profile) {
       standingReason,
       partialConsent,
       serviceAccess,
+      tools: account.provider === "google" ? youGoogleTools(serviceAccess) : null,
       writes: !!held?.writesEnabled,
       canWrite: !!held?.writeScopesGranted,
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
-      unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
+      unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites, googleTools: Array.isArray(unfinished.googleTools) ? unfinished.googleTools : null } : null,
       leftover: !!of(profile?.pendingCleanupProviders, account.provider),
       approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
       connectionView,

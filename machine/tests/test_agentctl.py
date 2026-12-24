@@ -56,6 +56,26 @@ if args[:1] == ["setup-token"]:
 if args[:1] == ["--help"]:  # the line 2.1.303 prints
     print("  --effort <level>                      Effort level for the current session\\n                                        (low, medium, high, xhigh, max)")
     sys.exit(0)
+if "--input-format" in args and "stream-json" in args:
+    home = os.environ["HOME"]
+    with open(os.path.join(home, "listings.txt"), "a") as f: f.write("claude\\n")
+    if os.path.exists(os.path.join(home, "claude-no-stream-models")):
+        sys.exit(1)
+    line = sys.stdin.readline()
+    req = json.loads(line) if line.strip() else {{}}
+    rid = req.get("request_id", "init")
+    efforts = ["low", "medium", "high", "xhigh", "max"]
+    models = [
+        {{"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable 5.2", "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6", "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "overflow": True, "supportsEffort": True, "supportedEffortLevels": efforts}},
+        {{"value": "claude-haiku-4-5-20251001", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5", "overflow": True}},
+    ]
+    print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{"models": models}}}}}}), flush=True)
+    sys.exit(0)
 if "-p" in args:
     token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     model = args[args.index("--model") + 1] if "--model" in args else "claude-sonnet-5-5"
@@ -1067,10 +1087,10 @@ class SelfChange(Base):
         self.assertEqual(self.a.running(agent), pid, "not restarted under the turn that asked")
         self.assertEqual(spawned, [agent.name])
         self.assertTrue(self.a.applying(agent))
-        r = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        r = self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")
         self.assertEqual((r["applies"], r["modelChosen"]), ("after this turn", True))
         self.assertEqual(r["model"], "claude-fable-5-2", "a running agent reports what it runs until it restarts")
-        self.assertEqual(self.a.read_settings(agent)["model"], "opus", "saved")
+        self.assertEqual(self.a.read_settings(agent)["model"], "claude-opus-5-5", "saved")
         self.assertEqual(self.req(op="instructions.set", pubkey=agent.name, instructions="Be brief.")["applies"], "after this turn")
         r = self.req(op="start", pubkey=agent.name)
         self.assertEqual((r["pid"], r["applies"]), (pid, "after this turn"))
@@ -3674,9 +3694,11 @@ class ModelAndEffort(DeviceBase):
         rows = {h["id"]: h for h in r["harnesses"]}
         self.assertEqual(set(rows), {"claude", "codex", "grok", "qwen", "antigravity"}, "Goose takes no model")
         self.assertEqual((rows["qwen"]["models"], rows["qwen"]["checked"]), ([], False), "no key yet: nothing to list")
-        self.assertEqual([m["id"] for m in rows["claude"]["models"]], ["claude-fable-5-2", "sonnet", "fable", "opus", "haiku"])
+        self.assertEqual([m["id"] for m in rows["claude"]["models"]],
+                         ["claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5-6", "claude-haiku-5-5", "claude-haiku-4-5-20251001"])
         self.assertEqual(rows["claude"]["models"][0]["label"], "Fable 5.2")
         self.assertEqual(rows["claude"]["models"][0]["efforts"], ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(rows["claude"]["models"][-1], {"id": "claude-haiku-4-5-20251001", "label": "Haiku 4.5", "efforts": []})
         self.assertEqual([m["id"] for m in rows["codex"]["models"]], ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"], "hidden rows left out")
         self.assertEqual(rows["codex"]["models"][4]["efforts"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual([m["id"] for m in rows["grok"]["models"]], ["grok-4.7", "grok-4.5"])
@@ -3706,8 +3728,8 @@ class ModelAndEffort(DeviceBase):
         (self.home / "refuse-claude-fable-5-2").write_text("x")
         row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
         self.assertNotIn("claude-fable-5-2", [m["id"] for m in row["models"]])
-        self.assertEqual((row["model"], row["effort"]), ("fable", "high"))
-        self.assertEqual(row["note"], "claude-fable-5-2 is not offered here; fable runs instead.")
+        self.assertEqual((row["model"], row["effort"]), ("claude-sonnet-5-6", "high"))
+        self.assertEqual(row["note"], "claude-fable-5-2 is not offered here; claude-sonnet-5-6 runs instead.")
 
     def test_a_busy_api_proves_nothing_and_the_default_still_applies(self):
         (self.home / "busy-claude-fable-5-2").write_text("x")
@@ -3751,19 +3773,39 @@ class ModelAndEffort(DeviceBase):
 
     def test_a_chosen_model_and_effort_are_stored_applied_and_reported(self):
         self.listed()
+        refused = self.req(op="provision", name="Alias", community="wss://relay.example.com",
+                           config={"harness": "claude", "model": "opus", "effort": "max"})
+        self.assertFalse(refused["ok"])
+        self.assertIn("rolling and cannot be pinned", refused["error"])
         r = self.req(op="provision", name="Picked", community="wss://relay.example.com",
-                     config={"harness": "claude", "model": "opus", "effort": "max"})
+                     config={"harness": "claude", "model": "claude-opus-5-5", "effort": "max"})
         self.assertTrue(r["ok"], r)
         agent = self.a.AGENTS / r["pubkey"]
         s = self.a.read_settings(agent)
-        self.assertEqual((s["model"], s["effort"]), ("opus", "max"))
+        self.assertEqual((s["model"], s["effort"]), ("claude-opus-5-5", "max"))
         s["auth"] = ["auth", "a" * 64, "", "b" * 128]; self.a.write_settings(agent, s)
         env = self.env_of(agent)
-        self.assertEqual((env["ANTHROPIC_MODEL"], env["CLAUDE_CODE_EFFORT_LEVEL"]), ("opus", "max"))
+        self.assertEqual((env["ANTHROPIC_MODEL"], env["CLAUDE_CODE_EFFORT_LEVEL"]), ("claude-opus-5-5", "max"))
         status = self.req(op="status", pubkey=agent.name)
-        self.assertEqual((status["model"], status["effort"], status["modelChosen"], status["effortChosen"]), ("opus", "max", True, True))
+        self.assertEqual((status["model"], status["effort"], status["modelChosen"], status["effortChosen"]), ("claude-opus-5-5", "max", True, True))
         row = next(a for a in self.req(op="list")["agents"] if a["pubkey"] == agent.name)
-        self.assertEqual((row["model"], row["effort"]), ("opus", "max"))
+        self.assertEqual((row["model"], row["effort"]), ("claude-opus-5-5", "max"))
+
+    def test_legacy_claude_alias_still_starts_with_warning_but_cannot_be_picked(self):
+        self.listed()
+        agent = self.make_agent("claude")
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        env = self.env_of(agent)
+        self.assertEqual(env["ANTHROPIC_MODEL"], "opus")
+        status = self.req(op="status", pubkey=agent.name)
+        self.assertIn("rolling alias", status["modelNote"])
+        self.assertIn("rolling and cannot be pinned", self.req(op="settings.set", pubkey=agent.name, model="opus")["error"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")["ok"])
+
+    def test_claude_falls_back_to_buzz_acp_when_stream_initialize_is_unavailable(self):
+        (self.home / "claude-no-stream-models").write_text("x")
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertEqual([m["id"] for m in row["models"]], ["claude-fable-5-2", "sonnet", "fable", "opus", "haiku"])
 
     def test_changing_them_restarts_the_agent_and_empty_means_the_default(self):
         self.listed()
@@ -3813,8 +3855,8 @@ class ModelAndEffort(DeviceBase):
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="heartbeat.set", pubkey=agent.name, minutes=30)["ok"])
         self.assertIn('model "claude-fable-5-2"', (agent / "heartbeat.md").read_text())
-        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="opus")["ok"])
-        self.assertIn("(your exact model id)", (agent / "heartbeat.md").read_text(), "an alias: the agent names it exactly")
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")["ok"])
+        self.assertIn('model "claude-opus-5-5"', (agent / "heartbeat.md").read_text())
         self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="")["ok"])
         self.assertIn('model "claude-fable-5-2"', self.req(op="heartbeat.get", pubkey=agent.name)["prompt"], "the form shows what it runs")
 
@@ -3852,7 +3894,7 @@ class ModelAndEffort(DeviceBase):
         (self.home / "refuse-claude-fable-5-2").write_text("x")
         agent = self.make_agent("claude")
         env = self.env_of(agent)
-        self.assertEqual(env["ANTHROPIC_MODEL"], "fable", "never a model the sign-in lacks, unseen")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "claude-sonnet-5-6", "never a model the sign-in lacks, unseen")
         self.assertTrue(json.loads((agent / "launch.json").read_text())["checked"])
 
     def test_an_agent_started_unchecked_is_put_right_once_the_listing_is_in(self):
@@ -3867,7 +3909,7 @@ class ModelAndEffort(DeviceBase):
         self.listed()
         self.a.supervise_pass()
         self.assertNotEqual(self.a.running(agent), old)
-        self.assertEqual(self.wait_env(agent)["ANTHROPIC_MODEL"], "fable")
+        self.assertEqual(self.wait_env(agent)["ANTHROPIC_MODEL"], "claude-sonnet-5-6")
         self.assertTrue(self.req(op="status", pubkey=agent.name)["modelChecked"])
         # Its own choice, not offered: stopped and said, not left failing every turn.
         other = self.make_agent("claude")
@@ -3964,6 +4006,8 @@ class ModelLevers(unittest.TestCase):
     def test_labels_and_effort_order(self):
         self.assertEqual(self.a.claude_label("claude-fable-5-2"), "Fable 5.2")
         self.assertEqual(self.a.claude_label("claude-opus-5"), "Opus 5")
+        self.assertEqual(self.a.claude_label("claude-opus-5[1m]"), "Opus 5 (1M)")
+        self.assertEqual(self.a.claude_label("claude-haiku-4-5-20251001"), "Haiku 4.5")
         self.assertEqual(self.a.effort_sorted(["max", "low", "bogus level", "high", "low"]), ["low", "high", "max"])
 
 

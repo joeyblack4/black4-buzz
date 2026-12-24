@@ -31,12 +31,13 @@ register(async(delivery,conversation,runtime,settings)=>{
  try{
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
-  const model=delivery.model||delivery.config?.model||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
+  const model=delivery.model||delivery.config?.model||accountModel||choices[0]?.id||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
   const stream = windows && c.system.length > 24000 ? claudePromptStream() : null;
   const promptArgs = stream
    ? ['--input-format','stream-json','--output-format','stream-json','--verbose','--system-prompt-snapshot','off']
    : ['--output-format','json','--system-prompt',c.system];
-  const args=['-p',...promptArgs,'--permission-mode','dontAsk','--tools','default','--allowedTools','Read,Glob,Grep,Bash,Edit,Write,WebFetch,WebSearch,mcp__buzz','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{buzz:{type:'http',url:c.server.url,headers:Object.fromEntries(c.server.headers.map(h=>[h.name,h.value]))}}}),'--model',model];
+  const args=['-p',...promptArgs,'--permission-mode','dontAsk','--tools','default','--allowedTools','Read,Glob,Grep,Bash,Edit,Write,WebFetch,WebSearch,mcp__buzz','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{buzz:{type:'http',url:c.server.url,headers:Object.fromEntries(c.server.headers.map(h=>[h.name,h.value]))}}})];
+  if(model)args.push('--model',model);
   if(effort)args.push('--effort',effort);if(c.previous)args.push('--resume',c.previous.id);
   let stdout='', protocolError=false;
   process=await spawn(args,{cwd:c.cwd,onStdout:chunk=>{

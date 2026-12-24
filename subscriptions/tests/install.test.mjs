@@ -29,6 +29,12 @@ for (const [platform,id,after] of [['MacIntel','install',/Connected to your Clau
    apply({react:React,effect:f=>f(),agents:{harness:{},register:t=>type=t},host:{serveMcp(){},spawn:async(process,o)=>{
     spawned.push(process);let resolve;const exited=new Promise(r=>resolve=r);
     if(process!=='claude'){installed=true;queueMicrotask(()=>resolve(0));return{end:async()=>{},kill:async()=>resolve(1),exited};}
+    if(o.args.includes('stream-json')){
+     return{write:async line=>{
+      const req=JSON.parse(line);
+      o.onStdout(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:req.request_id,response:{models:[{value:'opus',resolvedModel:'claude-opus-5-5',displayName:'Opus 5.5',supportsEffort:true,supportedEffortLevels:['low','medium','high']}]}}})+'\n');
+     },end:async()=>resolve(0),kill:async()=>resolve(0),exited};
+    }
     return{end:async()=>{if(!installed){resolve(1);return;}o.onStdout(JSON.stringify({loggedIn:true,authMethod:'claude.ai',email:'person@example.test'}));resolve(0);},kill:async()=>resolve(1),exited};
    }}});
    let ui;

@@ -87,7 +87,9 @@ export function youApps(profile, nameOf = () => null) {
   const order = ["pending", "allowed", "revoked"];
   return (Array.isArray(profile?.apps) ? profile.apps : []).filter((app) => app?.clientId && order.includes(app.state)).map((app) => {
     const agent = /^nostr:([0-9a-f]{64})$/i.exec(app.clientId)?.[1] ?? null;
-    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt };
+    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt,
+      // Only an agent someone else set up has this second yes, and only once the person allowed it at all.
+      scheduled: app.state === "allowed" && typeof app.scheduled === "boolean" ? app.scheduled : null };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.name.localeCompare(b.name));
 }
 export const youAppOfAgent = (key) => `nostr:${key}`;

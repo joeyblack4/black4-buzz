@@ -145,6 +145,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           })
         : h(React.Fragment, null,
             ui.Paragraph(summaryText),
+            app.scheduled === null ? null : h(ui.Stack, { gap: 2 },
+              h(ui.SectionTitle, { title: "In your scheduled jobs" }),
+              ui.Paragraph(app.scheduled ? "It can read your email, calendar and files in your own private jobs, even when you haven't asked. It can't send or change anything in them."
+                : "It can't open your accounts in a scheduled job yet. Allow it to read your email, calendar and files in jobs you make private to you. Someone else runs this agent, so allow it only if you trust them with that."),
+              h(ui.Actions, null, small(app.scheduled ? "Stop in scheduled jobs" : "Allow in scheduled jobs", () => { void store.setAppSchedule(app, !app.scheduled); }, { disabled: busy, loading: store.state.busy === `schedule:${app.id}` }))),
             app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
               : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
   }

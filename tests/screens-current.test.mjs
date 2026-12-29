@@ -17,8 +17,8 @@ const id = "larkfield";
 const screens = {
   "Tools, its connections": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).connections?.[0].status,
     answers: (turn) => ({ get_business_connections: { connections: [{ id: "c", status: ["active", "reauth_required"][turn] }] } }), want: ["active", "reauth_required"] },
-  "Tools, its Google sign-ins": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.load(id, { manage: true }), shown: (s) => s.stateOf(id).google?.[0].id,
-    answers: (turn) => ({ get_business_connections: { connections: [] }, list_treg_resources: { logins: [{ id: `g${turn}` }] } }), want: ["g0", "g1"] },
+  "Tools, its Google": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.load(id, { manage: true }), shown: (s) => s.stateOf(id).google?.google.connectionId,
+    answers: (turn) => ({ get_business_connections: { connections: [] }, check_ad_access: { networks: [], google: { connectionId: `g${turn}`, products: [] } } }), want: ["g0", "g1"] },
   "A tool's own settings": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.loadSettings(id, "c"), shown: (s) => s.stateOf(id).settings.get("c")?.value?.websites.list.length,
     answers: (turn) => ({ get_tool_settings: { canChange: true, websites: { max: 5, list: Array(turn + 1).fill({ url: "example.com" }) } } }), want: [1, 2] },
   "You, your agents": { make: (call, o) => plugin.youTabStore(call, { email: "pat@example.com", ...o }), open: (s) => s.load(), shown: (s) => s.state.agents?.length,

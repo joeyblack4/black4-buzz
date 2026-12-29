@@ -14,6 +14,9 @@ const { toolsTabStore } = await import(pathToFileURL(copy));
 
 const conn = (id, over = {}) => ({ id, catalogId: `catalog-${id}`, connectorName: id, displayName: id, status: "active", connectedAccountLabel: "Larkfield",
   access: { reads: true, writes: true, updatedAt: "2026-12-01T00:00:00Z" }, lastVerifiedAt: null, authFailure: null, ...over });
+/** Google as Black 4 answers it (check_ad_access): each tool's access by kind, and the Google Ads link. */
+const google = (products, ads = {}) => ({ networks: [{ network: "google-ads", state: "not_connected", route: "none", selected: [], ...ads }],
+  google: { connectionId: "google", products: Object.entries(products).map(([kind, over]) => ({ kind, route: null, access: "not_granted", signedInAs: null, selected: [], ...over })) } });
 const refuse = (serverCode, message = serverCode) => Object.assign(new Error(message), { serverCode });
 /** A store on a fake server, with timers the test runs by hand. */
 function rig(answers, options = {}) {
@@ -44,22 +47,53 @@ test("tools read as products, with what needs a person first", () => {
   assert.equal(toolsAccessWords(null), "Paused");
   assert.equal(toolsAccessWords({ reads: true, writes: false }), "Read only");
   assert.equal(toolsStatus(conn("a", { authFailure: { detectedAt: "x", detail: "expired" } })), "attention", "a failed sign-in shows even while marked active");
-  const marketing = conn("g", { connectorName: "google-marketing", transport: "treg" });
-  const groups = toolsGroups([conn("zoho"), conn("ahrefs"), conn("shopify", { status: "warning" }), conn("old", { status: "disconnected" }), conn("x", { status: "archived" }), marketing], { google: [] });
+  const marketing = conn("g", { catalogId: "catalog-google-marketing", connectorName: "google-marketing" });
+  const groups = toolsGroups([conn("zoho"), conn("ahrefs"), conn("shopify", { status: "warning" }), conn("old", { status: "disconnected" }), conn("x", { status: "archived" }), marketing], { google: google({ ga4_property: { route: "own", selected: [{ id: "1" }] } }) });
   assert.deepEqual(Object.values(groups).map((list) => list.map((c) => c.id)), [["shopify"], ["ahrefs", "zoho"], ["old"]]);
-  assert.equal(toolsGroups([marketing], { google: null }).active.length, 1, "with no Google sign-ins to show, the connection still does");
+  assert.equal(toolsGroups([marketing], { google: null }).active.length, 1, "with no Google tools to show, the connection still does");
+  assert.equal(toolsGroups([{ ...marketing, status: "warning" }], { google: google({ ga4_property: { route: "own" } }) }).attention.length, 1, "a connection that needs something itself keeps its row");
 });
 
-test("each Google product says what it uses, or what it needs", () => {
-  const login = (provider, over) => ({ provider, health: "ok", connectionId: 1, pinned: [], ...over });
-  const cards = Object.fromEntries(toolsGoogleCards([
-    login("google-search-console", { pinned: [{ id: "sc-domain:larkfield.example", name: null, tools: [] }] }),
-    login("google-analytics", { health: "needs_reconnect", pinned: [{ id: "properties/1", name: "Store", tools: [] }] }),
-    login("google-tag-manager", {})]).map((card) => [card.provider, card]));
-  assert.equal(cards["google-search-console"].summary, "1 site: larkfield.example");
-  assert.equal(cards["google-analytics"].status, "attention");
-  assert.equal(cards["google-tag-manager"].problem, "Choose which account to use");
-  assert.equal(cards["google-ads"].status, "none");
+test("each Google tool says whose access reads it, or what it waits for", () => {
+  const cards = Object.fromEntries(toolsGoogleCards(google({
+    ga4_property: { route: "own", signedInAs: "maria@larkfield.example", selected: [{ id: "300100200", name: "Store" }] },
+    gsc_site: { route: null, selected: [{ id: "sc-domain:larkfield.example" }] },
+    gtm_container: { route: "agency", access: "access_removed", selected: [{ id: "GTM-1" }] },
+  }, { state: "live", route: "agency", selected: [{ id: "9000000002", route: "agency" }] })).map((card) => [card.tool, card]));
+  assert.deepEqual([cards.analytics.status, cards.analytics.who, cards.analytics.summary, cards.analytics.own], ["active", "Signed in as maria@larkfield.example", "1 property: Store", true]);
+  assert.deepEqual([cards.searchConsole.status, cards.searchConsole.broken, cards.searchConsole.summary], ["attention", false, "Nobody has signed in yet"], "chosen, but nobody opens it");
+  assert.equal(cards.searchConsole.chosen[0].name, "larkfield.example");
+  assert.deepEqual([cards.tagManager.status, cards.tagManager.broken], ["attention", true]);
+  assert.deepEqual([cards.ads.status, cards.ads.who, cards.ads.connectionId], ["active", "Linked to Black 4", "google"]);
+  assert.deepEqual(toolsGoogleCards(google({})).map((card) => card.status), ["none", "none", "none", "none"], "a business without Google has nothing to fix");
+  assert.deepEqual(toolsGoogleCards(null).map((card) => card.status), ["none", "none", "none", "none"]);
+  const ads = (network) => toolsGoogleCards(google({}, network)).at(-1);
+  const two = [{ id: "1", route: "agency" }, { id: "2", route: "own_sign_in" }];
+  assert.deepEqual([ads({ selected: two }).status, ads({ selected: two }).who], ["attention", "1 of 2 accounts linked to Black 4"]);
+  assert.equal(ads({ state: "removed", selected: two }).broken, true);
+  assert.deepEqual([ads({ route: "own_sign_in", selected: [two[1]] }).status, ads({ route: "own_sign_in", selected: [two[1]] }).who], ["active", "On an earlier sign-in"]);
+  assert.equal(ads({ route: "link_pending", selected: [{ id: "1", route: "link_pending" }] }).who, "Waiting for your OK in Google Ads");
+});
+
+test("one Google tool is signed in on its own, and an account that doesn't open it says so", async () => {
+  let answer = google({ gsc_site: { route: null, selected: [] } });
+  const finish = async () => {
+    const r = rig({ start_connection: started, finalize_connection: { connection: { id: "google" } }, get_business_connections: { connections: [] }, check_ad_access: () => answer });
+    const result = await r.store.connectGoogle("larkfield", { tool: "searchConsole", label: "Search Console" });
+    assert.equal(result.value, "https://connect.example/one");
+    assert.deepEqual(r.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-google-marketing", googleServices: ["searchConsole"] }]);
+    await r.run(); await r.run();
+    assert.deepEqual(r.named("finalize_connection"), [{ businessId: "larkfield", catalogId: "catalog-google-marketing", externalConnectionId: "ext-1" }]);
+    assert.equal(r.store.stateOf("larkfield").signIn, null);
+    return r.store.stateOf("larkfield").notice;
+  };
+  const refused = await finish();
+  assert.equal(refused.tone, "problem");
+  assert.match(refused.text, /doesn't open Search Console, or its box wasn't ticked/);
+  answer = google({ gsc_site: { route: "own", selected: [] } });
+  assert.deepEqual(await finish(), { tone: "done", text: "Signed in to Search Console." });
+  answer = new Error("Black 4 is busy.");
+  assert.equal((await finish()).tone, "done", "a read that failed says nothing about the sign-in");
 });
 
 test("only tools that can be connected are offered, and keys are never typed into Buzz", () => {
@@ -123,14 +157,13 @@ test("cancelling or an expired link ends the wait", async () => {
 });
 
 test("a sign-in under way carries on after the session refreshes", async () => {
-  const pending = new Map(), answers = { start_connection: started, finalize_connection: { connection: { id: "hubspot" } }, get_business_connections: { connections: [] }, list_treg_resources: refuse("treg_not_enabled") };
+  const pending = new Map(), answers = { start_connection: started, finalize_connection: { connection: { id: "hubspot" } }, get_business_connections: { connections: [] }, check_ad_access: { networks: [], google: { connectionId: null, products: [] } } };
   const first = rig(answers, { pending });
   await first.store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
   const next = rig(answers, { pending });
   await next.store.load("larkfield", { manage: true });
   await next.run(); await first.run();
   assert.deepEqual([first, next].map((r) => r.named("finalize_connection").length), [0, 1], "one store finishes it, once");
-  assert.equal(next.store.stateOf("larkfield").googleOff, true, "Google sign-ins being off is not an error");
   assert.equal(pending.size, 0);
 });
 
@@ -186,7 +219,7 @@ test("Jira, Prismic and Salesforce ask their one question before the sign-in ope
 
 test("the answer goes with the call that takes it, and is still there after Buzz makes a new store", async () => {
   const pending = new Map();
-  const answers = { start_connection: started, finalize_connection: refuse("connect_session_pending"), get_business_connections: { connections: [] }, list_treg_resources: { logins: [] } };
+  const answers = { start_connection: started, finalize_connection: refuse("connect_session_pending"), get_business_connections: { connections: [] }, check_ad_access: { networks: [], google: { connectionId: null, products: [] } } };
   const first = rig(answers, { pending });
   await first.store.connect("larkfield", { catalogId: "catalog-jira", label: "Jira", answer: "https://larkfield.atlassian.net" });
   assert.deepEqual(first.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-jira" }]);

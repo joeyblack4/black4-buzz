@@ -2,11 +2,14 @@
 // Zero React, zero network. Platform Control decides who may read or change a
 // connection; this only chooses what to show and which sign-ins start in Buzz.
 
+// Google is one connection with a sign-in for each tool, since one person may open Analytics and another Search Console.
+// `tool` and `kind` are Black 4's names for each. Google Ads takes no sign-in: the account is linked to Black 4's.
+const TOOLS_GOOGLE_ID = "catalog-google-marketing";
 const TOOLS_GOOGLE = Object.freeze([
-  { provider: "google-analytics", label: "Google Analytics", what: "Website traffic, pages, events and purchases.", unit: "property", units: "properties" },
-  { provider: "google-search-console", label: "Search Console", what: "How your sites show up in Google Search.", unit: "site", units: "sites" },
-  { provider: "google-tag-manager", label: "Tag Manager", what: "The tags that measure your websites.", unit: "account", units: "accounts" },
-  { provider: "google-ads", label: "Google Ads", what: "Campaigns, spend and results.", unit: "account", units: "accounts" },
+  { provider: "google-analytics", tool: "analytics", kind: "ga4_property", label: "Google Analytics", what: "Website traffic, pages, events and purchases.", unit: "property", units: "properties" },
+  { provider: "google-search-console", tool: "searchConsole", kind: "gsc_site", label: "Search Console", what: "How your sites show up in Google Search.", unit: "site", units: "sites" },
+  { provider: "google-tag-manager", tool: "tagManager", kind: "gtm_container", label: "Tag Manager", what: "The tags that measure your websites.", unit: "container", units: "containers" },
+  { provider: "google-ads", tool: "ads", kind: "google_ads_customer", label: "Google Ads", what: "Campaigns, spend and results.", unit: "account", units: "accounts" },
 ]);
 // Reconnecting one of these names the exact account; any other tool has one per business.
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
@@ -300,15 +303,16 @@ export function toolsStatus(connection) {
 
 /** A business's connections in reading order: what needs a person, what works, what is off.
  * Staff-only Black 4 tool slots are kept out of customer business lists by default.
- * Google's four products sign in separately, so the connection that carries them is not a tool of its own. */
+ * Google's tools each have their own row, so the connection behind them gets one only when it needs something itself. */
 export function toolsGroups(connections, { google = null, includeStaff = false } = {}) {
   const groups = { attention: [], active: [], off: [] };
   for (const connection of Array.isArray(connections) ? connections : []) {
     if (!connection?.id || ["planned", "archived"].includes(connection.status)) continue;
     if (connection?.connectionView?.standing === "archived") continue;
     if (!includeStaff && isStaffSlotConnection(connection)) continue;
-    if (connection.connectorName === "google-marketing" && connection.transport === "treg" && google) continue;
-    groups[toolsStatus(connection)].push(connection);
+    const status = toolsStatus(connection);
+    if (connection.catalogId === TOOLS_GOOGLE_ID && status === "active" && toolsGoogleCards(google).some((card) => card.status !== "none")) continue;
+    groups[status].push(connection);
   }
   const order = (a, b) => toolsName(a.displayName).localeCompare(toolsName(b.displayName)) || String(a.connectedAccountLabel ?? "").localeCompare(String(b.connectedAccountLabel ?? ""));
   for (const list of Object.values(groups)) list.sort(order);
@@ -415,7 +419,7 @@ export function toolsRowSubtitle(connection) {
 
 /** Honest breakdown of attention items: distinguishes broken sign-ins from
  * unverified/unknown status, access-paused states (reads_off), failed checks
- * (verification_failed / run_verify), or Google products awaiting a resource selection. */
+ * (verification_failed / run_verify), or Google tools waiting for somebody to sign in. */
 export function toolsAttentionSummary(groups, googleCards = []) {
   const attentionTools = Array.isArray(groups?.attention) ? groups.attention : [];
   const attentionGoogle = (Array.isArray(googleCards) ? googleCards : []).filter((card) => card.status === "attention");
@@ -438,8 +442,7 @@ export function toolsAttentionSummary(groups, googleCards = []) {
     else brokenCount += 1;
   }
   for (const card of attentionGoogle) {
-    const hasBrokenLogin = Array.isArray(card.logins) && card.logins.some((login) => !toolsLoginWorks(login));
-    if (hasBrokenLogin) brokenCount += 1;
+    if (card.broken) brokenCount += 1;
     else checkCount += 1;
   }
   const total = brokenCount + checkCount;
@@ -491,22 +494,31 @@ export function toolsDefaultSelection(groups, googleCards = []) {
 
 /** A property or site as a person names it, without Google's own prefixes. */
 export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domain:/, "").replace(/^https?:\/\//, "").replace(/\/$/, "");
-const toolsLoginWorks = (login) => login.health === "ok" || login.health === "unknown";
-
-/** The Google products: which are signed in, and what the business picked in each. */
-export function toolsGoogleCards(logins) {
+/** Google at one business, one card per tool, from Black 4's own answer (check_ad_access): whose access reads it, and
+ * what is chosen in it. `none` is a tool this business doesn't use. */
+export function toolsGoogleCards(answer) {
   return TOOLS_GOOGLE.map((product) => {
-    const mine = (Array.isArray(logins) ? logins : []).filter((login) => login?.provider === product.provider)
-      .sort((a, b) => Number(toolsLoginWorks(b)) - Number(toolsLoginWorks(a)));
-    const chosen = new Map();
-    for (const login of mine) for (const pin of Array.isArray(login.pinned) ? login.pinned : []) chosen.set(pin.id, toolsResourceName(pin.name || pin.id));
-    const names = [...chosen.values()], broken = mine.filter((login) => !toolsLoginWorks(login));
-    const problem = !mine.length ? null : broken.length === mine.length ? "Google sign-in stopped working"
-      : broken.length ? "One of its sign-ins stopped working" : !names.length ? `Choose which ${product.unit} to use` : null;
-    const needsSelection = Boolean(mine.length && !broken.length && !names.length);
-    return { ...product, logins: mine, chosen: [...chosen].map(([id, name]) => ({ id, name })), problem, needsSelection,
-      status: !mine.length ? "none" : problem ? "attention" : "active",
-      summary: problem ?? (names.length ? `${toolsPlural(names.length, product.unit, product.units)}: ${names.join(", ")}` : null) };
+    const card = (state, who, selected, more = {}) => {
+      const chosen = (Array.isArray(selected) ? selected : []).map((item) => ({ id: item.id, name: toolsResourceName(item.name || item.id) }));
+      const status = state === "working" ? "active" : state === "broken" || chosen.length ? "attention" : "none";
+      return { ...product, status, who, broken: state === "broken", chosen, own: false, connectionId: answer?.google?.connectionId ?? null, ...more,
+        summary: status === "none" ? null : status === "attention" || !chosen.length ? who : `${toolsPlural(chosen.length, product.unit, product.units)}: ${chosen.map((item) => item.name).join(", ")}` };
+    };
+    if (product.tool === "ads") {
+      const ads = (answer?.networks ?? []).find((network) => network?.network === "google-ads"), selected = ads?.selected ?? [];
+      const linked = selected.filter((account) => account.route === "agency").length;
+      if (ads?.state === "removed") return card("broken", "Black 4's link was removed in Google Ads", selected);
+      if (selected.length && linked === selected.length) return card("working", "Linked to Black 4", selected);
+      if (linked) return card("waiting", `${linked} of ${selected.length} accounts linked to Black 4`, selected);
+      if (ads?.route === "link_pending") return card("waiting", "Waiting for your OK in Google Ads", selected);
+      if (ads?.route === "own_sign_in") return card("working", "On an earlier sign-in", selected);
+      return card("waiting", "Not linked to Black 4 yet", selected);
+    }
+    const tool = (answer?.google?.products ?? []).find((item) => item?.kind === product.kind), selected = tool?.selected;
+    if (tool?.access === "access_removed") return card("broken", "Black 4's access was removed in Google", selected);
+    if (tool?.route === "own") return card("working", tool.signedInAs ? `Signed in as ${tool.signedInAs}` : "Signed in", selected, { own: true });
+    if (tool?.route === "agency") return card("working", "Read with Black 4's Google account", selected);
+    return card("waiting", "Nobody has signed in yet", selected);
   });
 }
 
@@ -574,7 +586,7 @@ export function toolsAddable(catalog, connections = []) {
   return (Array.isArray(catalog) ? catalog : [])
     // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
     .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
-      && c.catalogId !== "catalog-google-marketing" && (/^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? "") || toolsFolderProduct(c)))
+      && c.catalogId !== TOOLS_GOOGLE_ID && (/^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? "") || toolsFolderProduct(c)))
     .filter((c) => {
       const caps = catalogEntryCapabilities(c);
       return !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId) || caps.supportsMultiInstance;
@@ -619,7 +631,6 @@ export function toolsPeople(access, connectionId) {
 export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "connect_session_pending") return null;
-  if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
   if (code === "stale_social_configuration" || code === "stale_tracked_sites") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
   if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
   if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";

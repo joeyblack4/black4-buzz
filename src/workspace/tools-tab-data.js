@@ -12,8 +12,8 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
-      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
+      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleError: null,
+        catalog: null, catalogError: null, people: null, peopleError: null, keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -41,19 +41,16 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       finally { s.loading = false; }
     });
   };
+  /** Google, one answer per tool: whose access reads it and what is chosen. Asks Google nothing. */
   const loadGoogle = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if ((s.google || s.googleOff) && !force && age.current(`google:${businessId}`)) return Promise.resolve();
+    if (s.google && !force && age.current(`google:${businessId}`)) return Promise.resolve();
     return once(`google:${businessId}`, force, async () => {
       try {
-        const data = await ask("list_treg_resources", { businessId });
-        if (!Array.isArray(data?.logins)) throw new Error("Black 4 couldn't read the Google sign-ins.");
-        s.google = data.logins; s.googleOff = false; s.googleError = null; age.seen(`google:${businessId}`);
-      } catch (error) {
-        // Off is an answer, not a failure: the business simply has no Google sign-ins here.
-        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; age.seen(`google:${businessId}`); }
-        else s.googleError = toolsProblem(error);
-      }
+        const data = await ask("check_ad_access", { businessId, network: "google-ads" });
+        if (!Array.isArray(data?.google?.products)) throw new Error("Black 4 couldn't read this business's Google.");
+        s.google = data; s.googleError = null; age.seen(`google:${businessId}`);
+      } catch (error) { s.googleError = toolsProblem(error); }
     });
   };
   const load = (businessId, { manage = false, force = false } = {}) => {
@@ -82,18 +79,6 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       s.peopleError = null;
       try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
       catch (error) { s.peopleError = toolsProblem(error); }
-    });
-  };
-  const loadResources = (businessId, login, { force = false } = {}) => {
-    const s = stateOf(businessId), held = s.resources.get(login);
-    if (held?.list && !force) return Promise.resolve();
-    return once(`resources:${businessId}:${login}`, force, async () => {
-      s.resources.set(login, { list: null, error: null }); emit();
-      try {
-        const data = await ask("list_treg_resources", { businessId, connectionId: login });
-        if (!Array.isArray(data?.resources?.resources)) throw new Error("Google didn't list anything for this sign-in. Try again.");
-        s.resources.set(login, { list: data.resources.resources, error: null });
-      } catch (error) { s.resources.set(login, { list: null, error: toolsProblem(error) }); }
     });
   };
 
@@ -157,20 +142,17 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
     signIn.checking = true; emit();
     try {
-      if (signIn.provider) {
-        const data = await ask("list_treg_resources", { businessId, state: signIn.state });
-        if (s.signIn !== signIn) return;
-        const status = data?.signIn?.status;
-        if (status === "error") return endSignIn(s, signIn, { tone: "problem", text: data.signIn.detail || `Google didn't finish the sign-in for ${signIn.label}. Try again.` });
-        if (status !== "done") return follow(businessId, signIn);
-        if (Array.isArray(data.logins)) s.google = data.logins;
-        endSignIn(s, signIn, { tone: "done", text: `Signed in to ${signIn.label}. Choose what to use below.`, login: data.signIn.connectionId, provider: signIn.provider });
-        void loadGoogle(businessId, { force: true });
-        return;
-      }
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
+      if (signIn.googleTool) {
+        await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
+        if (s.signIn !== signIn) return;
+        // A person can finish on Google with an account that doesn't open this tool, or leave its box unticked.
+        const works = !!s.googleError || toolsGoogleCards(s.google).some((card) => card.tool === signIn.googleTool && card.status === "active");
+        return endSignIn(s, signIn, works ? { tone: "done", text: `Signed in to ${signIn.label}.` }
+          : { tone: "problem", text: `That Google account doesn't open ${signIn.label}, or its box wasn't ticked. Sign in again with the account that opens it, and tick every box.` });
+      }
       endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
         // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
         choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
@@ -180,7 +162,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       if (s.signIn !== signIn) return;
       const code = error?.serverCode ?? error?.code;
       if (code === "connect_session_pending") return follow(businessId, signIn);
-      if (code === "provider_signin_unavailable" || (signIn.provider && code === "offline")) return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
+      if (code === "provider_signin_unavailable") return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
       signIn.problem = code === "offline" ? "Black 4 couldn't confirm the sign-in. Check again when you're back online." : toolsProblem(error);
       void loadConnections(businessId, { force: true });
     } finally { signIn.checking = false; emit(); }
@@ -222,7 +204,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
 
   return {
-    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
+    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -260,9 +242,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
       return begin(businessId, { label, catalogId, multiAccount, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
-    connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
-      const started = await ask("start_treg_connection", { businessId, provider });
-      return begin(businessId, { label, provider, state: started.state, link: secure(started.consentUrl), until: until(started.expiresAt) });
+    /** Signs in to one Google tool. It leaves the other tools' sign-ins as they are. */
+    connectGoogle: (businessId, { tool, label }) => change(businessId, `google:${tool}`, async () => {
+      const started = await ask("start_connection", { businessId, catalogId: TOOLS_GOOGLE_ID, googleServices: [tool] });
+      return begin(businessId, { label, googleTool: tool, catalogId: TOOLS_GOOGLE_ID, finish: {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
     cancelSignIn(businessId) { const s = stateOf(businessId); if (s.signIn) endSignIn(s, s.signIn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
@@ -377,11 +360,6 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }
       s.notice = { tone: "done", text: `${toolsName(connection.displayName)} is disconnected. Agents can't use it.` };
-    }),
-    chooseGoogle: (businessId, login, resourceIds) => change(businessId, `resources:${login}`, async (s) => {
-      await ask("set_treg_resources", { businessId, connectionId: login, resourceIds });
-      await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
-      s.notice = { tone: "done", text: "Saved. Agents use only what you chose." };
     }),
     dispose() { stopped = true; for (const s of businesses.values()) s.signIn?.cancel?.(); listeners.clear(); },
   };

@@ -54,8 +54,10 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
+  /** The list, one row per conversation. */
+  const rowsOf = (state) => myWorkJoin(state.list?.rows ?? [], state.roots);
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, linking: false, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, linkTo: null, ask: null } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), roots: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, linking: false, view: { filter: { status: "all", goal: "", job: "", from: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, linkTo: null, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -173,8 +175,18 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     // The run judges by the saved goal order, so the one on screen is saved when the person never set their own.
     prioritize: (on, stopped, paths = []) => saveCheck(businessId, on, stopped, ({ prioritize, goalOrder }) => ({ prioritize: { ...prioritize, on }, ...(on && goalOrder && !goalOrder.length && paths.length ? { goalOrder: paths.slice(0, 100) } : {}) })),
     tool: (kind, on, stopped) => saveTool(businessId, kind, on, stopped),
-    done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
-    undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },
+    // A row that stands for several is done, and undone, as one.
+    done: (row, title) => {
+      const ids = row.joined ?? [row.id], others = ids.filter((id) => id !== row.id);
+      for (const id of others) void change(businessId, { action: "done", id });
+      return change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
+    },
+    undo: () => {
+      const last = stateOf(businessId).undo;
+      if (!last) return Promise.resolve(false);
+      for (const id of (last.ids ?? []).filter((id) => id !== last.id)) void change(businessId, { action: "undo", id });
+      return change(businessId, { action: "undo", id: last.id });
+    },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
     pin: (row) => change(businessId, { action: "pin", id: row.id }),
     unpin: (row) => change(businessId, { action: "unpin", id: row.id }),
@@ -197,7 +209,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
    * read brings everything new in all of them. What Buzz couldn't read is asked for again on the next pass. */
   const readWords = async (state, session, origin, viewer, open) => {
     // A job can be listed with no row of its own; its thread is read too, so an agent's answer there shows.
-    const threads = [...new Map([...(state.list?.rows ?? []).map((row) => row.thread), ...state.watched.values()].filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()];
+    const threads = [...new Map([...rowsOf(state).map((row) => row.thread), ...state.watched.values()].filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()];
     if (!threads.length || !session?.readRemote) return;
     let untitled = false;
     const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
@@ -224,7 +236,15 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!known.length) state.heardAt = began;
     for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
     const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
-    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, myWorkTitle(event.content)); } catch { failed = untitled = true; }
+    let found = false;
+    if (roots.length) try {
+      for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) {
+        // A "thread" that is itself a reply is read as the thread it is in, from the next pass on.
+        const root = myWorkRootOf(event), channel = event.tags?.find((tag) => tag[0] === "h")?.[1];
+        if (root && channel) { state.roots.set(`${channel}:${event.id}`, root); found = true; } else titles.set(event.id, myWorkTitle(event.content));
+      }
+    } catch { failed = untitled = true; }
+    if (found) emit();
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
@@ -245,14 +265,14 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       const prefs = session.sidebarPreferences?.snapshot?.();
       let inbox = null;
       try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
-      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
+      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
       await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
     }
     await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
-    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered: state.answered, at });
+    const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,
@@ -290,7 +310,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** Reads who wrote last in each thread, so a nudge goes to the agent that is working there. */
   const look = async (businessId, threads, here) => {
     const state = stateOf(businessId), { session, origin } = here() ?? {};
-    const rowed = new Set((state.list?.rows ?? []).map((row) => myWorkKey(row.thread))), fresh = threads.filter((thread) => !rowed.has(myWorkKey(thread)) && !state.watched.has(myWorkKey(thread)));
+    const rowed = new Set(rowsOf(state).map((row) => myWorkKey(row.thread))), fresh = threads.filter((thread) => !rowed.has(myWorkKey(thread)) && !state.watched.has(myWorkKey(thread)));
     for (const thread of fresh) state.watched.set(myWorkKey(thread), thread);
     if (fresh.length) feeds.get(businessId)?.poke();
     if (!session?.readRemote || state.looking) return;
@@ -384,5 +404,5 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     } catch (error) { mark({ state: "failed", error: workErrorText(error) }); } finally { MY_WORK_POSTING.delete(place); }
   };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, rowsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
 }

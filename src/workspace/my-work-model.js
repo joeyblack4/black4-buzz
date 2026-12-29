@@ -52,13 +52,15 @@ const myWorkIso = (seconds) => new Date(seconds * 1000).toISOString();
 
 /** What Buzz's Activity shows waiting on the person: every mention, and each direct conversation once, whether or not
  * it has been read. Muted channels show only their mentions, as in Activity. */
-export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set() } = {}) {
+export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set(), roots = new Map() } = {}) {
   const out = [];
   for (const row of Array.isArray(inbox?.items) ? inbox.items : []) {
     const item = muted.has(row?.channelId) ? row?.mention : row;
     if (!item?.channelId) continue;
     const channel = channels.get(item.channelId), dm = channel?.channelType === "dm";
-    const rootId = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
+    const said = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
+    // Buzz can name a reply as its own conversation. Once Work has read that reply, it knows the thread it is in.
+    const rootId = roots.get(`${item.channelId}:${said}`) ?? said;
     if (!rootId) continue;
     const messages = (Array.isArray(item.messages) ? item.messages : []).filter((message) => MY_WORK_HEX.test(message?.id) && Number.isFinite(message.createdAt));
     // A direct conversation waits once, on its latest message, however many came before it.
@@ -98,6 +100,42 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
     return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
 }
+
+/** The thread a message is in: the root it names, else the one message it answers. Null for a thread's first message. */
+export function myWorkRootOf(event) {
+  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? ""));
+  return (refs.find((tag) => tag[3] === "root") ?? (refs.length === 1 && [undefined, "", "reply"].includes(refs[0][3]) ? refs[0] : null))?.[1] ?? null;
+}
+
+/** One row per conversation. A row Black 4 keeps on a reply, from before Work knew its thread, joins the thread's own
+ * row: their sources count together, and `joined` lists every row it stands for. `roots`: a reply's key to its thread's root. */
+export function myWorkJoin(rows, roots = new Map()) {
+  const out = [], at = new Map();
+  for (const row of rows) {
+    const root = row.thread && !myWorkWhole(row.thread) ? roots.get(myWorkKey(row.thread)) : null;
+    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread);
+    if (!key || !at.has(key)) { if (key) at.set(key, out.length); out.push(thread === row.thread ? row : { ...row, thread }); continue; }
+    // The list comes pinned first, then newest, so the row kept is the pinned or newest one.
+    const into = out[at.get(key)];
+    out[at.get(key)] = { ...into, jobId: into.jobId ?? row.jobId, goalPath: into.goalPath ?? row.goalPath, state: into.state === "moving" && row.state === "moving" ? "moving" : "waiting",
+      sources: [...into.sources, ...row.sources].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [...(into.joined ?? [into.id]), row.id] };
+  }
+  return out;
+}
+
+/** Quiet this long, an item folds under Older unless something on it can't wait. */
+const MY_WORK_OLDER_MS = 7 * 24 * 60 * 60 * 1000;
+/** A project job due this soon is urgent. */
+const MY_WORK_DUE_MS = 2 * 24 * 60 * 60 * 1000;
+/** What can't wait: a Review to decide, or a job of the item's that is stuck, late, waiting on someone or due within two days. */
+export function myWorkUrgent(item, now = Date.now()) {
+  if (item.row?.sources.some((source) => source.open && source.kind === "review")) return true;
+  return [item.asks, item.job].filter(Boolean).some((job) => !["paused", "done"].includes(job.status) && (job.waitingReviews > 0 || !!workHeldUpOn(job)
+    || ["late", "failing", "blocked"].includes(job.health) || job.status === "blocked" || (Date.parse(job.dueAt) || Infinity) - now < MY_WORK_DUE_MS));
+}
+/** Whether an item folds under Older: nothing happened on it for a week, it isn't urgent, and its last word isn't a person's
+ * open question to them. `asked`: the last message is from a person, not an agent, and asks something. */
+export const myWorkOlder = (item, at, { now = Date.now(), asked = false } = {}) => !!at && now - at > MY_WORK_OLDER_MS && !myWorkUrgent(item, now) && !asked;
 
 /** A thread's title: its first message, without the names it opens by calling. */
 export const myWorkTitle = (content) => { const line = jobsSanitizeLine(content, 300); return jobsSanitizeLine(line.replace(/^(?:(?:@|nostr:)[^\s@]+[\s,:]*)+/, "") || line, 100); };
@@ -193,9 +231,9 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
 }
 
 /** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
-export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {}) {
+export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => []) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
-  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job);
+  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job) && (!from || fromOf(item).some((one) => one.id === from));
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
   const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
@@ -204,7 +242,9 @@ export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {
   const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
   return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
     counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
-    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))) };
+    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))),
+    // People first, then agents, then where it came from.
+    froms: [...new Map(all.flatMap(fromOf).map((one) => [one.id, one])).values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.label.localeCompare(b.label)).map(({ id, label }) => ({ id, label })) };
 }
 
 /** When something last happened on an item: the last message in its thread, what is open on it, or its job.

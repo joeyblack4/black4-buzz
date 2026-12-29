@@ -37524,6 +37524,17 @@ export function youGoogleTools(serviceAccess) {
   });
 }
 
+/** Google's preview comes as light Markdown. Here it is its lines in plain words: no bold, no links to press. */
+const youPlainLines = (text) => String(text ?? "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, "$1")
+  .split(/\r?\n/).map((line) => line.trim().replace(/^#+\s+/, "").replace(/^[-*]\s+/, "• ")).filter(Boolean);
+/** What Google asks the person about before an agent does it, with Google's own words and choices. One without a way to say no isn't shown. */
+export function youAsks(profile) {
+  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants && Array.isArray(ask.choices)).map((ask) => {
+    const choices = ask.choices.filter((choice) => choice?.value && choice.label), [once, ...always] = choices.filter((choice) => choice.allows);
+    return { id: ask.id, title: `${ask.app} wants to ${ask.wants}`, lines: youPlainLines(ask.message), question: ask.question || "Allow this?", once, always, no: choices.find((choice) => !choice.allows) };
+  }).filter((ask) => ask.once && ask.no);
+}
+
 const YOU_ACCOUNTS = Object.freeze([
   {
     provider: "google",
@@ -37549,6 +37560,8 @@ export function youAccounts(profile) {
     const standing = connectionView?.standing ?? null;
     const standingReason = connectionView?.standingReason ?? null;
     const partialConsent = standingReason === "partial_consent";
+    // Signed in before Google's rules for AI agents changed: it works until February 1, 2027, then needs the new sign-in.
+    const earlier = standingReason === "google_sign_in_again";
     const serviceAccess = Array.isArray(connectionView?.serviceAccess)
       ? connectionView.serviceAccess
           .filter((s) => s && typeof s.name === "string" && typeof s.label === "string")
@@ -37564,6 +37577,7 @@ export function youAccounts(profile) {
       status,
       standingReason,
       partialConsent,
+      earlier,
       serviceAccess,
       tools: account.provider === "google" ? youGoogleTools(serviceAccess) : null,
       writes: !!held?.writesEnabled,
@@ -37750,6 +37764,12 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
       await ask("change_my_profile", { action: "app", clientId: app.id, allow: true, scheduled });
       return scheduled ? `${app.name} can read your accounts in your scheduled jobs.` : `${app.name} can't open your accounts in scheduled jobs any more.`;
     }, () => loadProfile(true)),
+    /** The person's own answer to Google. One that allows it runs it there and then, once. */
+    answerAsk: (id, choice) => change(`ask:${id}:${choice}`, async () => {
+      const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
+      if (google?.outcome === "refused") throw new Error(google.message);
+      return google?.message || "Done.";
+    }, loadProfile),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";
@@ -37803,20 +37823,32 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
   const appFace = (app) => app.agent ? bot(app.name) : h(ui.GlyphTile, { glyph: "key", label: app.name });
 
+  /** What Google asks about first, whole: the words, the question, and one press for an answer. */
+  function Ask({ ask }) {
+    const { busy } = store.state;
+    const press = (choice, variant) => small(choice.label, () => { void store.answerAsk(ask.id, choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `ask:${ask.id}:${choice.value}` });
+    return h(ui.Callout, { tone: "attention", eyebrow: "Waiting for your yes", title: ask.title,
+      detail: h(ui.Stack, { gap: 2 }, ...ask.lines.map((line, at) => h(React.Fragment, { key: at }, ui.Line(line))), ui.Paragraph(ask.question)),
+      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.once, "prominent"), press(ask.no, "outline")),
+        ask.always.length ? h(ui.Actions, null, ...ask.always.map((choice) => press(choice, "ghost"))) : null) });
+  }
+
   function Accounts({ accounts, apps, open }) {
     const { profile, profileError, signIn } = store.state;
     const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in"
       : a.status === "partial" ? (a.reasonMessage || `${a.email ?? a.label} has partial access. Reconnect to add other services.`)
       : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
+      : a.earlier ? "Sign in again by January 31 to keep it working."
       : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
     const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
-    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : (a.status === "attention" || a.status === "partial") ? "attention" : a.status === "active" ? "good" : "off");
+    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : (a.status === "attention" || a.status === "partial" || a.earlier) ? "attention" : a.status === "active" ? "good" : "off");
     const accountPill = (a) => (signIn?.provider === a.provider || a.unfinished
       ? h(ui.SignalPill, { tone: "moving" }, "Signing in")
       : a.status === "partial" ? h(ui.SignalPill, { tone: "attention" }, "Partial access")
       : a.status === "attention" ? h(ui.SignalPill, { tone: "attention" }, "Needs reconnect")
+      : a.earlier ? h(ui.SignalPill, { tone: "attention" }, "Sign in again")
       : a.status === "active" ? h(ui.SignalPill, { tone: "good" }, a.access)
       : h(ui.SignalPill, { tone: "off" }, "Connect"));
     return h(ui.Stack, { gap: 2 },
@@ -37860,6 +37892,16 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         disabled: !!store.state.busy || (picked.length === 1 && picked[0] === tool.id),
         onCheckedChange: (on) => onChange(YOU_GOOGLE_TOOLS.map((one) => one.id).filter((id) => id === tool.id ? on : picked.includes(id))) }))));
   }
+  /** What the person meets on Google's side, and what Black 4 does with it. */
+  function GoogleSignInHelp({ openExternal }) {
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Stack, { gap: 1 },
+        ui.Line("1. Google opens in your browser. Pick the same account."),
+        ui.Line("2. If Google says it hasn't verified this app, press Advanced, then Go to Black 4."),
+        ui.Line("3. Tick every box, then press Continue.")),
+      ui.Line("Black 4 uses this only for what you ask your agents to do. We never sell it or use it to train general AI models."),
+      h(ui.Actions, null, small("Privacy policy", () => openExternal("https://black4.ai/privacy/"), { variant: "ghost" })));
+  }
   function AccountDetail({ account, openExternal, copyText, onDraft }) {
     const { me, signIn, busy } = store.state, waiting = signIn?.provider === account.provider ? signIn : null;
     const [address, setAddress] = React.useState(() => account.email ?? me?.email ?? ""), typed = address.trim().toLowerCase() !== String(account.email ?? me?.email ?? "").toLowerCase();
@@ -37882,18 +37924,19 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${google ? "email, calendar or files" : account.what}. They can't change anything until you say so.`),
       google ? h(GooglePicker, { picked, onChange: setPicked }) : account.providerPermission ? ui.Line(account.providerPermission) : null,
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address, google ? { googleTools: picked } : undefined); } }, `Continue to ${account.label}`)),
-      google ? ui.Line(account.providerPermission) : null,
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address, google ? { googleTools: picked } : undefined); } }, google ? "Sign in with Google" : `Continue to ${account.label}`)),
+      google ? h(React.Fragment, null, h(GoogleSignInHelp, { openExternal }), ui.Line(account.providerPermission)) : null,
       h(Approval, { account, copyText, email: address }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true, ...(google && held?.length ? { googleTools: held } : {}) }); else void store.setWrites(account, writes); };
-    const acctTone = (account.status === "attention" || account.status === "partial") ? "attention" : "good";
-    const statusLabel = account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : account.access;
+    const acctTone = (account.status === "attention" || account.status === "partial" || account.earlier) ? "attention" : "good";
+    const statusLabel = account.status === "partial" ? "Partial access" : account.status === "attention" ? "Needs reconnect" : account.earlier ? "Sign in again" : account.access;
     const headerDetail = account.status === "partial"
       ? (account.reasonMessage || "Some tools were not granted during sign-in. Reconnect to add them.")
       : account.status === "attention"
         ? (account.reasonMessage || "Stopped working. Sign in again to fix it.")
+        : account.earlier && account.reasonMessage ? account.reasonMessage
         : account.tools ? account.tools.filter((tool) => tool.on).map((tool) => tool.label).join(", ") : account.what;
-    const actionLabel = google && account.status !== "attention" ? "Change tools" : "Reconnect";
+    const actionLabel = account.earlier ? "Sign in again" : google && account.status !== "attention" ? "Change tools" : "Reconnect";
     const grantedServices = Array.isArray(account.serviceAccess)
       ? account.serviceAccess.filter((s) => s.granted)
       : null;
@@ -37912,12 +37955,13 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         title: account.email,
         detail: headerDetail,
         status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
-        action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
+        action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" || account.earlier ? "prominent" : "outline", loading: starting, disabled: !!busy }),
       }),
       choosing ? h(ui.Stack, { gap: 3 }, h(GooglePicker, { picked, onChange: setPicked }),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Continue to Google"),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Sign in with Google"),
           small("Cancel", () => { setPicked(held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)); setChoosing(false); }, { variant: "ghost", disabled: !!busy })),
-        account.writes ? ui.Line("This sets Google back to read only. You can turn changes on again after.") : null)
+        account.writes ? ui.Line("This sets Google back to read only. You can turn changes on again after.") : null,
+        h(GoogleSignInHelp, { openExternal }))
         : account.tools ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your Google tools" }),
           h(ui.Group, null, ...account.tools.map((tool) => h(ui.Row, { key: tool.id, title: tool.label,
             description: tool.on && tool.missing.length ? `Google didn't allow ${tool.missing.join(", ")}.` : tool.what,
@@ -38004,20 +38048,22 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
   }
 
-  function Overview({ businessId, agents, keys, accounts, apps, setups, open }) {
+  function Overview({ businessId, agents, keys, accounts, apps, asks, setups, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
     const brokenAccounts = accounts.filter((a) => a.status === "attention");
-    const pendingApps = apps.filter((app) => app.state === "pending");
+    const pendingApps = apps.filter((app) => app.state === "pending"), earlier = accounts.filter((a) => a.earlier);
     const attentionParts = [
       agents.asking.length ? toolsPlural(agents.asking.length, "agent waiting to be accepted", "agents waiting to be accepted") : null,
       brokenAccounts.length ? toolsPlural(brokenAccounts.length, "account needs reconnecting", "accounts need reconnecting") : null,
       pendingApps.length ? toolsPlural(pendingApps.length, "app asking for your accounts", "apps asking for your accounts") : null,
+      earlier.length ? "Google needs you to sign in again by January 31" : null,
     ].filter(Boolean);
     const singleJump = attentionParts.length === 1
       ? (agents.asking.length === 1 ? () => open({ agent: agents.asking[0].key })
         : brokenAccounts.length === 1 ? () => open({ account: brokenAccounts[0].provider })
-        : pendingApps.length === 1 ? () => open({ app: pendingApps[0].id }) : undefined)
+        : pendingApps.length === 1 ? () => open({ app: pendingApps[0].id })
+        : earlier.length ? () => open({ account: earlier[0].provider }) : undefined)
       : undefined;
     const agentRow = (agent) => h(ui.SelectRow, { key: agent.key, avatar: bot(agent.name), title: agent.name, quiet: agent.stopped,
       subtitle: agent.asking ? `${agent.setUp}. It's waiting for you to accept.` : agent.where || agent.canUse,
@@ -38035,6 +38081,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : undefined,
         action: small(me.jobTitle ? "Edit job title" : "Add your job title", () => open({ title: true }), { disabled: !store.state.profile }),
       })),
+      asks.length ? h(ui.Stack, { gap: 3 }, ...asks.map((ask) => h(Ask, { key: ask.id, ask }))) : null,
       attentionParts.length
         ? h(ui.Callout, {
             tone: "attention",
@@ -38142,7 +38189,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
-          : h(Overview, { businessId, agents, keys, accounts, apps, setups, open })));
+          : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView };
 }
@@ -42413,7 +42460,7 @@ export function workspaceCall(scope, current, invoke) {
   // screen is only ever about the person signed in, so a change must name something
   // Black 4 just listed as theirs.
   const email = String(current.account?.email ?? "").trim().toLowerCase();
-  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set() };
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set() };
   const personal = async (name, args) => {
     const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
     const ok = !!email && ({
@@ -42427,6 +42474,8 @@ export function workspaceCall(scope, current, invoke) {
         start: () => only("action", "provider", "email", "requestWrites", "googleTools"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+        // Allowing one sends the mail or makes the change there and then, so it must be a question they were just shown.
+        googleAsk: () => only("action", "id", "choice") && own.asks.has(args.id) && typeof args.choice === "string",
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");
@@ -42439,7 +42488,10 @@ export function workspaceCall(scope, current, invoke) {
       own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
       return { ...data, links };
     }
-    if (name === "get_my_profile") own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
+    if (name === "get_my_profile") {
+      own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
+      own.asks = new Set((Array.isArray(data?.googleAsks) ? data.googleAsks : []).map((ask) => ask?.id));
+    }
     if (name === "list_agent_bindings") {
       const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
       own.agents = new Set(bindings.map((binding) => binding.agentKey));

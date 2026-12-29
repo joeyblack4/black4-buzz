@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youApps, youTitles, youEmailOk, youProblem, youSetups, workspaceCall } from "../plugins/black4/plugin.js";
+import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youApps, youTitles, youEmailOk, youProblem, youSetups, youAsks, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store is the workspace's own, so a copy of the plugin hands it over.
 const copy = join(mkdtempSync(join(tmpdir(), "you-")), "plugin.mjs");
@@ -106,7 +106,7 @@ test("connecting an account: the sign-in opens, the screen keeps asking, then sh
   let done = false, finish = refuse("personal_connect_pending");
   const s = screen({ get_my_profile: () => profile({ connections: done ? [google()] : [] }), change_my_profile: (args) => { if (args.action !== "finish") return started(); if (finish) throw finish; done = true; return { ok: true }; } }, { account: "google" });
   assert.match(await s.text(), /can't change anything until you say so/);
-  await s.click("Continue to Google");
+  await s.click("Sign in with Google");
   assert.deepEqual(s.went, ["https://connect.example/one"]);
   assert.match(await s.text(), /Finish signing in to Google/);
   await s.tick(); await s.tick();
@@ -127,7 +127,7 @@ test("a person picks which Google tools to ask for, and the last one can't be tu
   const s = screen({ change_my_profile: started() }, { account: "google" });
   await s.click("Gmail"); await s.click("Drive");
   assert.equal((await s.settle()).find((n) => n.props?.role === "switch" && n.props["aria-label"] === "Calendar").props.disabled, true);
-  await s.click("Continue to Google");
+  await s.click("Sign in with Google");
   assert.deepEqual(s.changes()[0].googleTools, ["calendar"]);
 });
 
@@ -137,7 +137,7 @@ test("a tool nobody picked is not a problem, and Change tools starts from what i
   assert.match(text, /Gmail \| Read, draft and send your email \| Not chosen/); assert.match(text, /Calendar \| See and book your events \| On/);
   assert.doesNotMatch(text, /Not allowed|Partial|send mail/);
   await s.click("Change tools"); assert.deepEqual(s.changes(), [], "nothing is asked until they continue");
-  await s.click("Gmail"); await s.click("Continue to Google");
+  await s.click("Gmail"); await s.click("Sign in with Google");
   assert.deepEqual(s.changes()[0], { action: "start", provider: "google", email, googleTools: ["gmail", "calendar"] });
 });
 
@@ -159,21 +159,21 @@ test("starting an unfinished Google sign-in again asks for the same tools", asyn
 test("the wrong address, an expired link or a link that isn't a web page ends the sign-in and says why", async () => {
   let clock = 1000;
   const wrong = screen({ change_my_profile: (args) => { if (args.action === "start") return started(); throw refuse("personal_email_mismatch", "You signed in with a different email address."); } }, { account: "google" });
-  await wrong.click("Continue to Google"); await wrong.tick();
-  assert.match(await wrong.text(), /different email address.*Continue to Google/);
+  await wrong.click("Sign in with Google"); await wrong.tick();
+  assert.match(await wrong.text(), /different email address.*Sign in with Google/);
   assert.equal(wrong.timers.filter((t) => t.live).length, 0);
   const late = screen({ change_my_profile: started() }, { account: "google" }, { now: () => clock });
-  await late.click("Continue to Google"); clock += 11 * 60_000; await late.tick();
+  await late.click("Sign in with Google"); clock += 11 * 60_000; await late.tick();
   assert.match(await late.text(), /link for Google expired/);
   assert.equal(late.changes().length, 1, "an expired link isn't asked about");
   const odd = screen({ change_my_profile: started({ connectLink: "javascript:alert(1)" }) }, { account: "google" });
-  await odd.click("Continue to Google");
+  await odd.click("Sign in with Google");
   assert.deepEqual(odd.went, []); assert.match(await odd.text(), /couldn't open this sign-in/);
 });
 
 test("a sign-in carries on in the next store when the session refreshes", async () => {
   const pending = new Map(), first = screen({ change_my_profile: started() }, { account: "google" }, { pending });
-  await first.click("Continue to Google");
+  await first.click("Sign in with Google");
   const next = screen({ change_my_profile: (args) => { if (args.action === "finish") return { ok: true }; return started(); } }, { account: "google" }, { pending });
   assert.match(await next.text(), /Finish signing in to Google/);
   await next.tick(); await first.tick();
@@ -218,6 +218,60 @@ test("an app is allowed or turned off by name, and an agent someone else set up 
   await on.click("Turn off");
   assert.deepEqual(on.changes(), [{ action: "app", clientId: "codex", allow: false }]);
   assert.match(await screen({}, { app: "gone" }).text(), /isn't on your profile any more/);
+});
+
+const ask = (over = {}) => ({ id: "ask-1", app: "Ledger", service: "gmail", tool: "send_message", wants: "send an email", message: "**To:** sam@larkfield.example\n**Subject:** Friday \\- lunch\n\nSee [the plan](https://example.test/x)",
+  question: "Allow Black 4 to send this?", choices: [{ value: "ALLOW_ONCE", label: "Allow once", allows: true }, { value: "ALWAYS", label: "Always allow for Sam", allows: true }, { value: "DENY_ONCE", label: "Don't allow", allows: false }], ...over });
+
+test("what Google asks about first shows whole on You, and one press answers it", async () => {
+  let asks = [ask()];
+  const s = screen({ get_my_profile: () => profile({ connections: [google()], googleAsks: asks }), change_my_profile: () => { asks = []; return { ok: true, connect: null, google: { outcome: "done", message: "Done. Your agent can carry on." } }; } });
+  const text = await s.text();
+  assert.match(text, /Waiting for your yes.*Ledger wants to send an email.*To: sam@larkfield\.example.*Subject: Friday - lunch.*See the plan.*Allow Black 4 to send this\?/s);
+  assert.doesNotMatch(text, /\*\*|example\.test/, "no Markdown and no link from the message");
+  await s.click("Allow once");
+  assert.deepEqual(s.changes(), [{ action: "googleAsk", id: "ask-1", choice: "ALLOW_ONCE" }]);
+  const after = await s.text();
+  assert.match(after, /Done\. Your agent can carry on\./);
+  assert.doesNotMatch(after, /Waiting for your yes/);
+});
+
+test("a no is sent as Google's own choice, and what Google refused is said as a problem", async () => {
+  const answers = [{ outcome: "denied", message: "Nothing happened. Your agent was told no." }, { outcome: "refused", message: "Google refused this change, and nothing happened." }];
+  const s = screen({ get_my_profile: profile({ connections: [google()], googleAsks: [ask()] }), change_my_profile: () => ({ ok: true, connect: null, google: answers.shift() }) });
+  await s.text(); await s.click("Don't allow");
+  assert.equal(s.changes()[0].choice, "DENY_ONCE");
+  assert.deepEqual(s.store.state.notice, { tone: "done", text: "Nothing happened. Your agent was told no." });
+  await s.click("Always allow for Sam");
+  assert.equal(s.changes()[1].choice, "ALWAYS");
+  assert.deepEqual(s.store.state.notice, { tone: "problem", text: "Google refused this change, and nothing happened." });
+});
+
+test("a question with no way to say no, or from a server that sends none, is not shown", () => {
+  assert.deepEqual(youAsks(profile({ googleAsks: [ask({ choices: [{ value: "ALLOW_ONCE", label: "Allow once", allows: true }] }), ask({ wants: "" })] })), []);
+  assert.deepEqual(youAsks(profile()), []);
+});
+
+test("an answer may only name a question Black 4 just showed this person", async () => {
+  const { call, calls } = gate({ get_my_profile: profile({ googleAsks: [ask()] }) });
+  await assert.rejects(call("change_my_profile", { action: "googleAsk", id: "ask-1", choice: "ALLOW_ONCE" }), /isn't yours/, "nothing has been shown yet");
+  await call("get_my_profile", {}); calls.length = 0;
+  for (const args of [{ action: "googleAsk", id: "other", choice: "ALLOW_ONCE" }, { action: "googleAsk", id: "ask-1" }, { action: "googleAsk", id: "ask-1", choice: "ALLOW_ONCE", clientId: "codex" }]) await assert.rejects(call("change_my_profile", args), /isn't yours/, JSON.stringify(args));
+  assert.equal(calls.length, 0);
+  await call("change_my_profile", { action: "googleAsk", id: "ask-1", choice: "ALLOW_ONCE" });
+  assert.equal(calls.length, 1);
+});
+
+test("a Google sign-in from before the new rules still works and asks for one more", async () => {
+  const message = "Google changed its rules for AI agents. Sign in once more before February 1 to keep this working. Until then it works as before.";
+  const held = withTools(access(["gmail"]), { standingReason: "google_sign_in_again", reasonMessage: message });
+  assert.match(await screen({ get_my_profile: held }).text(), /Google needs you to sign in again by January 31/);
+  const s = screen({ get_my_profile: held, change_my_profile: started() }, { account: "google" });
+  assert.match(await s.text(), /Until then it works as before\./);
+  await s.click("Sign in again"); 
+  assert.match(await s.text(), /press Advanced, then Go to Black 4.*never sell it/s);
+  await s.click("Sign in with Google");
+  assert.deepEqual(s.changes()[0].googleTools, ["gmail"], "the same tools, unless they change them");
 });
 
 test("a job title saves only what changed, and an empty one clears it", async () => {

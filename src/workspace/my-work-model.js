@@ -103,24 +103,32 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
 
 /** The thread a message is in: the root it names, else the one message it answers. Null for a thread's first message. */
 export function myWorkRootOf(event) {
-  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? ""));
+  // A message it only quotes or mentions isn't the one it answers.
+  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? "") && tag[3] !== "mention");
   return (refs.find((tag) => tag[3] === "root") ?? (refs.length === 1 && [undefined, "", "reply"].includes(refs[0][3]) ? refs[0] : null))?.[1] ?? null;
 }
 
 /** One row per conversation. A row Black 4 keeps on a reply, from before Work knew its thread, joins the thread's own
  * row: their sources count together, and `joined` lists every row it stands for. `roots`: a reply's key to its thread's root. */
 export function myWorkJoin(rows, roots = new Map()) {
-  const out = [], at = new Map();
+  const groups = new Map(), order = [];
   for (const row of rows) {
     const root = row.thread && !myWorkWhole(row.thread) ? roots.get(myWorkKey(row.thread)) : null;
-    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread);
-    if (!key || !at.has(key)) { if (key) at.set(key, out.length); out.push(thread === row.thread ? row : { ...row, thread }); continue; }
-    // The list comes pinned first, then newest, so the row kept is the pinned or newest one.
-    const into = out[at.get(key)];
-    out[at.get(key)] = { ...into, jobId: into.jobId ?? row.jobId, goalPath: into.goalPath ?? row.goalPath, state: into.state === "moving" && row.state === "moving" ? "moving" : "waiting",
-      sources: [...into.sources, ...row.sources].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [...(into.joined ?? [into.id]), row.id] };
+    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread) ?? `row:${row.id}`;
+    if (!groups.has(key)) { groups.set(key, []); order.push(key); }
+    groups.get(key).push({ row, thread, moved: !!root });
   }
-  return out;
+  return order.map((key) => {
+    const all = groups.get(key);
+    if (all.length === 1) { const [{ row, thread }] = all; return thread === row.thread ? row : { ...row, thread }; }
+    // The row kept is the pinned one, else the thread's own row, else the newest: the list comes pinned first, then newest.
+    const keep = all.find((one) => one.row.pin !== null) ?? all.find((one) => !one.moved) ?? all[0], rest = all.filter((one) => one !== keep).map((one) => one.row);
+    const first = (field) => [keep.row, ...rest].map((one) => one[field]).find((value) => value != null) ?? null;
+    return { ...keep.row, thread: keep.thread, title: first("title"), jobId: first("jobId"), goalPath: first("goalPath"), statusLine: first("statusLine"), nextStep: first("nextStep"),
+      impact: first("impact"), impactReason: first("impactReason"), proactive: [keep.row, ...rest].some((one) => one.proactive === true),
+      state: [keep.row, ...rest].every((one) => one.state === "moving") ? "moving" : "waiting",
+      sources: [keep.row, ...rest].flatMap((one) => one.sources).sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [keep.row.id, ...rest.map((one) => one.id)] };
+  });
 }
 
 /** Quiet this long, an item folds under Older unless something on it can't wait. */

@@ -41272,24 +41272,32 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
 
 /** The thread a message is in: the root it names, else the one message it answers. Null for a thread's first message. */
 export function myWorkRootOf(event) {
-  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? ""));
+  // A message it only quotes or mentions isn't the one it answers.
+  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? "") && tag[3] !== "mention");
   return (refs.find((tag) => tag[3] === "root") ?? (refs.length === 1 && [undefined, "", "reply"].includes(refs[0][3]) ? refs[0] : null))?.[1] ?? null;
 }
 
 /** One row per conversation. A row Black 4 keeps on a reply, from before Work knew its thread, joins the thread's own
  * row: their sources count together, and `joined` lists every row it stands for. `roots`: a reply's key to its thread's root. */
 export function myWorkJoin(rows, roots = new Map()) {
-  const out = [], at = new Map();
+  const groups = new Map(), order = [];
   for (const row of rows) {
     const root = row.thread && !myWorkWhole(row.thread) ? roots.get(myWorkKey(row.thread)) : null;
-    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread);
-    if (!key || !at.has(key)) { if (key) at.set(key, out.length); out.push(thread === row.thread ? row : { ...row, thread }); continue; }
-    // The list comes pinned first, then newest, so the row kept is the pinned or newest one.
-    const into = out[at.get(key)];
-    out[at.get(key)] = { ...into, jobId: into.jobId ?? row.jobId, goalPath: into.goalPath ?? row.goalPath, state: into.state === "moving" && row.state === "moving" ? "moving" : "waiting",
-      sources: [...into.sources, ...row.sources].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [...(into.joined ?? [into.id]), row.id] };
+    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread) ?? `row:${row.id}`;
+    if (!groups.has(key)) { groups.set(key, []); order.push(key); }
+    groups.get(key).push({ row, thread, moved: !!root });
   }
-  return out;
+  return order.map((key) => {
+    const all = groups.get(key);
+    if (all.length === 1) { const [{ row, thread }] = all; return thread === row.thread ? row : { ...row, thread }; }
+    // The row kept is the pinned one, else the thread's own row, else the newest: the list comes pinned first, then newest.
+    const keep = all.find((one) => one.row.pin !== null) ?? all.find((one) => !one.moved) ?? all[0], rest = all.filter((one) => one !== keep).map((one) => one.row);
+    const first = (field) => [keep.row, ...rest].map((one) => one[field]).find((value) => value != null) ?? null;
+    return { ...keep.row, thread: keep.thread, title: first("title"), jobId: first("jobId"), goalPath: first("goalPath"), statusLine: first("statusLine"), nextStep: first("nextStep"),
+      impact: first("impact"), impactReason: first("impactReason"), proactive: [keep.row, ...rest].some((one) => one.proactive === true),
+      state: [keep.row, ...rest].every((one) => one.state === "moving") ? "moving" : "waiting",
+      sources: [keep.row, ...rest].flatMap((one) => one.sources).sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [keep.row.id, ...rest.map((one) => one.id)] };
+  });
 }
 
 /** Quiet this long, an item folds under Older unless something on it can't wait. */
@@ -41641,6 +41649,27 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       } finally { emit(); }
     });
   };
+  /** Several changes as one: one guess drawn at once, each sent in turn, and the list taken once at the end. A refusal stops
+   * there, puts the list back and says why. */
+  const changeAll = (businessId, asks, { guess = null, done = null } = {}) => {
+    const state = stateOf(businessId), mine = ++turn;
+    if (guess && state.list) state.list = { ...state.list, rows: guess(state.list.rows) };
+    state.notice = null; state.undo = null;
+    emit();
+    return queued(businessId, async () => {
+      let last = null;
+      try {
+        for (const asked of asks) last = await ask("change_my_work", { businessId, change: asked });
+        take(state, last);
+        if (done && mine === turn) state.undo = done;
+        return true;
+      } catch (error) {
+        state.notice = myWorkProblem(error);
+        try { take(state, await ask("get_my_work", { businessId })); } catch { /* The refusal already says so. */ }
+        return false;
+      } finally { emit(); }
+    });
+  };
   /** Saves the sections given, each one whole. Reads in between don't undo what is on screen. */
   const saveSettings = (businessId, sections) => {
     const state = stateOf(businessId);
@@ -41706,15 +41735,12 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     tool: (kind, on, stopped) => saveTool(businessId, kind, on, stopped),
     // A row that stands for several is done, and undone, as one.
     done: (row, title) => {
-      const ids = row.joined ?? [row.id], others = ids.filter((id) => id !== row.id);
-      for (const id of others) void change(businessId, { action: "done", id });
-      return change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
+      const ids = row.joined ?? [row.id];
+      return changeAll(businessId, ids.map((id) => ({ action: "done", id })), { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
     },
     undo: () => {
       const last = stateOf(businessId).undo;
-      if (!last) return Promise.resolve(false);
-      for (const id of (last.ids ?? []).filter((id) => id !== last.id)) void change(businessId, { action: "undo", id });
-      return change(businessId, { action: "undo", id: last.id });
+      return last ? changeAll(businessId, (last.ids ?? [last.id]).map((id) => ({ action: "undo", id }))) : Promise.resolve(false);
     },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
     pin: (row) => change(businessId, { action: "pin", id: row.id }),
@@ -41773,7 +41799,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
         if (root && channel) { state.roots.set(`${channel}:${event.id}`, root); found = true; } else titles.set(event.id, myWorkTitle(event.content));
       }
     } catch { failed = untitled = true; }
-    if (found) emit();
+    // Its thread is read on the next pass, which comes now rather than at the next poll.
+    if (found) { state.rooted = true; emit(); }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
@@ -41801,6 +41828,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
+    if (state.rooted) { state.rooted = false; feed.poke(true); }
     const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };

@@ -112,6 +112,27 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       } finally { emit(); }
     });
   };
+  /** Several changes as one: one guess drawn at once, each sent in turn, and the list taken once at the end. A refusal stops
+   * there, puts the list back and says why. */
+  const changeAll = (businessId, asks, { guess = null, done = null } = {}) => {
+    const state = stateOf(businessId), mine = ++turn;
+    if (guess && state.list) state.list = { ...state.list, rows: guess(state.list.rows) };
+    state.notice = null; state.undo = null;
+    emit();
+    return queued(businessId, async () => {
+      let last = null;
+      try {
+        for (const asked of asks) last = await ask("change_my_work", { businessId, change: asked });
+        take(state, last);
+        if (done && mine === turn) state.undo = done;
+        return true;
+      } catch (error) {
+        state.notice = myWorkProblem(error);
+        try { take(state, await ask("get_my_work", { businessId })); } catch { /* The refusal already says so. */ }
+        return false;
+      } finally { emit(); }
+    });
+  };
   /** Saves the sections given, each one whole. Reads in between don't undo what is on screen. */
   const saveSettings = (businessId, sections) => {
     const state = stateOf(businessId);
@@ -177,15 +198,12 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     tool: (kind, on, stopped) => saveTool(businessId, kind, on, stopped),
     // A row that stands for several is done, and undone, as one.
     done: (row, title) => {
-      const ids = row.joined ?? [row.id], others = ids.filter((id) => id !== row.id);
-      for (const id of others) void change(businessId, { action: "done", id });
-      return change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
+      const ids = row.joined ?? [row.id];
+      return changeAll(businessId, ids.map((id) => ({ action: "done", id })), { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
     },
     undo: () => {
       const last = stateOf(businessId).undo;
-      if (!last) return Promise.resolve(false);
-      for (const id of (last.ids ?? []).filter((id) => id !== last.id)) void change(businessId, { action: "undo", id });
-      return change(businessId, { action: "undo", id: last.id });
+      return last ? changeAll(businessId, (last.ids ?? [last.id]).map((id) => ({ action: "undo", id }))) : Promise.resolve(false);
     },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
     pin: (row) => change(businessId, { action: "pin", id: row.id }),
@@ -244,7 +262,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
         if (root && channel) { state.roots.set(`${channel}:${event.id}`, root); found = true; } else titles.set(event.id, myWorkTitle(event.content));
       }
     } catch { failed = untitled = true; }
-    if (found) emit();
+    // Its thread is read on the next pass, which comes now rather than at the next poll.
+    if (found) { state.rooted = true; emit(); }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
@@ -272,6 +291,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
+    if (state.rooted) { state.rooted = false; feed.poke(true); }
     const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };

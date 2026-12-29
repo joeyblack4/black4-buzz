@@ -929,6 +929,11 @@ test("a reply is read as the thread it is in, so one conversation is one row", (
   assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "Yes", [["h", "sales"], ["e", hex("a"), "", "root"], ["e", hex("3"), "", "reply"]])), hex("a"));
   assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "Yes", [["h", "sales"], ["e", hex("a"), "", "reply"]])), hex("a"), "one message it answers is its thread");
   assert.equal(myWorkRootOf(event(hex("a"), hex("b"), seconds, "Spring prices", [["h", "sales"]])), null);
+  assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "See this", [["h", "sales"], ["e", hex("a"), "", "reply"], ["e", hex("9"), "", "mention"]])), hex("a"), "a quoted message isn't the thread");
+  const newer = myWorkJoin([row("split", { thread: thread(hex("2")), sources: [source("mention", hex("2"))] }),
+    row("real", { title: "Spring prices", statusLine: "Waiting on the supplier", impact: "high", proactive: true, sources: [source("mention", hex("1"), { at: days(2) })] })], new Map([[`sales:${hex("2")}`, hex("a")]]));
+  assert.deepEqual(newer.map((one) => [one.id, one.title, one.statusLine, one.impact, one.proactive, one.joined]), [["real", "Spring prices", "Waiting on the supplier", "high", true, ["real", "split"]]],
+    "the thread's own row is kept, with what it knew, even when the reply's row is newer");
   const roots = new Map([[`sales:${hex("2")}`, hex("a")]]);
   const joined = myWorkJoin([row("real", { sources: [source("mention", hex("1"))] }), row("split", { thread: thread(hex("2")), jobId: "job1", sources: [source("mention", hex("2"), { at: days(1) })] })], roots);
   assert.deepEqual(joined.map((one) => [one.id, one.thread.rootId, one.joined ?? null, one.sources.map((src) => src.ref), one.jobId]), [["real", hex("a"), ["real", "split"], [hex("1"), hex("2")], "job1"]]);
@@ -949,7 +954,21 @@ test("Work learns a reply's thread when it reads it, and Done clears every row t
   const text = await page.text();
   assert.equal(text.match(/Spring prices/g)?.length ?? 0, 1);
   await page.click("Mark Spring prices done"); await tick();
-  assert.deepEqual(named("change_my_work").map((args) => args.change).sort((a, b) => a.id.localeCompare(b.id)), [{ action: "done", id: "real" }, { action: "done", id: "split" }]);
+  assert.deepEqual(named("change_my_work").map((args) => args.change), [{ action: "done", id: "real" }, { action: "done", id: "split" }]);
+  assert.match(await page.text(), /“Spring prices” is done/);
+  await page.click("Undo"); await tick();
+  assert.deepEqual(named("change_my_work").slice(2).map((args) => args.change), [{ action: "undo", id: "real" }, { action: "undo", id: "split" }]);
+});
+
+test("Done on a joined row that Black 4 refuses says why and puts the rows back", async () => {
+  const roots = [[`sales:${hex("2")}`, hex("a")]];
+  const rows = [row("real", { title: "Spring prices", thread: thread(hex("a")) }), row("split", { thread: thread(hex("2")), sources: [source("mention", hex("2"))] })];
+  const { store } = rig(rows, { fail: { change_my_work: new Error("Black 4 is away") } }); await store.load("larkfield");
+  for (const [key, root] of roots) store.stateOf("larkfield").roots.set(key, root);
+  const { page } = screen(store);
+  await page.click("Mark Spring prices done"); await tick();
+  assert.match(await page.text(), /Black 4 is away/);
+  assert.equal(store.stateOf("larkfield").list.rows.length, 2);
 });
 
 test("what has been quiet for a week folds under Older, unless it's urgent or a person asked a question", async () => {

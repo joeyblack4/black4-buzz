@@ -26,6 +26,7 @@ import {
   toolsNextDirectTools,
   toolsRowSubtitle,
   toolsAttentionSummary,
+  toolsGoogleCards,
   toolsDefaultSelection,
   toolsIsManagedInternal,
   toolsCanWrite,
@@ -340,7 +341,7 @@ test("ToolDetail renders IT handoff copy button, destructive effects, honest spe
   const store = toolsTabStore(async (name) => {
     if (name === "get_business_connections") return { connections: [conn] };
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     return {};
   });
   await store.load("meadowlark", { manage: true });
@@ -443,7 +444,7 @@ test("ToolsView AddTool shows For this business scope preview and setupSpec guid
   const catalogBusinessIds = [];
   const store = toolsTabStore(async (name, args) => {
     if (name === "get_business_connections") return { connections: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "list_integration_catalog") {
       catalogBusinessIds.push(args?.businessId ?? null);
       return {
@@ -821,7 +822,7 @@ test("ToolDetail supports per-tool Runs without a Review switches and on-demand 
   const store = toolsTabStore(async (name, args) => {
     if (name === "get_business_connections") return { connections: [conn] };
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "inspect_connection_drafts") {
       return {
         inspection: {
@@ -887,7 +888,7 @@ test("AddTool offers a one-click jump to You for personal Google/Microsoft tools
   const opened = [];
   const store = toolsTabStore(async (name) => {
     if (name === "get_business_connections") return { connections: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "list_integration_catalog") {
       return {
         connectors: [{
@@ -976,7 +977,7 @@ test("ToolDetail renders fundingExplanation without connectionView.usage and Add
   const store = toolsTabStore(async (name) => {
     calledTools.push(name);
     if (name === "get_business_connections") return { connections: [conn] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "list_integration_catalog") {
       return {
         connectors: [{
@@ -1118,7 +1119,7 @@ test("setDirectTool blocks mixed-revision stale writes and refreshes instead of 
       return { connections: [serverConn] };
     }
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "inspect_connection_drafts") {
       inspectFetches += 1;
       return { inspection: serverInspection };
@@ -1167,7 +1168,7 @@ test("setDirectTool blocks mixed-revision stale writes and refreshes instead of 
       };
     }
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "inspect_connection_drafts") {
       uiInspFetches += 1;
       return {
@@ -1232,7 +1233,7 @@ test("ToolDetail switch list supports ClickUp opt-in off -> on -> off, keeps Hig
       };
     }
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "inspect_connection_drafts") {
       const taskOn = clickupTools.includes("clickup_create_task");
       return {
@@ -1313,7 +1314,7 @@ test("ToolDetail switch list supports ClickUp opt-in off -> on -> off, keeps Hig
       };
     }
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "inspect_connection_drafts") {
       const imgOn = higgsTools.includes("generate_image");
       return {
@@ -1402,7 +1403,7 @@ test("inspectDrafts discards foreign business or connection inspections before c
         };
       }
       if (name === "list_integration_catalog") return { connectors: [] };
-      if (name === "list_treg_resources") return { logins: [] };
+      if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
       if (name === "inspect_connection_drafts") {
         inspectCalls += 1;
         return {
@@ -1512,12 +1513,8 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   const store = toolsTabStore(async (name) => {
     if (name === "get_business_connections") return { connections };
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") {
-      return {
-        logins: [
-          { connectionId: "gtm-1", provider: "google-tag-manager", health: "ok", pinned: [] },
-        ],
-      };
+    if (name === "check_ad_access") {
+      return { networks: [], google: { connectionId: null, products: [{ kind: "gtm_container", route: null, access: "not_granted", selected: [{ id: "GTM-1" }] }] } };
     }
     return {};
   });
@@ -1528,18 +1525,17 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.equal(toolsRowSubtitle(connections[2]), undefined);
   assert.equal(toolsRowSubtitle(connections[0]), "Check this sign-in before using the account.");
 
-  // Honest attention summary: 1 unknown + 1 Google awaiting account pick = 2 need a quick check, 0 stopped working.
+  // Honest attention summary: 1 unknown + 1 Google tool nobody signed in to = 2 need a quick check, 0 stopped working.
   const groups = toolsGroups(connections, { google: store.stateOf("harbor").google });
-  const summary = toolsAttentionSummary(groups, [
-    { provider: "google-tag-manager", label: "Tag Manager", status: "attention", needsSelection: true, logins: [{ health: "ok" }] },
-  ]);
+  const summary = toolsAttentionSummary(groups, toolsGoogleCards(store.stateOf("harbor").google));
+  assert.equal(toolsAttentionSummary(null, [{ status: "attention", broken: true }]).title, "1 tool stopped working");
   assert.equal(summary.brokenCount, 0);
   assert.equal(summary.checkCount, 2);
   assert.equal(summary.title, "2 tools need a quick check");
   assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-sharepoint" });
 
   // Desktop split view auto-selects first tool, never renders "Choose a tool", never says "stopped working",
-  // never shows inline Reconnect inside list rows, labels Tag Manager as "Choose account", and links "Your accounts".
+  // never shows inline Reconnect inside list rows, labels Tag Manager as "Needs sign-in", and links "Your accounts".
   const screen = drawn(
     (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
     { businessId: "harbor", params: {}, openExternal: () => {}, openTab: (tab, opts) => opened.push([tab, opts]) },
@@ -1547,7 +1543,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   const text = await screen.text();
   assert.match(text, /2 tools need a quick check/);
   assert.doesNotMatch(text, /stopped working/);
-  assert.match(text, /Choose account/);
+  assert.match(text, /Needs sign-in/);
   assert.match(text, /harbor-seo\.example/);
   assert.doesNotMatch(text, /This account is connected\. Check access for each action\./);
   assert.doesNotMatch(text, /Choose a tool/);
@@ -1563,7 +1559,7 @@ test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplat
   assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
 });
 
-test("ToolsView keeps managed warehouse out of generic verify/reconnect, separates Paused from Connected, honors reads_off/verification_failed intents, and never auto-loads Tag Manager resources on cold open", async () => {
+test("ToolsView keeps managed warehouse out of generic verify/reconnect, separates Paused from Connected, honors reads_off/verification_failed intents, and never asks Google on cold open", async () => {
   const calls = [];
   const opened = [];
   const connections = [
@@ -1648,7 +1644,7 @@ test("ToolsView keeps managed warehouse out of generic verify/reconnect, separat
     calls.push([name, args]);
     if (name === "get_business_connections") return { connections };
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "verify_connection") return { status: "active" };
     return {};
   });
@@ -1687,16 +1683,13 @@ test("ToolsView keeps managed warehouse out of generic verify/reconnect, separat
   await verifyFailScreen.click("Check again");
   assert.ok(calls.some(([name, args]) => name === "verify_connection" && args?.connectionId === "conn-verify-fail"));
 
-  // 4. Tag Manager ranking first on cold open must NOT auto-load live Google resources until clicked.
+  // 4. Opening Tools on a Google tool reads what Black 4 holds and never asks Google itself.
   const gtmCalls = [];
   const gtmStore = toolsTabStore(async (name, args) => {
     gtmCalls.push([name, args]);
     if (name === "get_business_connections") return { connections: [] };
     if (name === "list_integration_catalog") return { connectors: [] };
-    if (name === "list_treg_resources") {
-      if (args?.connectionId) return { resources: [{ id: "gtm-acc-1", name: "Harbor GTM" }] };
-      return { logins: [{ connectionId: "gtm-1", provider: "google-tag-manager", health: "ok", pinned: [] }] };
-    }
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [{ kind: "gtm_container", route: "own", access: "not_granted", signedInAs: "pat@harbor.example", selected: [{ id: "GTM-1" }] }] } };
     return {};
   });
   await gtmStore.load("harbor", { manage: true });
@@ -1705,11 +1698,9 @@ test("ToolsView keeps managed warehouse out of generic verify/reconnect, separat
     { businessId: "harbor", params: {}, openExternal: () => {} },
   );
   const gtmText = await gtmScreen.text();
-  assert.match(gtmText, /Load accounts/);
-  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), false);
-  await gtmScreen.click("Load accounts");
-  await gtmScreen.text();
-  assert.equal(gtmCalls.some(([name, args]) => name === "list_treg_resources" && args?.connectionId === "gtm-1"), true);
+  assert.match(gtmText, /Signed in as pat@harbor\.example/);
+  assert.match(gtmText, /GTM-1/);
+  assert.deepEqual(gtmCalls.filter(([name]) => name === "check_ad_access").map(([, args]) => args), [{ businessId: "harbor", network: "google-ads" }]);
 });
 
 test("ToolDetail hides Read and edit for read-only Warehouse/SharePoint, removes contradictory Warehouse sign-in copy, and honors Reconnect on disconnected-paused rows while keeping signed-in pauses editable", async () => {
@@ -1800,7 +1791,7 @@ test("ToolDetail hides Read and edit for read-only Warehouse/SharePoint, removes
         ],
       };
     }
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "start_connection") {
       return { externalConnectionId: "ext-1", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
     }
@@ -1911,7 +1902,7 @@ test("ToolDetail handles cleanup_pending ahead of disconnected pause: refreshes 
         ],
       };
     }
-    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "check_ad_access") return { networks: [], google: { connectionId: null, products: [] } };
     if (name === "start_connection") {
       return { externalConnectionId: "ext-shopify-2", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
     }
@@ -1977,7 +1968,7 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
       calls.push(name);
       if (name === "get_business_connections") return { connections };
       if (name === "list_integration_catalog") return { connectors: catalog };
-      return name === "list_treg_resources" ? { logins: [] } : {};
+      return name === "check_ad_access" ? { networks: [], google: { connectionId: null, products: [] } } : {};
     });
     await store.load("harbor", { manage });
     return drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage, people: false } }).ToolsView,

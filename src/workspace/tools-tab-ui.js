@@ -13,9 +13,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
   /** For an account someone else owns: they open the link and sign in, with no Black 4 account needed. */
-  function CopyLink({ link }) {
+  function CopyLink({ link, label = "Copy link for its owner" }) {
     const [said, setSaid] = React.useState(null);
-    return small(said ?? "Copy link for its owner", async () => {
+    return small(said ?? label, async () => {
       try { await globalThis.navigator.clipboard.writeText(link); setSaid("Copied"); } catch { setSaid("Couldn't copy"); }
     });
   }
@@ -121,28 +121,37 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           })
         : null);
   }
+  /** Until Google approves Black 4's app, it warns first and shows each permission as a box to tick. */
+  function GoogleSteps() {
+    return h(ui.Stack, { gap: 1 },
+      ui.Line("1. Pick the Google account that opens it. If somebody else has that account, copy the link and send it to them."),
+      ui.Line("2. If Google says it hasn't verified this app, press Advanced, then Go to Black 4."),
+      ui.Line("3. Tick every box, then press Continue."));
+  }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
     return h(ui.Notice, { title: `Finish signing in to ${signIn.label}` },
       h(ui.Stack, { gap: 2 },
         signIn.problem ? ui.Line(signIn.problem, { role: "alert", danger: true })
           : ui.Line("Sign in on the page that opened in your browser, then come back here. This updates by itself."),
+        signIn.googleTool ? h(GoogleSteps) : null,
         h(ui.Actions, null,
           small("Check now", () => store.check(businessId), { loading: !!signIn.checking }),
           small("Open the page again", () => openExternal(signIn.link)),
-          (signIn.multiAccount || TOOLS_BY_ACCOUNT.has(signIn.catalogId)) && !signIn.connectionId ? h(CopyLink, { key: signIn.link, link: signIn.link }) : null,
+          signIn.googleTool || ((signIn.multiAccount || TOOLS_BY_ACCOUNT.has(signIn.catalogId)) && !signIn.connectionId) ? h(CopyLink, { key: signIn.link, link: signIn.link, label: signIn.googleTool ? "Copy link to send" : undefined }) : null,
           small("Cancel", () => store.cancelSignIn(businessId), { variant: "ghost" }))));
   }
-  function Messages({ businessId, state, openExternal, onChoose, onOpen }) {
+  function Messages({ businessId, state, openExternal, onOpen }) {
     const notice = state.notice;
     return h(React.Fragment, null,
       state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
         : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: "Agents can already post and make changes with it. Choose what needs a yes first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
-        : h(ui.Actions, null, ui.Line(notice.text, { role: "status" }),
-          notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
+        : ui.Line(notice.text, { role: "status" }));
   }
 
+  /** One Google tool's state in a word or two, the same in the list and on its own page. */
+  const googleLabel = (g) => g.status === "active" ? "Connected" : g.broken ? "Needs reconnect" : g.tool === "ads" ? "Needs linking" : g.status === "attention" ? "Needs sign-in" : "Not signed in";
   function ToolList({ businessId, state, open, reconnect, selectedTool = null, selectedGoogle = null }) {
     const [query, setQuery] = React.useState("");
     const google = permissions.manage ? toolsGoogleCards(state.google) : [];
@@ -169,7 +178,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     };
     const googleRow = (g) => {
       const tone = g.status === "attention" ? "attention" : g.status === "active" ? "good" : "off";
-      const pillLabel = g.status !== "attention" ? "Connected" : g.needsSelection ? "Choose account" : "Needs reconnect";
+      const pillLabel = googleLabel(g);
       return match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider,
         avatar: h(ui.Marked, { tone, label: g.status === "attention" ? "Needs attention" : "Connected" }, mark(g.provider, g.label, g.provider)),
         title: g.label, subtitle: g.summary || undefined,
@@ -213,7 +222,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         detail: attentionBanner.detail,
       }) : null,
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
-      state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
+      state.googleError ? ui.Line(`Google couldn't be read. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
       connected.length ? h(ui.ListGroup, { label: "Connected", count: connected.length }, ...connected) : null,
       paused.length ? h(ui.ListGroup, { label: "Paused", count: paused.length }, ...paused) : null,
@@ -267,7 +276,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
     if (!state.catalog || !state.connections) return h(ui.Skeleton, { layout: "list" });
     const wanted = query.trim().toLowerCase();
-    const google = state.google ? toolsGoogleCards(state.google).filter((g) => g.status === "none").map((g) => ({ ...g, group: "Google", catalogId: g.provider, name: g.provider })) : [];
+    const google = state.google ? toolsGoogleCards(state.google).filter((g) => g.status === "none").map((g) => ({ ...g, group: "Google", catalogId: g.provider, name: g.provider, way: g.tool === "ads" ? "web" : "signin" })) : [];
     const tools = [...google, ...toolsAddable(state.catalog, state.connections)];
     // A key the tool didn't accept still leaves a connection, which takes the tool off this list; its form stays open.
     const picked = tools.find((tool) => tool.catalogId === chosen?.catalogId) ?? (chosen?.key ? chosen : undefined);
@@ -277,7 +286,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -571,52 +580,31 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             !managedInternal ? small("Disconnect", () => setLeaving(true), { variant: "ghost", disabled: busy }) : null));
   }
 
-  function GooglePicker({ businessId, state, card, login }) {
-    const found = state.resources.get(login.connectionId), pins = (login.pinned ?? []).map((pin) => pin.id);
-    const [chosen, setChosen] = React.useState(() => new Set(pins)), [query, setQuery] = React.useState("");
-    React.useEffect(() => { void store.loadResources(businessId, login.connectionId); }, [businessId, login.connectionId]);
-    if (found?.error) return h(ui.Failure, { message: found.error, retry: () => store.loadResources(businessId, login.connectionId, { force: true }) });
-    if (!found?.list) return h(ui.Skeleton, { layout: "list" });
-    if (!found.list.length) return ui.Paragraph(`This Google account can't see any ${card.units}. Sign in with the account that can.`);
-    const gone = (login.pinned ?? []).filter((pin) => chosen.has(pin.id) && !found.list.some((r) => r.id === pin.id));
-    const changed = chosen.size !== pins.length || pins.some((id) => !chosen.has(id));
-    const toggle = (id) => setChosen((held) => { const next = new Set(held); if (!next.delete(id)) next.add(id); return next; });
-    const wanted = query.trim().toLowerCase();
-    const shown = found.list.filter((r) => !wanted || `${r.name} ${r.id}`.toLowerCase().includes(wanted))
-      .sort((a, b) => pins.includes(b.id) - pins.includes(a.id) || String(a.name).localeCompare(String(b.name)));
-    return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: `Which ${card.units} to use`, subtitle: "Agents see only the ones you tick." }),
-      found.list.length > 8 ? h(ui.SearchField, { label: `Find a ${card.unit}`, placeholder: `Find a ${card.unit}`, value: query, onChange: setQuery }) : null,
-      h(ui.ListGroup, null, ...shown.map((r) => h(ui.SelectRow, { key: r.id, title: toolsResourceName(r.name || r.id), picked: chosen.has(r.id), pickLabel: `Use ${toolsResourceName(r.name || r.id)}`,
-        onPick: () => toggle(r.id), onOpen: () => toggle(r.id) }))),
-      ...gone.map((pin) => h(ui.Actions, { key: pin.id }, ui.Line(`${toolsResourceName(pin.name || pin.id)} is chosen, but this sign-in can't reach it any more.`), small("Remove it", () => toggle(pin.id)))),
-      h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", disabled: !changed || !!state.busy, loading: state.busy === `resources:${login.connectionId}`,
-        onClick: () => store.chooseGoogle(businessId, login.connectionId, [...chosen]) }, "Save")));
-  }
-  function GoogleDetail({ businessId, state, card, connectGoogle, open, autoSelected = false }) {
-    const starting = state.busy === `google:${card.provider}`;
-    const signIn = (label, variant = "outline") => small(label, () => connectGoogle(card), { variant, disabled: !!state.busy, loading: starting });
-    const usable = card.logins.filter((login) => toolsLoginWorks(login) && login.canManageResources !== false);
-    const broken = card.logins.some((login) => !toolsLoginWorks(login));
-    const gTone = !card.logins.length ? "off" : broken ? "attention" : card.needsSelection ? "attention" : "good";
-    const gLabel = !card.logins.length ? "Not signed in" : broken ? "Needs reconnect" : card.needsSelection ? "Choose account" : "Connected";
+  /** One Google tool: whose access reads it, what is chosen in it, and the sign-in that is its own. */
+  function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal }) {
+    const ads = card.tool === "ads", tone = card.status === "active" ? "good" : card.status === "attention" ? "attention" : "off";
+    const connection = state.connections?.find((c) => c.id === card.connectionId) ?? null;
+    // While its sign-in is open, the card above is what to do next.
+    const action = state.signIn?.googleTool === card.tool ? undefined : ads
+      ? card.status === "active" ? undefined : small("See how to link it", () => openExternal(toolsWebUrl(businessId, card.provider)), { variant: "prominent" })
+      : small(card.own ? "Sign in again" : card.status === "active" ? "Sign in instead" : "Sign in", () => connectGoogle(card),
+          { variant: card.status === "active" ? "outline" : "prominent", disabled: !!state.busy, loading: state.busy === `google:${card.tool}` });
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
-        mark: h(ui.Marked, { tone: gTone, label: gLabel }, mark(card.provider, card.label, card.provider)),
+        mark: h(ui.Marked, { tone, label: googleLabel(card) }, mark(card.provider, card.label, card.provider)),
         title: card.label,
-        status: h(ui.SignalPill, { tone: gTone }, gLabel),
-        detail: card.summary ?? card.what,
-        action: !card.logins.length ? signIn("Sign in", "prominent") : broken ? signIn("Reconnect", "prominent") : signIn("Sign in again"),
+        status: h(ui.SignalPill, { tone }, googleLabel(card)),
+        detail: card.who,
+        action,
       }),
-      // Do not trigger live Google resource fetches automatically on cold open before the person selects this card.
-      autoSelected && usable.length
-        ? h(ui.Stack, { gap: 2 },
-            ui.Paragraph(card.needsSelection ? `Select which ${card.units} agents may use for this business.` : `Review or change which ${card.units} agents use.`),
-            h(ui.Actions, null, small(`Load ${card.units}`, () => open({ google: card.provider }), { variant: card.needsSelection ? "prominent" : "outline" })))
-        // A saved change remounts the picker, so it starts from what was saved.
-        : usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
-      card.logins.length && !usable.length && card.logins.some(toolsLoginWorks)
-        ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
+      card.chosen.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "What agents use", subtitle: card.what }),
+        h(ui.Group, null, ...card.chosen.map((item) => h(ui.Row, { key: item.id, title: item.name })))) : ui.Paragraph(card.what),
+      connection ? h(ui.Group, null, h(ui.Row, {
+        title: "What agents can do",
+        description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,
+        trailing: small("Change", () => open({ tool: connection.id })),
+      })) : null);
   }
 
   function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
@@ -644,7 +632,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
     const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer, worksAs: tool.worksAs, setupSpec: tool.setupSpec }));
-    const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
+    const connectGoogle = (card) => launch(store.connectGoogle(businessId, { tool: card.tool, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
@@ -702,14 +690,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             label: "Connected tools",
             showing: Boolean(place.tool || place.google),
             list: h(ui.Stack, { gap: 4 },
-              h(Messages, { businessId, state, openExternal, onChoose: activeGoogleProvider ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
+              h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
               state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
               h(ToolList, { ...shared, selectedTool: activeToolId, selectedGoogle: activeGoogleProvider })),
             detail: (narrow) => {
-              const detailBody = (activeGoogleProvider && !state.google && !state.googleOff && !state.googleError)
+              const detailBody = (activeGoogleProvider && !state.google && !state.googleError)
                 ? h(ui.Skeleton, { layout: "list" })
                 : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })
-                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card, autoSelected: !place.google })
+                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
                 : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "See what agents can do with it, or sign in again.", frame: "none" });
               return h(ui.Subview, {
                 header: (connection || card)
@@ -725,9 +713,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
-        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
+        h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
-        loading || (place.google && !state.google && !state.googleOff && !state.googleError) ? h(ui.Skeleton, { layout: "list" })
+        loading || (place.google && !state.google && !state.googleError) ? h(ui.Skeleton, { layout: "list" })
           : !state.connections ? null
           : place.view === "add" ? h(AddTool, shared)
           : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })

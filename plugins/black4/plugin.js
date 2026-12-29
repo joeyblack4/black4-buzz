@@ -41221,13 +41221,15 @@ const myWorkIso = (seconds) => new Date(seconds * 1000).toISOString();
 
 /** What Buzz's Activity shows waiting on the person: every mention, and each direct conversation once, whether or not
  * it has been read. Muted channels show only their mentions, as in Activity. */
-export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set() } = {}) {
+export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set(), roots = new Map() } = {}) {
   const out = [];
   for (const row of Array.isArray(inbox?.items) ? inbox.items : []) {
     const item = muted.has(row?.channelId) ? row?.mention : row;
     if (!item?.channelId) continue;
     const channel = channels.get(item.channelId), dm = channel?.channelType === "dm";
-    const rootId = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
+    const said = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
+    // Buzz can name a reply as its own conversation. Once Work has read that reply, it knows the thread it is in.
+    const rootId = roots.get(`${item.channelId}:${said}`) ?? said;
     if (!rootId) continue;
     const messages = (Array.isArray(item.messages) ? item.messages : []).filter((message) => MY_WORK_HEX.test(message?.id) && Number.isFinite(message.createdAt));
     // A direct conversation waits once, on its latest message, however many came before it.
@@ -41267,6 +41269,50 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
     return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
 }
+
+/** The thread a message is in: the root it names, else the one message it answers. Null for a thread's first message. */
+export function myWorkRootOf(event) {
+  // A message it only quotes or mentions isn't the one it answers.
+  const refs = (event?.tags ?? []).filter((tag) => tag[0] === "e" && MY_WORK_HEX.test(tag[1] ?? "") && tag[3] !== "mention");
+  return (refs.find((tag) => tag[3] === "root") ?? (refs.length === 1 && [undefined, "", "reply"].includes(refs[0][3]) ? refs[0] : null))?.[1] ?? null;
+}
+
+/** One row per conversation. A row Black 4 keeps on a reply, from before Work knew its thread, joins the thread's own
+ * row: their sources count together, and `joined` lists every row it stands for. `roots`: a reply's key to its thread's root. */
+export function myWorkJoin(rows, roots = new Map()) {
+  const groups = new Map(), order = [];
+  for (const row of rows) {
+    const root = row.thread && !myWorkWhole(row.thread) ? roots.get(myWorkKey(row.thread)) : null;
+    const thread = root ? { ...row.thread, rootId: root } : row.thread, key = myWorkKey(thread) ?? `row:${row.id}`;
+    if (!groups.has(key)) { groups.set(key, []); order.push(key); }
+    groups.get(key).push({ row, thread, moved: !!root });
+  }
+  return order.map((key) => {
+    const all = groups.get(key);
+    if (all.length === 1) { const [{ row, thread }] = all; return thread === row.thread ? row : { ...row, thread }; }
+    // The row kept is the pinned one, else the thread's own row, else the newest: the list comes pinned first, then newest.
+    const keep = all.find((one) => one.row.pin !== null) ?? all.find((one) => !one.moved) ?? all[0], rest = all.filter((one) => one !== keep).map((one) => one.row);
+    const first = (field) => [keep.row, ...rest].map((one) => one[field]).find((value) => value != null) ?? null;
+    return { ...keep.row, thread: keep.thread, title: first("title"), jobId: first("jobId"), goalPath: first("goalPath"), statusLine: first("statusLine"), nextStep: first("nextStep"),
+      impact: first("impact"), impactReason: first("impactReason"), proactive: [keep.row, ...rest].some((one) => one.proactive === true),
+      state: [keep.row, ...rest].every((one) => one.state === "moving") ? "moving" : "waiting",
+      sources: [keep.row, ...rest].flatMap((one) => one.sources).sort((a, b) => Date.parse(b.at) - Date.parse(a.at)), joined: [keep.row.id, ...rest.map((one) => one.id)] };
+  });
+}
+
+/** Quiet this long, an item folds under Older unless something on it can't wait. */
+const MY_WORK_OLDER_MS = 7 * 24 * 60 * 60 * 1000;
+/** A project job due this soon is urgent. */
+const MY_WORK_DUE_MS = 2 * 24 * 60 * 60 * 1000;
+/** What can't wait: a Review to decide, or a job of the item's that is stuck, late, waiting on someone or due within two days. */
+export function myWorkUrgent(item, now = Date.now()) {
+  if (item.row?.sources.some((source) => source.open && source.kind === "review")) return true;
+  return [item.asks, item.job].filter(Boolean).some((job) => !["paused", "done"].includes(job.status) && (job.waitingReviews > 0 || !!workHeldUpOn(job)
+    || ["late", "failing", "blocked"].includes(job.health) || job.status === "blocked" || (Date.parse(job.dueAt) || Infinity) - now < MY_WORK_DUE_MS));
+}
+/** Whether an item folds under Older: nothing happened on it for a week, it isn't urgent, and its last word isn't a person's
+ * open question to them. `asked`: the last message is from a person, not an agent, and asks something. */
+export const myWorkOlder = (item, at, { now = Date.now(), asked = false } = {}) => !!at && now - at > MY_WORK_OLDER_MS && !myWorkUrgent(item, now) && !asked;
 
 /** A thread's title: its first message, without the names it opens by calling. */
 export const myWorkTitle = (content) => { const line = jobsSanitizeLine(content, 300); return jobsSanitizeLine(line.replace(/^(?:(?:@|nostr:)[^\s@]+[\s,:]*)+/, "") || line, 100); };
@@ -41362,9 +41408,9 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
 }
 
 /** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
-export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {}) {
+export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => []) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
-  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job);
+  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job) && (!from || fromOf(item).some((one) => one.id === from));
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
   const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
@@ -41373,7 +41419,9 @@ export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {
   const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
   return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
     counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
-    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))) };
+    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))),
+    // People first, then agents, then where it came from.
+    froms: [...new Map(all.flatMap(fromOf).map((one) => [one.id, one])).values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.label.localeCompare(b.label)).map(({ id, label }) => ({ id, label })) };
 }
 
 /** When something last happened on an item: the last message in its thread, what is open on it, or its job.
@@ -41543,8 +41591,10 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
+  /** The list, one row per conversation. */
+  const rowsOf = (state) => myWorkJoin(state.list?.rows ?? [], state.roots);
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, linking: false, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, linkTo: null, ask: null } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), roots: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, linking: false, view: { filter: { status: "all", goal: "", job: "", from: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, linkTo: null, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -41590,6 +41640,27 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     return queued(businessId, async () => {
       try {
         take(state, await ask("change_my_work", { businessId, change: asked }));
+        if (done && mine === turn) state.undo = done;
+        return true;
+      } catch (error) {
+        state.notice = myWorkProblem(error);
+        try { take(state, await ask("get_my_work", { businessId })); } catch { /* The refusal already says so. */ }
+        return false;
+      } finally { emit(); }
+    });
+  };
+  /** Several changes as one: one guess drawn at once, each sent in turn, and the list taken once at the end. A refusal stops
+   * there, puts the list back and says why. */
+  const changeAll = (businessId, asks, { guess = null, done = null } = {}) => {
+    const state = stateOf(businessId), mine = ++turn;
+    if (guess && state.list) state.list = { ...state.list, rows: guess(state.list.rows) };
+    state.notice = null; state.undo = null;
+    emit();
+    return queued(businessId, async () => {
+      let last = null;
+      try {
+        for (const asked of asks) last = await ask("change_my_work", { businessId, change: asked });
+        take(state, last);
         if (done && mine === turn) state.undo = done;
         return true;
       } catch (error) {
@@ -41662,8 +41733,15 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     // The run judges by the saved goal order, so the one on screen is saved when the person never set their own.
     prioritize: (on, stopped, paths = []) => saveCheck(businessId, on, stopped, ({ prioritize, goalOrder }) => ({ prioritize: { ...prioritize, on }, ...(on && goalOrder && !goalOrder.length && paths.length ? { goalOrder: paths.slice(0, 100) } : {}) })),
     tool: (kind, on, stopped) => saveTool(businessId, kind, on, stopped),
-    done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
-    undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },
+    // A row that stands for several is done, and undone, as one.
+    done: (row, title) => {
+      const ids = row.joined ?? [row.id];
+      return changeAll(businessId, ids.map((id) => ({ action: "done", id })), { guess: (rows) => rows.filter((other) => !ids.includes(other.id)), done: { id: row.id, ids, title } });
+    },
+    undo: () => {
+      const last = stateOf(businessId).undo;
+      return last ? changeAll(businessId, (last.ids ?? [last.id]).map((id) => ({ action: "undo", id }))) : Promise.resolve(false);
+    },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
     pin: (row) => change(businessId, { action: "pin", id: row.id }),
     unpin: (row) => change(businessId, { action: "unpin", id: row.id }),
@@ -41686,7 +41764,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
    * read brings everything new in all of them. What Buzz couldn't read is asked for again on the next pass. */
   const readWords = async (state, session, origin, viewer, open) => {
     // A job can be listed with no row of its own; its thread is read too, so an agent's answer there shows.
-    const threads = [...new Map([...(state.list?.rows ?? []).map((row) => row.thread), ...state.watched.values()].filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()];
+    const threads = [...new Map([...rowsOf(state).map((row) => row.thread), ...state.watched.values()].filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()];
     if (!threads.length || !session?.readRemote) return;
     let untitled = false;
     const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
@@ -41713,7 +41791,16 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!known.length) state.heardAt = began;
     for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
     const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
-    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, myWorkTitle(event.content)); } catch { failed = untitled = true; }
+    let found = false;
+    if (roots.length) try {
+      for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) {
+        // A "thread" that is itself a reply is read as the thread it is in, from the next pass on.
+        const root = myWorkRootOf(event), channel = event.tags?.find((tag) => tag[0] === "h")?.[1];
+        if (root && channel) { state.roots.set(`${channel}:${event.id}`, root); found = true; } else titles.set(event.id, myWorkTitle(event.content));
+      }
+    } catch { failed = untitled = true; }
+    // Its thread is read on the next pass, which comes now rather than at the next poll.
+    if (found) { state.rooted = true; emit(); }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
@@ -41734,14 +41821,15 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       const prefs = session.sidebarPreferences?.snapshot?.();
       let inbox = null;
       try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
-      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
+      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
       await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
     }
     await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
-    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered: state.answered, at });
+    if (state.rooted) { state.rooted = false; feed.poke(true); }
+    const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,
@@ -41779,7 +41867,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** Reads who wrote last in each thread, so a nudge goes to the agent that is working there. */
   const look = async (businessId, threads, here) => {
     const state = stateOf(businessId), { session, origin } = here() ?? {};
-    const rowed = new Set((state.list?.rows ?? []).map((row) => myWorkKey(row.thread))), fresh = threads.filter((thread) => !rowed.has(myWorkKey(thread)) && !state.watched.has(myWorkKey(thread)));
+    const rowed = new Set(rowsOf(state).map((row) => myWorkKey(row.thread))), fresh = threads.filter((thread) => !rowed.has(myWorkKey(thread)) && !state.watched.has(myWorkKey(thread)));
     for (const thread of fresh) state.watched.set(myWorkKey(thread), thread);
     if (fresh.length) feeds.get(businessId)?.poke();
     if (!session?.readRemote || state.looking) return;
@@ -41873,7 +41961,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     } catch (error) { mark({ state: "failed", error: workErrorText(error) }); } finally { MY_WORK_POSTING.delete(place); }
   };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, rowsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
 }
 
 // ---- Black 4 Work: the panel that stays open beside the thread it opened ----
@@ -41999,25 +42087,47 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
-    const data = goalsStore.goals(businessId)?.data, runner = store.settingsOf(state)?.runner?.jobId ?? null, groups = myWorkGroups({ rows: state.list.rows, data, originOf, me: me(), runner });
+    const data = goalsStore.goals(businessId)?.data, runner = store.settingsOf(state)?.runner?.jobId ?? null, groups = myWorkGroups({ rows: store.rowsOf(state), data, originOf, me: me(), runner });
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null, atOf = (item) => myWorkAt(item, wordsOf(item)?.live, state.since);
-    const goals = myWorkGoalOrder(data, store.settingsOf(state)?.goalOrder), sorted = () => myWorkSort(groups, filter.sort, atOf, goals);
-    let shown = myWorkFilter(sorted(), filter);
-    const gone = (part) => filter[part] && !shown[`${part}s`].some((choice) => choice.id === filter[part]);
-    // A goal or job with nothing left in Work would hide everything else, so its filter goes with it.
-    if (data && (gone("goal") || gone("job"))) {
-      state.view.filter = filter = { ...filter, goal: gone("goal") ? "" : filter.goal, job: gone("job") ? "" : filter.job };
-      shown = myWorkFilter(sorted(), filter);
-    }
-    const picks = (part) => [{ id: "", label: `All ${part}s` }, ...shown[`${part}s`], ...(gone(part) ? [{ id: filter[part], label: `Chosen ${part}` }] : [])];
-    const pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     /** Who a direct conversation is with. */
     const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
     const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
+    /** Where an item came from: its Buzz channel or direct conversation, its Review, and the tools it was found in, each with its link when it has one. */
+    function sourcesOf(item) {
+      const out = [], tools = item.row?.sources.filter((source) => !MY_WORK_OWN.has(source.kind)) ?? [];
+      if (item.thread) out.push(myWorkWhole(item.thread) ? { id: "dm", label: "Direct message" } : { id: `channel:${item.thread.channelId}`, label: channelName(item.thread.channelId) ?? "Buzz thread" });
+      if (item.row?.sources.some((source) => source.kind === "review")) out.push({ id: "review", label: "Review" });
+      for (const kind of [...new Set(tools.map((source) => source.kind))]) {
+        const label = MY_WORK_TOOL_WORDS[kind] ?? kind.charAt(0).toUpperCase() + kind.slice(1).replace(/[_-]+/g, " ");
+        out.push({ id: kind, label, url: tools.find((source) => source.kind === kind && /^https:\/\//.test(source.url ?? ""))?.url ?? null });
+      }
+      return out;
+    }
 
+    const now = Date.now(), goals = myWorkGoalOrder(data, store.settingsOf(state)?.goalOrder);
+    // What can't wait comes first in Waiting on you, whatever the sort.
+    const sorted = () => { const all = myWorkSort(groups, filter.sort, atOf, goals), urgent = all.waiting.filter((item) => myWorkUrgent(item, now)); return { ...all, waiting: [...urgent, ...all.waiting.filter((item) => !urgent.includes(item))] }; };
+    let known = null; try { known = session()?.profiles?.snapshot?.(); } catch {}
+    const isAgent = (pubkey) => known?.get?.(pubkey)?.isAgent === true;
+    /** Who an item is from and where it came from, for the From filter: the last other person or agent to write there, and its source. */
+    const fromOf = (item) => {
+      const live = wordsOf(item)?.live, out = [];
+      if (live?.pubkey && live.pubkey !== viewer() && live.name) out.push({ id: `${isAgent(live.pubkey) ? "agent" : "person"}:${live.pubkey}`, label: isAgent(live.pubkey) ? `${live.name} (agent)` : live.name, order: isAgent(live.pubkey) ? 1 : 0 });
+      for (const source of sourcesOf(item)) out.push({ id: `source:${source.id}`, label: source.label, order: 2 });
+      return out;
+    };
+    let shown = myWorkFilter(sorted(), filter, fromOf);
+    const gone = (part) => filter[part] && !shown[`${part}s`].some((choice) => choice.id === filter[part]);
+    // A goal or job with nothing left in Work would hide everything else, so its filter goes with it. Who it's from stays: it may still be loading.
+    if (data && (gone("goal") || gone("job"))) {
+      state.view.filter = filter = { ...filter, goal: gone("goal") ? "" : filter.goal, job: gone("job") ? "" : filter.job };
+      shown = myWorkFilter(sorted(), filter, fromOf);
+    }
+    const picks = (part, all = `All ${part}s`) => [{ id: "", label: all }, ...shown[`${part}s`], ...(gone(part) ? [{ id: filter[part], label: `Chosen ${part}` }] : [])];
+    const pinnedIds = groups.pinned.map((item) => item.id);
     const open = async (item) => {
       setPicked(item.id); setProblem(null);
       if (item.thread) {
@@ -42036,7 +42146,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     // ---- Moving threads along ----
-    const now = Date.now(), live = session(), canPost = myWorkCanPost(live), rosters = new Map(), compact = (contextReadStorage(MY_WORK_DENSITY) ?? state.view.density) === "compact";
+    const live = session(), canPost = myWorkCanPost(live), rosters = new Map(), compact = (contextReadStorage(MY_WORK_DENSITY) ?? state.view.density) === "compact";
     const setCompact = (on) => { state.view.density = on ? "compact" : "detailed"; contextWriteStorage(MY_WORK_DENSITY, state.view.density); tick(); };
     /** Who is in an item's channel, and which of them are agents that can answer. None where this Buzz can't post. */
     const rosterOf = (item) => {
@@ -42091,11 +42201,13 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
-      const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
+      const chips = [myWorkUrgent(item, now) ? { label: "Urgent", tone: "amber", title: "A Review to decide, or a job that is stuck, late or due soon" } : null, ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
         row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null,
-        ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
+        ...sourcesOf(item).map((source) => ({ label: source.label, title: "Where this came from" })), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
+        // A thread opens first, so where it was found elsewhere is one more step away.
+        ...sourcesOf(item).filter((source) => source.url).map((source) => ({ label: `Open in ${source.label}`, onSelect: () => openExternal(source.url) })),
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
@@ -42143,6 +42255,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           onDragEnd: () => setDrag(null) } : {}) });
     };
     const list = (label, items, tone) => items.length ? h(ui.ListGroup, { key: label, label, count: items.length, spaced: true, tone }, ...items.map(card)) : null;
+    /** The last word is a person's question to them. Until a check can tell an ask from a remark, a question mark stands in. */
+    const asked = (item) => { const last = wordsOf(item)?.live; return !!last?.pubkey && last.pubkey !== viewer() && !isAgent(last.pubkey) && /\?/.test(last.text ?? ""); };
+    const older = shown.waiting.filter((item) => myWorkOlder(item, atOf(item), { now, asked: asked(item) })), recent = shown.waiting.filter((item) => !older.includes(item));
     const { counts } = shown, set = (part) => setFilter({ ...filter, ...part });
     const any = shown.pinned.length + shown.waiting.length + shown.moving.length;
     const pill = (value, label) => ({ value, label: `${label} ${counts[value]}` });
@@ -42157,15 +42272,18 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: picks("goal"), onChange: (goal) => set({ goal }) }),
         h(ui.Pill, { label: "Job", value: filter.job, options: picks("job"), onChange: (job) => set({ job }) }),
+        h(ui.Pill, { label: "From", value: filter.from ?? "", options: picks("from", "Anyone, anywhere"), onChange: (from) => set({ from }) }),
         h(ui.Pill, { label: "Sort", value: filter.sort, options: [{ id: "newest", label: "Newest first" }, { id: "oldest", label: "Oldest first" }, { id: "impact", label: "Goal impact" }], onChange: (sort) => set({ sort }) })),
       h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice, h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
           h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => act.undo() }, "Undo"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
-        list("Pinned", shown.pinned), list("Waiting on you", shown.waiting, "attention"), list("Should be moving", shown.moving),
+        list("Pinned", shown.pinned), list("Waiting on you", recent, "attention"),
+        older.length ? h(ui.Disclosure, { key: "older", title: `Older (${older.length})`, summary: "Quiet for over a week, and nothing on them is urgent" }, h(ui.Stack, { gap: 2 }, ...older.map(card))) : null,
+        list("Should be moving", shown.moving),
         any ? null : h(ui.EmptyState, { title: counts.any ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
-          action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
+          action: filter.status !== "all" || filter.goal || filter.job || filter.from ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "", from: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
       !chosen.length ? null
         : state.view.confirm && nudges.size

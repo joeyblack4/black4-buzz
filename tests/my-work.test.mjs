@@ -6,13 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation , myWorkRootOf, myWorkJoin, myWorkUrgent, myWorkOlder } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
 const { myWorkStore, myWorkScreens, installWorkspace, WORKSPACE_ROWS } = await import(pathToFileURL(copy));
 
-const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = hex("f"), at = "2026-12-22T10:00:00.000Z", seconds = Date.parse(at) / 1000;
+// Recent, so nothing folds under Older unless a test makes it old.
+const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = hex("f"), at = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000).toISOString(), seconds = Date.parse(at) / 1000;
 const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
 const source = (kind, ref, over = {}) => ({ kind, ref, at, open: true, private: false, url: null, ...over });
 const row = (id, over = {}) => ({ id, thread: thread(), title: null, goalPath: null, jobId: null, pin: null, pinnedMode: "default", statusLine: null, nextStep: null, state: "waiting", proactive: false, sources: [source("mention", hex("1"))], updatedAt: at, ...over });
@@ -388,7 +389,7 @@ test("Refresh reads the threads at once", async () => {
 });
 
 test("newest first goes by the last message in the thread, and pins keep their own order", async () => {
-  const early = "2026-12-20T10:00:00.000Z", rows = [row("p2", { title: "Second pin", pin: 1, thread: thread(hex("c")) }), row("p1", { title: "First pin", pin: 0, thread: thread(hex("d")), sources: [source("mention", hex("5"), { at: early })] }),
+  const early = new Date(Date.parse(at) - 2 * 86_400_000).toISOString(), rows = [row("p2", { title: "Second pin", pin: 1, thread: thread(hex("c")) }), row("p1", { title: "First pin", pin: 0, thread: thread(hex("d")), sources: [source("mention", hex("5"), { at: early })] }),
     row("new", { title: "Asked today", thread: thread(hex("e")) }), row("busy", { title: "Asked before, busy now", sources: [source("mention", hex("6"), { at: early })] }), row("old", { title: "Asked before", thread: thread(hex("8")), sources: [source("mention", hex("7"), { at: early })] })];
   const groups = myWorkGroups({ rows, now }), live = (item) => item.id === "busy" ? { at: Date.parse(at) + 1000 } : null;
   const ids = (sort) => { const out = myWorkSort(groups, sort, (item) => myWorkAt(item, live(item))); return [out.pinned, out.waiting].map((list) => list.map((item) => item.id)); };
@@ -919,4 +920,89 @@ test("within a goal, what the person's own run judged comes before the rest, and
   const groups = myWorkGroups({ rows: [of("low", { impact: "low", sources: [source("review", "rv/x")] }), of("plain"), of("high", { impact: "high" }), of("pin", { pin: 0, impact: "low" })], data: goals, now });
   const sorted = myWorkSort(groups, "impact", () => 1, goals.goals);
   assert.deepEqual([sorted.waiting, sorted.pinned].map((list) => list.map((item) => item.id)), [["high", "plain", "low"], ["pin"]]);
+});
+
+// ---- Phase 1: one row per conversation, Older, where it came from, From and Urgent ----
+const days = (n) => new Date(Date.parse(at) - n * 86_400_000).toISOString();
+
+test("a reply is read as the thread it is in, so one conversation is one row", () => {
+  assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "Yes", [["h", "sales"], ["e", hex("a"), "", "root"], ["e", hex("3"), "", "reply"]])), hex("a"));
+  assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "Yes", [["h", "sales"], ["e", hex("a"), "", "reply"]])), hex("a"), "one message it answers is its thread");
+  assert.equal(myWorkRootOf(event(hex("a"), hex("b"), seconds, "Spring prices", [["h", "sales"]])), null);
+  assert.equal(myWorkRootOf(event(hex("2"), hex("b"), seconds, "See this", [["h", "sales"], ["e", hex("a"), "", "reply"], ["e", hex("9"), "", "mention"]])), hex("a"), "a quoted message isn't the thread");
+  const newer = myWorkJoin([row("split", { thread: thread(hex("2")), sources: [source("mention", hex("2"))] }),
+    row("real", { title: "Spring prices", statusLine: "Waiting on the supplier", impact: "high", proactive: true, sources: [source("mention", hex("1"), { at: days(2) })] })], new Map([[`sales:${hex("2")}`, hex("a")]]));
+  assert.deepEqual(newer.map((one) => [one.id, one.title, one.statusLine, one.impact, one.proactive, one.joined]), [["real", "Spring prices", "Waiting on the supplier", "high", true, ["real", "split"]]],
+    "the thread's own row is kept, with what it knew, even when the reply's row is newer");
+  const roots = new Map([[`sales:${hex("2")}`, hex("a")]]);
+  const joined = myWorkJoin([row("real", { sources: [source("mention", hex("1"))] }), row("split", { thread: thread(hex("2")), jobId: "job1", sources: [source("mention", hex("2"), { at: days(1) })] })], roots);
+  assert.deepEqual(joined.map((one) => [one.id, one.thread.rootId, one.joined ?? null, one.sources.map((src) => src.ref), one.jobId]), [["real", hex("a"), ["real", "split"], [hex("1"), hex("2")], "job1"]]);
+  assert.deepEqual(myWorkMentions({ items: [inboxItem({ rootId: undefined, messageId: hex("2"), messages: [{ id: hex("2"), createdAt: seconds, mentioned: true }] })] }, { origin, viewer, roots }).map((item) => item.thread.rootId), [hex("a")],
+    "a new mention goes on the thread, not the reply");
+});
+
+test("Work learns a reply's thread when it reads it, and Done clears every row that stood for it", async () => {
+  const events = [event(hex("a"), hex("b"), seconds - 60, "Spring prices", [["h", "sales"]]), event(hex("2"), hex("b"), seconds, "@Alex yes, the lower one", [["h", "sales"], ["e", hex("a"), "", "reply"]])];
+  const rows = [row("real", { thread: thread(hex("a")), sources: [source("mention", hex("1"))] }), row("split", { thread: thread(hex("2")), sources: [source("mention", hex("2"))] })];
+  const { store, named, run, follow, poke } = rig(rows, { session: { ...buzz(events), unread: { inbox: () => ({ items: [] }) } } });
+  follow(); await run(); await tick(); poke(); await run(); await tick();
+  const state = store.stateOf("larkfield");
+  assert.equal(state.roots.get(`sales:${hex("2")}`), hex("a"));
+  assert.deepEqual(store.rowsOf(state).map((one) => one.id), ["real"]);
+  assert.equal(state.words.get(`sales:${hex("2")}`)?.title ?? "", "", "the reply's words never become a title");
+  const { page } = screen(store);
+  const text = await page.text();
+  assert.equal(text.match(/Spring prices/g)?.length ?? 0, 1);
+  await page.click("Mark Spring prices done"); await tick();
+  assert.deepEqual(named("change_my_work").map((args) => args.change), [{ action: "done", id: "real" }, { action: "done", id: "split" }]);
+  assert.match(await page.text(), /“Spring prices” is done/);
+  await page.click("Undo"); await tick();
+  assert.deepEqual(named("change_my_work").slice(2).map((args) => args.change), [{ action: "undo", id: "real" }, { action: "undo", id: "split" }]);
+});
+
+test("Done on a joined row that Black 4 refuses says why and puts the rows back", async () => {
+  const roots = [[`sales:${hex("2")}`, hex("a")]];
+  const rows = [row("real", { title: "Spring prices", thread: thread(hex("a")) }), row("split", { thread: thread(hex("2")), sources: [source("mention", hex("2"))] })];
+  const { store } = rig(rows, { fail: { change_my_work: new Error("Black 4 is away") } }); await store.load("larkfield");
+  for (const [key, root] of roots) store.stateOf("larkfield").roots.set(key, root);
+  const { page } = screen(store);
+  await page.click("Mark Spring prices done"); await tick();
+  assert.match(await page.text(), /Black 4 is away/);
+  assert.equal(store.stateOf("larkfield").list.rows.length, 2);
+});
+
+test("what has been quiet for a week folds under Older, unless it's urgent or a person asked a question", async () => {
+  const old = days(9), item = (over = {}) => ({ row: row("x"), job: null, asks: null, goals: [], ...over });
+  const stamp = Date.parse(old), clock = Date.parse(at);
+  assert.equal(myWorkOlder(item(), stamp, { now: clock }), true);
+  assert.equal(myWorkOlder(item(), Date.parse(days(2)), { now: clock }), false);
+  assert.equal(myWorkOlder(item(), stamp, { now: clock, asked: true }), false);
+  assert.equal(myWorkOlder(item({ row: row("x", { sources: [source("review", "rv0/send", { at: old })] }) }), stamp, { now: clock }), false, "a Review to decide is urgent");
+  assert.equal(myWorkUrgent(item({ job: job("j", { dueAt: days(-1) }) }), clock), true, "due tomorrow");
+  assert.equal(myWorkUrgent(item({ job: job("j", { dueAt: days(-10) }) }), clock), false);
+  const rows = [row("new", { title: "Asked today", thread: thread(hex("c")) }), row("old", { title: "Asked last month", thread: thread(hex("d")), sources: [source("mention", hex("5"), { at: old })] }),
+    row("rv", { title: "Decide the offer", thread: thread(hex("e")), sources: [source("review", "rv1/send", { at: old })] })];
+  const { store } = rig(rows); await store.load("larkfield");
+  const { page } = screen(store);
+  const text = await page.text();
+  assert.match(text, /Older \(1\)/);
+  assert.doesNotMatch(text, /Asked last month/, "Older starts closed");
+  assert.ok(text.indexOf("Decide the offer") < text.indexOf("Asked today"), "urgent comes first in Waiting on you");
+  assert.match(text, /Urgent/);
+  await page.expand("Older"); assert.match(await page.text(), /Asked last month/);
+});
+
+test("each row says where it came from, opens it there, and From narrows by person, agent or source", async () => {
+  const urls = [];
+  const rows = [row("buzz", { title: "Spring prices", thread: thread(hex("c")) }),
+    row("slack", { title: "Invoice question", thread: null, sources: [source("slack", "C1/1", { url: "https://acme.slack.com/archives/C1/p1" })] })];
+  const { store } = rig(rows); await store.load("larkfield");
+  const { page } = screen(store, { openExternal: (url) => urls.push(url) });
+  const text = await page.text();
+  assert.match(text, /#sales/); assert.match(text, /Slack/);
+  await page.choose("From", "Slack");
+  const only = await page.text();
+  assert.match(only, /Invoice question/); assert.doesNotMatch(only, /Spring prices/);
+  await page.choose("From", "#sales");
+  assert.doesNotMatch(await page.text(), /Invoice question/);
 });

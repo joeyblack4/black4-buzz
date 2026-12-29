@@ -131,6 +131,12 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
       await ask("change_my_profile", { action: "app", clientId: app.id, allow: true, scheduled });
       return scheduled ? `${app.name} can read your accounts in your scheduled jobs.` : `${app.name} can't open your accounts in scheduled jobs any more.`;
     }, () => loadProfile(true)),
+    /** The person's own answer to Google. One that allows it runs it there and then, once. */
+    answerAsk: (id, choice) => change(`ask:${id}:${choice}`, async () => {
+      const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
+      if (google?.outcome === "refused") throw new Error(google.message);
+      return google?.message || "Done.";
+    }, loadProfile),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";

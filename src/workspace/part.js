@@ -362,7 +362,7 @@ export function workspaceCall(scope, current, invoke) {
   // screen is only ever about the person signed in, so a change must name something
   // Black 4 just listed as theirs.
   const email = String(current.account?.email ?? "").trim().toLowerCase();
-  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set() };
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set() };
   const personal = async (name, args) => {
     const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
     const ok = !!email && ({
@@ -376,6 +376,8 @@ export function workspaceCall(scope, current, invoke) {
         start: () => only("action", "provider", "email", "requestWrites", "googleTools"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+        // Allowing one sends the mail or makes the change there and then, so it must be a question they were just shown.
+        googleAsk: () => only("action", "id", "choice") && own.asks.has(args.id) && typeof args.choice === "string",
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");
@@ -388,7 +390,10 @@ export function workspaceCall(scope, current, invoke) {
       own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
       return { ...data, links };
     }
-    if (name === "get_my_profile") own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
+    if (name === "get_my_profile") {
+      own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
+      own.asks = new Set((Array.isArray(data?.googleAsks) ? data.googleAsks : []).map((ask) => ask?.id));
+    }
     if (name === "list_agent_bindings") {
       const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
       own.agents = new Set(bindings.map((binding) => binding.agentKey));

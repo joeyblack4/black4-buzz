@@ -72,6 +72,17 @@ export function youGoogleTools(serviceAccess) {
   });
 }
 
+/** Google's preview comes as light Markdown. Here it is its lines in plain words: no bold, no links to press. */
+const youPlainLines = (text) => String(text ?? "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, "$1")
+  .split(/\r?\n/).map((line) => line.trim().replace(/^#+\s+/, "").replace(/^[-*]\s+/, "• ")).filter(Boolean);
+/** What Google asks the person about before an agent does it, with Google's own words and choices. One without a way to say no isn't shown. */
+export function youAsks(profile) {
+  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants && Array.isArray(ask.choices)).map((ask) => {
+    const choices = ask.choices.filter((choice) => choice?.value && choice.label), [once, ...always] = choices.filter((choice) => choice.allows);
+    return { id: ask.id, title: `${ask.app} wants to ${ask.wants}`, lines: youPlainLines(ask.message), question: ask.question || "Allow this?", once, always, no: choices.find((choice) => !choice.allows) };
+  }).filter((ask) => ask.once && ask.no);
+}
+
 const YOU_ACCOUNTS = Object.freeze([
   {
     provider: "google",
@@ -97,6 +108,8 @@ export function youAccounts(profile) {
     const standing = connectionView?.standing ?? null;
     const standingReason = connectionView?.standingReason ?? null;
     const partialConsent = standingReason === "partial_consent";
+    // Signed in before Google's rules for AI agents changed: it works until February 1, 2027, then needs the new sign-in.
+    const earlier = standingReason === "google_sign_in_again";
     const serviceAccess = Array.isArray(connectionView?.serviceAccess)
       ? connectionView.serviceAccess
           .filter((s) => s && typeof s.name === "string" && typeof s.label === "string")
@@ -112,6 +125,7 @@ export function youAccounts(profile) {
       status,
       standingReason,
       partialConsent,
+      earlier,
       serviceAccess,
       tools: account.provider === "google" ? youGoogleTools(serviceAccess) : null,
       writes: !!held?.writesEnabled,

@@ -3,14 +3,17 @@
 
 const YOU_POLL_MS = 4000, YOU_PROVIDER_DOWN_MS = 15_000, YOU_SIGNIN_MS = 10 * 60_000;
 
-/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed. `pending` outlives
+/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed, `answered` that the
+ * person answered a question from Google, with what came of it. `pending` outlives
  * this store: Buzz makes a new one whenever the session refreshes, often while the person is signing in in their browser. */
 function youTabStore(call, { email = null, keysChanged = () => {}, pending = new Map(), now = () => Date.now(),
-  wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  answered = () => {}, wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0;
   const listeners = new Set(), inflight = new Map(), age = screenAge(now);
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
-    profile: null, profileError: null, signIn: null, busy: null, notice: null };
+    profile: null, profileError: null, signIn: null, busy: null, notice: null,
+    // What came of each question answered here, by its id, and the question about reading that is out.
+    answers: {}, reading: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -41,6 +44,14 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     if (!Array.isArray(profile?.connections) || !Array.isArray(profile?.apps)) throw new Error("Black 4 couldn't read your accounts.");
     return profile;
   });
+  /** Reads the profile for questions a message links to. Black 4 made each before its link was posted, so one read
+   * settles which are this person's and still open. All that come on screen together share it. */
+  const looked = new Set(); let looking = null;
+  const lookFor = (id) => {
+    if (looked.has(id)) return looking ?? Promise.resolve();
+    looked.add(id);
+    return (looking ??= Promise.resolve().then(() => { looking = null; return loadProfile(true); }));
+  };
   const load = ({ force = false } = {}) => {
     const left = pending.get("you");
     if (left && !state.signIn) { state.signIn = { ...left, checking: false }; pending.set("you", state.signIn); follow(state.signIn, 0); }
@@ -84,7 +95,7 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   }
 
   return {
-    state, load, check,
+    state, load, lookFor, check,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
@@ -133,10 +144,31 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     }, () => loadProfile(true)),
     /** The person's own answer to Google. One that allows it runs it there and then, once. */
     answerAsk: (id, choice) => change(`ask:${id}:${choice}`, async () => {
-      const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
-      if (google?.outcome === "refused") throw new Error(google.message);
-      return google?.message || "Done.";
+      delete state.answers[id];
+      try {
+        const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
+        const text = google?.message || "Done.", outcome = google?.outcome ?? "done";
+        // Google can come back with one more question, which takes this one's place.
+        if (outcome === "again") return text;
+        answered(id, outcome);
+        if (outcome === "refused") throw new Error(text);
+        state.answers[id] = { tone: "done", text };
+        return text;
+      } catch (error) { state.answers[id] = { tone: "problem", text: youProblem(error) }; throw error; }
     }, loadProfile),
+    /** The last step of a company Google sign-in: no choice starts it, each choice answers the question that is out. */
+    askReading: (choice) => change(`reading:${choice ?? "start"}`, async () => {
+      const out = state.reading;
+      let next = null;
+      try {
+        const { reading } = await ask("change_my_profile", { action: "googleReading", ...(choice ? { token: out?.token, choice } : {}) });
+        if (reading?.done) return reading.message || "All set.";
+        const question = youQuestion(reading?.ask, true);
+        if (!question || !reading.token) throw new Error("Black 4 couldn't read Google's question. Try again.");
+        next = { ...question, token: reading.token, title: `Your agents want to ${reading.ask.wants}` };
+        return null;
+      } finally { state.reading = next; }
+    }, (force) => state.reading ? Promise.resolve() : loadProfile(force)),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";

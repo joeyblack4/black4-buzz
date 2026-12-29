@@ -2748,6 +2748,8 @@ export function apply(ctx) {
         keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
         sections, lookup: reflected, account, call, reconnect: () => reconnect(),
+        // Whoever posted a question from Google hears the person's answer, on this computer or on a Black 4 machine.
+        hosted: teams, reportWake: (error) => console.warn("[black4]", String(error?.message ?? error).slice(0, 200)),
         bridgeStatus: () => state.status,
         SignInPrompt,
         NoAccess,
@@ -11687,6 +11689,24 @@ function reviewWakeRecovery(decisions, fallbackAgent) {
   return { key: `black4-review-wake:${suffix}`.slice(0, 120), value: joined.slice(0, 200) };
 }
 
+/** A cloud or hardware agent hears only its community: a short reply of the person's own in the thread, naming it. */
+function mentionHostedAgent(session, place, { content, recovery, active = () => true, why, report }) {
+  const outbox = session?.outbox;
+  if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
+  const failed = (what, error) => report?.(Object.assign(new Error(`Could not ${what} ${place.agent.slice(0, 8)}${why ? ` ${why}` : ""}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+  const tags = [["h", place.channel], ["e", place.root, "", "reply"], ["p", place.agent]];
+  let eventId;
+  try { eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, active); }
+  catch (error) { return failed("wake cloud agent", error); }
+  if (session.channelWrites?.delivered) {
+    void Promise.resolve(session.channelWrites.delivered(eventId, active, false, false))
+      .then(() => outbox.acknowledge?.(eventId))
+      .catch((error) => failed("deliver cloud wake to", error));
+  } else if (typeof outbox.acknowledge === "function") {
+    void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
+  }
+}
+
 /** A single unambiguous channel and thread on a relay chat event. */
 function reviewEventPlace(event) {
   if (event?.kind !== 9 || !REVIEW_WAKE_HEX.test(event.id) || !Array.isArray(event.tags)) return null;
@@ -11754,34 +11774,8 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
     && name.trim().toLowerCase() === executor.trim().toLowerCase());
   const eligibleHost = (host, saved) => reviewHostedMachine(host) && (!host.businessId || host.businessId === saved.businessId)
     && executorMatches(saved.wakeOrigin.executor, host.name);
-  const sendCloud = (batch, host, active) => {
-    const { session } = batch;
-    const outbox = session?.outbox;
-    if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
-    const content = reviewCloudWakeText(batch.decisions, host.name);
-    const tags = [
-      ["h", batch.place.channel],
-      ["e", batch.place.root, "", "reply"],
-      ["p", batch.place.agent],
-    ];
-    const recovery = reviewWakeRecovery(batch.decisions, batch.place.agent);
-    let eventId;
-    try {
-      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, active);
-    } catch (error) {
-      report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
-      return;
-    }
-    if (session?.channelWrites?.delivered) {
-      void Promise.resolve(session.channelWrites.delivered(eventId, active, false, false))
-        .then(() => outbox.acknowledge?.(eventId))
-        .catch((error) => {
-          report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
-        });
-    } else if (typeof outbox.acknowledge === "function") {
-      void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
-    }
-  };
+  const sendCloud = (batch, host, active) => mentionHostedAgent(batch.session, batch.place,
+    { content: reviewCloudWakeText(batch.decisions, host.name), recovery: reviewWakeRecovery(batch.decisions, batch.place.agent), active, why: "for a review decision", report });
   const flush = async (id, closing = false) => {
     const batch = batches.get(id);
     if (!batch) return;
@@ -37527,12 +37521,23 @@ export function youGoogleTools(serviceAccess) {
 /** Google's preview comes as light Markdown. Here it is its lines in plain words: no bold, no links to press. */
 const youPlainLines = (text) => String(text ?? "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, "$1")
   .split(/\r?\n/).map((line) => line.trim().replace(/^#+\s+/, "").replace(/^[-*]\s+/, "• ")).filter(Boolean);
-/** What Google asks the person about before an agent does it, with Google's own words and choices. One without a way to say no isn't shown. */
+/** Google's question with its own words and choices. A change leads with "once"; a read, which would ask again every time,
+ * with the answer that lasts, and "once" beside it. Black 4 sends the choices in that order. Null without a way to say no. */
+function youQuestion(ask, reads) {
+  if (!Array.isArray(ask?.choices)) return null;
+  const choices = ask.choices.filter((choice) => choice?.value && choice.label), [lead, ...others] = choices.filter((choice) => choice.allows), no = choices.find((choice) => !choice.allows);
+  const beside = reads ? others.filter((choice) => choice.value === "ALLOW_ONCE") : [];
+  return lead && no ? { lines: youPlainLines(ask.message), question: ask.question || "Allow this?", lead, beside, more: others.filter((choice) => !beside.includes(choice)), no, reads } : null;
+}
+/** What Google asks the person about before an agent does it. */
 export function youAsks(profile) {
-  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants && Array.isArray(ask.choices)).map((ask) => {
-    const choices = ask.choices.filter((choice) => choice?.value && choice.label), [once, ...always] = choices.filter((choice) => choice.allows);
-    return { id: ask.id, title: `${ask.app} wants to ${ask.wants}`, lines: youPlainLines(ask.message), question: ask.question || "Allow this?", once, always, no: choices.find((choice) => !choice.allows) };
-  }).filter((ask) => ask.once && ask.no);
+  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants)
+    .map((ask) => { const question = youQuestion(ask, ask.change === false); return question && { ...question, id: ask.id, title: `${ask.app} wants to ${ask.wants}` }; }).filter(Boolean);
+}
+/** The last step of a company Google sign-in, while it is still ahead: the questions about reading, answered now rather than one by one later. */
+export function youLastStep(profile) {
+  const step = profile?.googleReading;
+  return step?.due === true && typeof step.domain === "string" && step.domain ? { domain: step.domain, forAdmin: typeof step.forAdmin === "string" ? step.forAdmin : "" } : null;
 }
 
 const YOU_ACCOUNTS = Object.freeze([
@@ -37585,6 +37590,7 @@ export function youAccounts(profile) {
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites, googleTools: Array.isArray(unfinished.googleTools) ? unfinished.googleTools : null } : null,
       leftover: !!of(profile?.pendingCleanupProviders, account.provider),
+      lastStep: account.provider === "google" && ["active", "partial"].includes(status) ? youLastStep(profile) : null,
       approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
       connectionView,
       reasonMessage: connectionView?.reasonMessage ?? null,
@@ -37636,14 +37642,17 @@ export function youProblem(error) {
 
 const YOU_POLL_MS = 4000, YOU_PROVIDER_DOWN_MS = 15_000, YOU_SIGNIN_MS = 10 * 60_000;
 
-/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed. `pending` outlives
+/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed, `answered` that the
+ * person answered a question from Google, with what came of it. `pending` outlives
  * this store: Buzz makes a new one whenever the session refreshes, often while the person is signing in in their browser. */
 function youTabStore(call, { email = null, keysChanged = () => {}, pending = new Map(), now = () => Date.now(),
-  wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  answered = () => {}, wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0;
   const listeners = new Set(), inflight = new Map(), age = screenAge(now);
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
-    profile: null, profileError: null, signIn: null, busy: null, notice: null };
+    profile: null, profileError: null, signIn: null, busy: null, notice: null,
+    // What came of each question answered here, by its id, and the question about reading that is out.
+    answers: {}, reading: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -37674,6 +37683,14 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     if (!Array.isArray(profile?.connections) || !Array.isArray(profile?.apps)) throw new Error("Black 4 couldn't read your accounts.");
     return profile;
   });
+  /** Reads the profile for questions a message links to. Black 4 made each before its link was posted, so one read
+   * settles which are this person's and still open. All that come on screen together share it. */
+  const looked = new Set(); let looking = null;
+  const lookFor = (id) => {
+    if (looked.has(id)) return looking ?? Promise.resolve();
+    looked.add(id);
+    return (looking ??= Promise.resolve().then(() => { looking = null; return loadProfile(true); }));
+  };
   const load = ({ force = false } = {}) => {
     const left = pending.get("you");
     if (left && !state.signIn) { state.signIn = { ...left, checking: false }; pending.set("you", state.signIn); follow(state.signIn, 0); }
@@ -37717,7 +37734,7 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   }
 
   return {
-    state, load, check,
+    state, load, lookFor, check,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
@@ -37766,10 +37783,31 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     }, () => loadProfile(true)),
     /** The person's own answer to Google. One that allows it runs it there and then, once. */
     answerAsk: (id, choice) => change(`ask:${id}:${choice}`, async () => {
-      const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
-      if (google?.outcome === "refused") throw new Error(google.message);
-      return google?.message || "Done.";
+      delete state.answers[id];
+      try {
+        const { google } = await ask("change_my_profile", { action: "googleAsk", id, choice });
+        const text = google?.message || "Done.", outcome = google?.outcome ?? "done";
+        // Google can come back with one more question, which takes this one's place.
+        if (outcome === "again") return text;
+        answered(id, outcome);
+        if (outcome === "refused") throw new Error(text);
+        state.answers[id] = { tone: "done", text };
+        return text;
+      } catch (error) { state.answers[id] = { tone: "problem", text: youProblem(error) }; throw error; }
     }, loadProfile),
+    /** The last step of a company Google sign-in: no choice starts it, each choice answers the question that is out. */
+    askReading: (choice) => change(`reading:${choice ?? "start"}`, async () => {
+      const out = state.reading;
+      let next = null;
+      try {
+        const { reading } = await ask("change_my_profile", { action: "googleReading", ...(choice ? { token: out?.token, choice } : {}) });
+        if (reading?.done) return reading.message || "All set.";
+        const question = youQuestion(reading?.ask, true);
+        if (!question || !reading.token) throw new Error("Black 4 couldn't read Google's question. Try again.");
+        next = { ...question, token: reading.token, title: `Your agents want to ${reading.ask.wants}` };
+        return null;
+      } finally { state.reading = next; }
+    }, (force) => state.reading ? Promise.resolve() : loadProfile(force)),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";
@@ -37823,14 +37861,41 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
   const appFace = (app) => app.agent ? bot(app.name) : h(ui.GlyphTile, { glyph: "key", label: app.name });
 
-  /** What Google asks about first, whole: the words, the question, and one press for an answer. */
-  function Ask({ ask }) {
+  /** Google's question, whole: the words, the question, and one press for an answer. */
+  function GoogleQuestion({ eyebrow, ask, job, onAnswer, foot = null }) {
     const { busy } = store.state;
-    const press = (choice, variant) => small(choice.label, () => { void store.answerAsk(ask.id, choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `ask:${ask.id}:${choice.value}` });
-    return h(ui.Callout, { tone: "attention", eyebrow: "Waiting for your yes", title: ask.title,
+    const press = (choice, variant) => small(choice.label, () => { void onAnswer(choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `${job}:${choice.value}` });
+    return h(ui.Callout, { tone: "attention", eyebrow, title: ask.title,
       detail: h(ui.Stack, { gap: 2 }, ...ask.lines.map((line, at) => h(React.Fragment, { key: at }, ui.Line(line))), ui.Paragraph(ask.question)),
-      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.once, "prominent"), press(ask.no, "outline")),
-        ask.always.length ? h(ui.Actions, null, ...ask.always.map((choice) => press(choice, "ghost"))) : null) });
+      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.lead, "prominent"), ...ask.beside.map((choice) => press(choice, "outline")), press(ask.no, ask.reads ? "ghost" : "outline")),
+        ask.more.length ? h(ui.Actions, null, ui.Caption(ask.reads ? "Or only:" : "Or stop asking:"), ...ask.more.map((choice) => press(choice, "ghost"))) : null, foot) });
+  }
+  const Ask = ({ ask }) => h(GoogleQuestion, { ask, eyebrow: "Waiting for your yes", job: `ask:${ask.id}`, onAnswer: (choice) => store.answerAsk(ask.id, choice) });
+
+  /** The same question under the message that links to it. Only the person it is for has it on their profile: anyone else sees the link alone. */
+  function AskInChat({ id }) {
+    useStore();
+    React.useEffect(() => { void store.lookFor(id); }, [id]);
+    const ask = youAsks(store.state.profile).find((one) => one.id === id), said = store.state.answers[id];
+    if (!ask && !said) return null;
+    return h(ui.Stack, { gap: 2 }, ask ? h(Ask, { ask }) : null,
+      said ? said.tone === "problem" ? h(ui.Failure, { message: said.text }) : h("div", { role: "status" }, h(ui.Callout, { tone: "good", title: said.text })) : null);
+  }
+
+  /** A company's Google asks before an AI app reads what came from outside it. Nobody comes back here for that later, so
+   * it is answered now, right after the sign-in, once for each kind of reading. */
+  function LastStep({ step, copyText }) {
+    const [later, setLater] = React.useState(false), [copied, setCopied] = React.useState(false), { busy, reading } = store.state;
+    if (later && !reading) return null;
+    const forAdmin = step.forAdmin && copyText ? h(ui.Disclosure, { title: `Stop Google asking everyone at ${step.domain}` }, h(ui.Stack, { gap: 2 },
+      ui.Line("Whoever manages Google at your company can turn these questions off. Send them this:"), ui.Pre(step.forAdmin),
+      h(ui.Actions, null, small(copied ? "Copied" : "Copy message", () => { void Promise.resolve(copyText(step.forAdmin)).then(() => setCopied(true)).catch(() => {}); })))) : null;
+    return h(ui.Stack, { gap: 2 }, reading
+      ? h(GoogleQuestion, { ask: reading, eyebrow: "Last step", job: "reading", onAnswer: store.askReading, foot: ui.Caption("“Always” lasts 90 days. Google asks one question for each kind of reading, four at most.") })
+      : h(ui.Callout, { tone: "attention", eyebrow: "Last step", title: `Let your agents read what comes from outside ${step.domain}`,
+        detail: "Google asks you before an AI app reads mail or files from other companies. Answer now, and your agents won’t stop to ask later.",
+        action: h(ui.Actions, null, small("Answer Google now", () => { void store.askReading(); }, { variant: "prominent", disabled: !!busy, loading: busy === "reading:start" }),
+          small("Not now", () => setLater(true), { variant: "ghost", disabled: !!busy })) }), forAdmin);
   }
 
   function Accounts({ accounts, apps, open }) {
@@ -37839,6 +37904,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       : a.status === "partial" ? (a.reasonMessage || `${a.email ?? a.label} has partial access. Reconnect to add other services.`)
       : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
       : a.earlier ? "Sign in again by January 31 to keep it working."
+      : a.lastStep ? "One last step: answer Google’s question once."
       : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
@@ -37957,6 +38023,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
         action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" || account.earlier ? "prominent" : "outline", loading: starting, disabled: !!busy }),
       }),
+      account.lastStep && !choosing ? h(LastStep, { step: account.lastStep, copyText }) : null,
       choosing ? h(ui.Stack, { gap: 3 }, h(GooglePicker, { picked, onChange: setPicked }),
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Sign in with Google"),
           small("Cancel", () => { setPicked(held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)); setChoosing(false); }, { variant: "ghost", disabled: !!busy })),
@@ -38191,7 +38258,89 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
           : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
-  return { YouView };
+  return { YouView, AskInChat };
+}
+
+// ---- Google's question, in the chat where the agent met it ----------------------------
+// Google asks the person before an agent reads or changes some things. The agent posts a
+// link to the question, and nobody goes to a website for that, so the question is drawn
+// under that message with Google's own choices, for the one person it is for. An answer
+// wakes the agent that posted it, the way a review decision does. The wake is only a nudge:
+// the agent makes its call again, and Black 4 says what the person answered.
+
+const GOOGLE_ASK_LINK = /https:\/\/app\.black4\.ai\/profile\?ask=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})#google-asks/g;
+const GOOGLE_ASK_PLACES = 200;
+/** The questions a message links to, at most five, or none. */
+export function googleAsksIn(text) {
+  if (typeof text !== "string" || !text.includes("https://app.black4.ai/profile?ask=")) return [];
+  return [...new Set([...text.matchAll(GOOGLE_ASK_LINK)].map(([, id]) => id))].slice(0, 5);
+}
+/** The question a link names, or null: exactly the link Black 4 gives agents, and nothing else. */
+export function googleAskOf(url) {
+  const [id] = googleAsksIn(url);
+  return id && url === `https://app.black4.ai/profile?ask=${id}#google-asks` ? id : null;
+}
+
+const GOOGLE_ASK_TOLD = Object.freeze({
+  done: (who) => `${who} allowed it, and it has run. Make the same call_personal_provider call again now, with the same writeKey if it had one: it gives you the answer without running twice. Then finish what you were asked and reply here.`,
+  denied: (who) => `${who} said no. Nothing happened. Don't do it and don't try another way round. Carry on without it and say here what that leaves out.`,
+  refused: (who) => `${who} allowed it, but Google refused it. Make the same call_personal_provider call again to read why, then tell them here.`,
+});
+const GOOGLE_ASK_MENTION = Object.freeze({
+  done: "I allowed it. Make the same call again and carry on here.",
+  denied: "I said no to that one. Please carry on without it.",
+  refused: "Google refused that one. Make the same call again to see why.",
+});
+
+/** Tells the agent that posted a question what came of it, in the same thread: one of the person's own agents running
+ * here is woken, and one on a Black 4 machine gets a short reply. Anyone else's agent hears nothing. */
+export function googleAskWaker({ agents, relay, hosted, who = () => "", report } = {}) {
+  const places = new Map();
+  const here = () => { const view = relay?.()?.snapshot?.(); return { viewer: view?.viewer ?? null, origin: view?.origin ?? "", session: view?.session }; };
+  return {
+    note(id, message) {
+      const place = reviewWakePlace(message), { viewer, origin, session } = here();
+      if (!place || !viewer || !session) return;
+      places.delete(id);
+      places.set(id, { ...place, viewer, origin, session });
+      while (places.size > GOOGLE_ASK_PLACES) places.delete(places.keys().next().value);
+    },
+    async answered(id, outcome) {
+      const place = places.get(id), now = here();
+      if (!place || !GOOGLE_ASK_TOLD[outcome] || place.session !== now.session || place.viewer !== now.viewer || place.origin !== now.origin) return;
+      try {
+        const service = agents?.(), key = reviewWakeAgent(service?.snapshot?.()?.running, place.agent, now.viewer, now.origin);
+        if (key) {
+          const text = `Google asked before letting you go on, and you linked the question in this thread: https://app.black4.ai/profile?ask=${id}#google-asks\n${GOOGLE_ASK_TOLD[outcome](plain(who(), 80) || "The person")}`;
+          return void await service.wake?.(key, { channel: place.channel, root: place.root, text });
+        }
+        const host = hosted?.hostOf?.(place.agent) ?? await hosted?.ensureHostOf?.(place.agent);
+        if (!reviewHostedMachine(host)) return;
+        const active = () => here().session === place.session, name = plain(host.name, 80);
+        if (active()) mentionHostedAgent(place.session, place, { content: `${name ? `@${name} ` : ""}${GOOGLE_ASK_MENTION[outcome]}`, recovery: { key: `black4-google-ask:${id}`, value: outcome }, active, why: "after Google's question", report });
+      } catch (error) { report?.(Object.assign(new Error(`Could not tell the agent about Google's question: ${plain(error?.message ?? error, 160)}`), { code: "wake" })); }
+    },
+  };
+}
+
+/** Draws each question under the message that links to it. `storeFor` gives the signed-in person's own records, or null. */
+function installGoogleAsks(ctx, { useScope, storeFor, waker }) {
+  const React = ctx.react, h = React.createElement, ui = buzzUi(React), cards = new WeakMap();
+  const cardOf = (store) => { if (!cards.has(store)) cards.set(store, youTabScreens(React, store).AskInChat); return cards.get(store); };
+  function Questions({ ids, message }) {
+    const s = useScope(), store = storeFor(s), key = ids.join();
+    React.useEffect(() => { for (const id of ids) waker.note(id, message); }, [key, message?.id]);
+    return store ? h(ui.Stack, { gap: 2 }, ...ids.map((id) => h(cardOf(store), { key: id, id }))) : null;
+  }
+  function GoogleQuestionCard({ message }) {
+    const ids = googleAsksIn(message?.content);
+    return ids.length ? h(Questions, { ids, message }) : null;
+  }
+  const reference = { id: "google-question", title: "Google's question", matches: (url) => !!googleAskOf(url) };
+  ctx.conversation?.registerLink?.({ ...reference, order: -10, component: () => h(ui.LinkChip, { label: "Google’s question" }) });
+  // The question is drawn under the message, so the link needs no web card of its own.
+  ctx.conversation?.registerLinkPreview?.({ ...reference, order: -10, status: () => "checking", subscribe: () => () => {}, settings: "connection", component: () => null });
+  ctx.conversation?.registerAccessory?.({ id: "google-question", title: "Google's question", order: -5, placement: "message", component: GoogleQuestionCard });
 }
 
 // ---- Black 4 Company: who is at the business, in a person's words -----------
@@ -42460,7 +42609,7 @@ export function workspaceCall(scope, current, invoke) {
   // screen is only ever about the person signed in, so a change must name something
   // Black 4 just listed as theirs.
   const email = String(current.account?.email ?? "").trim().toLowerCase();
-  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set() };
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set(), reading: null };
   const personal = async (name, args) => {
     const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
     const ok = !!email && ({
@@ -42476,6 +42625,8 @@ export function workspaceCall(scope, current, invoke) {
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
         // Allowing one sends the mail or makes the change there and then, so it must be a question they were just shown.
         googleAsk: () => only("action", "id", "choice") && own.asks.has(args.id) && typeof args.choice === "string",
+        // Starts the questions about reading, or answers the one they were just shown.
+        googleReading: () => fields.length === 1 || (only("action", "token", "choice") && !!own.reading && args.token === own.reading && typeof args.choice === "string"),
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");
@@ -42492,6 +42643,7 @@ export function workspaceCall(scope, current, invoke) {
       own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
       own.asks = new Set((Array.isArray(data?.googleAsks) ? data.googleAsks : []).map((ask) => ask?.id));
     }
+    if (args.action === "googleReading") own.reading = data?.reading?.token ?? null;
     if (name === "list_agent_bindings") {
       const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
       own.agents = new Set(bindings.map((binding) => binding.agentKey));
@@ -42660,6 +42812,17 @@ export function installWorkspace(ctx, options) {
     }
     return signIns.get(s);
   };
+  const askWaker = googleAskWaker({ agents: () => ctx.agents, relay: () => ctx.relay, hosted: options.hosted, who: () => scope.snapshot().account?.name, report: options.reportWake });
+  const personStore = (s, invoke) => youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s), answered: (id, outcome) => { void askWaker.answered(id, outcome); } });
+  // The person's own records are theirs with no business open too, as in a community several businesses share.
+  const lone = new WeakMap();
+  const personOf = s => {
+    if (!s.account || s.loading) return null;
+    if (s.current) return resources(s).you;
+    if (!lone.has(s)) lone.set(s, personStore(s, workspaceCall({ valid: () => scope.valid(s) }, { ...s, current: {} }, call)));
+    return lone.get(s);
+  };
+  installGoogleAsks(ctx, { useScope, storeFor: personOf, waker: askWaker });
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
@@ -42710,7 +42873,7 @@ export function installWorkspace(ctx, options) {
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
-        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
+        you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -43235,6 +43398,7 @@ export function installWorkspace(ctx, options) {
     try {
       const url = new URL(typeof value === "string" ? value : value?.url);
       if (isNewContext(url.href)) return { tab: "context" };
+      if (googleAskOf(url.href)) return { tab: "you" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;

@@ -175,6 +175,24 @@ function reviewWakeRecovery(decisions, fallbackAgent) {
   return { key: `black4-review-wake:${suffix}`.slice(0, 120), value: joined.slice(0, 200) };
 }
 
+/** A cloud or hardware agent hears only its community: a short reply of the person's own in the thread, naming it. */
+function mentionHostedAgent(session, place, { content, recovery, active = () => true, why, report }) {
+  const outbox = session?.outbox;
+  if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
+  const failed = (what, error) => report?.(Object.assign(new Error(`Could not ${what} ${place.agent.slice(0, 8)}${why ? ` ${why}` : ""}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+  const tags = [["h", place.channel], ["e", place.root, "", "reply"], ["p", place.agent]];
+  let eventId;
+  try { eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, active); }
+  catch (error) { return failed("wake cloud agent", error); }
+  if (session.channelWrites?.delivered) {
+    void Promise.resolve(session.channelWrites.delivered(eventId, active, false, false))
+      .then(() => outbox.acknowledge?.(eventId))
+      .catch((error) => failed("deliver cloud wake to", error));
+  } else if (typeof outbox.acknowledge === "function") {
+    void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
+  }
+}
+
 /** A single unambiguous channel and thread on a relay chat event. */
 function reviewEventPlace(event) {
   if (event?.kind !== 9 || !REVIEW_WAKE_HEX.test(event.id) || !Array.isArray(event.tags)) return null;
@@ -242,34 +260,8 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
     && name.trim().toLowerCase() === executor.trim().toLowerCase());
   const eligibleHost = (host, saved) => reviewHostedMachine(host) && (!host.businessId || host.businessId === saved.businessId)
     && executorMatches(saved.wakeOrigin.executor, host.name);
-  const sendCloud = (batch, host, active) => {
-    const { session } = batch;
-    const outbox = session?.outbox;
-    if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
-    const content = reviewCloudWakeText(batch.decisions, host.name);
-    const tags = [
-      ["h", batch.place.channel],
-      ["e", batch.place.root, "", "reply"],
-      ["p", batch.place.agent],
-    ];
-    const recovery = reviewWakeRecovery(batch.decisions, batch.place.agent);
-    let eventId;
-    try {
-      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, active);
-    } catch (error) {
-      report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
-      return;
-    }
-    if (session?.channelWrites?.delivered) {
-      void Promise.resolve(session.channelWrites.delivered(eventId, active, false, false))
-        .then(() => outbox.acknowledge?.(eventId))
-        .catch((error) => {
-          report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
-        });
-    } else if (typeof outbox.acknowledge === "function") {
-      void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
-    }
-  };
+  const sendCloud = (batch, host, active) => mentionHostedAgent(batch.session, batch.place,
+    { content: reviewCloudWakeText(batch.decisions, host.name), recovery: reviewWakeRecovery(batch.decisions, batch.place.agent), active, why: "for a review decision", report });
   const flush = async (id, closing = false) => {
     const batch = batches.get(id);
     if (!batch) return;

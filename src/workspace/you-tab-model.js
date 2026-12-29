@@ -75,12 +75,23 @@ export function youGoogleTools(serviceAccess) {
 /** Google's preview comes as light Markdown. Here it is its lines in plain words: no bold, no links to press. */
 const youPlainLines = (text) => String(text ?? "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\\([\\`*_{}[\]()#+.!|<>-])/g, "$1")
   .split(/\r?\n/).map((line) => line.trim().replace(/^#+\s+/, "").replace(/^[-*]\s+/, "• ")).filter(Boolean);
-/** What Google asks the person about before an agent does it, with Google's own words and choices. One without a way to say no isn't shown. */
+/** Google's question with its own words and choices. A change leads with "once"; a read, which would ask again every time,
+ * with the answer that lasts, and "once" beside it. Black 4 sends the choices in that order. Null without a way to say no. */
+function youQuestion(ask, reads) {
+  if (!Array.isArray(ask?.choices)) return null;
+  const choices = ask.choices.filter((choice) => choice?.value && choice.label), [lead, ...others] = choices.filter((choice) => choice.allows), no = choices.find((choice) => !choice.allows);
+  const beside = reads ? others.filter((choice) => choice.value === "ALLOW_ONCE") : [];
+  return lead && no ? { lines: youPlainLines(ask.message), question: ask.question || "Allow this?", lead, beside, more: others.filter((choice) => !beside.includes(choice)), no, reads } : null;
+}
+/** What Google asks the person about before an agent does it. */
 export function youAsks(profile) {
-  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants && Array.isArray(ask.choices)).map((ask) => {
-    const choices = ask.choices.filter((choice) => choice?.value && choice.label), [once, ...always] = choices.filter((choice) => choice.allows);
-    return { id: ask.id, title: `${ask.app} wants to ${ask.wants}`, lines: youPlainLines(ask.message), question: ask.question || "Allow this?", once, always, no: choices.find((choice) => !choice.allows) };
-  }).filter((ask) => ask.once && ask.no);
+  return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants)
+    .map((ask) => { const question = youQuestion(ask, ask.change === false); return question && { ...question, id: ask.id, title: `${ask.app} wants to ${ask.wants}` }; }).filter(Boolean);
+}
+/** The last step of a company Google sign-in, while it is still ahead: the questions about reading, answered now rather than one by one later. */
+export function youLastStep(profile) {
+  const step = profile?.googleReading;
+  return step?.due === true && typeof step.domain === "string" && step.domain ? { domain: step.domain, forAdmin: typeof step.forAdmin === "string" ? step.forAdmin : "" } : null;
 }
 
 const YOU_ACCOUNTS = Object.freeze([
@@ -133,6 +144,7 @@ export function youAccounts(profile) {
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites, googleTools: Array.isArray(unfinished.googleTools) ? unfinished.googleTools : null } : null,
       leftover: !!of(profile?.pendingCleanupProviders, account.provider),
+      lastStep: account.provider === "google" && ["active", "partial"].includes(status) ? youLastStep(profile) : null,
       approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
       connectionView,
       reasonMessage: connectionView?.reasonMessage ?? null,

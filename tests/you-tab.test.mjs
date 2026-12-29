@@ -252,6 +252,57 @@ test("a question with no way to say no, or from a server that sends none, is not
   assert.deepEqual(youAsks(profile()), []);
 });
 
+const step = { domain: "larkfield.example", due: true, answeredAt: null, forAdmin: "Hi, please open https://admin.example" };
+const readAsk = { service: "gmail", tool: "search_threads", wants: "search your email", message: "", question: "Allow Black 4 to search?", choices: [{ value: "ALLOW_TOOL_ALWAYS", label: "Always allow this tool", allows: true }, { value: "ALLOW_ONCE", label: "Allow once", allows: true }, { value: "DENY_ONCE", label: "Don't allow", allows: false }] };
+
+test("a question a message links to is looked for once, however often it comes on screen", async () => {
+  const { store, named } = rig({ get_my_profile: profile() });
+  await Promise.all([store.lookFor("one"), store.lookFor("two")]); await store.lookFor("one");
+  assert.equal(named("get_my_profile").length, 1);
+  await store.lookFor("three");
+  assert.equal(named("get_my_profile").length, 2, "a newer question was not there yet");
+});
+
+test("a company Google sign-in ends with its questions about reading, one press each", async () => {
+  let due = true;
+  const replies = [{ done: false, token: "t1", ask: readAsk }, { done: false, token: "t2", ask: { ...readAsk, wants: "open an email" } }, { done: true, message: "All set. Your agents can read without asking you each time." }];
+  const s = screen({ get_my_profile: () => profile({ connections: [google()], googleReading: { ...step, due } }), change_my_profile: () => { const reading = replies.shift(); if (reading.done) due = false; return { ok: true, connect: null, reading }; } }, { account: "google" });
+  assert.match(await s.text(), /Last step.*Let your agents read what comes from outside larkfield\.example.*Answer Google now.*Not now.*Stop Google asking everyone at larkfield\.example/s);
+  await s.click("Answer Google now");
+  assert.match(await s.text(), /Last step.*Your agents want to search your email.*Always allow this tool.*Allow once.*Don't allow.*lasts 90 days/s);
+  await s.click("Always allow this tool");
+  assert.match(await s.text(), /want to open an email/);
+  await s.click("Allow once");
+  assert.deepEqual(s.changes(), [{ action: "googleReading" }, { action: "googleReading", token: "t1", choice: "ALLOW_TOOL_ALWAYS" }, { action: "googleReading", token: "t2", choice: "ALLOW_ONCE" }]);
+  const after = await s.text();
+  assert.match(after, /All set\. Your agents can read/); assert.doesNotMatch(after, /Last step/);
+});
+
+test("the last step can wait, starts over when a question expired, and is offered only where it is ahead", async () => {
+  let fails = false;
+  const s = screen({ get_my_profile: profile({ connections: [google()], googleReading: step }), change_my_profile: () => { if (fails) throw refuse("google_reading_expired", "That question expired. Start this step again."); return { ok: true, connect: null, reading: { done: false, token: "t1", ask: readAsk } }; } }, { account: "google" });
+  await s.click("Answer Google now"); fails = true; await s.click("Allow once");
+  assert.match(await s.text(), /That question expired.*Answer Google now/s);
+  await s.expand("Stop Google asking everyone"); await s.click("Copy message");
+  assert.deepEqual(s.copied, [step.forAdmin]);
+  await s.click("Not now");
+  assert.doesNotMatch(await s.text(), /Last step/);
+  for (const googleReading of [undefined, null, { ...step, due: false }]) assert.equal(youAccounts(profile({ connections: [google()], googleReading }))[0].lastStep, null);
+  assert.equal(youAccounts(profile({ connections: [google({ needsReconnect: true })], googleReading: step }))[0].lastStep, null, "a sign-in that stopped working comes first");
+  assert.match(await screen({ get_my_profile: profile({ connections: [google()], googleReading: step }) }).text(), /One last step: answer Google’s question once\./);
+});
+
+test("an answer about reading carries only the question Black 4 just gave this person", async () => {
+  const { call, calls } = gate({ change_my_profile: { ok: true, connect: null, reading: { done: false, token: "t1", ask: readAsk } } });
+  for (const args of [{ action: "googleReading", token: "t1", choice: "ALLOW_ONCE" }, { action: "googleReading", choice: "ALLOW_ONCE" }, { action: "googleReading", id: "x" }]) await assert.rejects(call("change_my_profile", args), /isn't yours/, JSON.stringify(args));
+  assert.equal(calls.length, 0);
+  await call("change_my_profile", { action: "googleReading" });
+  await assert.rejects(call("change_my_profile", { action: "googleReading", token: "t2", choice: "ALLOW_ONCE" }), /isn't yours/);
+  await assert.rejects(call("change_my_profile", { action: "googleReading", token: "t1" }), /isn't yours/);
+  await call("change_my_profile", { action: "googleReading", token: "t1", choice: "ALLOW_ONCE" });
+  assert.equal(calls.length, 2);
+});
+
 test("an answer may only name a question Black 4 just showed this person", async () => {
   const { call, calls } = gate({ get_my_profile: profile({ googleAsks: [ask()] }) });
   await assert.rejects(call("change_my_profile", { action: "googleAsk", id: "ask-1", choice: "ALLOW_ONCE" }), /isn't yours/, "nothing has been shown yet");

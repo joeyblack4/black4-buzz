@@ -58,6 +58,7 @@ export const MODULES = [
     "src/workspace/you-tab-model.js",
     "src/workspace/you-tab-data.js",
     "src/workspace/you-tab-ui.js",
+    "src/workspace/google-ask.js",
     "src/workspace/company-tab-model.js",
     "src/workspace/company-tab-data.js",
     "src/workspace/company-tools-model.js",

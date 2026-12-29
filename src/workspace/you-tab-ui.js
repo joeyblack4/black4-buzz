@@ -25,14 +25,41 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
   const appFace = (app) => app.agent ? bot(app.name) : h(ui.GlyphTile, { glyph: "key", label: app.name });
 
-  /** What Google asks about first, whole: the words, the question, and one press for an answer. */
-  function Ask({ ask }) {
+  /** Google's question, whole: the words, the question, and one press for an answer. */
+  function GoogleQuestion({ eyebrow, ask, job, onAnswer, foot = null }) {
     const { busy } = store.state;
-    const press = (choice, variant) => small(choice.label, () => { void store.answerAsk(ask.id, choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `ask:${ask.id}:${choice.value}` });
-    return h(ui.Callout, { tone: "attention", eyebrow: "Waiting for your yes", title: ask.title,
+    const press = (choice, variant) => small(choice.label, () => { void onAnswer(choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `${job}:${choice.value}` });
+    return h(ui.Callout, { tone: "attention", eyebrow, title: ask.title,
       detail: h(ui.Stack, { gap: 2 }, ...ask.lines.map((line, at) => h(React.Fragment, { key: at }, ui.Line(line))), ui.Paragraph(ask.question)),
-      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.once, "prominent"), press(ask.no, "outline")),
-        ask.always.length ? h(ui.Actions, null, ...ask.always.map((choice) => press(choice, "ghost"))) : null) });
+      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.lead, "prominent"), ...ask.beside.map((choice) => press(choice, "outline")), press(ask.no, ask.reads ? "ghost" : "outline")),
+        ask.more.length ? h(ui.Actions, null, ui.Caption(ask.reads ? "Or only:" : "Or stop asking:"), ...ask.more.map((choice) => press(choice, "ghost"))) : null, foot) });
+  }
+  const Ask = ({ ask }) => h(GoogleQuestion, { ask, eyebrow: "Waiting for your yes", job: `ask:${ask.id}`, onAnswer: (choice) => store.answerAsk(ask.id, choice) });
+
+  /** The same question under the message that links to it. Only the person it is for has it on their profile: anyone else sees the link alone. */
+  function AskInChat({ id }) {
+    useStore();
+    React.useEffect(() => { void store.lookFor(id); }, [id]);
+    const ask = youAsks(store.state.profile).find((one) => one.id === id), said = store.state.answers[id];
+    if (!ask && !said) return null;
+    return h(ui.Stack, { gap: 2 }, ask ? h(Ask, { ask }) : null,
+      said ? said.tone === "problem" ? h(ui.Failure, { message: said.text }) : h("div", { role: "status" }, h(ui.Callout, { tone: "good", title: said.text })) : null);
+  }
+
+  /** A company's Google asks before an AI app reads what came from outside it. Nobody comes back here for that later, so
+   * it is answered now, right after the sign-in, once for each kind of reading. */
+  function LastStep({ step, copyText }) {
+    const [later, setLater] = React.useState(false), [copied, setCopied] = React.useState(false), { busy, reading } = store.state;
+    if (later && !reading) return null;
+    const forAdmin = step.forAdmin && copyText ? h(ui.Disclosure, { title: `Stop Google asking everyone at ${step.domain}` }, h(ui.Stack, { gap: 2 },
+      ui.Line("Whoever manages Google at your company can turn these questions off. Send them this:"), ui.Pre(step.forAdmin),
+      h(ui.Actions, null, small(copied ? "Copied" : "Copy message", () => { void Promise.resolve(copyText(step.forAdmin)).then(() => setCopied(true)).catch(() => {}); })))) : null;
+    return h(ui.Stack, { gap: 2 }, reading
+      ? h(GoogleQuestion, { ask: reading, eyebrow: "Last step", job: "reading", onAnswer: store.askReading, foot: ui.Caption("“Always” lasts 90 days. Google asks one question for each kind of reading, four at most.") })
+      : h(ui.Callout, { tone: "attention", eyebrow: "Last step", title: `Let your agents read what comes from outside ${step.domain}`,
+        detail: "Google asks you before an AI app reads mail or files from other companies. Answer now, and your agents won’t stop to ask later.",
+        action: h(ui.Actions, null, small("Answer Google now", () => { void store.askReading(); }, { variant: "prominent", disabled: !!busy, loading: busy === "reading:start" }),
+          small("Not now", () => setLater(true), { variant: "ghost", disabled: !!busy })) }), forAdmin);
   }
 
   function Accounts({ accounts, apps, open }) {
@@ -41,6 +68,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       : a.status === "partial" ? (a.reasonMessage || `${a.email ?? a.label} has partial access. Reconnect to add other services.`)
       : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
       : a.earlier ? "Sign in again by January 31 to keep it working."
+      : a.lastStep ? "One last step: answer Google’s question once."
       : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
@@ -159,6 +187,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
         action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" || account.earlier ? "prominent" : "outline", loading: starting, disabled: !!busy }),
       }),
+      account.lastStep && !choosing ? h(LastStep, { step: account.lastStep, copyText }) : null,
       choosing ? h(ui.Stack, { gap: 3 }, h(GooglePicker, { picked, onChange: setPicked }),
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Sign in with Google"),
           small("Cancel", () => { setPicked(held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)); setChoosing(false); }, { variant: "ghost", disabled: !!busy })),
@@ -393,5 +422,5 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
           : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
-  return { YouView };
+  return { YouView, AskInChat };
 }

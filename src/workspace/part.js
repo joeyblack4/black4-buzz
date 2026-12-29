@@ -362,7 +362,7 @@ export function workspaceCall(scope, current, invoke) {
   // screen is only ever about the person signed in, so a change must name something
   // Black 4 just listed as theirs.
   const email = String(current.account?.email ?? "").trim().toLowerCase();
-  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set() };
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set(), asks: new Set(), reading: null };
   const personal = async (name, args) => {
     const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
     const ok = !!email && ({
@@ -378,6 +378,8 @@ export function workspaceCall(scope, current, invoke) {
         app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
         // Allowing one sends the mail or makes the change there and then, so it must be a question they were just shown.
         googleAsk: () => only("action", "id", "choice") && own.asks.has(args.id) && typeof args.choice === "string",
+        // Starts the questions about reading, or answers the one they were just shown.
+        googleReading: () => fields.length === 1 || (only("action", "token", "choice") && !!own.reading && args.token === own.reading && typeof args.choice === "string"),
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");
@@ -394,6 +396,7 @@ export function workspaceCall(scope, current, invoke) {
       own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
       own.asks = new Set((Array.isArray(data?.googleAsks) ? data.googleAsks : []).map((ask) => ask?.id));
     }
+    if (args.action === "googleReading") own.reading = data?.reading?.token ?? null;
     if (name === "list_agent_bindings") {
       const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
       own.agents = new Set(bindings.map((binding) => binding.agentKey));
@@ -562,6 +565,17 @@ export function installWorkspace(ctx, options) {
     }
     return signIns.get(s);
   };
+  const askWaker = googleAskWaker({ agents: () => ctx.agents, relay: () => ctx.relay, hosted: options.hosted, who: () => scope.snapshot().account?.name, report: options.reportWake });
+  const personStore = (s, invoke) => youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s), answered: (id, outcome) => { void askWaker.answered(id, outcome); } });
+  // The person's own records are theirs with no business open too, as in a community several businesses share.
+  const lone = new WeakMap();
+  const personOf = s => {
+    if (!s.account || s.loading) return null;
+    if (s.current) return resources(s).you;
+    if (!lone.has(s)) lone.set(s, personStore(s, workspaceCall({ valid: () => scope.valid(s) }, { ...s, current: {} }, call)));
+    return lone.get(s);
+  };
+  installGoogleAsks(ctx, { useScope, storeFor: personOf, waker: askWaker });
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
@@ -612,7 +626,7 @@ export function installWorkspace(ctx, options) {
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
-        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
+        you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -1137,6 +1151,7 @@ export function installWorkspace(ctx, options) {
     try {
       const url = new URL(typeof value === "string" ? value : value?.url);
       if (isNewContext(url.href)) return { tab: "context" };
+      if (googleAskOf(url.href)) return { tab: "you" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;

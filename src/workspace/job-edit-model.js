@@ -88,7 +88,12 @@ export function jobScheduleSaid(schedule, own = jobOwnZone()) {
 
 /** What the signed-in person may do with this business's jobs. `people`: they may read who works there. */
 export function jobsAccess(account, businessId) {
-  const staff = account?.kind === "staff", row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const staff = account?.kind === "staff";
+  if (typeof workspaceCan === "function") {
+    const has = (permission) => workspaceCan(account, businessId, permission);
+    return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  }
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
   return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
@@ -98,7 +103,8 @@ export function jobMayEdit(job, businessId, access) {
   if (!job || !access) return false;
   // Someone's own job: only they change what it does.
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
-  return access.staff || (access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+  if (access.staff) return access.manage !== false;
+  return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
 }
 
 /** A job as the form holds it, for the business on screen. */

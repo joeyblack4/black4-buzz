@@ -16,6 +16,10 @@ const NUMBERS_PER_READ = 20;
 /** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for.
  * Single orders and customers are for the people who run the business, as in the web app. */
 export function numbersPermissions(account, businessId) {
+  if (typeof workspaceCan === "function") {
+    const has = (permission) => workspaceCan(account, businessId, permission);
+    return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
+  }
   if (account?.kind === "staff") return { view: true, answer: true, dispute: true, records: true };
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));

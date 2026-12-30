@@ -577,17 +577,19 @@ test("an unchanged queue still checks for decisions an agent is waiting on", asy
 });
 
 test("every request says which Core is asking, to Black 4 only", async (t) => {
+  const { CORE_CONTRACT } = await freshPlugin();
   const seen = [], app = await harness(t, { client: clientReads({ seen }) });
   await settle();
   const said = [...seen, ...app.net.requests.filter((request) => request.origin === MCP && request.path === "/mcp")].map((request) => request.headers["black4-plugin"]);
-  assert.ok(said.length > 3); assert.ok(said.every((value) => value === "core/1 unknown"), said.join());
+  assert.ok(said.length > 3); assert.ok(said.every((value) => value === `core/${CORE_CONTRACT} unknown`), said.join());
   assert.ok(app.net.requests.filter((request) => request.origin !== MCP).every((request) => !("black4-plugin" in request.headers)), "the sign-in server isn't told");
 });
 
 test("the plugin header carries a build and nothing that could break a header", async () => {
-  const { pluginHeader } = await freshPlugin();
-  assert.deepEqual(pluginHeader("b15745633a54a969a989c87c5c11"), { "black4-plugin": "core/1 b15745633a54" });
-  assert.deepEqual(pluginHeader("a\r\nx: y"), { "black4-plugin": "core/1 axy" }); assert.deepEqual(pluginHeader(null), { "black4-plugin": "core/1 unknown" });
+  const { pluginHeader, CORE_CONTRACT } = await freshPlugin();
+  assert.equal(CORE_CONTRACT, 2);
+  assert.deepEqual(pluginHeader("b15745633a54a969a989c87c5c11"), { "black4-plugin": `core/${CORE_CONTRACT} b15745633a54` });
+  assert.deepEqual(pluginHeader("a\r\nx: y"), { "black4-plugin": `core/${CORE_CONTRACT} axy` }); assert.deepEqual(pluginHeader(null), { "black4-plugin": `core/${CORE_CONTRACT} unknown` });
 });
 
 test("a Core that Black 4 has moved past is told to update, not that the account can't", async () => {

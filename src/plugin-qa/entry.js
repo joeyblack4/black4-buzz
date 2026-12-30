@@ -24,7 +24,11 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
     let closing = Promise.resolve();
     let pending = false;
     let stopped = false;
-    const allowed = () => !stopped && (authority?.isStaff?.() === true || authority?.snapshot?.()?.staff === true);
+    const allowed = () => !stopped && (
+      typeof authority?.isStaff === "function"
+        ? authority.isStaff() === true
+        : authority?.snapshot?.()?.staff === true
+    );
     const withdraw = () => {
       policy.setStaff(false);
       if (!scope) return;
@@ -70,12 +74,17 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
       }).catch((error) => console.warn("[Black 4 Plugin QA] Could not start", error));
     };
     const bind = () => {
-      const next = ctx.reflect.get("black4Staff") ?? ctx.reflect.get("black4Roadmap");
+      const staffService = ctx.reflect.get("black4Staff");
+      const next = typeof staffService?.isStaff === "function" && typeof staffService?.subscribeStatus === "function"
+        ? staffService
+        : ctx.reflect.get("black4Roadmap");
       if (next !== authority) {
         stop();
         withdraw();
         authority = next;
-        stop = authority?.subscribeStatus?.(update) ?? authority?.subscribe?.(update) ?? (() => {});
+        stop = (typeof authority?.subscribeStatus === "function"
+          ? authority.subscribeStatus(update)
+          : authority?.subscribe?.(update)) ?? (() => {});
       }
       update();
     };

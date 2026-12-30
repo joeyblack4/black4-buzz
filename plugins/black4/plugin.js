@@ -19911,11 +19911,12 @@ function workMatchUrl(url) {
   try { parsed = new URL(String(url ?? "")); } catch { return null; }
   if (parsed.origin !== WORK_ORIGIN) return null;
   const path = parsed.pathname.replace(/\/+$/, "");
-  const business = /^\/businesses\/([^/]+)(\/skills)?$/.exec(path);
+  const business = /^\/businesses\/([^/]+)(\/skills|\/roadmap)?$/.exec(path);
   if (!business) return null;
   let businessId;
   try { businessId = decodeURIComponent(business[1]); } catch { return null; }
-  if (business[2]) return { tab: "jobs", businessId, params: { view: "skills" } };
+  if (business[2] === "/skills") return { tab: "jobs", businessId, params: { view: "skills" } };
+  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
   if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
@@ -25030,10 +25031,10 @@ function jobsScreens(React, store, helpers = {}) {
     useWorkStore(React, store);
     const matched = workMatchUrl(url);
     const businessId = matched?.businessId ?? null;
-    React.useEffect(() => { if (businessId) void store.loadGoals(businessId).catch(() => {}); }, [businessId]);
+    const ref = matched?.params?.job ?? matched?.params?.goal ?? null;
+    React.useEffect(() => { if (businessId && ref) void store.loadGoals(businessId).catch(() => {}); }, [businessId, ref]);
     const state = store.goals(businessId);
     const data = state.data;
-    const ref = matched?.params?.job ?? matched?.params?.goal ?? null;
     const job = matched?.params?.job ? workFindJob(data, matched.params.job) : null;
     const goal = matched?.params?.goal ? workFindGoal(data, matched.params.goal) : null;
     // An agent posts the link right after it saves: look again before calling it missing.
@@ -25062,7 +25063,7 @@ function jobsScreens(React, store, helpers = {}) {
     }
     const project = job && workIsProject(job);
     const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
-    const loading = Boolean((state.loading && !data) || (missing && checked !== missing));
+    const loading = Boolean(ref && ((state.loading && !data) || (missing && checked !== missing)));
     if (preview) return preview({ title, caption: subtitle, glyph, loading });
     return h(ui.MessageCard, { label: "Black 4" },
       h(ui.MessageRow, {

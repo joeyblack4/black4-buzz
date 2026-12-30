@@ -1131,9 +1131,15 @@ test("workspace links fit Buzz's small preview rail and keep their open and dism
   await loaded.action.props.onClick();
   assert.equal(opened, 2);
   for (const url of [base + "?zoom=jobs&item=job%3Aone", base + "?zoom=work&item=goal%3Agoals%2Fone.md",
+    base + "/roadmap", base + "/roadmap?item=card-42",
     "https://app.black4.ai/context?mode=new", "https://app.black4.ai/businesses/other/context?doc=note"]) {
     assert.ok(render(url).caption);
   }
+  const roadmapCard = render(base + "/roadmap?item=card-42");
+  assert.equal(roadmapCard.title, "Jobs");
+  assert.equal(roadmapCard.caption, "Open in the Black 4 panel");
+  assert.equal(roadmapCard.loading, false);
+  assert.equal(roadmapCard.action.children[0], "Open");
   for (const cleanup of cleanups) cleanup?.();
   scope.dispose();
 });

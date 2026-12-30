@@ -245,7 +245,8 @@ test("a company without sign-in offers setup to Black 4 staff only", async () =>
 test("a link into Company opens only a place that exists, and keeps nothing it can't show", () => {
   assert.deepEqual(companyPlace({ section: "brand", brand: "wren", item: "c1", view: "website" }), { section: "brand", brand: "wren", item: "c1" });
   assert.deepEqual(companyPlace({ section: "brand", view: "nope" }), { section: "brand" });
-  assert.deepEqual(companyPlace({ section: "billing", view: "contact", person: "om_sam" }), { section: "billing", view: "contact" });
+  // Billing left Company: an old link into it lands on Roles.
+  assert.deepEqual(companyPlace({ section: "billing", view: "contact", person: "om_sam" }), { section: "roles" });
   assert.deepEqual(companyPlace({ person: "om_sam" }, false), { section: "roles" });
   assert.deepEqual(companyPlace({ person: "om_sam" }, true), { person: "om_sam" });
   assert.deepEqual(companyPlace({ agent: "a".repeat(64) }, true), { agent: "a".repeat(64) });

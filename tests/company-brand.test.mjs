@@ -32,14 +32,14 @@ function draw({ manage = true, staff = false, ...params } = {}, answers) {
       { businessId: "larkfield", params: { section: "brand", ...params }, openExternal: (url) => went.push(url), openTab() {} }) };
 }
 
-test("who may change the brand, and who may see billing, comes from Platform Control", () => {
+test("who may change the brand comes from Platform Control", () => {
   const account = (over) => ({ kind: "customer", businesses: [{ businessId: "larkfield", permissions: [], ...over }] });
-  assert.deepEqual(companyPermissions(account({ permissions: ["business:view"] }), "larkfield"), { staff: false, brand: false, billing: false, billingManage: false });
-  assert.deepEqual(companyPermissions(account({ permissions: ["billing:view"] }), "larkfield"), { staff: false, brand: false, billing: true, billingManage: false });
-  assert.deepEqual(companyPermissions(account({ admin: true }), "larkfield"), { staff: false, brand: true, billing: true, billingManage: true });
+  assert.deepEqual(companyPermissions(account({ permissions: ["business:view"] }), "larkfield"), { staff: false, brand: false });
+  assert.deepEqual(companyPermissions(account({ permissions: ["business:manage"] }), "larkfield"), { staff: false, brand: true });
+  assert.deepEqual(companyPermissions(account({ admin: true }), "larkfield"), { staff: false, brand: true });
   assert.equal(companyPermissions(account({ admin: true }), "wren").brand, false, "another business");
   assert.equal(companyPermissions({ kind: "staff" }, "larkfield").brand, true);
-  assert.equal(companyPermissions(null, "larkfield").billing, false);
+  assert.equal(companyPermissions(null, "larkfield").brand, false);
 });
 
 test("a color is drawn only when it is a color", () => {

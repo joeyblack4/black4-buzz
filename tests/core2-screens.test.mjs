@@ -99,7 +99,7 @@ test("when bootstrap.screens is present, every permission helper reads screens[b
   const customerAdminWithoutCan = {
     kind: "customer",
     email: "pat@example.com",
-    businesses: [{ businessId: "biz-a", admin: true, buildAgents: true, permissions: ["connections:manage", "users:manage", "billing:manage", "business:manage", "data:view"] }],
+    businesses: [{ businessId: "biz-a", admin: true, buildAgents: true, permissions: ["connections:manage", "users:manage", "business:manage", "data:view"] }],
     screens: {
       "biz-a": {
         views: ["context", "jobs", "tools", "data", "company", "money-map"],
@@ -112,7 +112,7 @@ test("when bootstrap.screens is present, every permission helper reads screens[b
   assert.deepEqual(toolsPermissions(customerAdminWithoutCan, "biz-a"), { view: true, manage: false, people: false });
   assert.deepEqual(dataPermissions(customerAdminWithoutCan, "biz-a"), { loading: true, places: true, manage: false, staff: false });
   assert.deepEqual(numbersPermissions(customerAdminWithoutCan, "biz-a"), { view: true, answer: false, dispute: false, records: false });
-  assert.deepEqual(companyPermissions(customerAdminWithoutCan, "biz-a"), { staff: false, brand: false, billing: false, billingManage: false });
+  assert.deepEqual(companyPermissions(customerAdminWithoutCan, "biz-a"), { staff: false, brand: false });
   assert.deepEqual(jobsAccess(customerAdminWithoutCan, "biz-a"), { staff: false, manage: false, create: false, run: false, people: false, email: "pat@example.com" });
   assert.deepEqual(internal.contextSourcePermissions(customerAdminWithoutCan, "biz-a"), { view: true, connect: false, sync: false });
   assert.equal(moneyMapAccess(customerAdminWithoutCan, "biz-a"), "edit", "money-map:edit implies edit without requiring money-map:view");

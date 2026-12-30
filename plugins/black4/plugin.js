@@ -34899,16 +34899,16 @@ function installGoogleAsks(ctx, { useScope, storeFor, waker }) {
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
-  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools, billing and every Review.",
-    can: "Invite and remove people, connect tools, manage billing, approve any Review, and do everything the other roles can.", cannot: null },
+  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools and every Review.",
+    can: "Invite and remove people, connect tools, approve any Review, and do everything the other roles can.", cannot: null },
   { id: "business-reviewer", name: "Reviewer", a: "a Reviewer", summary: "Works with agents and approves any Review.",
-    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people, tools or billing." },
+    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people or tools." },
   { id: "business-teammate", name: "Teammate", a: "a Teammate", summary: "Works with agents and decides only their own Reviews.",
-    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people, tools or billing." },
+    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people or tools." },
   { id: "business-viewer", name: "Viewer", a: "a Viewer", summary: "Sees results and Reviews. Changes nothing.",
     can: "Read Context, data and Reviews.", cannot: "Ask agents for work, decide Reviews or change anything." },
 ]);
@@ -35115,7 +35115,6 @@ export function companyPlace(params = {}, manage = false) {
   const { section, view, person, invitation, request, agent, brand, item, group } = params;
   if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
-  if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "details") return { section };
   if (section === "roles" || !manage) return { section: "roles" };
   return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
@@ -36808,11 +36807,11 @@ export function companyPermissions(account, businessId) {
   const staff = account?.kind === "staff";
   if (typeof workspaceCan === "function") {
     const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+    return { staff, brand: has("business:manage") };
   }
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+  return { staff, brand: has("business:manage") };
 }
 
 const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);
@@ -37401,281 +37400,6 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
   return { View, head, dismiss: store.dismiss, load: (businessId, place) => store.load(businessId, place.brand ?? null, { manage }) };
 }
 
-// ---- Black 4 Company, Billing: what you pay Black 4, in a person's words -----
-// Zero React, zero network. Stripe holds the money; Black 4 reads it live. What can't be read is said, never shown as zero.
-
-const billingUnknown = (value) => !!value && !Array.isArray(value) && value.state === "unknown";
-
-/** An amount in the currency's smallest unit, as Stripe states it. */
-export function billingMoney(minor, currency) {
-  try {
-    // Quoted so the kit's "no styles of its own" test doesn't take this number format for CSS.
-    const format = new Intl.NumberFormat("en-US", { ["style"]: "currency", currency: String(currency).toUpperCase() });
-    return format.format(minor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
-  } catch { return `${minor} ${currency ?? ""}`.trim(); }
-}
-const billingDate = (iso, timeZone) => {
-  const at = new Date(iso ?? "");
-  return Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone }) : null;
-};
-/** Plan dates are whole days in UTC. Stripe issues Black 4's invoices on Pacific time. */
-const billingDay = (iso) => billingDate(iso, "UTC"), billingInvoiceDay = (iso) => billingDate(iso, "America/Los_Angeles");
-const billingEvery = (interval, count = 1) => (count === 1 ? `a ${interval}` : `every ${count} ${interval}s`);
-const billingName = (name) => String(name ?? "").replace(/\bBlack4\b/g, "Black 4").trim() || "Plan";
-const billingMethod = (type) => ({ us_bank_account: "Bank account", card: "Card", link: "Link", customer_balance: "Bank transfer" }[type] ?? (type ? String(type).replace(/_/g, " ") : "No saved payment method"));
-const BILLING_PLAN_STATUS = { trialing: "Trial", past_due: "Payment is late", unpaid: "Unpaid", incomplete: "Waiting for the first payment", incomplete_expired: "Expired", paused: "Paused", canceled: "Ended" };
-
-/** What the business pays, one line each: from Stripe's subscriptions, or the agreement when Black 4 bills by invoice.
- * `null` when it isn't known. */
-export function billingPlan(billing, agreement) {
-  if (!Array.isArray(billing?.subscriptions)) return null;
-  if (billing.subscriptions.length) {
-    return billing.subscriptions.flatMap((plan) => (plan.items ?? []).map((item, at) => ({ id: `${plan.id}:${at}`, name: billingName(item.description),
-      price: item.amount === null ? "By usage" : `${billingMoney(item.amount, item.currency)} ${billingEvery(item.interval, item.intervalCount)}`,
-      detail: at ? null : [BILLING_PLAN_STATUS[plan.status], plan.term?.endsAt ? `Ends ${billingDay(plan.term.endsAt)}` : plan.status === "active" || plan.status === "trialing" ? `Next bill ${billingDay(item.currentPeriodEnd)}` : null,
-        plan.collection === "send_invoice" ? "Emailed as an invoice" : "Charged automatically"].filter(Boolean).join(" · "),
-      late: ["past_due", "unpaid"].includes(plan.status) })));
-  }
-  const terms = agreement?.terms;
-  return (Array.isArray(terms?.lines) ? terms.lines : []).filter((line) => line.kind === "retainer").map((line) => ({ id: line.id, name: billingName(line.label),
-    price: `${billingMoney(line.amountCents, terms.currency)} ${billingEvery(line.interval)}`, detail: `Emailed as an invoice ${line.timing === "arrears" ? "after" : "at the start of"} each ${line.interval}`, late: false }));
-}
-
-/** Invoices to pay, then the rest. `null` when they couldn't be read. */
-export function billingInvoices(billing) {
-  if (!Array.isArray(billing?.invoices?.open) || !Array.isArray(billing.invoices.recent)) return null;
-  const asOf = new Date(billing.asOf).getTime();
-  const view = (invoice) => {
-    const net = invoice.netTotal ?? invoice.total, credited = (invoice.creditedAmount ?? 0) > 0 && net <= 0;
-    const late = invoice.status === "open" && !credited && !!invoice.dueAt && new Date(invoice.dueAt).getTime() < asOf;
-    const due = invoice.dueAt ? billingInvoiceDay(invoice.dueAt) : null;
-    return { id: invoice.id, title: invoice.number ? `Invoice ${invoice.number}` : "Invoice", late, owed: invoice.status === "open" && !credited, url: /^https:\/\//.test(invoice.hostedInvoiceUrl ?? "") ? invoice.hostedInvoiceUrl : null,
-      amount: billingMoney(invoice.status === "open" && !credited ? invoice.amountRemaining : net, invoice.currency), issued: billingInvoiceDay(invoice.issuedAt ?? invoice.createdAt),
-      words: credited ? "Credited" : late ? `Was due ${due}` : invoice.status === "open" ? (due ? `Due ${due}` : "Open") : { paid: invoice.paidAt ? `Paid ${billingInvoiceDay(invoice.paidAt)}` : "Paid", void: "Cancelled", uncollectible: "Not collected" }[invoice.status] ?? invoice.status };
-  };
-  const owed = billing.invoices.open.map(view).filter((invoice) => invoice.owed), shown = new Set(owed.map((invoice) => invoice.id));
-  return { owed, past: billing.invoices.recent.map(view).filter((invoice) => !shown.has(invoice.id)) };
-}
-
-const BILLING_ADDRESS = Object.freeze([["line1", "Street"], ["line2", "Suite or floor"], ["city", "City"], ["state", "State"], ["postalCode", "Postal code"], ["country", "Country"]]);
-const billingAddress = (address) => (address ? [address.line1, address.line2, [address.city, address.state, address.postalCode].filter(Boolean).join(", "), address.country].filter(Boolean).join(", ") : "");
-const billingTerms = (days) => (days === null || days === undefined ? "As your agreement says" : days === 0 ? "Due right away" : `${toolsPlural(days, "day", "days")} to pay`);
-
-const billingDraft = (contact) => ({ billingEmail: contact?.billingEmail ?? "", ccEmails: (contact?.ccEmails ?? []).join(", "), legalName: contact?.legalName ?? "", poNumber: contact?.poNumber ?? "",
-  address: Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, contact?.address?.[id] ?? ""])) });
-/** Only what changed, so something another person changed in Stripe meanwhile is kept. */
-export function billingContactChange(contact, draft) {
-  const change = {}, email = companyEmail(draft.billingEmail), copies = companyEmails(draft.ccEmails).valid, name = draft.legalName.trim(), po = draft.poNumber.trim() || null;
-  if (email && email !== companyEmail(contact.billingEmail)) change.billingEmail = email;
-  if (copies.join() !== (contact.ccEmails ?? []).map(companyEmail).join()) change.ccEmails = copies;
-  if (name && name !== (contact.legalName ?? "")) change.legalName = name;
-  if (po !== (contact.poNumber ?? null)) change.poNumber = po;
-  const address = Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, draft.address[id].trim() || null]));
-  if (address.country) address.country = address.country.toUpperCase();
-  if (BILLING_ADDRESS.some(([id]) => address[id] !== (contact.address?.[id] || null))) change.address = Object.values(address).some(Boolean) ? address : null;
-  return change;
-}
-export function billingContactProblem(contact, draft) {
-  const bad = [...companyEmails(draft.billingEmail).invalid, ...companyEmails(draft.ccEmails).invalid];
-  if (bad.length) return `Check ${bad.join(", ")}. Each needs to be a full email address.`;
-  if (companyEmails(draft.billingEmail).valid.length > 1) return "Invoices go to one address. Put the others in the copy field.";
-  if (companyEmails(draft.ccEmails).valid.length > 10) return "Black 4 can copy up to 10 people.";
-  // Stripe keeps both once set: they can be changed, never emptied.
-  if (contact.billingEmail && !draft.billingEmail.trim()) return "Invoices need somewhere to go. Enter an email.";
-  if (contact.legalName && !draft.legalName.trim()) return "Invoices need a company name.";
-  if (draft.address.country.trim() && !/^[a-z]{2}$/i.test(draft.address.country.trim())) return "Use the two-letter country code, such as US.";
-  return null;
-}
-/** The change said back, one line for each part. */
-export function billingChangeWords(change) {
-  return [change.billingEmail && `Invoices go to ${change.billingEmail}.`,
-    change.ccEmails && (change.ccEmails.length ? `Copies: ${change.ccEmails.join(", ")}.` : "Nobody is copied."),
-    change.legalName && `Billed to ${change.legalName}.`,
-    change.address !== undefined && (change.address ? `Address: ${billingAddress(change.address)}.` : "No address."),
-    change.poNumber !== undefined && (change.poNumber ? `PO number: ${change.poNumber}.` : "No PO number.")].filter(Boolean);
-}
-
-const billingWebUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/billing`;
-export function billingProblem(error) {
-  const code = error?.serverCode ?? error?.code;
-  if (code === "offline") return "Black 4 couldn't confirm that. Check what's here before you try again.";
-  if (code === "customer_admin_required") return "Your role doesn't include changing billing. Ask an admin at your company.";
-  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
-}
-
-// ---- Black 4 Company, Billing: read live, and the one thing that changes here ----
-
-function billingStore(call) {
-  let revision = 0;
-  const listeners = new Set(), businesses = new Map();
-  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
-  const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { billing: null, error: null, agreement: undefined, contact: null, notes: [], contactError: null, reading: 0, contactReading: 0, busy: null, notice: null });
-    return businesses.get(businessId);
-  };
-  const ask = async (name, args) => panelUnwrap(await call(name, args));
-  const readProblem = (error, offline) => ((error?.serverCode ?? error?.code) === "offline" ? offline : billingProblem(error));
-
-  async function loadBilling(businessId) {
-    const s = stateOf(businessId), read = ++s.reading;
-    try {
-      const billing = await ask("get_billing", { businessId });
-      if (!billing?.asOf) throw new Error("Black 4 couldn't read your billing.");
-      // Without a Stripe plan the fixed fees are in the agreement. `undefined`: it couldn't be read, which isn't "no plan".
-      const agreement = Array.isArray(billing.subscriptions) && !billing.subscriptions.length ? await ask("get_billing_agreement", { businessId }).then((data) => data?.agreement ?? null, () => undefined) : null;
-      if (read !== s.reading) return;
-      Object.assign(s, { billing, agreement, error: null });
-    } catch (error) { if (read === s.reading) s.error = readProblem(error, "Black 4 couldn't read your billing. Try again."); }
-    emit();
-  }
-  async function loadContact(businessId) {
-    const s = stateOf(businessId), read = ++s.contactReading;
-    try {
-      const data = await ask("get_billing_contact", { businessId });
-      if (!data?.contact) throw new Error("Black 4 couldn't read who gets your invoices.");
-      if (read !== s.contactReading) return;
-      Object.assign(s, { contact: data.contact, notes: data.notes ?? [], contactError: null });
-    } catch (error) { if (read === s.contactReading) s.contactError = readProblem(error, "Black 4 couldn't read who gets your invoices. Try again."); }
-    emit();
-  }
-
-  return {
-    stateOf, loadBilling, loadContact,
-    load: (businessId) => Promise.all([loadBilling(businessId), loadContact(businessId)]),
-    get revision() { return revision; },
-    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
-    /** One change at a time. However it ends the contact is read again, so the screen shows what is true. */
-    async saveContact(businessId, changed) {
-      const s = stateOf(businessId);
-      if (s.busy) return { ok: false };
-      s.busy = "contact"; s.notice = null; emit();
-      let ok = false;
-      try { await ask("set_billing_contact", { businessId, ...changed }); ok = true; s.notice = { tone: "done", text: "Saved who gets your invoices." }; }
-      catch (error) { s.notice = { tone: "problem", text: billingProblem(error) }; }
-      await loadContact(businessId);
-      s.busy = null; emit();
-      return { ok };
-    },
-  };
-}
-
-// ---- Black 4 Company, Billing: what you owe, what you pay for, and who gets the invoices ----
-// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
-
-function billingScreens(React, store, { view = false, manage = false, staff = false } = {}) {
-  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
-  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
-  const unknown = (what, reason) => h(ui.Row, { title: `Black 4 can't see ${what} right now`, description: reason });
-
-  function Contact({ businessId, state, open }) {
-    const { contact, contactError } = state;
-    if (!contact) return contactError ? h(ui.Failure, { message: contactError, retry: () => store.loadContact(businessId) }) : h(ui.Skeleton, { layout: "item" });
-    return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who gets the invoices" }),
-      billingUnknown(contact) ? h(ui.Group, null, unknown("this", contact.reason)) : h(React.Fragment, null,
-        contact.poRequired && !contact.poNumber ? h(ui.Callout, {
-          tone: "attention",
-          eyebrow: "Action needed",
-          title: "Black 4 is waiting for a PO number",
-          detail: "Your invoices are held until you add one.",
-          action: manage ? small("Add PO number", () => open({ section: "billing", view: "contact" }), { variant: "prominent" }) : undefined,
-        }) : null,
-        h(ui.Group, null, ...[["Email", contact.billingEmail || "Not set"], ["Copies", contact.ccEmails?.join(", ") || "Nobody"], ["Billed to", contact.legalName || "Not set"], ["Address", billingAddress(contact.address) || "Not set"],
-          ["PO number", contact.poNumber || "None"], ["Time to pay", billingTerms(contact.paymentTermsDays)]].map(([label, value]) => h(ui.Row, { key: label, title: label, description: value }))),
-        contact.ccEmails?.length ? ui.Line("Stripe can't copy people by itself. Your Black 4 team adds them there by hand.") : null,
-        manage ? h(ui.Actions, null, small("Change", () => open({ section: "billing", view: "contact" }))) : null));
-  }
-
-  function Overview(props) {
-    const { businessId, state, openExternal } = props, { billing, agreement, error } = state;
-    if (!billing) return error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : h(ui.Skeleton, { layout: "list" });
-    const web = small(manage ? "Manage payment" : "Open billing", () => openExternal(billingWebUrl(businessId)));
-    if (!billing.account) {
-      return h(ui.EmptyState, { glyph: "file", title: "Billing isn't set up yet", frame: "none", description: staff ? "Link this business to its Stripe customer on the web. Its plan and invoices then show here." : "Your Black 4 team sets this up. Your plan and invoices then show here.", action: staff ? web : undefined });
-    }
-    const plan = billingPlan(billing, agreement), invoices = billingInvoices(billing), payment = billing.payment;
-    const lateCount = invoices ? invoices.owed.filter((i) => i.late).length : 0;
-    const summaryTiles = [
-      invoices ? h(ui.StatTile, {
-        key: "owed",
-        label: "Open invoices",
-        value: invoices.owed.length ? String(invoices.owed.length) : "All paid",
-        words: !invoices.owed.length,
-        status: { tone: lateCount ? "attention" : invoices.owed.length ? "moving" : "good", label: lateCount ? "Past due" : invoices.owed.length ? "Open" : "Paid" },
-        note: lateCount ? `${lateCount} past due` : invoices.owed.length ? "Ready to pay in Stripe" : "Nothing owed right now",
-      }) : null,
-      plan && plan.length ? h(ui.StatTile, {
-        key: "plan",
-        label: "Current plan",
-        value: plan[0].price,
-        words: true,
-        note: plan[0].name,
-      }) : null,
-      !billingUnknown(payment) ? h(ui.StatTile, {
-        key: "payment",
-        label: "Payment method",
-        value: billingMethod(payment?.defaultMethodType),
-        words: true,
-        status: { tone: payment?.defaultMethodType ? "good" : "attention", label: payment?.defaultMethodType ? "On file" : "Not set" },
-      }) : null,
-    ].filter(Boolean);
-    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "),
-      meta: invoice.owed ? h(ui.SignalPill, { tone: invoice.late ? "attention" : "moving" }, invoice.late ? "Past due" : "Open") : invoice.issued,
-      trailing: invoice.owed && invoice.url ? small("Pay", () => openExternal(invoice.url), { variant: invoice.late ? "prominent" : "outline" }) : undefined, onOpen: () => openExternal(invoice.url ?? billingWebUrl(businessId)) });
-    return h(ui.Stack, { gap: 4 },
-      error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : null,
-      billing.stripe?.mode === "test" ? h(ui.Callout, { tone: "moving", title: "This is test billing", detail: "Nothing is charged." }) : null,
-      lateCount > 0 ? h(ui.Callout, {
-        tone: "attention",
-        eyebrow: "Past due",
-        title: lateCount === 1 ? "1 invoice is past due" : `${lateCount} invoices are past due`,
-        detail: "Use Pay below to settle it in Stripe.",
-      }) : null,
-      summaryTiles.length ? h(ui.CardGrid, { label: "Billing overview", fit: true, min: "10rem" }, ...summaryTiles) : null,
-      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: lateCount ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your plan" }), h(ui.Group, null,
-        ...(!plan ? [unknown("your plan", billing.subscriptions?.reason)] : plan.length ? plan.map((line) => h(ui.Row, { key: line.id, title: line.name, description: line.detail || undefined, trailing: ui.Value(line.price) }))
-          : agreement === undefined ? [unknown("your plan", "Black 4 couldn't read your agreement. Open Billing again to retry.")] : [h(ui.Row, { title: "No fixed monthly fee", description: "Black 4 bills you by invoice, as your agreement says." })])),
-        ui.Line("To change or end your plan, ask your Black 4 team.")),
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "How you pay" }), h(ui.Group, null, billingUnknown(payment) ? unknown("how you pay", payment.reason)
-        : h(ui.Row, { title: billingMethod(payment?.defaultMethodType), description: payment?.defaultMethodType ? "Kept by Stripe. Black 4 never sees the details." : "Add one to pay invoices automatically." })),
-        h(ui.Actions, null, web, ui.Caption("Opens in your browser."))),
-      !invoices ? h(ui.Group, null, unknown("your invoices", billing.invoices?.reason))
-        : invoices.past.length ? h(ui.ListGroup, { label: "Invoices", count: invoices.past.length }, ...invoices.past.map(row)) : invoices.owed.length ? null : ui.Line("No invoices yet."),
-      h(Contact, props),
-      staff ? ui.Line("Held invoices, outside payments and payment terms are on the web.") : null,
-      ui.Caption(`Read from Stripe ${reviewsTabFormatAge(billing.asOf)}`));
-  }
-
-  function ContactForm({ businessId, state, open, onDraft }) {
-    const [opened] = React.useState(state.contact), [draft, setDraft] = React.useState(() => billingDraft(state.contact)), [asking, setAsking] = React.useState(false);
-    const busy = !!state.busy, problem = billingContactProblem(opened, draft), change = billingContactChange(opened, draft), dirty = Object.keys(change).length > 0;
-    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
-    const set = (next) => { store.dismiss(businessId); setAsking(false); setDraft({ ...draft, ...next }); };
-    const field = (id, label, extra = {}) => h(ui.TextField, { key: id, label, rows: 1, maxLength: 300, value: draft[id], disabled: busy, onChange: (value) => set({ [id]: value }), ...extra });
-    const back = (options) => open({ section: "billing" }, options);
-    return h(ui.Stack, { gap: 4 },
-      field("billingEmail", "Email", { placeholder: "accounts@larkfield.example", description: "Where Stripe sends invoices and receipts." }),
-      field("ccEmails", "Copies", { optional: true, maxLength: 500, description: "Put a comma between addresses. Your Black 4 team then adds them in Stripe by hand." }),
-      field("legalName", "Billed to", { maxLength: 256, description: "Your company's legal name." }), field("poNumber", "PO number", { optional: true, maxLength: 140, description: "Printed on every invoice." }),
-      ...BILLING_ADDRESS.map(([id, label]) => h(ui.TextField, { key: id, label, optional: true, rows: 1, maxLength: id === "country" ? 2 : id === "postalCode" ? 40 : 200, value: draft.address[id], disabled: busy, placeholder: id === "country" ? "US" : undefined, onChange: (value) => set({ address: { ...draft.address, [id]: value } }) })),
-      asking && dirty && !problem ? h(Confirm, { title: "Change who gets your invoices?", lines: billingChangeWords(change), yes: "Save", no: "Go back", state, loading: state.busy === "contact",
-          onYes: async () => { if ((await store.saveContact(businessId, change)).ok) back({ keepNotice: true }); }, onNo: () => { store.dismiss(businessId); setAsking(false); } })
-        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), problem ? ui.Line(problem, { danger: true, role: "alert" }) : null, h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !!problem, onClick: () => { store.dismiss(businessId); setAsking(true); } }, "Continue"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => back() }, "Cancel"))));
-  }
-
-  function View(props) {
-    useStore();
-    const { businessId, place } = props, state = store.stateOf(businessId), editing = place.view === "contact" && manage;
-    if (!view) return h(ui.EmptyState, { glyph: "file", title: "Admins at your company see billing", frame: "none", description: "Ask one of them about your plan or an invoice." });
-    if (editing && !state.contact && !state.contactError) return h(ui.Skeleton, { layout: "item" });
-    return h(ui.Stack, { gap: 4 }, state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
-      editing && state.contact && !billingUnknown(state.contact) ? h(ContactForm, { ...props, state }) : editing ? h(Contact, { ...props, state }) : h(Overview, { ...props, state }));
-  }
-  const head = (place) => (place.view === "contact" && manage ? { title: "Who gets the invoices", back: "Billing", to: { section: "billing" } } : null);
-  return { View, head, dismiss: store.dismiss, load: (businessId) => (view ? store.load(businessId) : undefined) };
-}
-
 // ---- Black 4 Company, Details: what the business is called and where it lives online ----
 // An agency's admin also adds the businesses of its clients here. Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
 
@@ -37788,7 +37512,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
       state.notice?.tone === "problem" && !state.notice.for ? h(ui.Failure, { message: state.notice.text }) : null,
       ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
         return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
-          description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name. Who invoices are made out to is under Billing." : undefined,
+          description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
           onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
       dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
@@ -39384,7 +39108,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
   "set_agent_binding", "unseat_agent",
   "set_access_group", "set_data_access_default", "set_reporting_timezone",
-  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
+  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
@@ -39660,7 +39384,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -39980,7 +39704,7 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
@@ -40046,8 +39770,7 @@ export function installWorkspace(ctx, options) {
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
           details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
-          billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";

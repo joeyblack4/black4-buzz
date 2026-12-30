@@ -51,6 +51,16 @@ function contextSourceSiteName(siteUrl) {
 
 /** Who may view, sync, or connect SharePoint for this business. */
 function contextSourcePermissions(account, businessId) {
+  if (typeof workspaceCan === "function") {
+    const has = (permission) => workspaceCan(account, businessId, permission);
+    return {
+      view: typeof hasServerScreens === "function" && hasServerScreens(account)
+        ? workspaceCanSee(account, businessId, "context")
+        : true,
+      connect: has("business:manage"),
+      sync: has("context:edit"),
+    };
+  }
   if (account?.kind === "staff") return { view: true, connect: true, sync: true };
   const row = Array.isArray(account?.businesses)
     ? account.businesses.find((b) => b?.businessId === businessId)

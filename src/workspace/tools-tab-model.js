@@ -80,8 +80,12 @@ const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
 const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** What this person may do with the business's tools. Staff may do both; a customer, what their sign-in lists. */
+/** What this person may do with the business's tools. Authoritative `screens[businessId].can` wins when present. */
 export function toolsPermissions(account, businessId) {
+  if (typeof workspaceCan === "function") {
+    const has = (permission) => workspaceCan(account, businessId, permission);
+    return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
+  }
   if (account?.kind === "staff") return { view: true, manage: true, people: true };
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const held = Array.isArray(row?.permissions) ? row.permissions : [];

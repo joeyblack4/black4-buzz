@@ -183,6 +183,14 @@ function workspaceHost(input) {
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
   if (typeof businessId !== "string" || !businessId.trim()) return null;
+  if (hasServerScreens(account)) {
+    const entry = screenEntry(account, businessId);
+    const grants = entry?.can;
+    if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
+    if (grants.includes("money-map:edit")) return "edit";
+    if (grants.includes("money-map:view")) return "view";
+    return null;
+  }
   let grants;
   if (account?.kind === "staff") {
     const byId = account.businessPermissions;
@@ -207,6 +215,12 @@ function requireMoneyMapAccess(account, businessId, name) {
 
 /** Navigation policy for a selected business. The API authorizes each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
+  if (hasServerScreens(account)) {
+    const entry = screenEntry(account, businessId);
+    const views = Array.isArray(entry?.views) ? entry.views : [];
+    if (!views.length) return false;
+    return view == null ? true : views.includes(view);
+  }
   // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
   if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
@@ -234,19 +248,20 @@ export function workspaceBusinesses(rows, account, origin) {
   const all = (Array.isArray(rows) ? rows : []).filter(b => b?.businessId);
   const live = all.filter(b => b.status !== "retired");
   const host = workspaceHost(origin);
+  const allowed = b => workspaceCanSee(account, b.businessId);
+  const visible = hasServerScreens(account) ? live.filter(allowed) : live;
   // The shared staff relay intentionally has no customer binding. Default
   // only the local view, and only to our own record from the signed-in list.
   if (host === "black4.communities.buzz.xyz") {
     if (!staff) return { current: null, choices: [] };
-    const own = live.filter(b => b.businessId === "business-black4" && b.status === "active");
-    return { current: own.length === 1 ? own[0] : null, choices: live };
+    const own = visible.filter(b => b.businessId === "business-black4" && b.status === "active");
+    return { current: own.length === 1 ? own[0] : null, choices: visible };
   }
   const matches = b => host && workspaceHost(b.buzzCommunity?.communityId ?? b.buzzCommunity?.host) === host;
   const here = live.filter(matches);
-  const allowed = b => workspaceCanSee(account, b.businessId);
   const eligible = here.filter(allowed);
   if (here.length === 1 && eligible.length === 1) return { current: eligible[0], choices: [] };
-  if (here.length || staff) return { current: null, choices: here.length ? eligible : live };
+  if (here.length || staff) return { current: null, choices: here.length ? eligible : visible };
   // No recorded community is not proof of a match. Let a member explicitly
   // open an unbound business for this visit, never over a known mapping.
   const choices = !host || all.some(matches) ? [] : live.filter(b =>
@@ -294,7 +309,9 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
+    const member = hasServerScreens(person)
+      ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
+      : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
     state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
     emit();
     if (!member) return;
@@ -904,16 +921,19 @@ export function installWorkspace(ctx, options) {
       return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    const limitedRows = () => {
+      const union = screenUnionViews(s.account);
+      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : (id !== "money-map" && !UNRELEASED_VIEWS.has(id)));
+    };
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
     if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
-      choices: WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id))
-        .map(([id, label, glyph]) => ({ id, label, glyph })) });
+      choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
     const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id)).map(([id, label, glyph]) =>
+      limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -1095,12 +1115,18 @@ export function installWorkspace(ctx, options) {
     if (s.current) {
       if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
         // An old tab or link can still ask for a screen this person doesn't have yet.
-        return h(ui.EmptyState, UNRELEASED_VIEWS.has(params.tab)
+        const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
+        return h(ui.EmptyState, unreleased
           ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
           : { title: "This view is unavailable.", frame: "none" });
       }
-      return h(WorkspaceContent, { key: s.id, s, params, compact, reviewVisit: navigation?.entryId });
+      const content = h(WorkspaceContent, { key: s.id, s, params, compact, reviewVisit: navigation?.entryId });
+      return options.outdated?.()
+        ? h(React.Fragment, null,
+            h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+            content)
+        : content;
     }
     const bridgeStatus = options.bridgeStatus?.();
     if (!s.loading && !s.error && !s.choices.length) {

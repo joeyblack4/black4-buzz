@@ -485,6 +485,25 @@ const BINDING_ROLE_LABELS = Object.freeze({
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
+  if (typeof hasServerScreens === "function" && hasServerScreens(account)) {
+    if (businessId) {
+      return {
+        email: account.email ?? null,
+        name: account.name ?? null,
+        staff,
+        admin: workspaceCan(account, businessId, "users:manage"),
+        canBuild: workspaceCan(account, businessId, "agents:build"),
+      };
+    }
+    const ids = Object.keys(account.screens);
+    return {
+      email: account.email ?? null,
+      name: account.name ?? null,
+      staff,
+      admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
+      canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+    };
+  }
   const rows = Array.isArray(account.businesses) ? account.businesses : [];
   const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
   const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));

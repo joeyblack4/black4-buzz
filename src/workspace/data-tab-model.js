@@ -12,8 +12,12 @@ const DATA_SNOWFLAKE_FIELDS = Object.freeze([
 ]);
 const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
 
-/** What this person may see and do with the business's data. Loading follows its tools' permission; where it lives, the data one. */
+/** What this person may see and do with the business's data. Authoritative `screens[businessId].can` wins when present. */
 export function dataPermissions(account, businessId) {
+  if (typeof workspaceCan === "function") {
+    const has = (permission) => workspaceCan(account, businessId, permission);
+    return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
+  }
   if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const held = Array.isArray(row?.permissions) ? row.permissions : [];

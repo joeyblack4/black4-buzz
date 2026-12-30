@@ -24,7 +24,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
     let closing = Promise.resolve();
     let pending = false;
     let stopped = false;
-    const allowed = () => !stopped && (authority?.isStaff?.() === true || authority?.snapshot()?.staff === true);
+    const allowed = () => !stopped && (authority?.isStaff?.() === true || authority?.snapshot?.()?.staff === true);
     const withdraw = () => {
       policy.setStaff(false);
       if (!scope) return;

@@ -3775,7 +3775,7 @@ export function apply(ctx) {
     component: AgentGuide,
   });
   if (ctx.relay) relayMemberMentions(ctx, mentionGate({
-    account: () => (state.status === "connected" ? state.account : null),
+    account: () => (!stopped && !signingOut && state.status === "connected" ? state.account : null),
     listed: () => callBlack4("get_buzz_audience", {}),
   }));
 }

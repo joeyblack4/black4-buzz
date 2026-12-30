@@ -164,11 +164,12 @@ test("with no agents of the owner running here, nothing is watched", (t) => {
   assert.equal(run.filters(), undefined);
 });
 
+const ME = { email: "owner@example.test" };
 const list = (...keys) => ({ keys: keys.map((pubkey) => ({ pubkey, kind: "staff" })) });
 
 test("without a Black 4 sign-in nobody but the owner reaches the owner's agent", async (t) => {
   let asked = 0;
-  const run = fakeCtx(t, { admits: mentionGate({ connected: () => false, listed: async () => { asked += 1; return list(MEMBER); } }) });
+  const run = fakeCtx(t, { admits: mentionGate({ account: () => null, listed: async () => { asked += 1; return list(MEMBER); } }) });
   await run.deliver([message({ created_at: run.now + 5 })]);
   assert.equal(run.wakes.length, 0);
   assert.equal(asked, 0, "there is no sign-in to ask with");
@@ -176,7 +177,7 @@ test("without a Black 4 sign-in nobody but the owner reaches the owner's agent",
 
 test("signed in, only the people Black 4 lists reach the owner's agent", async () => {
   let asked = 0;
-  const admits = mentionGate({ connected: () => true, listed: async () => { asked += 1; return list(MEMBER.toUpperCase()); } });
+  const admits = mentionGate({ account: () => ME, listed: async () => { asked += 1; return list(MEMBER.toUpperCase()); } });
   assert.equal(await admits(MEMBER), true);
   assert.equal(await admits(hex("e")), false);
   assert.equal(asked, 1, "one read covers five minutes");
@@ -188,7 +189,7 @@ test("a list that can't be read lets nobody in, not even the people on the last 
   t.after(() => { console.warn = warn; });
   let time = 0;
   let fails = false;
-  const admits = mentionGate({ connected: () => true, listed: async () => { if (fails) throw new Error("down"); return list(MEMBER); }, now: () => time });
+  const admits = mentionGate({ account: () => ME, listed: async () => { if (fails) throw new Error("down"); return list(MEMBER); }, now: () => time });
   assert.equal(await admits(MEMBER), true);
   fails = true;
   time = 5 * 60_000 + 1;
@@ -197,7 +198,29 @@ test("a list that can't be read lets nobody in, not even the people on the last 
   assert.equal(await admits(MEMBER), true, "the next mention asks again");
 });
 
+test("another sign-in never uses the last one's list, and signing out while it loads lets nobody in", async () => {
+  let me = ME;
+  let answer = list(MEMBER);
+  const admits = mentionGate({ account: () => me, listed: async () => answer });
+  assert.equal(await admits(MEMBER), true);
+  me = { email: "second@example.test" };
+  answer = list(hex("e"));
+  assert.equal(await admits(MEMBER), false);
+  assert.equal(await admits(hex("e")), true);
+  me = { email: "third@example.test" };
+  const asked = admits(hex("e"));
+  me = null;
+  assert.equal(await asked, false);
+});
+
+test("mentions that arrive together share one read", async () => {
+  let asked = 0;
+  const admits = mentionGate({ account: () => ME, listed: async () => { asked += 1; return list(MEMBER); } });
+  assert.deepEqual(await Promise.all([admits(MEMBER), admits(MEMBER), admits(hex("e"))]), [true, true, false]);
+  assert.equal(asked, 1);
+});
+
 test("the plugin wakes agents for other people only through that gate", () => {
   assert.equal(source.match(/relayMemberMentions\(ctx, /g).length, 2, "its definition and one use");
-  assert.match(source, /relayMemberMentions\(ctx, mentionGate\(\{\s*connected: \(\) => state\.status === "connected",/);
+  assert.match(source, /relayMemberMentions\(ctx, mentionGate\(\{\s*account: \(\) => \(state\.status === "connected" \? state\.account : null\),/);
 });

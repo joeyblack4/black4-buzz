@@ -15798,7 +15798,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       bindings = await client.listAll(businessId ? { businessId } : {});
     } else {
       const queries = [client.list({})];
-      if (businessId) queries.push(client.list({ businessId }).catch(() => []));
+      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
       const lists = await Promise.all(queries);
       const seen = new Map();
       for (const rows of lists) {
@@ -15862,19 +15862,22 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       }, () => {}));
     }
     // discover_business_tools contract: { tools: [{ connectionId, connector, catalogId, ... }] }.
-    reads.push(call("discover_business_tools", { businessId }).then((data) => {
-      const discovered = Array.isArray(data?.tools) ? data.tools : [];
-      for (const conn of discovered) {
-        const id = conn?.connectionId;
-        if (!id) continue;
-        const provider = conn.connector || conn.catalogId || undefined;
-        const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
-        if (!names[id]) names[id] = fallbackLabel;
-        if (provider && !providers[id]) providers[id] = provider;
-        if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
-        found.set(id, { id, provider, description: conn.brand ?? undefined });
-      }
-    }, () => {}));
+    // Only staff, admins, or people who can build agents pick business tools; a plain Viewer has no tool list.
+    if (viewer.staff || viewer.admin || viewer.canBuild) {
+      reads.push(call("discover_business_tools", { businessId }).then((data) => {
+        const discovered = Array.isArray(data?.tools) ? data.tools : [];
+        for (const conn of discovered) {
+          const id = conn?.connectionId;
+          if (!id) continue;
+          const provider = conn.connector || conn.catalogId || undefined;
+          const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
+          if (!names[id]) names[id] = fallbackLabel;
+          if (provider && !providers[id]) providers[id] = provider;
+          if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
+          found.set(id, { id, provider, description: conn.brand ?? undefined });
+        }
+      }, () => {}));
+    }
     await Promise.all(reads);
   }
 
@@ -24428,6 +24431,8 @@ function homeScreens(React, store, helpers = {}) {
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
   const can = helpers.canOpen ?? (() => true);
+  const canEditGoals = helpers.canEditGoals !== false;
+  const canCreateJobs = helpers.canCreateJobs !== false;
 
   function useGoals(businessId) {
     useWorkStore(React, store);
@@ -24498,14 +24503,14 @@ function homeScreens(React, store, helpers = {}) {
     const shown = showAllJobs || jobs.length <= SHOWN + 1 ? jobs : jobs.slice(0, SHOWN);
     const newJob = () => openTab?.("jobs", { params: { newJob: goal.path } });
     const menu = [
-      { label: "Change goal", onSelect: onEdit },
+      ...(canEditGoals ? [{ label: "Change goal", onSelect: onEdit }] : []),
       ...(goal.path && openTab ? [{ label: "Read the full goal", onSelect: () => openTab("context", { params: { path: goal.path } }) }] : []),
     ];
     const header = h(ui.PanelHeader, {
       navigation: back(onBack),
-      actions: h(ui.Actions, null,
-        h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job"),
-        h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu })),
+      actions: canCreateJobs || menu.length ? h(ui.Actions, null,
+        canCreateJobs ? h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job") : null,
+        menu.length ? h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu }) : null) : undefined,
     });
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
@@ -24518,7 +24523,7 @@ function homeScreens(React, store, helpers = {}) {
               shown.length < jobs.length
                 ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowAllJobs(true) }, `Show all ${jobs.length}`)) : null)
           : h(ui.EmptyState, { glyph: "clock", title: "Nothing is working on this yet", description: "Start a job and an agent can help you get there.", frame: "none",
-              action: h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") })));
+              action: canCreateJobs ? h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") : undefined })));
   }
 
   // ---- Home overview ------------------------------------------------------------
@@ -24563,11 +24568,11 @@ function homeScreens(React, store, helpers = {}) {
         : h(ui.EmptyState, { glyph: "search", title: "This goal isn't here", description: "It may have been renamed or removed, or it belongs to another business.", frame: "none",
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: showGoals }, "Show all goals") })));
     }
-    if (view?.kind === "new") {
+    if (view?.kind === "new" && canEditGoals) {
       return h(GoalForm, { businessId, onUnsaved: setEditing, onCancel: () => setView(null),
         onDone: (saved) => setView({ kind: "goal", ref: saved.path }) });
     }
-    if (view?.kind === "edit" && goal) {
+    if (view?.kind === "edit" && goal && canEditGoals) {
       return h(GoalForm, { businessId, goal, onUnsaved: setEditing, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
     }
     if (view?.kind === "goal" && goal) {
@@ -24579,7 +24584,7 @@ function homeScreens(React, store, helpers = {}) {
     }
 
     const goals = Array.isArray(data?.goals) ? data.goals : [];
-    const newGoal = h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal");
+    const newGoal = canEditGoals ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal") : null;
     const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
       goals.length
@@ -24603,7 +24608,7 @@ function homeScreens(React, store, helpers = {}) {
               title: "What are you working toward?",
               description: "Write it down once. Every agent reads your goals before it starts work.",
               frame: "none",
-              action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+              action: canEditGoals ? h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal") : undefined,
             }),
             openTab
               ? h(ui.Stack, { gap: 2 },
@@ -25934,11 +25939,11 @@ export function jobsAccess(account, businessId) {
   const staff = account?.kind === "staff";
   if (typeof workspaceCan === "function") {
     const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+    return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
   }
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
 /** Who may open the editor: Platform Control checks every save again. */
@@ -26656,6 +26661,7 @@ function jobsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
+  const canCreate = !helpers.access || helpers.access.create !== false;
   const agents = helpers.agents ?? { find: () => null, open: () => false, subscribe: () => () => {} };
   const reviewsStore = helpers.reviewsStore ?? null;
   const reportsStore = helpers.reportsStore ?? null;
@@ -27125,21 +27131,25 @@ function jobsScreens(React, store, helpers = {}) {
       : null;
 
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
+    const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const canLog = !helpers.access || helpers.access.run !== false;
+    const canChangeStatus = !helpers.access || mayEdit || helpers.access.manage;
     const resting = isProject ? done : paused;
     const mainAction = resting
-      ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume")
-      : h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update");
+      ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
+      : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
     const moreActions = [
-      ...(resting ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
-      ...(isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
-      ...(isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
-      ...(!isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
+      ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
+      ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
+      ...(canChangeStatus && isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];
-    const mayEdit = jobMayEdit(full, businessId, helpers.access);
-    const jobActions = h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
+    const jobActions = mainAction || mayEdit || moreActions.length
+      ? h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null)
+      : undefined;
     const header = h(ui.PanelHeader, {
       navigation: cameFrom && openTab
         ? back(() => openTab("home", { businessId, params: { goal: fromGoal } }), "Back to goal")
@@ -27843,7 +27853,7 @@ function jobsScreens(React, store, helpers = {}) {
         data && !ranked.likely.length && !ranked.rest.length
           ? h(ui.EmptyState, { glyph: "search", title: "No matching jobs", description: "Start a new job from this conversation instead.", frame: "none" })
           : null,
-        h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation"))));
+        canCreate ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation")) : null));
   }
 
   function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
@@ -27999,7 +28009,7 @@ function jobsScreens(React, store, helpers = {}) {
     const mineCount = goalJobs.filter((job) => job.mine === true && (workNeedsAttention(job) || !["paused", "done"].includes(job.status))).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
-    const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
+    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
       key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",
@@ -28132,7 +28142,7 @@ function jobsScreens(React, store, helpers = {}) {
                 title: "No jobs yet",
                 description: "Start on-demand work, or have an agent repeat something on a schedule.",
                 frame: "none",
-                action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+                action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
               })
             : !groups.length
               ? noMatch(search.trim())
@@ -28172,7 +28182,7 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Notice, { title: "Pick a job for this conversation" },
             ui.Line(linkDraft.title || linkDraft.url),
             h(ui.Actions, null,
-              h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job"),
+              canCreate ? h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job") : null,
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
       summary, reviewWarning,
@@ -28190,7 +28200,7 @@ function jobsScreens(React, store, helpers = {}) {
         title: "No jobs yet",
         description: "Start on-demand work, or have an agent repeat something on a schedule.",
         frame: "none",
-        action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+        action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
       });
     } else if (!groups.length) {
       listNode = noMatch(search.trim());
@@ -28246,7 +28256,7 @@ function jobsScreens(React, store, helpers = {}) {
             : "Start on-demand work, or have an agent repeat something on a schedule.",
           frame: "none",
           // With jobs listed, the bar already offers New job.
-          action: counts.all > 0 ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+          action: counts.all > 0 || !canCreate ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
         }));
     };
 
@@ -30221,6 +30231,7 @@ function contextScreens(React, store, helpers = {}) {
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
   const workStore = helpers.workStore ?? null;
+  const canEdit = helpers.canEdit !== false;
 
   // A sidebar or another card can finish loading between render and subscription.
   const snapshot = () => store.revision;
@@ -30678,7 +30689,7 @@ function contextScreens(React, store, helpers = {}) {
     }, [businessId, path]);
 
     React.useEffect(() => {
-      if (editRequestTick > 0 && doc) setEditing(true);
+      if (canEdit && editRequestTick > 0 && doc) setEditing(true);
     }, [editRequestTick]);
 
     React.useEffect(() => {
@@ -30777,7 +30788,7 @@ function contextScreens(React, store, helpers = {}) {
         { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
         { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
       ] : []),
-      ...(doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
+      ...(canEdit && doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
     ];
 
     const reading = tab === "document";
@@ -30788,7 +30799,7 @@ function contextScreens(React, store, helpers = {}) {
         : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
       title: reading ? undefined : tab === "history" ? "History" : tab === "preview" ? "Agent preview" : "Links",
       actions: reading && !archiving ? h(ui.Actions, null,
-        doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
+        canEdit && doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
         h(ui.Menu, { label: "Document actions", items: menuItems })) : null,
     });
 
@@ -36494,7 +36505,11 @@ function explorerStore(call, { now } = {}) {
       patch(businessId, { datasets: datasets.map((d) => ({ ...d, description: d.description || said.get(explorerTableName(d)) || "" })), dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
       void describeReady(businessId, datasets);
     } catch (error) {
-      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+      if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") {
+        patch(businessId, { datasets: [], dataAccess: null, loading: false, error: null });
+      } else {
+        patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+      }
     }
   }
 
@@ -36859,7 +36874,7 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
   const listeners = new Set(), businesses = new Map(), inflight = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, checks: new Map(), setups: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, placesEmpty: false, checks: new Map(), setups: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -36886,8 +36901,11 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
   });
   const loadPlaces = (businessId, { force = false } = {}) => once(`places:${businessId}`, force, async () => {
     const s = stateOf(businessId);
-    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; }
-    catch (error) { s.placesError = dataProblem(error); }
+    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; s.placesEmpty = false; }
+    catch (error) {
+      if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") { s.placesEmpty = true; s.placesError = null; }
+      else s.placesError = dataProblem(error);
+    }
   });
 
   /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
@@ -37024,6 +37042,10 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function Places({ businessId, state, open }) {
+    if (state.placesEmpty && !state.places) {
+      return h(ui.Section, { title: "Where your data lives", glyph: "server" },
+        ui.Caption("No data connected yet. Black 4 sets up your warehouse when your first tool loads."));
+    }
     if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
     if (!state.places) return h(ui.Skeleton, { layout: "list" });
     const { home, connections } = state.places;
@@ -43225,13 +43247,16 @@ export function installWorkspace(ctx, options) {
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewQueue: options.getReviews?.()?.store, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
+      const jobAccess = jobsAccess(s.account, businessId);
+      const canEditContext = workspaceCan(s.account, businessId, "context:edit");
       return {
-        home: homeScreens(React, work, { canOpen }).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,
           staff: s.staff,
+          canEdit: canEditContext,
           businessName: business.name,
           openCoreReview,
           sourcePermissions: contextSourcePermissions(s.account, businessId),

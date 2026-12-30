@@ -12,6 +12,7 @@ function contextScreens(React, store, helpers = {}) {
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
   const workStore = helpers.workStore ?? null;
+  const canEdit = helpers.canEdit !== false;
 
   // A sidebar or another card can finish loading between render and subscription.
   const snapshot = () => store.revision;
@@ -469,7 +470,7 @@ function contextScreens(React, store, helpers = {}) {
     }, [businessId, path]);
 
     React.useEffect(() => {
-      if (editRequestTick > 0 && doc) setEditing(true);
+      if (canEdit && editRequestTick > 0 && doc) setEditing(true);
     }, [editRequestTick]);
 
     React.useEffect(() => {
@@ -568,7 +569,7 @@ function contextScreens(React, store, helpers = {}) {
         { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
         { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
       ] : []),
-      ...(doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
+      ...(canEdit && doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
     ];
 
     const reading = tab === "document";
@@ -579,7 +580,7 @@ function contextScreens(React, store, helpers = {}) {
         : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
       title: reading ? undefined : tab === "history" ? "History" : tab === "preview" ? "Agent preview" : "Links",
       actions: reading && !archiving ? h(ui.Actions, null,
-        doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
+        canEdit && doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
         h(ui.Menu, { label: "Document actions", items: menuItems })) : null,
     });
 

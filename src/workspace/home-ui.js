@@ -7,6 +7,8 @@ function homeScreens(React, store, helpers = {}) {
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
   const can = helpers.canOpen ?? (() => true);
+  const canEditGoals = helpers.canEditGoals !== false;
+  const canCreateJobs = helpers.canCreateJobs !== false;
 
   function useGoals(businessId) {
     useWorkStore(React, store);
@@ -77,14 +79,14 @@ function homeScreens(React, store, helpers = {}) {
     const shown = showAllJobs || jobs.length <= SHOWN + 1 ? jobs : jobs.slice(0, SHOWN);
     const newJob = () => openTab?.("jobs", { params: { newJob: goal.path } });
     const menu = [
-      { label: "Change goal", onSelect: onEdit },
+      ...(canEditGoals ? [{ label: "Change goal", onSelect: onEdit }] : []),
       ...(goal.path && openTab ? [{ label: "Read the full goal", onSelect: () => openTab("context", { params: { path: goal.path } }) }] : []),
     ];
     const header = h(ui.PanelHeader, {
       navigation: back(onBack),
-      actions: h(ui.Actions, null,
-        h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job"),
-        h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu })),
+      actions: canCreateJobs || menu.length ? h(ui.Actions, null,
+        canCreateJobs ? h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job") : null,
+        menu.length ? h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu }) : null) : undefined,
     });
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
@@ -97,7 +99,7 @@ function homeScreens(React, store, helpers = {}) {
               shown.length < jobs.length
                 ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowAllJobs(true) }, `Show all ${jobs.length}`)) : null)
           : h(ui.EmptyState, { glyph: "clock", title: "Nothing is working on this yet", description: "Start a job and an agent can help you get there.", frame: "none",
-              action: h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") })));
+              action: canCreateJobs ? h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") : undefined })));
   }
 
   // ---- Home overview ------------------------------------------------------------
@@ -142,11 +144,11 @@ function homeScreens(React, store, helpers = {}) {
         : h(ui.EmptyState, { glyph: "search", title: "This goal isn't here", description: "It may have been renamed or removed, or it belongs to another business.", frame: "none",
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: showGoals }, "Show all goals") })));
     }
-    if (view?.kind === "new") {
+    if (view?.kind === "new" && canEditGoals) {
       return h(GoalForm, { businessId, onUnsaved: setEditing, onCancel: () => setView(null),
         onDone: (saved) => setView({ kind: "goal", ref: saved.path }) });
     }
-    if (view?.kind === "edit" && goal) {
+    if (view?.kind === "edit" && goal && canEditGoals) {
       return h(GoalForm, { businessId, goal, onUnsaved: setEditing, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
     }
     if (view?.kind === "goal" && goal) {
@@ -158,7 +160,7 @@ function homeScreens(React, store, helpers = {}) {
     }
 
     const goals = Array.isArray(data?.goals) ? data.goals : [];
-    const newGoal = h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal");
+    const newGoal = canEditGoals ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal") : null;
     const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
       goals.length
@@ -182,7 +184,7 @@ function homeScreens(React, store, helpers = {}) {
               title: "What are you working toward?",
               description: "Write it down once. Every agent reads your goals before it starts work.",
               frame: "none",
-              action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+              action: canEditGoals ? h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal") : undefined,
             }),
             openTab
               ? h(ui.Stack, { gap: 2 },

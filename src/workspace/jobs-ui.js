@@ -470,6 +470,7 @@ function jobsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
+  const canCreate = !helpers.access || helpers.access.create !== false;
   const agents = helpers.agents ?? { find: () => null, open: () => false, subscribe: () => () => {} };
   const reviewsStore = helpers.reviewsStore ?? null;
   const reportsStore = helpers.reportsStore ?? null;
@@ -939,21 +940,25 @@ function jobsScreens(React, store, helpers = {}) {
       : null;
 
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
+    const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const canLog = !helpers.access || helpers.access.run !== false;
+    const canChangeStatus = !helpers.access || mayEdit || helpers.access.manage;
     const resting = isProject ? done : paused;
     const mainAction = resting
-      ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume")
-      : h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update");
+      ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
+      : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
     const moreActions = [
-      ...(resting ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
-      ...(isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
-      ...(isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
-      ...(!isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
+      ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
+      ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
+      ...(canChangeStatus && isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];
-    const mayEdit = jobMayEdit(full, businessId, helpers.access);
-    const jobActions = h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
+    const jobActions = mainAction || mayEdit || moreActions.length
+      ? h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null)
+      : undefined;
     const header = h(ui.PanelHeader, {
       navigation: cameFrom && openTab
         ? back(() => openTab("home", { businessId, params: { goal: fromGoal } }), "Back to goal")
@@ -1657,7 +1662,7 @@ function jobsScreens(React, store, helpers = {}) {
         data && !ranked.likely.length && !ranked.rest.length
           ? h(ui.EmptyState, { glyph: "search", title: "No matching jobs", description: "Start a new job from this conversation instead.", frame: "none" })
           : null,
-        h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation"))));
+        canCreate ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation")) : null));
   }
 
   function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
@@ -1813,7 +1818,7 @@ function jobsScreens(React, store, helpers = {}) {
     const mineCount = goalJobs.filter((job) => job.mine === true && (workNeedsAttention(job) || !["paused", "done"].includes(job.status))).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
-    const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
+    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
       key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",
@@ -1946,7 +1951,7 @@ function jobsScreens(React, store, helpers = {}) {
                 title: "No jobs yet",
                 description: "Start on-demand work, or have an agent repeat something on a schedule.",
                 frame: "none",
-                action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+                action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
               })
             : !groups.length
               ? noMatch(search.trim())
@@ -1986,7 +1991,7 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Notice, { title: "Pick a job for this conversation" },
             ui.Line(linkDraft.title || linkDraft.url),
             h(ui.Actions, null,
-              h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job"),
+              canCreate ? h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job") : null,
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
       summary, reviewWarning,
@@ -2004,7 +2009,7 @@ function jobsScreens(React, store, helpers = {}) {
         title: "No jobs yet",
         description: "Start on-demand work, or have an agent repeat something on a schedule.",
         frame: "none",
-        action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+        action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
       });
     } else if (!groups.length) {
       listNode = noMatch(search.trim());
@@ -2060,7 +2065,7 @@ function jobsScreens(React, store, helpers = {}) {
             : "Start on-demand work, or have an agent repeat something on a schedule.",
           frame: "none",
           // With jobs listed, the bar already offers New job.
-          action: counts.all > 0 ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+          action: counts.all > 0 || !canCreate ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
         }));
     };
 

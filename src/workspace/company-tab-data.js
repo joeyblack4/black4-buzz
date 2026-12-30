@@ -140,7 +140,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     }),
     setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
-      s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build agents.` : `${person.name} can no longer build agents.` };
+      s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build cloud agents.` : `${person.name} can no longer build cloud agents.` };
     }),
     setAgentTools: (businessId, agent, tools) => change(businessId, `agent-tools:${agent.agentKey}`, async (s) => {
       const cap = tools?.all

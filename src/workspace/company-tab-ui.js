@@ -177,10 +177,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: person.role === "business-viewer" }],
             onChange: value => { void store.setMoneyMapAccess(businessId, person, value); } }) }) : null,
         h(ui.SwitchRow, {
-          label: "Can build agents",
+          label: "Can build cloud agents",
           description: person.role === "business-admin"
-            ? "Admins can always set up their own assistant in Buzz."
-            : "Lets them set up their own assistant in Buzz. Setting one up for the team still needs an Admin.",
+            ? "Admins can always set up cloud agents. Anyone can make a local agent on their own computer."
+            : "Lets them create their own cloud agent in Buzz. Anyone can make a local agent on their own computer.",
           checked: person.role === "business-admin" || !!person.buildAgents,
           disabled: busy || !person.editable || person.role === "business-admin",
           onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
@@ -296,8 +296,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
     }
     if (place.person) {
-      // Tools names people by their account, everything here by their seat at the company.
-      const person = list.people.find((p) => p.id === place.person || p.userId === place.person);
+      // Tools names people by their account, everything here by their seat or person id.
+      const person = list.people.find((p) =>
+        p.id === place.person || p.userId === place.person || p.personId === place.person
+        || p.memberIds?.includes(place.person) || p.userIds?.includes(place.person));
       return person ? h(place.view === "tools" && !person.leaving ? PersonAccess : Person, { key: person.id, ...shared, person, onDraft }) : gone("This person isn't in the company any more");
     }
     if (place.invitation) {
@@ -305,7 +307,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       return invitation ? h(Invitation, { key: invitation.id, ...shared, invitation }) : gone("This invitation isn't open any more");
     }
     if (place.agent) {
-      const agent = companyAgents(state.access, state.bindings).find((a) => a.agentKey === place.agent);
+      const targetKey = companyAgentKey(place.agent);
+      const agent = companyAgents(state.access, state.bindings).find((a) => companyAgentKey(a.agentKey) === targetKey);
       return agent ? h(AgentDetail, { key: agent.agentKey, ...shared, agent, onDraft }) : gone("This agent isn't in the company any more");
     }
     return h(PeopleList, shared);

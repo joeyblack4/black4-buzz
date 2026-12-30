@@ -138,8 +138,7 @@ function accessExportSummary(record) {
   const ownSkills = Array.isArray(record.skills?.own) ? record.skills.own.length : 0;
   const sharedSkills = Array.isArray(record.skills?.shared) ? record.skills.shared.length : 0;
   const reviews = Array.isArray(record.reviews?.items) ? record.reviews.items.length : 0;
-  const apps = Array.isArray(record.managedApps?.apps) ? record.managedApps.apps.length : 0;
-  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews, apps };
+  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews };
 }
 
 /** Format an export_business_record payload into JSON, Markdown, or CSV for copy or download. */
@@ -154,7 +153,7 @@ function accessFormatExport(record, format = "json") {
       `- Generated: ${record.generatedAt || ""}`,
       `- Period: ${record.period?.from || "start"} to ${record.period?.to || "now"}`,
       `- Review scope: ${record.reviewScope || "shared"}`,
-      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews, ${sum.apps} apps`,
+      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews`,
       "",
     ];
     if (record.goals?.items?.length) {

@@ -18,10 +18,7 @@ function loadWorkspaceHelpers() {
     read("src/workspace/explorer-query.js").replace(/^export /gm, ""),
     read("src/workspace/explorer-data.js"),
     read("src/workspace/explorer-ui.js"),
-    read("src/workspace/apps-model.js"),
-    read("src/workspace/apps-data.js"),
-    read("src/workspace/apps-ui.js"),
-    "return { activityFilterEvents, activityTotals, activityStore, activityScreens, explorerGroups, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens, appsListNormalized, appsHealthChip, appsRecordEntries, appsActionsList, appsStore, appsScreens };",
+    "return { activityFilterEvents, activityTotals, activityStore, activityScreens, explorerGroups, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens };",
   ].join("\n\n");
   return new Function(code)();
 }
@@ -96,51 +93,8 @@ test("explorer model & store: lists warehouse tables compactly and loads column 
   assert.equal(calls.at(-1).args.keys[0], "orders");
 });
 
-test("apps model & store: lists apps, inspects records, and runs recovery with attribution", async () => {
-  const calls = [];
-  const store = W.appsStore(async (name, args) => {
-    calls.push({ name, args });
-    if (name === "inspect_managed_app" && !args.pluginId) {
-      return { apps: [{ pluginId: "plug_install", name: "Install Tracker" }] };
-    }
-    if (name === "inspect_managed_app" && args.recordId) {
-      return { record: { recordId: args.recordId, revision: 2, values: { status: "scheduled", confirmed: true } } };
-    }
-    if (name === "inspect_managed_app") {
-      return {
-        pluginId: "plug_install",
-        name: "Install Tracker",
-        version: "1.2.0",
-        health: { state: "failed", errorCode: "timeout", message: "Timed out" },
-        rollbackTo: "1.1.0",
-        canRecover: true,
-        actions: { confirm: { label: "Confirm install", mode: "update" } },
-        page: { records: [{ recordId: "rec-1", revision: 2, updatedAt: "2026-12-15T00:00:00Z", label: "Job 104" }], next: null },
-      };
-    }
-    if (name === "recover_managed_app") return { activeVersion: "1.1.0" };
-    return {};
-  });
-
-  await store.load("biz-1");
-  assert.equal(store.stateOf("biz-1").apps.length, 1);
-
-  await store.loadApp("biz-1", "plug_install");
-  assert.equal(W.appsHealthChip(store.stateOf("biz-1").details.get("plug_install").data).tone, "amber");
-
-  await store.loadRecord("biz-1", "plug_install", "rec-1");
-  assert.deepEqual(W.appsRecordEntries(store.stateOf("biz-1").records.get("plug_install:rec-1").data.values), [
-    { key: "status", value: "scheduled" },
-    { key: "confirmed", value: "Yes" },
-  ]);
-
-  const res = await store.recover("biz-1", "plug_install", { action: "rollback", expectedVersion: "1.2.0" });
-  assert.equal(res.ok, true);
-  assert.ok(calls.some((c) => c.name === "recover_managed_app" && c.args.action === "rollback"));
-});
-
 test("new workspace screens use only Buzz UI kit (zero className, zero style, zero raw inputs)", () => {
-  for (const file of ["src/workspace/activity-ui.js", "src/workspace/explorer-ui.js", "src/workspace/apps-ui.js"]) {
+  for (const file of ["src/workspace/activity-ui.js", "src/workspace/explorer-ui.js"]) {
     const src = read(file).replace(/\/\/[^\n]*/g, "");
     assert.equal(/\bclassName\b/.test(src), false, `${file} must not use className`);
     assert.equal(/\bstyle\s*:/.test(src), false, `${file} must not use inline style`);
@@ -148,7 +102,7 @@ test("new workspace screens use only Buzz UI kit (zero className, zero style, ze
   }
 });
 
-test("activity, explorer, and apps views render cleanly with shared visual kit components", async () => {
+test("activity and explorer views render cleanly with shared visual kit components", async () => {
   const { drawn } = await import("./drawn.mjs");
 
   const actStore = W.activityStore(async () => ({
@@ -186,26 +140,4 @@ test("activity, explorer, and apps views render cleanly with shared visual kit c
   assert.match(expText, /Write a query/);
   assert.match(expText, /Revenue by day/);
   assert.match(expText, /Straight from your tools/);
-
-  const appStore = W.appsStore(async (name, args) => {
-    if (!args.pluginId) return { apps: [{ pluginId: "plug_install", name: "Install Tracker" }] };
-    return {
-      pluginId: "plug_install",
-      name: "Install Tracker",
-      version: "1.2.0",
-      health: { state: "failed", errorCode: "timeout", message: "Timed out" },
-      rollbackTo: "1.1.0",
-      canRecover: true,
-      actions: { confirm: { label: "Confirm install", mode: "update" } },
-      page: { records: [], next: null },
-    };
-  });
-  const appScreen = drawn((react) => W.appsScreens(react, appStore, { canManage: true }).AppsSection, { businessId: "biz-1", compact: true });
-  assert.match(await appScreen.text(), /Install Tracker/);
-  await appScreen.click("Install Trackerplug_install");
-  await appScreen.settle();
-  const appDetailText = await appScreen.text();
-  assert.match(appDetailText, /Needs attention/);
-  assert.match(appDetailText, /Timed out/);
-  assert.match(appDetailText, /Roll back/);
 });

@@ -1,7 +1,7 @@
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false }, apps = null } = {}) {
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label, provider) => {
@@ -610,7 +610,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     // A tool can stop working while this is open, so it keeps looking.
     useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
@@ -643,10 +643,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !toolsIsMultiAccount(entry ?? c))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
       return connect({ catalogId: c.catalogId, connectionId: c.id, label, setupSpec: entry?.setupSpec ?? c.connectionView?.setupSpec ?? null });
     };
-    const inApps = Boolean(apps && place.section === "apps");
     const googleCards = permissions.manage ? toolsGoogleCards(state.google) : [];
     const groups = state.connections ? toolsGroups(state.connections, { google: state.google }) : null;
-    const defaultPick = !compact && !place.tool && !place.google && !place.view && !inApps && groups
+    const defaultPick = !compact && !place.tool && !place.google && !place.view && groups
       ? toolsDefaultSelection(groups, googleCards)
       : null;
     const activeToolId = place.tool ?? defaultPick?.tool ?? null;
@@ -657,34 +656,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const inside = !!(place.tool || place.google || place.view);
     const shared = { businessId, state, open, show: setPlace, reconnect, signIn: (c, label) => connect({ catalogId: c.catalogId, connectionId: c.id, label }), connect, connectGoogle, openExternal, openTab, copyText };
     const loading = !state.connections && !state.error;
-    const sectionBar = !apps || (compact && inside) ? null : h(ui.Toolbar, { flush: true },
-      h(ui.Tabs, {
-        label: "Tools sections",
-        value: inApps ? "apps" : "connections",
-        items: [{ value: "connections", label: "Connections" }, { value: "apps", label: "Business apps" }],
-        onChange: (section) => open(section === "apps" ? { section } : {}),
-      }));
     const personalAction = openTab ? small("Your accounts", () => openTab("you", { businessId }), { variant: "ghost" }) : null;
-    const addButton = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : null;
+    const addButton = permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : null;
     const headerActions = (personalAction || addButton)
       ? h(ui.Actions, null, personalAction, addButton)
       : undefined;
-
-    if (inApps) {
-      return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: personalAction || undefined }),
-        sectionBar,
-        compact
-          ? h(ui.PanelBody, null, h(apps.AppsSection, { businessId, compact: true }))
-          : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
-    }
 
     // With nothing connected there is nothing to choose between: one column, one way in.
     const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
         h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
-        sectionBar,
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
@@ -711,7 +693,6 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
         : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
-      sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,

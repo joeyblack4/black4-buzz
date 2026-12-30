@@ -307,7 +307,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+        subtitle: "Copy goals, jobs, runs, skills and Reviews for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -342,8 +342,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
         h(ui.Row, { title: "Skills", trailing: ui.Value(`${summary.ownSkills} own · ${summary.sharedSkills} shared`) }),
-        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) }),
-        h(ui.Row, { title: "Managed apps", trailing: ui.Value(String(summary.apps)) })) : null,
+        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) })) : null,
       record?.reviews?.truncated || record?.jobs?.truncated
         ? ui.Line("Some older runs or Reviews were trimmed to fit one export. Narrow the date range to export a slice in full.")
         : null);

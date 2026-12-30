@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const STORES = ["toolsTabStore", "youTabStore", "activityStore", "appsStore", "explorerStore", "companyAccessStore", "skillsDetailStore", "contextStore"];
+const STORES = ["toolsTabStore", "youTabStore", "activityStore", "explorerStore", "companyAccessStore", "skillsDetailStore", "contextStore"];
 const copy = join(mkdtempSync(join(tmpdir(), "current-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { ${STORES.join(", ")} };`);
 const plugin = await import(pathToFileURL(copy));
@@ -27,8 +27,6 @@ const screens = {
     answers: (turn) => ({ get_agent_activity: { events: [{ id: `e${turn}` }] } }), want: ["e0", "e1"] },
   "Warehouse tables": { make: (call, o) => plugin.explorerStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).datasets?.[0].name,
     answers: (turn) => ({ inspect_warehouse: { result: { datasets: [{ name: `t${turn}` }] } } }), want: ["t0", "t1"] },
-  "A business app": { make: (call, o) => plugin.appsStore(call, o), open: (s) => s.loadApp(id, "plug_1"), shown: (s) => s.stateOf(id).details.get("plug_1")?.data?.revision,
-    answers: (turn) => ({ inspect_managed_app: { revision: turn } }), want: [0, 1] },
   "Who can use what": { make: (call, o) => plugin.companyAccessStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).access?.revision,
     answers: (turn) => ({ list_customer_access: { revision: turn }, get_data_access: {} }), want: [0, 1] },
   "A skill": { make: (call, o) => plugin.skillsDetailStore(call, {}, o), open: (s) => s.loadSkill(id, "Pricing"), shown: (s) => s.skillState(id, "Pricing").data?.body,

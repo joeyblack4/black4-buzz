@@ -34802,7 +34802,7 @@ function toolsSettingsParts(React, ui, store) {
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false }, apps = null } = {}) {
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label, provider) => {
@@ -35411,7 +35411,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     // A tool can stop working while this is open, so it keeps looking.
     useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
@@ -35444,10 +35444,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !toolsIsMultiAccount(entry ?? c))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
       return connect({ catalogId: c.catalogId, connectionId: c.id, label, setupSpec: entry?.setupSpec ?? c.connectionView?.setupSpec ?? null });
     };
-    const inApps = Boolean(apps && place.section === "apps");
     const googleCards = permissions.manage ? toolsGoogleCards(state.google) : [];
     const groups = state.connections ? toolsGroups(state.connections, { google: state.google }) : null;
-    const defaultPick = !compact && !place.tool && !place.google && !place.view && !inApps && groups
+    const defaultPick = !compact && !place.tool && !place.google && !place.view && groups
       ? toolsDefaultSelection(groups, googleCards)
       : null;
     const activeToolId = place.tool ?? defaultPick?.tool ?? null;
@@ -35458,34 +35457,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const inside = !!(place.tool || place.google || place.view);
     const shared = { businessId, state, open, show: setPlace, reconnect, signIn: (c, label) => connect({ catalogId: c.catalogId, connectionId: c.id, label }), connect, connectGoogle, openExternal, openTab, copyText };
     const loading = !state.connections && !state.error;
-    const sectionBar = !apps || (compact && inside) ? null : h(ui.Toolbar, { flush: true },
-      h(ui.Tabs, {
-        label: "Tools sections",
-        value: inApps ? "apps" : "connections",
-        items: [{ value: "connections", label: "Connections" }, { value: "apps", label: "Business apps" }],
-        onChange: (section) => open(section === "apps" ? { section } : {}),
-      }));
     const personalAction = openTab ? small("Your accounts", () => openTab("you", { businessId }), { variant: "ghost" }) : null;
-    const addButton = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : null;
+    const addButton = permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : null;
     const headerActions = (personalAction || addButton)
       ? h(ui.Actions, null, personalAction, addButton)
       : undefined;
-
-    if (inApps) {
-      return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: personalAction || undefined }),
-        sectionBar,
-        compact
-          ? h(ui.PanelBody, null, h(apps.AppsSection, { businessId, compact: true }))
-          : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
-    }
 
     // With nothing connected there is nothing to choose between: one column, one way in.
     const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
         h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
-        sectionBar,
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
@@ -35512,7 +35494,6 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
         : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
-      sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
@@ -35525,324 +35506,6 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           : h(ToolList, shared)));
   }
   return { ToolsView };
-}
-
-// ---- Business Apps (Managed Apps): pure model (zero React, zero network) ----
-
-function appsListNormalized(raw) {
-  const list = Array.isArray(raw?.apps) ? raw.apps : [];
-  return list
-    .filter((app) => app && app.pluginId)
-    .sort((a, b) => String(a.name || a.pluginId).localeCompare(String(b.name || b.pluginId)));
-}
-
-function appsHealthChip(app) {
-  if (app?.health?.state === "failed") return { label: "Needs attention", tone: "amber" };
-  return { label: "Active", tone: "good" };
-}
-
-function appsRecordEntries(values) {
-  if (!values || typeof values !== "object") return [];
-  return Object.entries(values).map(([key, value]) => ({
-    key,
-    value: typeof value === "boolean" ? (value ? "Yes" : "No") : value == null ? "—" : String(value),
-  }));
-}
-
-function appsActionsList(actions) {
-  if (!actions || typeof actions !== "object") return [];
-  return Object.entries(actions).map(([id, spec]) => ({
-    id,
-    label: spec?.label || id,
-    description: spec?.description || "",
-    mode: spec?.mode || "update",
-    input: spec?.input ?? {},
-  }));
-}
-
-// ---- Business Apps (Managed Apps): reactive store ---------------------------
-// Reads and operates business managed apps via `inspect_managed_app` and `recover_managed_app`.
-
-function appsStore(call, { now } = {}) {
-  const age = screenAge(now);
-  const listeners = new Set();
-  const byBusiness = new Map();
-  let revision = 0;
-  const emit = () => {
-    revision++;
-    for (const fn of [...listeners]) { try { fn(); } catch {} }
-  };
-  const empty = () => ({ apps: null, loading: false, error: null, details: new Map(), records: new Map(), busy: null, notice: null });
-  const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
-  const patch = (businessId, next) => {
-    byBusiness.set(businessId, { ...stateOf(businessId), ...next });
-    emit();
-  };
-
-  async function load(businessId, { force = false } = {}) {
-    if (!businessId) return;
-    const current = stateOf(businessId);
-    if (current.loading) return;
-    if (!force && current.apps && !current.error && age.current(businessId)) return;
-    patch(businessId, { loading: true, error: null });
-    try {
-      const res = panelUnwrap(await call("inspect_managed_app", { businessId }));
-      age.seen(businessId);
-      patch(businessId, { apps: appsListNormalized(res), loading: false, error: null });
-    } catch (error) {
-      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not load business apps.") });
-    }
-  }
-
-  async function loadApp(businessId, pluginId, { force = false, after } = {}) {
-    if (!businessId || !pluginId) return;
-    const current = stateOf(businessId);
-    const existing = current.details.get(pluginId);
-    if (existing?.loading) return;
-    if (!force && !after && existing?.data && !existing.error && age.current(`${businessId}:${pluginId}`)) return;
-    const nextDetails = new Map(current.details);
-    nextDetails.set(pluginId, { data: existing?.data ?? null, loading: true, error: null });
-    patch(businessId, { details: nextDetails });
-    try {
-      const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, ...(after ? { after } : {}) }));
-      const updated = new Map(stateOf(businessId).details);
-      age.seen(`${businessId}:${pluginId}`);
-      updated.set(pluginId, { data, loading: false, error: null });
-      patch(businessId, { details: updated });
-    } catch (error) {
-      const updated = new Map(stateOf(businessId).details);
-      updated.set(pluginId, { data: existing?.data ?? null, loading: false, error: String(error?.message ?? error ?? "Could not inspect app.") });
-      patch(businessId, { details: updated });
-    }
-  }
-
-  async function loadRecord(businessId, pluginId, recordId) {
-    if (!businessId || !pluginId || !recordId) return;
-    const key = `${pluginId}:${recordId}`;
-    const current = stateOf(businessId);
-    const nextRecords = new Map(current.records);
-    nextRecords.set(key, { data: current.records.get(key)?.data ?? null, loading: true, error: null });
-    patch(businessId, { records: nextRecords });
-    try {
-      const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, recordId }));
-      const updated = new Map(stateOf(businessId).records);
-      updated.set(key, { data: data?.record ?? null, loading: false, error: null });
-      patch(businessId, { records: updated });
-    } catch (error) {
-      const updated = new Map(stateOf(businessId).records);
-      updated.set(key, { data: null, loading: false, error: String(error?.message ?? error ?? "Could not load record.") });
-      patch(businessId, { records: updated });
-    }
-  }
-
-  async function recover(businessId, pluginId, { action, expectedVersion }) {
-    if (!businessId || !pluginId || !expectedVersion) return { ok: false };
-    patch(businessId, { busy: `${pluginId}:${action}`, notice: null });
-    try {
-      const res = panelUnwrap(await call("recover_managed_app", {
-        businessId, pluginId, action, expectedVersion,
-        agent: "Black 4 in Buzz", model: "Manual edit (no AI)",
-      }));
-      await loadApp(businessId, pluginId, { force: true });
-      patch(businessId, {
-        busy: null,
-        notice: { tone: "done", text: action === "rollback" ? `Rolled back to ${res?.activeVersion ?? "previous release"}.` : "Retried active release." },
-      });
-      return { ok: true };
-    } catch (error) {
-      patch(businessId, { busy: null, notice: { tone: "problem", text: String(error?.message ?? error ?? "Could not recover app.") } });
-      return { ok: false };
-    }
-  }
-
-  function dismiss(businessId) {
-    const current = stateOf(businessId);
-    if (!current.notice) return;
-    patch(businessId, { notice: null });
-  }
-
-  return {
-    get revision() { return revision; },
-    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    stateOf,
-    load,
-    loadApp,
-    loadRecord,
-    recover,
-    dismiss,
-  };
-}
-
-// ---- Business Apps (Managed Apps): Buzz UI kit screen inside Tools ----------
-// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
-
-function appsScreens(React, store, { canManage = false } = {}) {
-  const h = React.createElement;
-  const ui = buzzUi(React);
-  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
-  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-
-  function AppDetail({ businessId, app, detail, state, onBack }) {
-    const [recordId, setRecordId] = React.useState(null);
-    React.useEffect(() => {
-      setRecordId(null);
-      if (app?.pluginId) void store.loadApp(businessId, app.pluginId);
-    }, [businessId, app?.pluginId]);
-
-    const data = detail?.data;
-    const records = Array.isArray(data?.page?.records) ? data.page.records : [];
-    const actions = appsActionsList(data?.actions);
-    const activeRecord = recordId ? state.records.get(`${app.pluginId}:${recordId}`) : null;
-
-    const pickRecord = (id) => {
-      setRecordId(id);
-      void store.loadRecord(businessId, app.pluginId, id);
-    };
-
-    return h(ui.Subview, {
-      header: h(ui.PanelHeader, {
-        title: app.name || app.pluginId,
-        navigation: onBack ? h(ui.BackButton, { label: "Apps", onClick: onBack }) : undefined,
-        actions: small("Refresh", () => void store.loadApp(businessId, app.pluginId, { force: true }), { loading: Boolean(detail?.loading) }),
-      }),
-    },
-      h(ui.PanelBody, { narrow: true },
-        h(ui.Stack, { gap: 4 },
-          state.notice
-            ? (state.notice.tone === "problem"
-                ? h(ui.Failure, { message: state.notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
-                : ui.Line(state.notice.text, { role: "status" }))
-            : null,
-          detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadApp(businessId, app.pluginId, { force: true }) }) : null,
-          detail?.loading && !data
-            ? h(ui.Skeleton, { layout: "list" })
-            : data
-              ? h(ui.Stack, { gap: 4 },
-                  h(ui.StatusHeader, {
-                    mark: h(ui.GlyphTile, { glyph: "sparkles", label: data.name || app.name }),
-                    title: data.name || app.name,
-                    detail: data.version ? `Release ${data.version}` : app.pluginId,
-                    status: h(ui.SignalPill, { tone: data.health?.state === "failed" ? "attention" : "good" }, appsHealthChip(data).label),
-                  }),
-                  data.health?.state === "failed"
-                    ? h(ui.Callout, {
-                        tone: "bad",
-                        eyebrow: "Latest failure",
-                        title: data.health.message || data.health.errorCode || "App error",
-                        action: canManage && data.canRecover
-                          ? h(ui.Actions, null,
-                              small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { variant: "prominent", loading: state.busy === `${app.pluginId}:retry` }),
-                              data.rollbackTo
-                                ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
-                                : null)
-                          : undefined,
-                      })
-                    : null,
-                  actions.length
-                    ? h(ui.Stack, { gap: 2 },
-                        h(ui.SectionTitle, { title: "Available actions", subtitle: "Actions agents and people can run through this app." }),
-                        h(ui.Group, null, ...actions.map((act) => h(ui.Row, {
-                          key: act.id,
-                          title: act.label,
-                          description: act.description || undefined,
-                          trailing: h(ui.SignalPill, { tone: act.mode === "read" ? "moving" : "off" }, act.mode),
-                        }))))
-                    : null,
-                  h(ui.Stack, { gap: 2 },
-                    h(ui.SectionTitle, { title: `Records (${records.length})` }),
-                    records.length
-                      ? h(ui.ListGroup, null, ...records.map((rec) => h(ui.SelectRow, {
-                          key: rec.recordId,
-                          title: rec.label || rec.recordId,
-                          subtitle: `Rev ${rec.revision}`,
-                          meta: activityWhen(rec.updatedAt),
-                          selected: recordId === rec.recordId,
-                          onOpen: () => pickRecord(rec.recordId),
-                        })))
-                      : ui.Line("No records saved in this app yet."),
-                    data.page?.next
-                      ? h(ui.Actions, null, small("Next page", () => void store.loadApp(businessId, app.pluginId, { after: data.page.next }), { loading: Boolean(detail?.loading) }))
-                      : null),
-                  recordId
-                    ? h(ui.Stack, { gap: 2 },
-                        h(ui.SectionTitle, { title: "Selected record" }),
-                        activeRecord?.loading
-                          ? h(ui.Skeleton, { layout: "list" })
-                          : activeRecord?.error
-                            ? h(ui.Failure, { message: activeRecord.error })
-                            : activeRecord?.data
-                              ? h(ui.Group, null, ...appsRecordEntries(activeRecord.data.values).map((entry) => h(ui.Row, {
-                                  key: entry.key,
-                                  title: entry.key,
-                                  trailing: ui.Value(entry.value),
-                                })))
-                              : null)
-                    : null)
-              : null)));
-  }
-
-  function AppsSection({ businessId, compact = false }) {
-    useStore();
-    const state = store.stateOf(businessId);
-    const [selectedId, setSelectedId] = React.useState(null);
-
-    React.useEffect(() => {
-      setSelectedId(null);
-      void store.load(businessId);
-    }, [businessId]);
-
-    const apps = state.apps ?? [];
-    const selected = selectedId ? apps.find((a) => a.pluginId === selectedId) ?? null : null;
-    const detail = selected ? state.details.get(selected.pluginId) : null;
-
-    if (compact && selected) {
-      return h(AppDetail, { businessId, app: selected, detail, state, onBack: () => setSelectedId(null) });
-    }
-
-    const listBody = state.loading && !state.apps
-      ? h(ui.Skeleton, { layout: "list" })
-      : state.error && !state.apps
-        ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
-        : !apps.length
-          ? h(ui.EmptyState, {
-              glyph: "sparkles",
-              title: "No business apps yet",
-              description: "Custom apps built for this business appear here once approved in Reviews.",
-              frame: "none",
-            })
-          : h(ui.ListGroup, null, ...apps.map((app) => h(ui.SelectRow, {
-              key: app.pluginId,
-              avatar: h(ui.GlyphTile, { glyph: "sparkles", label: app.name || app.pluginId }),
-              title: app.name || app.pluginId,
-              subtitle: app.presentation?.summary || app.pluginId,
-              selected: selectedId === app.pluginId,
-              onOpen: () => setSelectedId(app.pluginId),
-            })));
-
-    if (compact) {
-      return h(ui.Stack, { gap: 4 },
-        h(ui.Actions, null, small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
-        listBody);
-    }
-
-    return h(ui.Split, {
-      label: "Business apps",
-      listHeader: h(ui.Actions, null, small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
-      list: listBody,
-      showing: Boolean(selected),
-      detail: (narrow) => selected
-        ? h(AppDetail, { businessId, app: selected, detail, state, onBack: narrow ? () => setSelectedId(null) : undefined })
-        : h(ui.PanelBody, { narrow: true },
-            h(ui.EmptyState, {
-              glyph: "sparkles",
-              title: "Choose an app",
-              description: "Inspect records, available actions, and live health for your business's apps.",
-              frame: "none",
-            })),
-    });
-  }
-
-  return { AppsSection };
 }
 
 // ---- Black 4 Data, Numbers: what each number means, in a person's words --------
@@ -39392,8 +39055,7 @@ function accessExportSummary(record) {
   const ownSkills = Array.isArray(record.skills?.own) ? record.skills.own.length : 0;
   const sharedSkills = Array.isArray(record.skills?.shared) ? record.skills.shared.length : 0;
   const reviews = Array.isArray(record.reviews?.items) ? record.reviews.items.length : 0;
-  const apps = Array.isArray(record.managedApps?.apps) ? record.managedApps.apps.length : 0;
-  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews, apps };
+  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews };
 }
 
 /** Format an export_business_record payload into JSON, Markdown, or CSV for copy or download. */
@@ -39408,7 +39070,7 @@ function accessFormatExport(record, format = "json") {
       `- Generated: ${record.generatedAt || ""}`,
       `- Period: ${record.period?.from || "start"} to ${record.period?.to || "now"}`,
       `- Review scope: ${record.reviewScope || "shared"}`,
-      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews, ${sum.apps} apps`,
+      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews`,
       "",
     ];
     if (record.goals?.items?.length) {
@@ -39984,7 +39646,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+        subtitle: "Copy goals, jobs, runs, skills and Reviews for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -40019,8 +39681,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
         h(ui.Row, { title: "Skills", trailing: ui.Value(`${summary.ownSkills} own · ${summary.sharedSkills} shared`) }),
-        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) }),
-        h(ui.Row, { title: "Managed apps", trailing: ui.Value(String(summary.apps)) })) : null,
+        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) })) : null,
       record?.reviews?.truncated || record?.jobs?.truncated
         ? ui.Line("Some older runs or Reviews were trimmed to fit one export. Narrow the date range to export a slice in full.")
         : null);
@@ -43043,7 +42704,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -43360,7 +43021,7 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
@@ -43412,8 +43073,7 @@ export function installWorkspace(ctx, options) {
             }
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
-          apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
           ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),

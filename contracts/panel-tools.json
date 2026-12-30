@@ -107,8 +107,6 @@
     "get_billing_contact": { "tabs": ["company"], "sends": ["businessId"] },
     "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] },
     "get_agent_activity": { "tabs": ["jobs"], "sends": ["businessId", "before"] },
-    "inspect_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "recordId", "after"] },
-    "recover_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "action", "expectedVersion", "agent", "model"] },
     "open_review": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "itemKey"] },
     "decide_review_item": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "version", "itemKey", "verdict", "decisionToken", "feedback"] },
     "review_queue": { "tabs": ["reviews"], "sends": ["businessId", "goal", "job", "label", "order", "only", "embed", "kind", "sort"] },

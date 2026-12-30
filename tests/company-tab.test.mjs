@@ -338,3 +338,84 @@ test("staff choose their own business grant explicitly and refresh sign-in only 
   current.staff = false;
   await assert.rejects(call("set_money_map_access", { email, businessId, access: "view" }), /Business changed/);
 });
+
+test("Company lists each person once by stable id, keeps same-name/email people separate, and deduplicates agents case-insensitively", async () => {
+  const keyLower = "a".repeat(64);
+  const keyUpper = "A".repeat(64);
+  const keyTwo = "b".repeat(64);
+  const raw = access({
+    memberships: [
+      // Same personId across two sign-ins -> collapsed into one person row.
+      member("pat_google", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin", lastSignInAt: "2026-12-20T10:00:00Z" }),
+      member("pat_ms", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate", lastSignInAt: "2026-12-29T10:00:00Z" }),
+      // Two distinct people who happen to share the same name and email -> NEVER merged.
+      member("sam_1", { id: "om_sam_1", workosUserId: "user_sam_1", personId: "per_sam_1", email: "sam@larkfield.example", name: "Sam Lee" }),
+      member("sam_2", { id: "om_sam_2", workosUserId: "user_sam_2", personId: "per_sam_2", email: "sam@larkfield.example", name: "Sam Lee" }),
+      // Agent seat and kind:"agent" rows -> never listed as people.
+      member("bot_seat", { id: "om_bot_1", workosUserId: "user_bot_1", name: "Scout", agent: { agentKey: keyUpper, label: "Scout" } }),
+      member("bot_kind", { id: "om_bot_2", workosUserId: "user_bot_2", name: "Helper", kind: "agent", agentKey: keyTwo }),
+    ],
+    agents: [
+      { agentKey: keyTwo.toUpperCase(), label: "Helper", worksFor: "person", principalEmail: "pat@larkfield.example", inEffect: true },
+    ],
+    invitations: [],
+  });
+  const bindings = [
+    { agentKey: keyLower, worksFor: "team", label: "Scout", revokedAt: null, inEffect: true },
+  ];
+
+  const list = companyPeople(raw, "pat.alt@larkfield.example");
+  assert.equal(list.people.length, 3, "Pat collapses once; the two Sams stay separate; agents stay out");
+  const pat = list.people.find((p) => p.personId === "per_pat");
+  assert.ok(pat);
+  assert.equal(pat.role, "business-admin");
+  assert.equal(pat.you, true, "matches viewer on secondary sign-in email too");
+  assert.deepEqual(pat.userIds.sort(), ["user_pat_1", "user_pat_2"]);
+  assert.equal(list.people.filter((p) => p.email === "sam@larkfield.example").length, 2);
+
+  const agents = companyAgents(raw, bindings);
+  assert.equal(agents.length, 2, "Scout merged across seat + binding despite casing; Helper merged across kind:agent + access.agents");
+  assert.deepEqual(agents.map((a) => [a.label, a.agentKey]), [["Helper", keyTwo], ["Scout", keyLower]]);
+
+  // Person screen shows updated Q4 switch label ("Can build cloud agents") and opens via secondary userId or uppercase agentKey.
+  const personScreen = draw({ manage: true, viewerEmail: "other@larkfield.example" }, { list_customer_access: raw, list_agent_bindings: { bindings } }, { person: "user_pat_2" });
+  const personText = await personScreen.text();
+  assert.match(personText, /Pat Doe/);
+  assert.match(personText, /Can build cloud agents/);
+
+  const agentScreen = draw({ manage: true, viewerEmail: "other@larkfield.example" }, { list_customer_access: raw, list_agent_bindings: { bindings } }, { agent: keyUpper });
+  assert.match(await agentScreen.text(), /Scout/);
+});
+
+test("switching businesses during a slow Company load never shows the previous business's results", async () => {
+  let resolveSlowA;
+  const slowA = new Promise((done) => { resolveSlowA = done; });
+  let activeScope = { current: { businessId: "biz-a" }, staff: false, account: { name: "Pat", email: "pat@example.com" } };
+  const scope = { valid: (s) => s === activeScope };
+
+  const invoke = async (name, args) => {
+    if (name === "list_customer_access" && args.businessId === "biz-a") return slowA;
+    if (name === "list_customer_access" && args.businessId === "biz-b") {
+      return access({ businessId: "biz-b", binding: { businessId: "biz-b" }, memberships: [member("bea", { name: "Bea Only-B" })] });
+    }
+    return { requests: [], bindings: [] };
+  };
+
+  const scopeA = activeScope;
+  const storeA = companyTabStore(workspaceCall(scope, scopeA, invoke));
+  const pendingA = storeA.load("biz-a");
+
+  // Switch to biz-b before biz-a responds.
+  const scopeB = { current: { businessId: "biz-b" }, staff: false, account: { name: "Pat", email: "pat@example.com" } };
+  activeScope = scopeB;
+  const storeB = companyTabStore(workspaceCall(scope, scopeB, invoke));
+  await storeB.load("biz-b");
+
+  // Now resolve the slow biz-a response late.
+  resolveSlowA(access({ businessId: "biz-a", binding: { businessId: "biz-a" }, memberships: [member("ada", { name: "Ada Only-A" })] }));
+  await pendingA;
+
+  assert.equal(storeA.stateOf("biz-a").access, null, "stale biz-a response was rejected by workspaceCall");
+  const peopleB = companyPeople(storeB.stateOf("biz-b").access);
+  assert.deepEqual(peopleB.people.map((p) => p.name), ["Bea Only-B"]);
+});

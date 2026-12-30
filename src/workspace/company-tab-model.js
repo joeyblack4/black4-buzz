@@ -17,8 +17,19 @@ export const COMPANY_ROLES = Object.freeze([
     can: "Read Context, data and Reviews.", cannot: "Ask agents for work, decide Reviews or change anything." },
 ]);
 const companyRole = (slug) => COMPANY_ROLES.find((role) => role.id === slug) ?? null;
+const companyRoleRank = (slug) => ({ "business-admin": 4, "business-reviewer": 3, "business-teammate": 2, "business-viewer": 1 })[slug] ?? 0;
 const companyRoleName = (slug) => companyRole(slug)?.name ?? "No role yet";
 const companyEmail = (value) => String(value ?? "").trim().toLowerCase();
+const companyAgentKey = (value) => String(value ?? "").trim().toLowerCase();
+const companyIsAgentMembership = (m) => Boolean(m?.agent || m?.kind === "agent" || m?.actorKind === "agent" || m?.isAgent === true);
+/** Stable person identity key for deduplicating multiple sign-ins. Never merges by name or email alone. */
+const companyPersonKey = (m) => {
+  const personId = typeof m?.personId === "string" && m.personId.trim() ? m.personId.trim() : null;
+  if (personId) return `person:${personId}`;
+  const accountId = typeof m?.workosUserId === "string" && m.workosUserId.trim() ? m.workosUserId.trim() : null;
+  if (accountId) return `account:${accountId}`;
+  return m?.id ? `membership:${m.id}` : null;
+};
 
 /** Addresses typed or pasted together: commas, semicolons, spaces or new lines. */
 export function companyEmails(text) {
@@ -40,40 +51,89 @@ function companyInvitationWords(invitation) {
   return "Black 4 is still confirming this invitation.";
 }
 
-/** The company's people as the screen lists them. Agents that hold a seat are on Team Agents, not here.
- * `null` until the list has been read, so nothing unread looks like an empty company. */
+/** The company's people as the screen lists them: each person once (merged only by stable personId or account id,
+ * never by name or email), and agents never listed as people. `null` until read so nothing unread looks empty. */
 export function companyPeople(access, viewerEmail = null) {
   if (!Array.isArray(access?.memberships) || !Array.isArray(access?.invitations)) return null;
   const me = companyEmail(viewerEmail);
-  const members = access.memberships.filter((m) => m?.id && !m.agent && m.status !== "inactive");
+  const rawMembers = access.memberships.filter((m) => m?.id && !companyIsAgentMembership(m) && m.status !== "inactive");
+  const statusRank = (status) => (status === "active" ? 3 : status === "removal_pending" ? 1 : 2);
+  const byPerson = new Map();
+  for (const m of rawMembers) {
+    const key = companyPersonKey(m);
+    if (!key) continue;
+    const prev = byPerson.get(key);
+    const ids = prev ? [...new Set([...prev.memberIds, m.id])] : [m.id];
+    const userIds = prev ? [...new Set([...prev.userIds, ...(m.workosUserId ? [m.workosUserId] : [])])] : (m.workosUserId ? [m.workosUserId] : []);
+    const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
+    const latestSignIn = [prev?.lastSignInAt, m.lastSignInAt].filter(Boolean).sort().at(-1) ?? null;
+    if (!prev) {
+      byPerson.set(key, { ...m, memberIds: ids, userIds, you: isYou, lastSignInAt: latestSignIn });
+      continue;
+    }
+    const better = statusRank(m.status) > statusRank(prev.status)
+      || (statusRank(m.status) === statusRank(prev.status) && companyRoleRank(m.roleSlug) > companyRoleRank(prev.roleSlug));
+    const chosen = better ? m : prev;
+    const other = better ? prev : m;
+    byPerson.set(key, {
+      ...chosen,
+      name: chosen.name?.trim() || other.name?.trim() || null,
+      jobTitle: chosen.jobTitle?.trim() || other.jobTitle?.trim() || null,
+      personId: chosen.personId || other.personId || null,
+      buildAgents: typeof chosen.buildAgents === "boolean" ? chosen.buildAgents : other.buildAgents,
+      moneyMapAccess: chosen.moneyMapAccess ?? other.moneyMapAccess,
+      memberIds: ids,
+      userIds,
+      you: isYou,
+      lastSignInAt: latestSignIn,
+    });
+  }
+  const members = [...byPerson.values()];
   const admins = members.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
   const people = members.map((m) => {
-    const you = !!me && companyEmail(m.email) === me;
+    const you = Boolean(m.you);
     const leaving = m.status === "removal_pending";
-    return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+    return {
+      id: m.id,
+      ...(m.personId ? { personId: m.personId } : {}),
+      userId: m.workosUserId,
+      memberIds: m.memberIds,
+      userIds: m.userIds,
+      email: m.email,
+      name: m.name?.trim() || m.email,
+      role: m.roleSlug,
+      roleName: companyRoleName(m.roleSlug),
+      jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
       buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
-      you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
-      seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };
-  }).sort((a, b) => a.name.localeCompare(b.name));
+      you,
+      leaving,
+      onlyAdmin: admins.length === 1 && admins[0].id === m.id,
+      editable: m.status === "active" && !you,
+      seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet",
+    };
+  }).sort((a, b) => a.name.localeCompare(b.name) || String(a.id).localeCompare(String(b.id)));
   const invited = access.invitations.filter((i) => i?.id && i.status !== "revoked").map((i) => ({ id: i.id, email: i.email, role: i.roleSlug, roleName: companyRoleName(i.roleSlug),
     status: i.status, words: companyInvitationWords(i), tools: i.tools ?? { all: true, allowed: [] }, jobTitle: i.jobTitle?.trim() || null, canResend: ["pending", "expired"].includes(i.status) }))
     .sort((a, b) => a.email.localeCompare(b.email));
   return { people, invited, hasAdmin: admins.length > 0 || invited.some((i) => i.role === "business-admin" && ["pending", "accepted"].includes(i.status)) };
 }
 
-/** Agents working for the company (team seats and person-bound agents), merged by agentKey. */
+/** Agents working for the company (team seats, access.agents, and person-bound agents), merged once per normalized agentKey. */
 export function companyAgents(access, bindings) {
   const byKey = new Map();
-  const seats = Array.isArray(access?.memberships) ? access.memberships.filter((m) => m?.agent?.agentKey && m.status !== "inactive") : [];
+  const seats = Array.isArray(access?.memberships)
+    ? access.memberships.filter((m) => companyIsAgentMembership(m) && (m?.agent?.agentKey || m?.agentKey) && m.status !== "inactive")
+    : [];
   for (const m of seats) {
-    const key = m.agent.agentKey;
+    const key = companyAgentKey(m.agent?.agentKey || m.agentKey);
+    if (!key) continue;
     const ownTools = (access?.toolAccess?.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? null;
     byKey.set(key, {
       agentKey: key,
-      label: m.agent.label?.trim() || m.name?.trim() || `Agent ${key.slice(0, 8)}`,
-      worksFor: "team",
-      principalEmail: m.email || null,
+      label: m.agent?.label?.trim() || m.name?.trim() || `Agent ${key.slice(0, 8)}`,
+      worksFor: m.agent?.worksFor || "team",
+      principalEmail: m.agent?.principalEmail || m.email || null,
       seated: true,
       seatMembershipId: m.id,
       tools: ownTools ?? { all: true, allowed: [], readOnly: [] },
@@ -82,23 +142,45 @@ export function companyAgents(access, bindings) {
       inEffect: m.status === "active",
     });
   }
+  const listedAgents = Array.isArray(access?.agents)
+    ? access.agents.filter((a) => (a?.agentKey || a?.key) && !a.revokedAt && a.status !== "inactive")
+    : [];
+  for (const a of listedAgents) {
+    const key = companyAgentKey(a.agentKey || a.key);
+    if (!key) continue;
+    const prev = byKey.get(key);
+    byKey.set(key, {
+      agentKey: key,
+      label: a.label?.trim() || a.name?.trim() || prev?.label || `Agent ${key.slice(0, 8)}`,
+      worksFor: a.worksFor || prev?.worksFor || "team",
+      principalEmail: a.principal?.email || a.principalEmail || prev?.principalEmail || null,
+      seated: Boolean(prev?.seated || a.seated || a.worksFor === "team"),
+      seatMembershipId: prev?.seatMembershipId ?? a.seatMembershipId ?? null,
+      tools: a.tools ?? prev?.tools ?? { all: true, allowed: [], readOnly: [] },
+      revision: a.revision ?? prev?.revision ?? null,
+      lastUsedAt: a.lastUsedAt ?? prev?.lastUsedAt ?? null,
+      inEffect: typeof a.inEffect === "boolean" ? a.inEffect : (prev?.inEffect ?? true),
+    });
+  }
   const rows = Array.isArray(bindings) ? bindings.filter((b) => b?.agentKey && !b.revokedAt) : [];
   for (const b of rows) {
-    const prev = byKey.get(b.agentKey);
-    byKey.set(b.agentKey, {
-      agentKey: b.agentKey,
-      label: b.label?.trim() || prev?.label || `Agent ${b.agentKey.slice(0, 8)}`,
+    const key = companyAgentKey(b.agentKey);
+    if (!key) continue;
+    const prev = byKey.get(key);
+    byKey.set(key, {
+      agentKey: key,
+      label: b.label?.trim() || prev?.label || `Agent ${key.slice(0, 8)}`,
       worksFor: b.worksFor || prev?.worksFor || "team",
       principalEmail: b.principal?.email || prev?.principalEmail || null,
       seated: Boolean(prev?.seated || b.worksFor === "team"),
       seatMembershipId: prev?.seatMembershipId ?? null,
       tools: b.tools ?? prev?.tools ?? { all: true, allowed: [], readOnly: [] },
-      revision: b.revision ?? null,
+      revision: b.revision ?? prev?.revision ?? null,
       lastUsedAt: b.lastUsedAt ?? prev?.lastUsedAt ?? null,
       inEffect: typeof b.inEffect === "boolean" ? b.inEffect : (prev?.inEffect ?? true),
     });
   }
-  return [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label));
+  return [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label) || a.agentKey.localeCompare(b.agentKey));
 }
 
 /** The connected tools a person can be given, without Black 4's own warehouse. `null`: they couldn't be read. */

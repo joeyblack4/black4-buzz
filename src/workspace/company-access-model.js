@@ -22,17 +22,23 @@ function accessGroupsList(access) {
     .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
 }
 
-/** Active non-agent company members eligible for group membership & log lookup. */
+/** Active non-agent company members eligible for group membership & log lookup, deduplicated by stable id. */
 function accessMembers(access) {
   const rows = Array.isArray(access?.memberships) ? access.memberships : [];
-  return rows
-    .filter((m) => m?.workosUserId && !m.agent && m.status !== "inactive")
-    .map((m) => ({
-      userId: m.workosUserId,
-      name: m.name?.trim() || m.email || m.workosUserId,
-      email: m.email || "",
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const byKey = new Map();
+  for (const m of rows) {
+    if (!m?.workosUserId || m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true || m.status === "inactive") continue;
+    const key = (typeof m.personId === "string" && m.personId.trim()) ? `person:${m.personId.trim()}` : `account:${m.workosUserId.trim()}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        userId: m.workosUserId,
+        ...(m.personId ? { personId: m.personId } : {}),
+        name: m.name?.trim() || m.email || m.workosUserId,
+        email: m.email || "",
+      });
+    }
+  }
+  return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name) || a.userId.localeCompare(b.userId));
 }
 
 /** Group data areas by sourceLabel for readable checklists. */

@@ -32,7 +32,7 @@ const companyOwnTools = (access, userId) => (access?.toolAccess?.people ?? []).f
 /** What the signed-in Admin holds, as a level for each tool. `null`: everything, which is Black 4 staff, and anyone
  * this can't place, since Platform Control checks the change itself. People give only what they have. */
 export function companyMyLevels(access, viewerEmail, staff = false) {
-  const me = staff ? null : (access?.memberships ?? []).find((m) => m.status === "active" && !m.agent && companyEmail(m.email) === companyEmail(viewerEmail));
+  const me = staff ? null : (access?.memberships ?? []).find((m) => m.status === "active" && !m.agent && m.kind !== "agent" && m.actorKind !== "agent" && m.isAgent !== true && companyEmail(m.email) === companyEmail(viewerEmail));
   if (!me) return null;
   const held = [companyOwnTools(access, me.workosUserId), ...companyGroupsOf(access, me.workosUserId)];
   if (held.some((selection) => selection.all)) return null;

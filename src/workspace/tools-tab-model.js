@@ -622,13 +622,22 @@ const toolsLevel = (selection, id) => {
 export function toolsPeople(access, connectionId) {
   const saved = access?.toolAccess;
   if (!saved) return null;
-  return (access.memberships ?? []).filter((m) => m.status === "active" && !m.agent).map((m) => {
+  const byPerson = new Map();
+  for (const m of (access.memberships ?? [])) {
+    if (m?.status !== "active" || m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) continue;
+    const key = (typeof m.personId === "string" && m.personId.trim())
+      ? `person:${m.personId.trim()}`
+      : (typeof m.workosUserId === "string" && m.workosUserId.trim() ? `account:${m.workosUserId.trim()}` : `membership:${m.id ?? ""}`);
     const own = (saved.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? { all: true };
     const groups = (saved.groups ?? []).filter((g) => (g.members ?? []).includes(m.workosUserId));
     const level = Math.max(toolsLevel(own, connectionId), ...groups.map((g) => toolsLevel(g, connectionId)));
     const name = m.name?.trim() || m.email;
-    return { id: m.workosUserId, name, email: m.email, level, words: ["No access", "Reports only", "Read only", "Read and edit"][level] };
-  }).sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
+    const prev = byPerson.get(key);
+    if (!prev || level > prev.level) {
+      byPerson.set(key, { id: m.workosUserId, name, email: m.email, level, words: ["No access", "Reports only", "Read only", "Read and edit"][level] });
+    }
+  }
+  return [...byPerson.values()].sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
 }
 
 /** A failed call as one sentence a person can act on. */

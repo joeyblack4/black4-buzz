@@ -3774,25 +3774,10 @@ export function apply(ctx) {
     icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
     component: AgentGuide,
   });
-  // Who the owner's agents may answer when someone else @mentions them: the
-  // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
-  // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
-  // there is nothing of the owner's to keep out.
-  let audience = { keys: null, at: 0, loading: null };
-  const admits = async (pubkey) => {
-    if (state.status !== "connected") return true;
-    if (!audience.keys || Date.now() - audience.at > 5 * 60_000) {
-      audience.loading ??= callBlack4("get_buzz_audience", {}).then((data) => {
-        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: Date.now(), loading: null };
-      }, (error) => {
-        audience.loading = null;
-        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
-      });
-      await audience.loading;
-    }
-    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
-  };
-  if (ctx.relay) relayMemberMentions(ctx, admits);
+  if (ctx.relay) relayMemberMentions(ctx, mentionGate({
+    connected: () => state.status === "connected",
+    listed: () => callBlack4("get_buzz_audience", {}),
+  }));
 }
 
 // ---- no Black 4 access yet -------------------------------------------------
@@ -4061,7 +4046,28 @@ export function memberMentionWakes(event, agents, owner, name = (pubkey) => pubk
     }));
 }
 
-export function relayMemberMentions(ctx, admits = async () => true) {
+/** Who the owner's agents may answer when someone else @mentions them: the
+ * linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at most
+ * every 5 minutes. Without that list nobody passes, and Buzz's own rule stands:
+ * an agent works only for its owner. */
+export function mentionGate({ connected, listed, now = () => Date.now() }) {
+  let audience = { keys: null, at: 0, loading: null };
+  return async (pubkey) => {
+    if (!connected()) return false;
+    if (!audience.keys || now() - audience.at > 5 * 60_000) {
+      audience.loading ??= listed().then((data) => {
+        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: now(), loading: null };
+      }, (error) => {
+        audience = { keys: null, at: 0, loading: null };
+        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
+      });
+      await audience.loading;
+    }
+    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
+  };
+}
+
+export function relayMemberMentions(ctx, admits) {
   const seen = new Set();
   let view;
   let stopView = () => {};

@@ -619,23 +619,23 @@ name), and are refused one directly or through `call_tool`. When Black 4 issues
 no token on this connection, the bar says deciding isn't available yet, with
 **Retry**.
 
-## Everyone in a channel reaches its agents
+## Who reaches an agent on your computer
 
-Buzz 1.0 starts an agent's turn for an @mention only when the agent's owner, or
-the owner's own agent, wrote it, and it never shows an @mention to the agent's
-Attention watches. No Buzz setting changes either. So the plugin relays the
-rest: when a person other than the owner @mentions one of the owner's agents
-running on this Mac, the plugin wakes that agent in the message's thread with
-`ctx.agents.wake`, saying who asked and what they wrote.
+Buzz starts an agent's turn for an @mention only when the agent's owner, or the
+owner's own agent, wrote it. While the owner is signed in to Black 4, the plugin
+adds the people Black 4 lists for that owner (`get_buzz_audience`): Black 4 staff
+for a staff member's agents, and also the people at their company for a
+customer's. When one of them @mentions an agent running on this computer, the
+plugin wakes it in the message's thread with `ctx.agents.wake`, saying who asked
+and what they wrote. The agent runs that turn with its owner's access.
+
+Nobody else starts a turn. Without a Black 4 sign-in, or while the list can't be
+read, Buzz's own rule stands: the agent works only for its owner.
 
 The owner's own mentions and every agent's message (which carries a NIP-OA
 `auth` tag) are left to Buzz, so nothing is woken twice and agents cannot loop.
 It covers new messages only, while this Buzz app is open in that community.
 Claude, Codex, goose and plugin agent types take these wakes; Pi ignores them.
-
-Installing the plugin is the owner's choice to let every channel member direct
-their agents, which run commands and Black 4 calls with the owner's authority.
-A setting to limit this to chosen channels is not built yet.
 
 ## Every staff member's agents
 

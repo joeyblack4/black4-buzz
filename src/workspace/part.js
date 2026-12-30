@@ -625,7 +625,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -942,7 +942,7 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
@@ -994,8 +994,7 @@ export function installWorkspace(ctx, options) {
             }
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
-          apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
           ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),

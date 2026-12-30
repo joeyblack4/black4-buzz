@@ -175,9 +175,8 @@ test("company access model formats groups, data areas, log rows and validation",
     jobs: { items: [{ id: "j1", name: "Weekly digest", status: "active", schedule: "Mondays", updatedAt: "2026-12-01T00:00:00Z" }], runs: [{ id: "r1" }] },
     skills: { own: [{ name: "pricing", description: "Pricing skill", version: 2, updatedAt: "2026-12-01T00:00:00Z" }], shared: [{ name: "seo", description: "SEO", folder: "core" }] },
     reviews: { items: [{ id: "rv1", title: "Price update", createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z", voided: null, items: [{ id: "i1" }] }] },
-    managedApps: { apps: [{ pluginId: "p1" }] },
   };
-  assert.deepEqual(accessExportSummary(sampleRecord), { goals: 1, jobs: 1, runs: 1, skills: 2, ownSkills: 1, sharedSkills: 1, reviews: 1, apps: 1 });
+  assert.deepEqual(accessExportSummary(sampleRecord), { goals: 1, jobs: 1, runs: 1, skills: 2, ownSkills: 1, sharedSkills: 1, reviews: 1 });
   assert.match(accessFormatExport(sampleRecord, "json").text, /"Alpine Bakery"/);
   assert.match(accessFormatExport(sampleRecord, "markdown").text, /# Alpine Bakery — Record Export/);
   assert.match(accessFormatExport(sampleRecord, "csv").text, /goal,g1,Grow revenue/);

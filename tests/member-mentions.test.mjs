@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const source = await readFile(process.env.BLACK4_TEST_PLUGIN ?? new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-const { inject, memberMentionWakes, relayMemberMentions, threadRoot } = await import(
+const { inject, memberMentionWakes, mentionGate, relayMemberMentions, threadRoot } = await import(
   `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
 );
 
@@ -111,7 +111,7 @@ function fakeCtx(t, options = {}) {
     },
     effect: (fn) => { cleanup = fn(); },
   };
-  relayMemberMentions(ctx, options.admits);
+  relayMemberMentions(ctx, options.admits ?? (async () => true));
   t.after(() => cleanup?.());
   return {
     wakes,
@@ -162,4 +162,42 @@ test("only someone Black 4 lists for the owner wakes the owner's agent: joining 
 test("with no agents of the owner running here, nothing is watched", (t) => {
   const run = fakeCtx(t, { running: [] });
   assert.equal(run.filters(), undefined);
+});
+
+const list = (...keys) => ({ keys: keys.map((pubkey) => ({ pubkey, kind: "staff" })) });
+
+test("without a Black 4 sign-in nobody but the owner reaches the owner's agent", async (t) => {
+  let asked = 0;
+  const run = fakeCtx(t, { admits: mentionGate({ connected: () => false, listed: async () => { asked += 1; return list(MEMBER); } }) });
+  await run.deliver([message({ created_at: run.now + 5 })]);
+  assert.equal(run.wakes.length, 0);
+  assert.equal(asked, 0, "there is no sign-in to ask with");
+});
+
+test("signed in, only the people Black 4 lists reach the owner's agent", async () => {
+  let asked = 0;
+  const admits = mentionGate({ connected: () => true, listed: async () => { asked += 1; return list(MEMBER.toUpperCase()); } });
+  assert.equal(await admits(MEMBER), true);
+  assert.equal(await admits(hex("e")), false);
+  assert.equal(asked, 1, "one read covers five minutes");
+});
+
+test("a list that can't be read lets nobody in, not even the people on the last one", async (t) => {
+  const warn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = warn; });
+  let time = 0;
+  let fails = false;
+  const admits = mentionGate({ connected: () => true, listed: async () => { if (fails) throw new Error("down"); return list(MEMBER); }, now: () => time });
+  assert.equal(await admits(MEMBER), true);
+  fails = true;
+  time = 5 * 60_000 + 1;
+  assert.equal(await admits(MEMBER), false);
+  fails = false;
+  assert.equal(await admits(MEMBER), true, "the next mention asks again");
+});
+
+test("the plugin wakes agents for other people only through that gate", () => {
+  assert.equal(source.match(/relayMemberMentions\(ctx, /g).length, 2, "its definition and one use");
+  assert.match(source, /relayMemberMentions\(ctx, mentionGate\(\{\s*connected: \(\) => state\.status === "connected",/);
 });

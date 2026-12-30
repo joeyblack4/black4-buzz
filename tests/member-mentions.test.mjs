@@ -213,6 +213,22 @@ test("another sign-in never uses the last one's list, and signing out while it l
   assert.equal(await asked, false);
 });
 
+test("a list still loading for the last sign-in never counts for the next one", async () => {
+  let me = ME;
+  const answers = [];
+  const admits = mentionGate({ account: () => me, listed: () => new Promise((resolve) => answers.push(resolve)) });
+  const before = admits(MEMBER);
+  me = { email: "second@example.test" };
+  const after = admits(MEMBER);
+  answers[1](list(hex("e")));
+  assert.equal(await after, false);
+  answers[0](list(MEMBER)); // the first person's list lands last
+  assert.equal(await before, false);
+  assert.equal(await admits(MEMBER), false);
+  assert.equal(await admits(hex("e")), true);
+  assert.equal(answers.length, 2);
+});
+
 test("mentions that arrive together share one read", async () => {
   let asked = 0;
   const admits = mentionGate({ account: () => ME, listed: async () => { asked += 1; return list(MEMBER); } });
@@ -222,5 +238,5 @@ test("mentions that arrive together share one read", async () => {
 
 test("the plugin wakes agents for other people only through that gate", () => {
   assert.equal(source.match(/relayMemberMentions\(ctx, /g).length, 2, "its definition and one use");
-  assert.match(source, /relayMemberMentions\(ctx, mentionGate\(\{\s*account: \(\) => \(state\.status === "connected" \? state\.account : null\),/);
+  assert.match(source, /relayMemberMentions\(ctx, mentionGate\(\{\s*account: \(\) => \(!stopped && !signingOut && state\.status === "connected" \? state\.account : null\),/);
 });

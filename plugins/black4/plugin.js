@@ -3775,7 +3775,7 @@ export function apply(ctx) {
     component: AgentGuide,
   });
   if (ctx.relay) relayMemberMentions(ctx, mentionGate({
-    connected: () => state.status === "connected",
+    account: () => (state.status === "connected" ? state.account : null),
     listed: () => callBlack4("get_buzz_audience", {}),
   }));
 }
@@ -4048,22 +4048,28 @@ export function memberMentionWakes(event, agents, owner, name = (pubkey) => pubk
 
 /** Who the owner's agents may answer when someone else @mentions them: the
  * linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at most
- * every 5 minutes. Without that list nobody passes, and Buzz's own rule stands:
- * an agent works only for its owner. */
-export function mentionGate({ connected, listed, now = () => Date.now() }) {
-  let audience = { keys: null, at: 0, loading: null };
+ * every 5 minutes and again for each sign-in. `account()` is who is signed in to
+ * Black 4, or null. Without that person's own list nobody passes, and Buzz's own
+ * rule stands: an agent works only for its owner. */
+export function mentionGate({ account, listed, now = () => Date.now() }) {
+  let audience = { of: null, keys: null, at: 0, loading: null };
   return async (pubkey) => {
-    if (!connected()) return false;
-    if (!audience.keys || now() - audience.at > 5 * 60_000) {
-      audience.loading ??= listed().then((data) => {
-        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: now(), loading: null };
-      }, (error) => {
-        audience = { keys: null, at: 0, loading: null };
-        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
-      });
+    const me = account();
+    if (!me) return false;
+    if (audience.of !== me || !audience.keys || now() - audience.at > 5 * 60_000) {
+      if (audience.of !== me || !audience.loading) {
+        const reading = { of: me, keys: null, at: 0 };
+        reading.loading = listed().then((data) => {
+          reading.keys = new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase()));
+          reading.at = now();
+        }, (error) => {
+          console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
+        }).then(() => { reading.loading = null; });
+        audience = reading;
+      }
       await audience.loading;
     }
-    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
+    return audience.of === me && account() === me && Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
   };
 }
 

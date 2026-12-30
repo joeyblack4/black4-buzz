@@ -165,7 +165,7 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
         if (reading?.done) return reading.message || "All set.";
         const question = youQuestion(reading?.ask, true);
         if (!question || !reading.token) throw new Error("Black 4 couldn't read Google's question. Try again.");
-        next = { ...question, token: reading.token, title: `Your agents want to ${reading.ask.wants}` };
+        next = { ...question, token: reading.token, progress: typeof reading.progress === "string" ? reading.progress : "", title: `Your agents want to ${reading.ask.wants}` };
         return null;
       } finally { state.reading = next; }
     }, (force) => state.reading ? Promise.resolve() : loadProfile(force)),

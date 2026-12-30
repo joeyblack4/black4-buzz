@@ -3777,25 +3777,10 @@ export function apply(ctx) {
     icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
     component: AgentGuide,
   });
-  // Who the owner's agents may answer when someone else @mentions them: the
-  // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
-  // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
-  // there is nothing of the owner's to keep out.
-  let audience = { keys: null, at: 0, loading: null };
-  const admits = async (pubkey) => {
-    if (state.status !== "connected") return true;
-    if (!audience.keys || Date.now() - audience.at > 5 * 60_000) {
-      audience.loading ??= callBlack4("get_buzz_audience", {}).then((data) => {
-        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: Date.now(), loading: null };
-      }, (error) => {
-        audience.loading = null;
-        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
-      });
-      await audience.loading;
-    }
-    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
-  };
-  if (ctx.relay) relayMemberMentions(ctx, admits);
+  if (ctx.relay) relayMemberMentions(ctx, mentionGate({
+    account: () => (!stopped && !signingOut && state.status === "connected" ? state.account : null),
+    listed: () => callBlack4("get_buzz_audience", {}),
+  }));
 }
 
 // ---- no Black 4 access yet -------------------------------------------------
@@ -4063,7 +4048,34 @@ export function memberMentionWakes(event, agents, owner, name = (pubkey) => pubk
     }));
 }
 
-export function relayMemberMentions(ctx, admits = async () => true) {
+/** Who the owner's agents may answer when someone else @mentions them: the
+ * linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at most
+ * every 5 minutes and again for each sign-in. `account()` is who is signed in to
+ * Black 4, or null. Without that person's own list nobody passes, and Buzz's own
+ * rule stands: an agent works only for its owner. */
+export function mentionGate({ account, listed, now = () => Date.now() }) {
+  let audience = { of: null, keys: null, at: 0, loading: null };
+  return async (pubkey) => {
+    const me = account();
+    if (!me) return false;
+    if (audience.of !== me || !audience.keys || now() - audience.at > 5 * 60_000) {
+      if (audience.of !== me || !audience.loading) {
+        const reading = { of: me, keys: null, at: 0 };
+        reading.loading = listed().then((data) => {
+          reading.keys = new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase()));
+          reading.at = now();
+        }, (error) => {
+          console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
+        }).then(() => { reading.loading = null; });
+        audience = reading;
+      }
+      await audience.loading;
+    }
+    return audience.of === me && account() === me && Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
+  };
+}
+
+export function relayMemberMentions(ctx, admits) {
   const seen = new Set();
   let view;
   let stopView = () => {};

@@ -3047,7 +3047,6 @@ const COLUMNS = [
 const STAFF_FILTERS = [
   { value: "all", label: "All" },
   { value: "work", label: "With chat" },
-  { value: "requested", label: "Requested" },
   { value: "needs_title", label: "Needs title" },
 ];
 const ITEM_KINDS = [
@@ -3929,7 +3928,6 @@ export function apply(ctx, mountWorkspace = null) {
   const optional = (name) => { try { return ctx.reflect.get(name); } catch { return undefined; } };
   const navigationService = ctx.navigation ?? optional("navigation");
   const shortcutsService = optional("shortcuts");
-  const notificationsService = optional("notifications");
   const getCommunityReader = () => optional("communityReader");
   const ensuredProfileKeys = new WeakMap();
   const idleSubscribe = () => () => {};
@@ -4010,7 +4008,6 @@ export function apply(ctx, mountWorkspace = null) {
         && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
     } catch { return false; }
   };
-  const hasEngagement = (bridge) => !!bridge?.supports?.("vote_product_roadmap_card");
   const hasCustomerRoadmap = (bridge) => !!bridge?.supports?.("list_roadmap_items");
   const canWriteCustomerRoadmap = (bridge) => !!bridge?.supports?.("save_roadmap_item");
 
@@ -4065,13 +4062,6 @@ export function apply(ctx, mountWorkspace = null) {
     productCache = { generation, data, loadedAt: Date.now() };
     for (const listener of [...productListeners]) listener();
   };
-  const patchCachedVote = (generation, cardId, voted, upvotes) => {
-    if (productCache.generation !== generation || !productCache.data?.cards) return;
-    setProductCache(generation, {
-      ...productCache.data,
-      cards: productCache.data.cards.map((item) => item.id === cardId ? { ...item, upvoted: voted, upvotes } : item),
-    });
-  };
   let productInFlight = null;
   const loadProductBoard = async (bridge, identity, { force = false } = {}) => {
     if (!bridge || !identity) return null;
@@ -4087,39 +4077,6 @@ export function apply(ctx, mountWorkspace = null) {
     });
     productInFlight = { generation: identity.generation, promise };
     return promise;
-  };
-
-  // Closed-loop shipped notifications via Buzz OS notifications when a followed
-  // card moves into Done on a subsequent refresh.
-  let shippedCategory = null;
-  try {
-    shippedCategory = notificationsService?.register?.({ id: "roadmap-shipped", label: "Black 4 Roadmap shipped" }) ?? null;
-  } catch { shippedCategory = null; }
-  const shippedSeen = { generation: null, started: false, doneIds: new Set() };
-  const notifyShippedItems = (generation, items) => {
-    if (!shippedCategory) return;
-    if (shippedSeen.generation !== generation) {
-      shippedSeen.generation = generation;
-      shippedSeen.started = false;
-      shippedSeen.doneIds = new Set();
-    }
-    const newlyShipped = [];
-    for (const item of items) {
-      if (item.column !== "done") continue;
-      if (shippedSeen.started && !shippedSeen.doneIds.has(item.id)) newlyShipped.push(item);
-      shippedSeen.doneIds.add(item.id);
-    }
-    if (!shippedSeen.started) { shippedSeen.started = true; return; }
-    for (const item of newlyShipped.slice(0, 3)) {
-      try {
-        Promise.resolve(shippedCategory.submit({
-          sourceKey: `roadmap-shipped:${item.id}`,
-          title: "Shipped on Black 4 Roadmap",
-          body: item.title,
-          target: { version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" },
-        })).catch(() => {});
-      } catch {}
-    }
   };
 
   // Scoped keyboard shortcuts (J/K, /, C, 1-4, Esc) bound when Roadmap is active.
@@ -4150,22 +4107,17 @@ export function apply(ctx, mountWorkspace = null) {
   registerShortcut("col-done", "Move card to Done", { key: "4" }, () => boardCommands.moveSelected?.("done"), () => !!boardCommands.moveSelected);
   registerShortcut("close", "Close card inspector", { key: "Escape" }, () => boardCommands.closeInspector?.(), () => !!boardCommands.closeInspector);
 
-  function cardMeta(card, session, demandCount = 0) {
+  function cardMeta(card, session) {
     const items = [];
     if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "good" }, `Shipped ${formatShortDate(card.shippedAt)}`));
-    if (demandCount > 0) items.push(h(ui.TonePill, {
-      key: "demand", tone: "cyan", srSuffix: demandCount === 1 ? "customer" : "customers",
-    }, `+${demandCount}`));
     if (card.work) items.push(h(ui.TonePill, { key: "work", tone: "teal" }, "Work chat"));
     if (card.source) items.push(h(ui.TonePill, { key: "source", tone: "neutral" }, channelLabel(session, card.source.channel) || "Source"));
     else if (card.privateSource) items.push(h(ui.TonePill, { key: "private", tone: "violet" }, "Private capture"));
     return items.length ? items : undefined;
   }
 
-  function cardRowMeta(card, session, demandCount = 0) {
+  function cardRowMeta(card, session) {
     const parts = [];
-    if (demandCount > 0) parts.push(`+${demandCount} ${demandCount === 1 ? "customer" : "customers"}`);
-    else if (card.upvotes > 0) parts.push(`+${card.upvotes}`);
     if (card.shippedAt) parts.push(`Shipped ${formatShortDate(card.shippedAt)}`);
     if (card.work) parts.push("Work chat");
     else if (card.source) parts.push(channelLabel(session, card.source.channel) || "Source");
@@ -4187,7 +4139,7 @@ export function apply(ctx, mountWorkspace = null) {
 
   function CardInspector({
     card, target, roadmapName, canWrite, step, onBack, onClose, refresh,
-    demandCount = 0, publishedState = null, onVote, voting = false,
+    publishedState = null,
   }) {
     const [section, setSection] = useState("overview");
     const [editing, setEditing] = useState(false);
@@ -4235,7 +4187,6 @@ export function apply(ctx, mountWorkspace = null) {
     const sourceName = source && target ? channelLabel(target.session, source.channel) : "";
     const needsTitle = !!target && card.privateSource && card.title === PRIVATE_TITLE;
     const canEmbedThread = !!(target?.session && card.work && HostThread);
-    const totalRequests = demandCount || card.upvotes || 0;
 
     const header = h(ui.PanelHeader, {
       title: editing ? "Edit card" : columnName(card.column),
@@ -4315,19 +4266,7 @@ export function apply(ctx, mountWorkspace = null) {
             await target.open(destination);
           }),
         }, card.work ? "Open work chat" : "Start work chat"))
-      : onVote
-        ? h(ui.DecisionBar, {
-            status: ui.Caption(
-              card.upvotes > 0
-                ? `${card.upvotes} ${card.upvotes === 1 ? "person" : "people"} following this item`
-                : "Published Black 4 roadmap",
-            ),
-          },
-          h(ui.TonePill, {
-            key: "vote", tone: "cyan", size: "md", active: !!card.upvoted, loading: voting,
-            onClick: () => onVote(card),
-          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`))
-        : null;
+      : null;
 
     if (section === "work" && canEmbedThread) {
       return h(ui.Subview, { header, footer: workFooter },
@@ -4343,7 +4282,6 @@ export function apply(ctx, mountWorkspace = null) {
     }
 
     const demandPills = [
-      totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
       publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "good" }, "Published to customers"),
       publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
       card.shippedAt && h(ui.TonePill, { key: "ship", tone: "good" }, `Shipped ${formatShortDate(card.shippedAt)}`),
@@ -4391,7 +4329,7 @@ export function apply(ctx, mountWorkspace = null) {
 
   function CardsWorkspace({
     label, cards, session, canWrite, layout, query, columnFilter, onColumnFilter,
-    selected, onSelect, onAddInColumn, onMoveCard, onVote, votingId, demandByRawId, publishedIds, detail,
+    selected, onSelect, onAddInColumn, onMoveCard, publishedIds, detail,
   }) {
     const [dragId, setDragId] = useState(null);
     const [dropCol, setDropCol] = useState(null);
@@ -4427,14 +4365,6 @@ export function apply(ctx, mountWorkspace = null) {
         {
           key: "column", label: "Stage", width: "6.25rem",
           render: (card) => h(ui.TonePill, { tone: columnTone(card.column), dot: true }, columnName(card.column)),
-        },
-        {
-          key: "demand", label: "Demand", width: "5.25rem", numeric: true,
-          render: (card) => {
-            const count = demandByRawId?.get(card.id) ?? card.upvotes ?? 0;
-            if (count <= 0) return ui.Caption("—");
-            return h(ui.TonePill, { tone: "cyan", srSuffix: count === 1 ? "customer" : "customers" }, `+${count}`);
-          },
         },
         {
           key: "chat", label: "Chat", width: "9.5rem",
@@ -4513,7 +4443,6 @@ export function apply(ctx, mountWorkspace = null) {
               ? h(ui.IconButton, { label: `Add card to ${column.label}`, glyph: "plus", onClick: () => onAddInColumn(column.id) })
               : null,
           }, items.map((card, index) => {
-            const demandCount = demandByRawId?.get(card.id) ?? 0;
             const isPrivateUntitled = !!(card.privateSource && card.title === PRIVATE_TITLE);
             let trailing = null;
             if (canDrag) {
@@ -4529,21 +4458,13 @@ export function apply(ctx, mountWorkspace = null) {
                 }] : []),
               ];
               trailing = h(ui.Menu, { label: `Actions for ${card.title}`, variant: "ghost", items: menuItems });
-            } else if (onVote) {
-              trailing = h(ui.TonePill, {
-                tone: "cyan",
-                active: !!card.upvoted,
-                loading: votingId === card.id,
-                "aria-label": card.upvoted ? `Remove vote from ${card.title}` : `Upvote ${card.title}`,
-                onClick: () => onVote(card),
-              }, card.upvotes ? `▲ +${card.upvotes}` : "+1");
             }
             return h(ui.BoardCard, {
               key: card.id,
               title: card.title,
               variant: isPrivateUntitled ? "private" : "default",
               summary: previewText(card.details) || (isPrivateUntitled ? "Captured from private thread · Needs customer-safe title before publish." : ""),
-              meta: cardMeta(card, session, demandCount),
+              meta: cardMeta(card, session),
               trailing,
               selected: selected === card.id,
               draggable: canDrag,
@@ -4589,7 +4510,6 @@ export function apply(ctx, mountWorkspace = null) {
             key: card.id,
             eyebrow: [
               h(ui.TonePill, { key: "ship", tone: "good" }, card.shippedAt ? `Shipped ${formatShortDate(card.shippedAt)}` : "Shipped"),
-              card.upvotes > 0 ? h(ui.TonePill, { key: "up", tone: "cyan" }, `+${card.upvotes}`) : null,
             ].filter(Boolean),
             title: card.title,
             summary: previewText(card.details),
@@ -5528,14 +5448,12 @@ export function apply(ctx, mountWorkspace = null) {
   }
 
   function ProductBoard({ bridge, identity, navTabs, tab, onTab }) {
-    const engagement = hasEngagement(bridge);
     const [data, setData] = useState(null);
     const [error, setError] = useState("");
     const [layout, setLayout] = useState("board");
     const [query, setQuery] = useState("");
     const [columnFilter, setColumnFilter] = useState("all");
     const [selected, setSelected] = useState(null);
-    const [votingId, setVotingId] = useState(null);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
     const refresh = React.useCallback(async () => {
@@ -5546,8 +5464,6 @@ export function apply(ctx, mountWorkspace = null) {
         if (attempt === sequence.current) {
           setData(board);
           setError("");
-          const followed = (board?.cards ?? []).filter((card) => card.upvoted);
-          notifyShippedItems(identity.generation, followed);
         }
       } catch (reason) {
         if (attempt === sequence.current) setError(errorText(reason));
@@ -5565,30 +5481,6 @@ export function apply(ctx, mountWorkspace = null) {
       : selected;
     const current = cards.find((card) => card.id === effectiveSelected);
     const step = stepFor(ordered, effectiveSelected, setSelected);
-
-    async function toggleVote(card) {
-      if (!engagement || !identity || votingId) return;
-      const nextVoted = !card.upvoted;
-      const optimisticUpvotes = Math.max(0, (card.upvotes ?? 0) + (nextVoted ? 1 : -1));
-      setVotingId(card.id);
-      setData((prev) => prev ? {
-        ...prev,
-        cards: prev.cards.map((item) => item.id === card.id ? { ...item, upvoted: nextVoted, upvotes: optimisticUpvotes } : item),
-      } : prev);
-      try {
-        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: card.id, voted: nextVoted });
-        patchCachedVote(identity.generation, card.id, res.voted, res.upvotes);
-        setData((prev) => prev ? {
-          ...prev,
-          cards: prev.cards.map((item) => item.id === card.id ? { ...item, upvoted: res.voted, upvotes: res.upvotes } : item),
-        } : prev);
-      } catch (reason) {
-        setError(errorText(reason));
-        await refresh();
-      } finally {
-        setVotingId(null);
-      }
-    }
 
     useEffect(() => {
       boardCommands = {
@@ -5643,8 +5535,6 @@ export function apply(ctx, mountWorkspace = null) {
       card: current,
       canWrite: false,
       step,
-      onVote: engagement ? toggleVote : undefined,
-      voting: votingId === current.id,
       onBack: narrow ? () => setSelected(null) : undefined,
       onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
     }) : null;
@@ -5673,8 +5563,6 @@ export function apply(ctx, mountWorkspace = null) {
       onColumnFilter: setColumnFilter,
       selected: effectiveSelected,
       onSelect: setSelected,
-      onVote: engagement ? toggleVote : undefined,
-      votingId,
       detail: cardDetail,
     });
 
@@ -5855,7 +5743,6 @@ export function apply(ctx, mountWorkspace = null) {
     const [addingColumn, setAddingColumn] = useState(null);
     const [publishing, setPublishing] = useState(false);
     const [publishedMeta, setPublishedMeta] = useState(null);
-    const [demandByRawId, setDemandByRawId] = useState(() => new Map());
     const [publishedRawIds, setPublishedRawIds] = useState(null);
     const searchRef = React.useRef(null);
     const generation = React.useRef(0);
@@ -5911,26 +5798,20 @@ export function apply(ctx, mountWorkspace = null) {
 
     const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
 
-    // Map published card demand counts and publication status back to local #roadmap cards via SHA-256(rawId).
+    // Map published card status back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
       if (!cards?.length || !publishedMeta?.cards?.length) {
-        setDemandByRawId(new Map());
         setPublishedRawIds(publishedMeta ? new Set() : null);
         return;
       }
       let cancelled = false;
-      const byPublic = new Map(publishedMeta.cards.map((item) => [item.id, item.upvotes ?? 0]));
+      const publishedSet = new Set(publishedMeta.cards.map((item) => item.id));
       Promise.all(cards.map(async (card) => [card.id, await hashPublicCardId(card.id)])).then((pairs) => {
         if (cancelled) return;
-        const map = new Map();
         const pubSet = new Set();
         for (const [rawId, pubId] of pairs) {
-          if (!pubId) continue;
-          if (byPublic.has(pubId)) pubSet.add(rawId);
-          const count = byPublic.get(pubId) ?? 0;
-          if (count > 0) map.set(rawId, count);
+          if (pubId && publishedSet.has(pubId)) pubSet.add(rawId);
         }
-        setDemandByRawId(map);
         setPublishedRawIds(pubSet);
       }).catch(() => {});
       return () => { cancelled = true; };
@@ -5940,7 +5821,6 @@ export function apply(ctx, mountWorkspace = null) {
     const applyQuickFilter = (listCards) => {
       if (!listCards) return [];
       if (quickFilter === "work") return listCards.filter((card) => !!card.work);
-      if (quickFilter === "requested") return listCards.filter((card) => (demandByRawId.get(card.id) ?? 0) > 0);
       if (quickFilter === "needs_title") return listCards.filter((card) => card.privateSource && card.title === PRIVATE_TITLE);
       return listCards;
     };
@@ -5992,7 +5872,6 @@ export function apply(ctx, mountWorkspace = null) {
         return h(ui.Surface, { label: "Roadmap" },
           h(CardInspector, {
             key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
-            demandCount: demandByRawId.get(current.id) ?? 0,
             publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
             onBack: () => setSelected(undefined),
           }));
@@ -6033,7 +5912,7 @@ export function apply(ctx, mountWorkspace = null) {
                   key: card.id,
                   title: card.title,
                   subtitle: previewText(card.details),
-                  meta: cardRowMeta(card, target.session, demandByRawId.get(card.id) ?? 0),
+                  meta: cardRowMeta(card, target.session),
                   onOpen: () => setSelected(card.id),
                 })))))
           : h(ui.EmptyState, { glyph: "route", title: query ? "No matching cards" : "No cards yet", frame: "none" });
@@ -6112,7 +5991,6 @@ export function apply(ctx, mountWorkspace = null) {
         onSelect: setSelected,
         onAddInColumn: canWrite ? (colId) => setAddingColumn(colId) : undefined,
         onMoveCard: canWrite ? handleMoveCard : undefined,
-        demandByRawId,
         publishedIds: publishedRawIds,
         detail: current ? (narrow) => h(CardInspector, {
           key: current.id,
@@ -6121,7 +5999,6 @@ export function apply(ctx, mountWorkspace = null) {
           roadmapName,
           canWrite,
           step,
-          demandCount: demandByRawId.get(current.id) ?? 0,
           publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
           refresh,
           onBack: narrow ? () => setSelected(undefined) : undefined,
@@ -6321,12 +6198,11 @@ export function apply(ctx, mountWorkspace = null) {
       const board = await loadProductBoard(bridge, identity);
       client.signal?.throwIfAborted();
       const matches = searchCards(board?.cards ?? [], args.query ?? "", args.column);
-      const results = matches.slice(0, 15).map(({ id, title, details, column, upvotes, shippedAt }) => {
+      const results = matches.slice(0, 15).map(({ id, title, details, column, shippedAt }) => {
         const summary = lookupText(args.query ?? "") === id ? details : details.slice(0, 480).toWellFormed();
         return {
           id, title, column, details: summary,
           ...(summary.length < details.length && { detailsTruncated: true }),
-          ...(typeof upvotes === "number" && { upvotes }),
           ...(shippedAt && { shippedAt }),
         };
       });

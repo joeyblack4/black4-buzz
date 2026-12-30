@@ -265,13 +265,14 @@ test("a question a message links to is looked for once, however often it comes o
 
 test("a company Google sign-in ends with its questions about reading, one press each", async () => {
   let due = true;
-  const replies = [{ done: false, token: "t1", ask: readAsk }, { done: false, token: "t2", ask: { ...readAsk, wants: "open an email" } }, { done: true, message: "All set. Your agents can read without asking you each time." }];
+  const replies = [{ done: false, token: "t1", progress: "Question 1 of up to 4", ask: readAsk }, { done: false, token: "t2", ask: { ...readAsk, wants: "open an email" } }, { done: true, message: "All set. Your agents can read without asking you each time." }];
   const s = screen({ get_my_profile: () => profile({ connections: [google()], googleReading: { ...step, due } }), change_my_profile: () => { const reading = replies.shift(); if (reading.done) due = false; return { ok: true, connect: null, reading }; } }, { account: "google" });
   assert.match(await s.text(), /Last step.*Let your agents read what comes from outside larkfield\.example.*Answer Google now.*Not now.*Stop Google asking everyone at larkfield\.example/s);
   await s.click("Answer Google now");
-  assert.match(await s.text(), /Last step.*Your agents want to search your email.*Always allow this tool.*Allow once.*Don't allow.*lasts 90 days/s);
+  assert.match(await s.text(), /Last step · Question 1 of up to 4.*Your agents want to search your email.*Always allow this tool.*Allow once.*Don't allow.*lasts 90 days/s);
   await s.click("Always allow this tool");
-  assert.match(await s.text(), /want to open an email/);
+  const second = await s.text();
+  assert.match(second, /want to open an email/); assert.doesNotMatch(second, /Question 1|undefined/, "a server that doesn't count yet leaves the count out");
   await s.click("Allow once");
   assert.deepEqual(s.changes(), [{ action: "googleReading" }, { action: "googleReading", token: "t1", choice: "ALLOW_TOOL_ALWAYS" }, { action: "googleReading", token: "t2", choice: "ALLOW_ONCE" }]);
   const after = await s.text();

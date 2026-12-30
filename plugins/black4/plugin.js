@@ -37804,7 +37804,7 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
         if (reading?.done) return reading.message || "All set.";
         const question = youQuestion(reading?.ask, true);
         if (!question || !reading.token) throw new Error("Black 4 couldn't read Google's question. Try again.");
-        next = { ...question, token: reading.token, title: `Your agents want to ${reading.ask.wants}` };
+        next = { ...question, token: reading.token, progress: typeof reading.progress === "string" ? reading.progress : "", title: `Your agents want to ${reading.ask.wants}` };
         return null;
       } finally { state.reading = next; }
     }, (force) => state.reading ? Promise.resolve() : loadProfile(force)),
@@ -37891,9 +37891,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ui.Line("Whoever manages Google at your company can turn these questions off. Send them this:"), ui.Pre(step.forAdmin),
       h(ui.Actions, null, small(copied ? "Copied" : "Copy message", () => { void Promise.resolve(copyText(step.forAdmin)).then(() => setCopied(true)).catch(() => {}); })))) : null;
     return h(ui.Stack, { gap: 2 }, reading
-      ? h(GoogleQuestion, { ask: reading, eyebrow: "Last step", job: "reading", onAnswer: store.askReading, foot: ui.Caption("“Always” lasts 90 days. Google asks one question for each kind of reading, four at most.") })
+      ? h(GoogleQuestion, { ask: reading, eyebrow: reading.progress ? `Last step · ${reading.progress}` : "Last step", job: "reading", onAnswer: store.askReading, foot: ui.Caption("“Always” lasts 90 days. Google asks one question for each kind of reading.") })
       : h(ui.Callout, { tone: "attention", eyebrow: "Last step", title: `Let your agents read what comes from outside ${step.domain}`,
-        detail: "Google asks you before an AI app reads mail or files from other companies. Answer now, and your agents won’t stop to ask later.",
+        detail: "Google asks you before an AI app reads mail or files from other companies. Answer now, four questions at most, and your agents won’t stop for these later.",
         action: h(ui.Actions, null, small("Answer Google now", () => { void store.askReading(); }, { variant: "prominent", disabled: !!busy, loading: busy === "reading:start" }),
           small("Not now", () => setLater(true), { variant: "ghost", disabled: !!busy })) }), forAdmin);
   }

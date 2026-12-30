@@ -1401,10 +1401,73 @@ export function apply(ctx) {
     listedNames = new Set();
   };
 
+  // Agents here use the person's own sign-in, so Black 4 can't tell their work from the person's. Each call says which
+  // it is, set by where the call is made and never by its arguments. It labels the record and grants nothing.
+  const ACTION_META = "ai.black4/buzz-action";
+  const LIST_BUSINESSES_TTL_MS = 15_000;
+  const BUSINESS_MUTATION_RE = /^(create|update|delete|archive|retire|set|provision|rename)_.*business/i;
+  let listBusinessesCache = null; // { attempt, value, expiresAt, inFlight }
+  const invokedTool = (params) => (
+    params?.name === "call_tool" && typeof params.arguments?.name === "string"
+      ? { name: params.arguments.name, args: params.arguments.arguments }
+      : { name: params?.name, args: params?.arguments }
+  );
+  const hasArgs = (args) => !!args && typeof args === "object" && Object.keys(args).length > 0;
+  const isSharedListBusinesses = (method, params) => {
+    if (method !== "tools/call" || params?._meta?.[ACTION_META] === "agent") return false;
+    const { name, args } = invokedTool(params);
+    return name === "list_businesses" && !hasArgs(args);
+  };
+  const seedListBusinesses = (attempt, payload) => {
+    if (attempt !== generation || !payload || typeof payload !== "object") return;
+    listBusinessesCache = {
+      attempt,
+      value: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: { data: payload } },
+      expiresAt: Date.now() + LIST_BUSINESSES_TTL_MS,
+      inFlight: null,
+    };
+  };
+
   /** One MCP request. A reply that lands after a reconnect, sign-out or stop
    * (the generation moved on) is refused; `signal` stops waiting for it. */
   const request = (method, params, { timeoutMs = CALL_TIMEOUT_MS, signal } = {}) => {
     const attempt = generation;
+    const withSignal = (promise) => {
+      if (!signal) return promise;
+      return new Promise((resolve, reject) => {
+        const abort = () => reject(new Error("Stopped."));
+        if (signal.aborted) return abort();
+        signal.addEventListener("abort", abort, { once: true });
+        promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+      });
+    };
+    if (method === "tools/call") {
+      const { name } = invokedTool(params);
+      if (typeof name === "string" && BUSINESS_MUTATION_RE.test(name)) listBusinessesCache = null;
+    }
+    if (isSharedListBusinesses(method, params)) {
+      const entry = listBusinessesCache;
+      if (entry?.attempt === attempt) {
+        if (entry.value && Date.now() < entry.expiresAt) return withSignal(Promise.resolve(structuredClone(entry.value)));
+        if (entry.inFlight) return withSignal(entry.inFlight.then((value) => structuredClone(value)));
+      }
+      const next = { attempt, value: null, expiresAt: 0, inFlight: null };
+      const shared = mcp.request(method, params, { timeoutMs }).then((value) => {
+        if (attempt !== generation) throw new Error("Black 4 reconnected; ask again.");
+        if (listBusinessesCache === next) {
+          if (value?.isError) listBusinessesCache = null;
+          else { next.value = value; next.expiresAt = Date.now() + LIST_BUSINESSES_TTL_MS; next.inFlight = null; }
+        }
+        return value;
+      }, (error) => {
+        if (listBusinessesCache === next) listBusinessesCache = null;
+        if (error?.code === "idle") becomeIdle(error.message);
+        throw error;
+      });
+      next.inFlight = shared;
+      listBusinessesCache = next;
+      return withSignal(shared.then((value) => structuredClone(value)));
+    }
     const call = mcp.request(method, params, { timeoutMs }).then((value) => {
       if (attempt !== generation) throw new Error("Black 4 reconnected; ask again.");
       return value;
@@ -1412,13 +1475,7 @@ export function apply(ctx) {
       if (error?.code === "idle") becomeIdle(error.message);
       throw error;
     });
-    if (!signal) return call;
-    return new Promise((resolve, reject) => {
-      const abort = () => reject(new Error("Stopped."));
-      if (signal.aborted) return abort();
-      signal.addEventListener("abort", abort, { once: true });
-      call.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-    });
+    return withSignal(call);
   };
   // ---- the sign-in prompt -------------------------------------------------
   // Nothing works until the person signs in, so the plugin opens Settings →
@@ -1472,9 +1529,6 @@ export function apply(ctx) {
    * and invoked by black4_call_tool. */
   let deferredTools = new Map();
 
-  // Agents here use the person's own sign-in, so Black 4 can't tell their work from the person's. Each call says which
-  // it is, set by where the call is made and never by its arguments. It labels the record and grants nothing.
-  const ACTION_META = "ai.black4/buzz-action";
   /** A tool call from one of this plugin's own screens: the person's own work. */
   const screenCall = (name, args) => ({ name, arguments: args, _meta: { [ACTION_META]: "person" } });
 
@@ -2291,8 +2345,12 @@ export function apply(ctx) {
           const me = boot.data.viewer?.data ?? boot.data.viewer;
           if (me && typeof me === "object") {
             account = accountFromViewer(me, boot.data.screens);
-            const rows = (boot.data.businesses?.data ?? boot.data.businesses)?.businesses;
-            if (Array.isArray(rows)) bootBusinesses = rows;
+            const businessesAnswer = boot.data.businesses?.data ?? boot.data.businesses;
+            const rows = businessesAnswer?.businesses;
+            if (Array.isArray(rows)) {
+              bootBusinesses = rows;
+              seedListBusinesses(attempt, businessesAnswer);
+            }
             if (boot.data.reviewQueue?.kind === "black4_review_queue") bootQueue = boot.data.reviewQueue;
             outdated = coreOutdated(boot.data.plugin);
             bootstrapped = true;

@@ -597,3 +597,79 @@ test("a Core that Black 4 has moved past is told to update, not that the account
   assert.deepEqual([undefined, {}, { oldest: "x" }, { oldest: CORE_CONTRACT }, { oldest: CORE_CONTRACT + 1 }].map(coreOutdated), [false, false, false, false, true]);
   assert.match(featureMissing(true), /Update it in Buzz/); assert.match(featureMissing(false), /your account/);
 });
+
+test("startup shares one list_businesses answer across Core screens while agent calls stay live", async (t) => {
+  const { apply, signInStore } = await freshPlugin();
+  const listTools = ["whoami", "list_businesses", "list_roadmap_items", "read_product_roadmap"].map((name) => ({
+    name, description: name, inputSchema: { type: "object" },
+  }));
+  const sample = { businesses: [{ businessId: "biz-1", name: "Meadowlark", status: "active" }] };
+
+  const runCase = async ({ withBootstrap }) => {
+    const provided = new Map();
+    const registered = new Map();
+    const authkit = fakeAuthKit();
+    let listCalls = 0;
+    const mcp = fakeMcp(authkit, {
+      answer: (message) => {
+        if (message.method === "tools/list") return { result: { tools: listTools } };
+        const name = message.params?.name;
+        if (name === "whoami") return { result: { content: [{ type: "text", text: '{"kind":"staff","email":"operator@example.test"}' }] } };
+        if (name === "list_businesses") {
+          listCalls += 1;
+          return { result: { content: [{ type: "text", text: JSON.stringify(sample) }], structuredContent: { data: sample } } };
+        }
+        return { result: { content: [{ type: "text", text: "{}" }] } };
+      },
+    });
+    const net = https({ authkit, mcp });
+    const request = async (input) => {
+      const path = new URL(input.url).pathname;
+      if (withBootstrap && path === "/api/v1/client/bootstrap") {
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ viewer: { data: { kind: "staff", email: "operator@example.test" } }, businesses: sample, reviewQueue: null }),
+        };
+      }
+      return net.request(input);
+    };
+    await signInStore.save(authkit.issue().refresh_token);
+    let cleanup;
+    const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() }, children: children.flat() });
+    apply({
+      pluginOwner: { id: "ai.black4" },
+      react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: () => "id-1", Component: class {} },
+      agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); }, register: () => {} },
+      provide: (name, service) => provided.set(name, service),
+      settingsCards: { register: () => {} },
+      pages: { register: () => {} },
+      panels: { register: () => {} },
+      conversation: { registerLink: () => {}, registerLinkPreview: () => {} },
+      browser: { available: false, View: "browser-view" },
+      effect: (fn) => { const off = fn(); if (off) cleanup = cleanup ? ((a, b) => () => { b(); a(); })(cleanup, off) : off; },
+      host: { request },
+    });
+    t.after(() => cleanup?.());
+    await settle();
+    const roadmap = provided.get("black4Roadmap");
+    const identity = roadmap.snapshot();
+    const answers = await Promise.all([
+      roadmap.call(identity, "list_businesses", {}),
+      roadmap.call(identity, "list_businesses", {}),
+      roadmap.call(identity, "list_businesses", {}),
+    ]);
+    for (const answer of answers) assert.deepEqual(answer, sample);
+    const afterScreens = listCalls;
+    await registered.get("black4_list_businesses").call({}, {}, {});
+    return { afterScreens, afterAgent: listCalls };
+  };
+
+  const fromBootstrap = await runCase({ withBootstrap: true });
+  assert.equal(fromBootstrap.afterScreens, 0, "bootstrap seeds list_businesses so screens make zero MCP calls");
+  assert.equal(fromBootstrap.afterAgent, 1, "agent calls still hit the server directly");
+
+  const withoutBootstrap = await runCase({ withBootstrap: false });
+  assert.equal(withoutBootstrap.afterScreens, 1, "without bootstrap, boot and screens share one MCP call");
+  assert.equal(withoutBootstrap.afterAgent, 2, "agent calls still hit the server directly");
+});

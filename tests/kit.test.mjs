@@ -353,12 +353,6 @@ test("kit: a section's title looks the same on every screen, with or without Buz
   assert.equal(buzzUi(react).PanelHeader({ title: "Query" }).type, controls.PanelHeader);
 });
 
-test("the Roadmap panel's title carries its icon, like every other section", () => {
-  const panels = read("src/roadmap/plugin.js").match(/const panelHeader = h\(ui\.PanelHeader, \{\s*title: [^\n]*/g);
-  assert.equal(panels?.length, 2);
-  for (const panel of panels) assert.match(panel, /glyph: "route"/);
-});
-
 test("kit: a shortcut changes pins independently of opening its destination", () => {
   const { bindBuzzUi, buzzUi } = new Function(read("kit/buzz-ui.js") + "\nreturn { bindBuzzUi, buzzUi };")();
   const react = { createElement: (type, props, ...children) => ({ type, props, children }),

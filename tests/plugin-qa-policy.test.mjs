@@ -308,7 +308,111 @@ test("the settings draft reads lists and caps and refuses bad entries", () => {
   assert.match(bad.errors.allowedChannelIds, /bad/);
 });
 
-test("the Settings card exists only while Core says staff, and losing staff stops a run", async () => {
+test("the Settings card exists only while Core black4Staff says staff, and sign-out withdraws cleanly", async () => {
+  let staff = false;
+  let update;
+  let finish;
+  const cards = new Map();
+  const { policy } = harness({ staff: false });
+  // Matches Core's real black4Staff service shape: attach, isStaff, subscribeStatus (no snapshot/subscribe).
+  const black4Staff = {
+    attach() { return {}; },
+    isStaff: () => staff,
+    subscribeStatus(listener) { update = listener; return () => { update = undefined; }; },
+  };
+  apply({
+    react: { createElement() {}, useId: () => "id", useState: (v) => [typeof v === "function" ? v() : v, () => {}], useSyncExternalStore: () => 0 },
+    navigation: { open() {} },
+    effect(run) { const stop = run(); if (typeof stop === "function") finish = stop; },
+    reflect: { get: (name) => (name === "black4Staff" ? black4Staff : undefined) },
+    on: () => () => {},
+    plugin({ apply: activate }) {
+      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: { register(page) { cards.set(`page:${page.id}`, page); } }, panels: {}, relay: {}, effect() {},
+        plugin({ apply: bar }) { bar({ sidebarSections: { register(card) { cards.set(`sidebar:${card.id}`, card); } } }); } });
+      return { async dispose() { cards.clear(); } };
+    },
+  }, { policy });
+  const setStaff = async (next) => { staff = next; update(); await Promise.resolve(); await Promise.resolve(); };
+  // Signed-out startup with black4Staff does not throw and mounts nothing.
+  assert.equal(cards.size, 0);
+  assert.equal(policy.staff(), false);
+  await setStaff(true);
+  assert.deepEqual([...cards.keys()], [QA_SETTINGS_CARD, "page:plugin-qa", "sidebar:plugin-qa"]);
+  assert.equal(cards.get(QA_SETTINGS_CARD).title, "Black 4 Plugin QA");
+  policy.saveSettings(open);
+  chatSession(policy);
+  // Staff sign-out withdraws cleanly without calling snapshot().
+  await setStaff(false);
+  assert.equal(cards.size, 0);
+  assert.equal(policy.session(), null, "the run stopped with the staff sign-in");
+  assert.equal(policy.staff(), false);
+  finish();
+});
+
+test("when isStaff is present, Plugin QA uses it exclusively and never falls back to snapshot", async () => {
+  let snapshotCalls = 0;
+  let finish;
+  const cards = new Map();
+  const { policy } = harness({ staff: false });
+  const provider = {
+    isStaff: () => false,
+    snapshot: () => { snapshotCalls += 1; return { staff: true }; },
+    subscribeStatus: () => () => {},
+  };
+  apply({
+    react: { createElement() {}, useId: () => "id", useState: (v) => [typeof v === "function" ? v() : v, () => {}], useSyncExternalStore: () => 0 },
+    navigation: { open() {} },
+    effect(run) { const stop = run(); if (typeof stop === "function") finish = stop; },
+    reflect: { get: (name) => (name === "black4Staff" ? provider : undefined) },
+    on: () => () => {},
+    plugin({ apply: activate }) {
+      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: { register(page) { cards.set(`page:${page.id}`, page); } }, panels: {}, relay: {}, effect() {},
+        plugin({ apply: bar }) { bar({ sidebarSections: { register(card) { cards.set(`sidebar:${card.id}`, card); } } }); } });
+      return { async dispose() { cards.clear(); } };
+    },
+  }, { policy });
+  await Promise.resolve();
+  assert.equal(snapshotCalls, 0);
+  assert.equal(cards.size, 0);
+  assert.equal(policy.staff(), false);
+  finish();
+});
+
+test("older Core with attach-only black4Staff falls back to legacy black4Roadmap", async () => {
+  let identity = null;
+  let update;
+  let finish;
+  const cards = new Map();
+  const { policy } = harness({ staff: false });
+  const services = {
+    black4Staff: { attach() { return {}; } },
+    black4Roadmap: { snapshot: () => identity, subscribe(listener) { update = listener; return () => { update = undefined; }; } },
+  };
+  apply({
+    react: { createElement() {}, useId: () => "id", useState: (v) => [typeof v === "function" ? v() : v, () => {}], useSyncExternalStore: () => 0 },
+    navigation: { open() {} },
+    effect(run) { const stop = run(); if (typeof stop === "function") finish = stop; },
+    reflect: { get: (name) => services[name] },
+    on: () => () => {},
+    plugin({ apply: activate }) {
+      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: { register(page) { cards.set(`page:${page.id}`, page); } }, panels: {}, relay: {}, effect() {},
+        plugin({ apply: bar }) { bar({ sidebarSections: { register(card) { cards.set(`sidebar:${card.id}`, card); } } }); } });
+      return { async dispose() { cards.clear(); } };
+    },
+  }, { policy });
+  const signIn = async (next) => { identity = next; update(); await Promise.resolve(); await Promise.resolve(); };
+  assert.equal(cards.size, 0);
+  assert.equal(policy.staff(), false);
+  await signIn({ staff: true });
+  assert.deepEqual([...cards.keys()], [QA_SETTINGS_CARD, "page:plugin-qa", "sidebar:plugin-qa"]);
+  assert.equal(policy.staff(), true);
+  await signIn(null);
+  assert.equal(cards.size, 0);
+  assert.equal(policy.staff(), false);
+  finish();
+});
+
+test("the Settings card still supports legacy black4Roadmap snapshot/subscribe providers", async () => {
   let identity = null;
   let update;
   let finish;
@@ -318,7 +422,7 @@ test("the Settings card exists only while Core says staff, and losing staff stop
     react: { createElement() {}, useId: () => "id", useState: (v) => [typeof v === "function" ? v() : v, () => {}], useSyncExternalStore: () => 0 },
     navigation: { open() {} },
     effect(run) { const stop = run(); if (typeof stop === "function") finish = stop; },
-    reflect: { get: () => ({ snapshot: () => identity, subscribe(listener) { update = listener; return () => { update = undefined; }; } }) },
+    reflect: { get: (name) => (name === "black4Roadmap" ? { snapshot: () => identity, subscribe(listener) { update = listener; return () => { update = undefined; }; } } : undefined) },
     on: () => () => {},
     plugin({ apply: activate }) {
       activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: { register(page) { cards.set(`page:${page.id}`, page); } }, panels: {}, relay: {}, effect() {},

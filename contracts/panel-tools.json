@@ -36,8 +36,6 @@
     "list_standing_work_labels": { "tabs": ["reviews"], "sends": [] },
     "mark_report": { "tabs": ["reports"], "sends": ["businessId", "reviewId", "as"] },
     "review_feedback": { "tabs": ["reviews"], "sends": ["businessId", "limit"] },
-    "list_roadmap_items": { "tabs": ["roadmap"], "sends": ["businessId", "includeDone", "limit"] },
-    "save_roadmap_item": { "tabs": ["roadmap"], "sends": ["businessId", "id", "title", "details", "stage", "kind", "waitingOn", "visibility", "workstream", "decisionOutcome", "archived"] },
     "list_agent_bindings": { "tabs": ["you", "company"], "sends": ["businessId", "personEmail", "includeRevoked"] },
     "get_business_connections": { "tabs": ["tools"], "sends": ["businessId"] },
     "list_integration_catalog": { "tabs": ["tools"], "sends": ["businessId"] },

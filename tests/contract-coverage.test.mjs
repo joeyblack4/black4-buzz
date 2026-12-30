@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { tools } = JSON.parse(readFileSync(join(root, "contracts/panel-tools.json"), "utf8"));
-const sources = readdirSync(join(root, "src"), { recursive: true }).filter((file) => file.endsWith(".js") && file !== join("roadmap", "plugin.js")).map((file) => join(root, "src", file));
+const sources = readdirSync(join(root, "src"), { recursive: true }).filter((file) => file.endsWith(".js")).map((file) => join(root, "src", file));
 // The sign-in and connection part of plugin.js is written by hand, so the built file is read too.
 const core = readFileSync(join(root, "plugins/black4/plugin.js"), "utf8");
 

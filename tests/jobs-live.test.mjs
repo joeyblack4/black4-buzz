@@ -233,6 +233,10 @@ test("a goal or job link card names what it is, and looks again for one just sav
   const gone = card(`${base}?zoom=jobs&item=${encodeURIComponent("job:sw_no")}`);
   gone.draw(); await settle();
   assert.match(words(gone.draw()), /This job isn't in the list/);
+  const roadmap = card(`${base}/roadmap?item=card-42`);
+  const roadmapText = words(roadmap.draw());
+  assert.match(roadmapText, /Jobs Open in the Black 4 panel/);
+  assert.match(roadmapText, /Open/);
 });
 
 test("the workspace is told while words are unsaved, and only then", async () => {

@@ -600,7 +600,7 @@ test("a Core that Black 4 has moved past is told to update, not that the account
 
 test("startup shares one list_businesses answer across Core screens while agent calls stay live", async (t) => {
   const { apply, signInStore } = await freshPlugin();
-  const listTools = ["whoami", "list_businesses", "list_roadmap_items", "read_product_roadmap"].map((name) => ({
+  const listTools = ["whoami", "list_businesses"].map((name) => ({
     name, description: name, inputSchema: { type: "object" },
   }));
   const sample = { businesses: [{ businessId: "biz-1", name: "Meadowlark", status: "active" }] };
@@ -652,14 +652,14 @@ test("startup shares one list_businesses answer across Core screens while agent 
     });
     t.after(() => cleanup?.());
     await settle();
-    const roadmap = provided.get("black4Roadmap");
-    const identity = roadmap.snapshot();
+    const staffBridge = provided.get("black4Staff").attach({ hosts: [], request: async () => {} });
+    t.after(() => staffBridge.dispose());
     const answers = await Promise.all([
-      roadmap.call(identity, "list_businesses", {}),
-      roadmap.call(identity, "list_businesses", {}),
-      roadmap.call(identity, "list_businesses", {}),
+      staffBridge.call("list_businesses", {}),
+      staffBridge.call("list_businesses", {}),
+      staffBridge.call("list_businesses", {}),
     ]);
-    for (const answer of answers) assert.deepEqual(answer, sample);
+    for (const answer of answers) assert.deepEqual(answer.structuredContent?.data, sample);
     const afterScreens = listCalls;
     await registered.get("black4_list_businesses").call({}, {}, {});
     return { afterScreens, afterAgent: listCalls };

@@ -70,7 +70,7 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
     fibers.push(fiber);
     const deadline = Date.now() + 10_000;
     while (fiber.state !== ACTIVE && fiber.state !== FAILED && Date.now() < deadline) await new Promise((done) => setTimeout(done, 20));
-    // Parts started in their own child scope (Black 4's Reviews & Roadmap) register a moment later.
+    // Parts started in their own child scope (Black 4's Reviews) register a moment later.
     const pages = () => registered.filter((entry) => entry.plugin === plugin.id && (entry.kind === "page" || entry.kind === "panel")).length;
     if (fiber.state === ACTIVE && typeof module.reviewsSlot === "function") await until(() => pages() >= 4, 5_000);
     current = "";
@@ -79,7 +79,7 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
       throw new Error(`${plugin.title} threw while starting: ${reason}`);
     }
     expect(fiber.state, `${plugin.title} did not become active in 10 s (a service it injects is missing?)`).toBe(ACTIVE);
-    // Child scopes (e.g. black4-reviews, black4-core-roadmap) must not silently fail and roll back.
+    // Child scopes (e.g. black4-reviews) must not silently fail and roll back.
     const failedChildren: string[] = [];
     const walk = (node: any) => {
       for (const child of node?.children ?? []) {
@@ -94,8 +94,12 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
     else expect(contributed, `${plugin.title} registered nothing`).toBe(true);
     if (plugin.id === "ai.black4") {
       expect(
+        registered.some((entry) => entry.plugin === "ai.black4" && entry.kind === "page" && entry.value.id === "workspace"),
+        "Black 4 Core registered the workspace page",
+      ).toBe(true);
+      expect(
         registered.some((entry) => entry.plugin === "ai.black4" && entry.kind === "page" && entry.value.id === "board"),
-        "Black 4 Core registered the Roadmap board page",
+        "Black 4 Core registered the retired Roadmap compatibility page",
       ).toBe(true);
     }
   });

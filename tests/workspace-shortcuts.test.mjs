@@ -12,8 +12,8 @@ test("customer defaults follow the account until the device has a saved layout",
   const storage = () => ({ getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) });
   const pins = workspacePins(storage);
   const customer = { kind: "customer" };
-  const seven = [...defaults, "home", "roadmap", "agents"];
-  assert.deepEqual(pins.snapshot(customer), seven);
+  const six = [...defaults, "home", "agents"];
+  assert.deepEqual(pins.snapshot(customer), six);
   assert.equal(pins.snapshot(customer), pins.snapshot(customer));
   assert.deepEqual(pins.snapshot({ kind: "staff" }), defaults);
   assert.equal(saved.size, 0);

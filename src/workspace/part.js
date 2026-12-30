@@ -5,7 +5,7 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
+  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
@@ -29,6 +29,15 @@ export function workspaceChatTarget(value) {
     if (!url.search) return { tab: "context", business };
     const doc = url.searchParams.get("doc");
     return keys === "doc" && valid(doc) ? { tab: "context", business, doc } : null;
+  }
+  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap\/?$/.exec(url.pathname);
+  if (retiredRoadmap) {
+    let business;
+    try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
+    if (!valid(business) || business.includes("/")) return null;
+    if (!url.search) return { tab: "jobs", business };
+    const item = url.searchParams.get("item");
+    return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
   }
   if (url.searchParams.size !== 2) return null;
   const work = workMatchUrl(url.href);
@@ -799,8 +808,8 @@ export function installWorkspace(ctx, options) {
   function Shortcuts({ s, conversation, open, showRoster, choices }) {
     const readPins = () => shortcuts.snapshot(s.account);
     const pins = React.useSyncExternalStore(shortcuts.subscribe, readPins, readPins);
-    const destination = id => pageFor(id) ?? (["reviews", "reports", "roadmap"].includes(id)
-      ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id));
+    const destination = id => pageFor(id) ?? (["reviews", "reports"].includes(id)
+      ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id));
     const row = ({ id, label, glyph, ...props }) => ({
       ...props, id, label, icon: h(ui.Glyph, { name: glyph }),
       onClick: () => {
@@ -935,8 +944,8 @@ export function installWorkspace(ctx, options) {
     return h(React.Fragment, null,
       limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
-          destination: ["reviews", "reports", "roadmap"].includes(id)
-            ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
+          destination: ["reviews", "reports"].includes(id)
+            ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id) }))
       : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open })
         : s.choices.length ? h(BusinessPicker, { s })
         : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
@@ -1054,7 +1063,7 @@ export function installWorkspace(ctx, options) {
       return compact ? navigate(pageFor(tab) ?? next) : beside(null, next.route.params);
     };
     const Component = tab === "reviews" ? options.getReviews?.()?.[compact ? "ReviewPanel" : "ReviewsPage"]
-      : tab === "roadmap" ? options.getBoard?.() : pageFor(tab) ? CorePage : views[tab];
+      : pageFor(tab) ? CorePage : views[tab];
     if (!Component) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
     const jobState = tab === "jobs" ? jobVisit(s, reviewVisit ?? nav?.snapshot?.()?.entry?.id) : null;
     const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
@@ -1063,9 +1072,7 @@ export function installWorkspace(ctx, options) {
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
-      // On a mapped customer's full page the original board owns its tabs,
-      // including the public roadmap. The compact reader stays business-specific.
-      workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };
+      workspaceBusiness: business };
     const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Team Agents" : tab === "guide" ? "How it works" : "Business tools");
     const bar = trailing => h(ui.PanelHeader, { title: section, glyph: WORKSPACE_ROWS.find(([id]) => id === tab)?.[2] ?? "key",
       // One business needs no reminder of its name.
@@ -1080,8 +1087,8 @@ export function installWorkspace(ctx, options) {
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
-      // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["work", "home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+      // Goals and Jobs draw their own bar here too. The others keep theirs inside their panes.
+      return ["work", "home", "jobs", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
@@ -1105,7 +1112,8 @@ export function installWorkspace(ctx, options) {
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
-    const params = asked.tab === "team" ? { ...asked, tab: "tools" } : asked;
+    const params = asked.tab === "team" ? { ...asked, tab: "tools" }
+      : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
@@ -1148,7 +1156,7 @@ export function installWorkspace(ctx, options) {
                   description: "Sign in with Google, Microsoft, or email to open your business or start a new one right here.",
                 })),
               h(options.SignInPrompt, { focus: true }),
-              h(ui.Actions, null, ...[["board","Public Roadmap"],["how-agents-work","How Black 4 Works"]]
+              h(ui.Actions, null, ...[["how-agents-work","How Black 4 Works"]]
                 .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
                   onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label))))));
       }
@@ -1160,16 +1168,35 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
       s.account ? null : h(ui.Button, { variant: "prominent",
         onClick: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }, "Connect"),
-      h(ui.Actions, null, ...[["reviews","Reviews"],["reports","Reports"],["board","Roadmap"],["how-agents-work","How Black 4 Works"]]
+      h(ui.Actions, null, ...[["reviews","Reviews"],["reports","Reports"],["how-agents-work","How Black 4 Works"]]
         .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  // Every row of the menu opens, plus two screens reached elsewhere. Buzz refuses a tab that isn't here.
-  // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "agents", "guide"]);
+  // Every row of the menu opens, plus screens reached elsewhere. Buzz refuses a tab that isn't here.
+  // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
+  // and servers still listing roadmap land cleanly.
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
+  // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"
+  // land here and point implementation work to Jobs & Projects without calling
+  // any retired Roadmap APIs.
+  function RetiredRoadmap() {
+    return h(ui.Page, { label: "Roadmap moved to Jobs", header: h(ui.PanelHeader, { title: "Roadmap moved to Jobs", glyph: "clock" }) },
+      h(ui.PanelBody, null,
+        h(ui.EmptyState, {
+          glyph: "clock",
+          title: "Roadmap has retired",
+          description: "Track implementation work as Jobs or Projects in your business workspace.",
+          frame: "none",
+          action: h(ui.Button, { variant: "prominent", onClick: () => navigate(target("jobs")) }, "Open Jobs"),
+        })));
+  }
+  ctx.pages.register({
+    id: "board", title: "Roadmap moved to Jobs", primary: false, placement: "dock", conversationNavigation: true, layout: "workspace",
+    icon: ui.glyphImage("clock"), component: RetiredRoadmap,
+  });
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: ui.glyphImage("columns"), component: Workspace });
   // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:
   // the public URL never supplies a business, content, audience or save action.
@@ -1180,6 +1207,7 @@ export function installWorkspace(ctx, options) {
       const url = new URL(typeof value === "string" ? value : value?.url);
       if (isNewContext(url.href)) return { tab: "context" };
       if (googleAskOf(url.href)) return { tab: "you" };
+      if (url.origin === BLACK4_PANEL_ORIGIN && /^\/roadmap\/?$/.test(url.pathname)) return { tab: "jobs" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
@@ -1374,7 +1402,7 @@ export function installWorkspace(ctx, options) {
       },
     });
     // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,
-    // reporting and roadmap behaviors live in Black 4 MCP so cloud and local
+    // reporting and job behaviors live in Black 4 MCP so cloud and local
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",

@@ -985,7 +985,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   } catch (error) { bridge.report?.(error); }
   own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
   // Someone else's decision can leave this person's queue as it was: an agent may still be waiting to hear it.
-  own(bridge.queue.unchanged?.(() => { void feed.poll(); }) ?? (() => {}));
+  own(bridge.queue.unchanged?.(() => { void store.readMissing(); void feed.poll(); }) ?? (() => {}));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that

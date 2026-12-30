@@ -10,7 +10,7 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
   const listeners = new Set(), businesses = new Map(), inflight = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, checks: new Map(), setups: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, placesEmpty: false, checks: new Map(), setups: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -37,8 +37,11 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
   });
   const loadPlaces = (businessId, { force = false } = {}) => once(`places:${businessId}`, force, async () => {
     const s = stateOf(businessId);
-    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; }
-    catch (error) { s.placesError = dataProblem(error); }
+    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; s.placesEmpty = false; }
+    catch (error) {
+      if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") { s.placesEmpty = true; s.placesError = null; }
+      else s.placesError = dataProblem(error);
+    }
   });
 
   /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */

@@ -209,3 +209,15 @@ test("a source last updated long ago gives a date as people say it", () => {
   assert.ok(said(recent).includes(day(recent)), said(recent));
   assert.doesNotMatch(said(older) + said(recent), /\d{4}-\d\d-\d\d/);
 });
+
+test("Data shows a calm empty state instead of an error when a business has no warehouse yet", async () => {
+  const notProvisioned = Object.assign(new Error("No warehouse provisioned yet."), { serverCode: "warehouse_not_provisioned" });
+  const { store } = rig({
+    get_warehouse_loading: loading(),
+    inspect_warehouse: () => { throw notProvisioned; },
+  });
+  const view = drawn((react) => dataTabScreens(react, store, { permissions: { loading: true, places: true, manage: true, staff: true } }).DataView, { businessId: "larkfield" });
+  const words = await view.text();
+  assert.match(words, /No data connected yet/);
+  assert.doesNotMatch(words, /Retry/);
+});

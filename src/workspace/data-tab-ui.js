@@ -60,6 +60,10 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function Places({ businessId, state, open }) {
+    if (state.placesEmpty && !state.places) {
+      return h(ui.Section, { title: "Where your data lives", glyph: "server" },
+        ui.Caption("No data connected yet. Black 4 sets up your warehouse when your first tool loads."));
+    }
     if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
     if (!state.places) return h(ui.Skeleton, { layout: "list" });
     const { home, connections } = state.places;

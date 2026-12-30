@@ -32,7 +32,11 @@ function explorerStore(call, { now } = {}) {
       patch(businessId, { datasets: datasets.map((d) => ({ ...d, description: d.description || said.get(explorerTableName(d)) || "" })), dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
       void describeReady(businessId, datasets);
     } catch (error) {
-      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+      if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") {
+        patch(businessId, { datasets: [], dataAccess: null, loading: false, error: null });
+      } else {
+        patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+      }
     }
   }
 

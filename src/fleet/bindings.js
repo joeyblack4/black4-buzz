@@ -535,7 +535,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       bindings = await client.listAll(businessId ? { businessId } : {});
     } else {
       const queries = [client.list({})];
-      if (businessId) queries.push(client.list({ businessId }).catch(() => []));
+      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
       const lists = await Promise.all(queries);
       const seen = new Map();
       for (const rows of lists) {
@@ -599,19 +599,22 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       }, () => {}));
     }
     // discover_business_tools contract: { tools: [{ connectionId, connector, catalogId, ... }] }.
-    reads.push(call("discover_business_tools", { businessId }).then((data) => {
-      const discovered = Array.isArray(data?.tools) ? data.tools : [];
-      for (const conn of discovered) {
-        const id = conn?.connectionId;
-        if (!id) continue;
-        const provider = conn.connector || conn.catalogId || undefined;
-        const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
-        if (!names[id]) names[id] = fallbackLabel;
-        if (provider && !providers[id]) providers[id] = provider;
-        if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
-        found.set(id, { id, provider, description: conn.brand ?? undefined });
-      }
-    }, () => {}));
+    // Only staff, admins, or people who can build agents pick business tools; a plain Viewer has no tool list.
+    if (viewer.staff || viewer.admin || viewer.canBuild) {
+      reads.push(call("discover_business_tools", { businessId }).then((data) => {
+        const discovered = Array.isArray(data?.tools) ? data.tools : [];
+        for (const conn of discovered) {
+          const id = conn?.connectionId;
+          if (!id) continue;
+          const provider = conn.connector || conn.catalogId || undefined;
+          const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
+          if (!names[id]) names[id] = fallbackLabel;
+          if (provider && !providers[id]) providers[id] = provider;
+          if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
+          found.set(id, { id, provider, description: conn.brand ?? undefined });
+        }
+      }, () => {}));
+    }
     await Promise.all(reads);
   }
 

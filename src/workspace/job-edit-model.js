@@ -91,11 +91,11 @@ export function jobsAccess(account, businessId) {
   const staff = account?.kind === "staff";
   if (typeof workspaceCan === "function") {
     const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+    return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
   }
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
 /** Who may open the editor: Platform Control checks every save again. */

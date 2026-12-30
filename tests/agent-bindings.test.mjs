@@ -482,6 +482,17 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
   assert.ok(!cardView.canUse.line.includes("conn_"));
   assert.equal(pendingBindingsFor(live.bindings, viewerBuilder.email).length, 1);
   assert.equal(pendingBindingsFor(live.bindings, "other@northwind.example").length, 0);
+
+  // Plain Viewer (not staff, not Admin, cannot build agents): never calls Admin-only list_agent_bindings({ businessId }) or discover_business_tools.
+  const viewerOnly = bindingViewerOf(multiBizAccount, "biz_b");
+  const viewerCalled = [];
+  const viewerLive = await loadLiveBindings(async (name, args) => {
+    viewerCalled.push([name, args]);
+    if (name === "list_agent_bindings" && !args?.businessId) return { bindings: [] };
+    throw new Error(`unexpected call for viewer: ${name} ${JSON.stringify(args)}`);
+  }, { viewer: viewerOnly, businessId: "biz_b" });
+  assert.equal(viewerLive.supported, true);
+  assert.deepEqual(viewerCalled, [["list_agent_bindings", {}]]);
 });
 
 test("agentBuilderScreens with a source getter keeps stable component types across source updates", () => {

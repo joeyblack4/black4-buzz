@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { readRoadmapPage } from "../src/roadmap/plugin.js";
 
 const model = readFileSync(new URL("../src/workspace/home-model.js", import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "");
 const { workGoalFromText, workGoalMore, workGoalText, workGoalFormError } = new Function(`${model}\nreturn { workGoalFromText, workGoalMore, workGoalText, workGoalFormError };`)();
@@ -28,46 +27,6 @@ test("a goal opens for changes as it was written, saves back the same, and isn't
   assert.equal(workGoalFormError("Sell more"), "");
   assert.equal(workGoalFormError("x ".repeat(600)), "", "a new goal can be long");
   assert.match(workGoalFormError("x ".repeat(600), { path: "goals/a.md" }), /under 500 characters/, "a change never writes over the goal's own document");
-});
-
-test("a roadmap too long for one answer is read in smaller pieces, whole and in order", async () => {
-  const rows = Array.from({ length: 180 }, (_, id) => ({ id })), asked = [];
-  const read = async (offset, limit) => {
-    asked.push([offset, limit]);
-    if (limit > 60) throw new Error("list_roadmap_items answered with 284,774 characters of text; it may send at most 200,000, so nothing was sent.");
-    return { items: rows.slice(offset, offset + limit), hasMore: offset + limit < rows.length, total: rows.length };
-  };
-  const held = {}, page = await readRoadmapPage(read, 0, held);
-  assert.deepEqual(page.items, rows.slice(0, 150));
-  assert.equal(page.hasMore, true);
-  assert.equal(page.total, 180);
-  assert.ok(asked.length < 10);
-  asked.length = 0;
-  await readRoadmapPage(read, 0, held);
-  assert.ok(asked.every(([, limit]) => limit <= 60), "a refresh starts with what fitted");
-  const rest = await readRoadmapPage(read, 150, held);
-  assert.deepEqual([rest.items, rest.hasMore], [rows.slice(150), false]);
-});
-
-test("a roadmap that fails for any other reason says so at once, and one ticket too long doesn't loop", async () => {
-  let asked = 0;
-  await assert.rejects(readRoadmapPage(async () => { asked += 1; throw new Error("Black 4 is not connected."); }), /not connected/);
-  assert.equal(asked, 1);
-  await assert.rejects(readRoadmapPage(async () => { asked += 1; throw Object.assign(new Error("no"), { code: "result_too_large" }); }), /no/);
-  assert.ok(asked < 10);
-});
-
-test("a ticket added while the roadmap loads can't make it ask for the same tickets forever", async () => {
-  const row = (id) => ({ id: `t${id}` });
-  let asked = 0;
-  const page = await readRoadmapPage(async (offset, limit) => {
-    asked += 1;
-    assert.ok(asked < 20, "still asking");
-    // Everything after the first answer is what was already read, as when new tickets push the list down.
-    return { items: Array.from({ length: limit }, (_, i) => row(i % 50)), hasMore: true, total: 400 };
-  }, 0, { size: 50 });
-  assert.equal(page.items.length, 50);
-  assert.equal(asked, 3);
 });
 
 test("no screen a customer sees tells them to upload, create a document or open Tools", () => {

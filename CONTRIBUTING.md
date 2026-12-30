@@ -17,8 +17,7 @@ and the rebuilt plugin file.
 
 The provider-specific subscription folders are compatibility builds from those
 same sources. Black 4 Operations (`ai.black4.staff`) is staff-only and lives in
-private `joeyblack4/black4-buzz-staff`, not here. Roadmap is built into Core. Existing Roadmap installations keep
-their board and take precedence if both plugins are enabled.
+private `joeyblack4/black4-buzz-staff`, not here.
 
 ## Local setup & verification
 

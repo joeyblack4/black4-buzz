@@ -1,7 +1,7 @@
 // Match Buzz's device-local plugin pins, without writing to the shell's list.
 // Store only stable IDs. A saved pin never confers access to its destination.
 const DEFAULT_SHORTCUTS = ["context", "jobs", "reviews", "reports"];
-const CUSTOMER_SHORTCUTS = [...DEFAULT_SHORTCUTS, "home", "roadmap", "agents"];
+const CUSTOMER_SHORTCUTS = [...DEFAULT_SHORTCUTS, "home", "agents"];
 const SHORTCUT_KEY = "ai.black4.workspace-pins.v1";
 export function workspacePins(storage = () => globalThis.localStorage, events = globalThis.window) {
   function read() {

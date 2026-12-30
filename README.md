@@ -17,8 +17,9 @@ under `plugins/`:
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
-(Claude, Codex, Gemini, Grok Sub Plugin) and the standalone Roadmap are gone:
-Local Subscriptions carries every provider, and Roadmap is part of Black 4 Core. Buzz
+(Claude, Codex, Gemini, Grok Sub Plugin) and Roadmap are gone:
+Local Subscriptions carries every provider, and implementation work lives in
+Jobs and Projects inside Black 4 Core. Buzz
 records the plugin on each agent, so move an agent made with an old plugin to
 the matching **· Local subscription** type before removing the old plugin.
 
@@ -27,8 +28,7 @@ the matching **· Local subscription** type before removing the old plugin.
 **What you get:** one plugin, **Black 4**. Every agent in your Buzz can use
 Black 4 (goals, context, metrics, skills, Reviews) as you, Reviews shows up
 in Buzz's dock, and **Send to Black 4** (in message menus, Reviews, and
-Settings → Black 4) lets anyone send roadmap requests or product feedback
-straight to Black 4 without installing Roadmap. When an agent posts a
+Settings → Black 4) lets anyone send product feedback straight to Black 4. When an agent posts a
 **Black 4 feedback draft**, replying **Send to Black 4** sends that draft as
 written, with your own sign-in, and shows the receipt under your reply.
 Staff can add **Black 4 Operations** (formerly *Black 4 Staff*; staff-only forever) from **Settings → Black 4** after signing in.
@@ -490,49 +490,6 @@ yet.
 | `canary/` | The Buzz canary: the Buzz API each plugin uses (`contract.json`), checked against Buzz's source by `check.mjs` and by starting the plugins in Buzz's real services (`load.mjs`)., and the Buzz design the UI kit draws with (`design.mjs`). |
 | `kit/` | The Buzz UI kit: Buzz's own design-system primitives, which every plugin screen is drawn with. `npm run kit` stamps it into each plugin. Rules in [kit/README.md](kit/README.md). |
 | `machine/pins.json`, `scripts/check-machine-pins.mjs` | The buzz-acp harness and ACP adapter versions an agent machine runs together, and the check that `machine/setup.sh` agrees. |
-
-## Roadmap
-
-Roadmap is part of **Black 4 Operations** (legacy public copy). Join the
-community's `#roadmap` channel. The board uses that channel's Canvas, with
-four columns: **Now**, **Next**, **Later**, and **Done**. A second channel with
-the same name must be renamed before Roadmap can pick a destination.
-
-- Say **Add that to the roadmap** in a Buzz chat. The desktop plugin captures
-  your accepted send, links the preceding message or reply, and adds it to
-  **Later**. Use **Save to roadmap** in a message's menu to pick a specific
-  message and edit its title, context, and column.
-- From a private channel, DM, or Solo chat, the command adds a private-source
-  card with a generic title. The link to the private conversation stays on the
-  Buzz desktop where the command was handled. To share a title immediately,
-  say **Add that to the roadmap: your shareable title**. Add shareable context
-  in the card before starting a shared work chat.
-- Open a card and choose **Start work chat**. Buzz posts the card's shared
-  context in a dedicated `#roadmap` thread. Reopen the card to return to that
-  thread. If a send is pending, retry from the Buzz device that started it.
-
-The original Canvas stays readable without the plugin. Use the board to edit
-its Roadmap section and Canvas for the surrounding notes. Capture runs on a
-desktop with Roadmap enabled and the community connected. Agent hosts with
-the plugin can also capture a directed request. When the owner asks about the
-roadmap in its channel, agents can call `roadmap_search` with the request's
-message ID to find work by title, keywords, card ID, or column, including
-Done. Search before suggesting new work and reuse a card
-if it already covers the request. Saves return an existing card for a
-repeated request, source message, or matching title, including concurrent
-captures. Separately worded requests can still describe the same work.
-
-With both **Black 4** and **Roadmap** installed, signed-in customers can open
-the **Black 4 Roadmap** from their own community, or switch to **Community
-roadmap** to work on their own board. A customer can choose **Send to Black 4**
-from the board or a message. An agent's feedback draft can fill the form for
-the customer to edit and send.
-
-In Black 4's source community, staff with write access to `#roadmap` use
-**Publish board** to share every card's title, context and column with signed-in
-customers. Publish again after board changes. The **Feedback inbox** is visible
-to staff and keeps reports out of the customer board until staff add a
-shareable card and publish it.
 
 ## Reviews
 

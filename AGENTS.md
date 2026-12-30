@@ -55,7 +55,7 @@ repository keeps.
 - **Cloud and local agent parity:** headless cloud/machine agents (`buzz-acp`
   via `machine/agentctl`) do not load desktop Buzz plugins and never receive
   `ctx.agents.addInstructions(...)`. Never put shared Black 4 agent behavior
-  (reporting style, saved-URL posting, roadmap workflow or MCP rules) only in a
+  (reporting style, saved-URL posting, jobs workflow or MCP rules) only in a
   desktop plugin. Put shared behaviors in Black 4 MCP (`black4-retail-edge`,
   ADR-023) and return canonical `url` fields from MCP operations; reserve
   `ctx.agents.addInstructions` strictly for desktop-plugin-local tools or

@@ -14,7 +14,7 @@ const EMPTY_SNAPSHOT = Object.freeze({
 
 const BLACK4_APP_WORKSPACE_TABS = new Set([
   "team", "tools", "data", "company", "you", "jobs", "home",
-  "reports", "context", "reviews", "roadmap", "agents", "guide",
+  "reports", "context", "reviews", "agents", "guide",
 ]);
 
 // Plugin IDs describe a consumer. The host does not authenticate them here.

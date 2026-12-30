@@ -25,7 +25,6 @@ function walkJs(dir) {
  */
 const ALLOWED_DESKTOP_INSTRUCTIONS = new Map([
   ["src/workspace/part.js", new Set(["context-new"])],
-  ["src/roadmap/plugin.js", new Set(["roadmap-capture"])],
 ]);
 
 const FORBIDDEN_SHARED_PATTERNS = [

@@ -24,7 +24,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
     let closing = Promise.resolve();
     let pending = false;
     let stopped = false;
-    const allowed = () => !stopped && authority?.snapshot()?.staff === true;
+    const allowed = () => !stopped && (authority?.isStaff?.() === true || authority?.snapshot()?.staff === true);
     const withdraw = () => {
       policy.setStaff(false);
       if (!scope) return;
@@ -70,17 +70,17 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
       }).catch((error) => console.warn("[Black 4 Plugin QA] Could not start", error));
     };
     const bind = () => {
-      const next = ctx.reflect.get("black4Roadmap");
+      const next = ctx.reflect.get("black4Staff") ?? ctx.reflect.get("black4Roadmap");
       if (next !== authority) {
         stop();
         withdraw();
         authority = next;
-        stop = authority?.subscribe(update) ?? (() => {});
+        stop = authority?.subscribeStatus?.(update) ?? authority?.subscribe?.(update) ?? (() => {});
       }
       update();
     };
     const off = ctx.on("internal/service", (name) => {
-      if (name === "black4Roadmap") bind();
+      if (name === "black4Staff" || name === "black4Roadmap") bind();
     });
     bind();
     return () => {

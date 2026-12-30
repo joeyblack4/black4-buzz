@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -139,7 +139,7 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
   const ctx = { ...sim.ctx, react: { createElement: () => null }, pages:{ register:p=>pages.push(p) }, effect:()=>{} };
   const scope = installWorkspace(ctx, { ...sim, legacyStaff: () => legacy, call:async()=>({businesses:[a,b]}), sections:{registerCard:card=>{cards.push(card);return ()=>cards.pop()}} });
   await tick();
-  assert.deepEqual(pages.map(p=>[p.title,p.primary]),[["Black 4",false]]);
+  assert.deepEqual(pages.map(p=>[p.title,p.primary]),[["Roadmap moved to Jobs",false],["Black 4",false]]);
   assert.equal(cards.length,1);
   legacy = true;
   scope.syncCard();
@@ -147,8 +147,10 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
   legacy = false;
   scope.syncCard();
   assert.equal(cards.length,1);
-  assert.equal(pages[0].route.validate({tab:"jobs"}),true);
-  assert.equal(pages[0].route.validate({tab:"staff"}),false);
+  const workspacePage = pages.find(p => p.id === "workspace");
+  assert.equal(workspacePage.route.validate({tab:"jobs"}),true);
+  assert.equal(workspacePage.route.validate({tab:"roadmap"}),true);
+  assert.equal(workspacePage.route.validate({tab:"staff"}),false);
   sim.switchTo(a,null);
   assert.deepEqual(cards.map(c => c.title), ["Black 4"]);
   assert.ok(!cards[0].actions.some(a => a.id === "tools"));
@@ -175,18 +177,18 @@ test("All Features pins the seven available customer shortcuts for admins and me
     return shortcuts.type(shortcuts.props).children;
   };
   const labels = rows => rows.map(row => row.props.label);
-  const seven = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Roadmap", "Team Agents"];
+  const six = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Team Agents"];
   for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }] }]) {
     sim.switchTo(a, person);
     await tick();
     const sidebar = render();
-    assert.deepEqual(labels(sidebar), [...seven, "All Features"]);
+    assert.deepEqual(labels(sidebar), [...six, "All Features"]);
     const menu = sidebar.at(-1).props;
-    assert.deepEqual(menu.rows.filter(row => row.pinned).map(row => row.label), seven);
+    assert.deepEqual(menu.rows.filter(row => row.pinned).map(row => row.label), six);
     assert.equal(menu.footer.label, "How it works");
   }
   registered = [];
-  assert.deepEqual(labels(render()), [...seven.slice(0, -1), "All Features"]);
+  assert.deepEqual(labels(render()), [...six.slice(0, -1), "All Features"]);
   scope.dispose();
 });
 
@@ -229,13 +231,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "You", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "workspace", "black4-agents", "how-agents-work"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "workspace", "how-agents-work"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -631,7 +633,7 @@ test("Activity cards and sidebar share the focused thread even after a tab cover
   target = activity; changed();
   changedFocus();
   focus = undefined; changedFocus();
-  for (const tab of ["home","context","jobs","reviews","reports","roadmap"]) {
+  for (const tab of ["home","context","jobs","reviews","reports"]) {
     const visit = await click(tab);
     assert.equal(visit.channelId,"new");
     assert.equal(visit.inline,thread.threadId);
@@ -709,7 +711,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "You", "Team Agents", "How it works"]);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
@@ -1171,5 +1173,34 @@ test("job threads use centered history visits and prefer a verified shared chann
   assert.equal((await threads.openChannelBesidePanel({ ...request, channelId: "remote" })).ok, true);
   assert.equal(history[index].scope.communityOrigin, "https://brook.example.test");
   assert.equal(history[index].detail, undefined);
+  scope.dispose();
+});
+
+test("retired Roadmap links, saved pins, and board routes land cleanly in Jobs without calling Roadmap tools", async () => {
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap"), { tab: "jobs", business: "b1" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?item=card-42"), { tab: "jobs", business: "b1" });
+  assert.equal(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?evil=1"), null);
+
+  const sim = harness();
+  const pages = new Map();
+  let panel;
+  const ctx = {
+    ...sim.ctx,
+    react: { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }), useSyncExternalStore: (_, read) => read() },
+    pages: { register: p => { pages.set(p.id, p); }, snapshot: () => [...pages.values()] },
+    panels: { register: p => { panel = p; } },
+    effect() {},
+  };
+  const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a] }), sections: { registerCard() {} }, lookup: () => null });
+  await tick();
+  assert.equal(panel.matches("https://app.black4.ai/roadmap"), true);
+  assert.equal(panel.matches("https://app.black4.ai/businesses/b1/roadmap"), true);
+  assert.equal(panel.matches("https://app.black4.ai/buzz-workspace?tab=roadmap"), true);
+  const board = pages.get("board");
+  assert.ok(board, "compatibility board page stays registered for old Buzz bookmarks");
+  assert.equal(board.primary, false);
+  const rendered = JSON.stringify(board.component());
+  assert.match(rendered, /Roadmap has retired/);
+  assert.match(rendered, /Open Jobs/);
   scope.dispose();
 });

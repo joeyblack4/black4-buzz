@@ -6,11 +6,11 @@ export function companyPermissions(account, businessId) {
   const staff = account?.kind === "staff";
   if (typeof workspaceCan === "function") {
     const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+    return { staff, brand: has("business:manage") };
   }
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+  return { staff, brand: has("business:manage") };
 }
 
 const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);

@@ -110,7 +110,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
       state.notice?.tone === "problem" && !state.notice.for ? h(ui.Failure, { message: state.notice.text }) : null,
       ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
         return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
-          description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name. Who invoices are made out to is under Billing." : undefined,
+          description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
           onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
       dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),

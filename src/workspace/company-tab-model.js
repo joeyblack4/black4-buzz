@@ -3,16 +3,16 @@
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
-  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools, billing and every Review.",
-    can: "Invite and remove people, connect tools, manage billing, approve any Review, and do everything the other roles can.", cannot: null },
+  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools and every Review.",
+    can: "Invite and remove people, connect tools, approve any Review, and do everything the other roles can.", cannot: null },
   { id: "business-reviewer", name: "Reviewer", a: "a Reviewer", summary: "Works with agents and approves any Review.",
-    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people, tools or billing." },
+    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people or tools." },
   { id: "business-teammate", name: "Teammate", a: "a Teammate", summary: "Works with agents and decides only their own Reviews.",
-    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people, tools or billing." },
+    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people or tools." },
   { id: "business-viewer", name: "Viewer", a: "a Viewer", summary: "Sees results and Reviews. Changes nothing.",
     can: "Read Context, data and Reviews.", cannot: "Ask agents for work, decide Reviews or change anything." },
 ]);
@@ -219,7 +219,6 @@ export function companyPlace(params = {}, manage = false) {
   const { section, view, person, invitation, request, agent, brand, item, group } = params;
   if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
-  if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "details") return { section };
   if (section === "roles" || !manage) return { section: "roles" };
   return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};

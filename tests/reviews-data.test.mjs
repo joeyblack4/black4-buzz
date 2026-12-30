@@ -863,3 +863,73 @@ test("the checks on a review's work: this item's and the whole page's, what need
   assert.equal(reviewChecks({}, { key: "hero" }), null, "a customer's view carries none");
   assert.deepEqual(reviewChecks({ checks: { findings: [] } }, { key: "hero" }), { warnings: 0, findings: [] });
 });
+
+/** The queue without the bakery's named items: decided on a phone, or past the end of a capped list. */
+const without = (...keys) => ({ ...QUEUE, reviews: QUEUE.reviews.map((review) => ({ ...review, items: review.items.filter((item) => !keys.includes(item.key)) })).filter((review) => review.items.length) });
+const BAKERY = { businessId: "business-crumb", assetId: "rv_bakery" };
+const opens = (calls) => calls.filter((entry) => entry.name === "open_review").length;
+
+test("a decision made on a phone clears here: what the queue stops listing is read again, once", async () => {
+  let decided = {};
+  const { store, calls } = data({ review: () => bakery({ decided }) });
+  store.noteQueue(QUEUE);
+  await store.open(BAKERY);
+  store.noteQueue(QUEUE);
+  await settle();
+  assert.equal(opens(calls), 1, "still listed: nothing is read again");
+  assert.equal(store.canDecide(store.cachedReview("business-crumb", "rv_bakery"), store.cachedReview("business-crumb", "rv_bakery").items[0]), true);
+
+  decided = { hero: { verdict: "approved", reviewer: "Pat" } };
+  store.noteQueue(without("hero"));
+  await settle();
+  assert.equal(opens(calls), 2);
+  const [hero, price] = store.cachedReview("business-crumb", "rv_bakery").items;
+  assert.equal(hero.decision.verdict, "approved");
+  assert.equal(store.canDecide(store.cachedReview("business-crumb", "rv_bakery"), hero), false, "its Approve can't be pressed any more");
+  assert.equal(store.canDecide(store.cachedReview("business-crumb", "rv_bakery"), price), true, "the one still waiting stays");
+  store.noteQueue(without("hero"));
+  await store.readMissing();
+  assert.equal(opens(calls), 2, "a decided one is never asked for again");
+});
+
+test("a review past the end of a capped queue still waits: read again once, not at every poll", async () => {
+  const { store, calls } = data();
+  await store.open(BAKERY);
+  store.noteQueue(without("hero", "price"));
+  await settle();
+  assert.equal(opens(calls), 2);
+  assert.equal(store.cachedReview("business-crumb", "rv_bakery").items[0].decidable, true, "missing from the list is not decided");
+  store.noteQueue(without("hero", "price"));
+  await store.readMissing();
+  assert.equal(opens(calls), 2);
+  // Listed, then gone: new news, so it is asked again.
+  store.noteQueue(QUEUE);
+  store.noteQueue(without("hero", "price"));
+  await settle();
+  assert.equal(opens(calls), 3);
+});
+
+test("a review that couldn't be read again is tried at the next poll, and one Black 4 no longer has is dropped", async () => {
+  let answer = null;
+  const { store, calls } = data({ open_review: () => answer?.() ?? tool(bakery(), { decisionTokens: {}, previews: {}, beforePreviews: {} }) });
+  await store.open(BAKERY);
+  answer = () => { throw new Error("offline"); };
+  store.noteQueue(without("hero", "price"));
+  await settle();
+  assert.equal(opens(calls), 2);
+  assert.ok(store.cachedReview("business-crumb", "rv_bakery"), "a failed read takes nothing away");
+  answer = () => refusal("review_not_found");
+  await store.readMissing();
+  assert.equal(opens(calls), 3, "a quiet poll tries again");
+  assert.equal(store.cachedReview("business-crumb", "rv_bakery"), null);
+});
+
+test("a decision being sent from here is left alone when the queue stops listing it", async () => {
+  const { store, calls } = data();
+  store.noteQueue(QUEUE);
+  const review = await store.open(BAKERY);
+  assert.equal(store.propose({ review, item: review.items[0], verdict: "approved" }).state, "pending");
+  store.noteQueue(without("hero"));
+  await settle();
+  assert.equal(opens(calls), 1, "its receipt speaks for it, Undo included");
+});

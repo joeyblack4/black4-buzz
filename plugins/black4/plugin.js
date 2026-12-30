@@ -8595,6 +8595,8 @@ const REVIEW_CONFLICTS = Object.freeze(["stale_review", "decision_exists"]);
 const REVIEW_TOKEN_CODES = Object.freeze(["decision_token_expired", "decision_token_used", "decision_token_invalid", "decision_token_required"]);
 /** Decisions sent at once at most, leaving room for interactive reads. */
 const REVIEW_PARALLEL = 3;
+/** Reviews read again after one poll at most, when the queue stops listing what a card still shows as waiting. */
+const REVIEW_MISSING_READS = 12;
 const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejected"]);
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
@@ -9540,6 +9542,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
+  const missingRead = new Set(); // `${item id}@${version}` missing from the queue and already read again for it
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture?, phoneCapture?, beforePhoneCapture? }: the platform's pictures of the page (desktop size, and phone size for a narrow card)
@@ -9648,13 +9651,51 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     return gone ? { ...value, total: Math.max(0, (value.total ?? gone) - gone), reviews } : { ...value, reviews };
   };
 
+  /** A card here that still waits, and that the queue no longer lists, was probably decided somewhere else: on a phone, on
+   * the website or by someone else. The queue is capped, so that is never assumed: the review is read again, once until
+   * the queue lists it again. What the last answer (`before`) listed goes first. */
+  const readMissing = async (before = null) => {
+    if (!queue || disposed) return;
+    const at = epoch;
+    const idsIn = (value) => new Set((value?.reviews ?? []).flatMap((review) => (review.items ?? []).map((item) => reviewItemId(review.businessId, review.assetId, item.key))));
+    const listedNow = idsIn(queue), listedBefore = idsIn(before);
+    const missing = [];
+    for (const { data } of [...reviews.values()].reverse()) {
+      const marks = [];
+      let was = false;
+      for (const item of data.items ?? []) {
+        const id = reviewItemId(data.businessId, data.assetId, item.key), mark = `${id}@${item.version}`;
+        if (listedNow.has(id)) { missingRead.delete(mark); continue; }
+        // One decided here has a receipt, which already speaks for it.
+        if (item.decidable !== true || reviewIsReport(data, item) || reviewItemGone(data, item) || receipts.has(id) || missingRead.has(mark)) continue;
+        marks.push(mark);
+        was ||= listedBefore.has(id);
+      }
+      if (marks.length) missing.push({ data, marks, was });
+    }
+    const due = missing.sort((a, b) => Number(b.was) - Number(a.was)).slice(0, REVIEW_MISSING_READS);
+    for (const { marks } of due) for (const mark of marks) missingRead.add(mark);
+    await Promise.all(Array.from({ length: REVIEW_PARALLEL }, async () => {
+      for (let next = due.shift(); next && isCurrent(at); next = due.shift()) {
+        const { businessId, assetId } = next.data;
+        try { await open({ businessId, assetId }, { fresh: true }); } catch (error) {
+          if (!isCurrent(at)) return;
+          if (error?.serverCode === "review_not_found") { reviews.delete(reviewAssetKey(businessId, assetId)); changed(); }
+          else for (const mark of next.marks) missingRead.delete(mark); // couldn't be read: the next poll tries again
+        }
+      }
+    }));
+  };
+
   const noteQueue = (value) => {
     if (!value || value.kind !== "black4_review_queue") return;
     value = squared(value);
+    const before = queue;
     queue = value;
     for (const review of value.reviews ?? []) remember(review.assetId, review.businessId);
     for (const entry of [...(value.blocked ?? []), ...(value.stalled ?? [])]) remember(entry.assetId, entry.businessId);
     changed();
+    void readMissing(before);
     // The narrower answers follow the whole queue's poll.
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
@@ -10264,7 +10305,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    noteQueue, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -10311,7 +10352,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -13502,7 +13543,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   } catch (error) { bridge.report?.(error); }
   own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
   // Someone else's decision can leave this person's queue as it was: an agent may still be waiting to hear it.
-  own(bridge.queue.unchanged?.(() => { void feed.poll(); }) ?? (() => {}));
+  own(bridge.queue.unchanged?.(() => { void store.readMissing(); void feed.poll(); }) ?? (() => {}));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that

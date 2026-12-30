@@ -376,6 +376,23 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
   assert.equal(wakes[0].root, root);
 });
 
+test("a card in chat clears once its decision is made somewhere else, such as on a phone", async (t) => {
+  const waits = [], real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 60_000 ? (waits.push(fn), 0) : real(fn, ms, ...rest));
+  t.after(() => { globalThis.setTimeout = real; });
+  let elsewhere = false;
+  const a = await app(t, { stateful: true, queue: (queue) => (elsewhere ? { ...queue, reviews: queue.reviews.map((review) => ({ ...review, items: review.items.filter((item) => item.key !== "hero") })) } : queue) });
+  const card = () => a.expand(a.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  for (let i = 0; i < 6; i += 1) { card(); await settle(); }
+  assert.ok(a.button(card(), "Approve"), "it waits here");
+  Object.assign(a.reviews.review.items[0], { decidable: false, status: "decided", decision: { id: "dec_phone", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null } });
+  elsewhere = true;
+  assert.ok(a.button(card(), "Approve"), "nothing here has heard yet");
+  waits.splice(0).forEach((fn) => fn());
+  await settle(); await settle();
+  assert.equal(card(), null, "gone within one poll, with no click");
+});
+
 test("the message card: two review links share one card, the first one open with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {

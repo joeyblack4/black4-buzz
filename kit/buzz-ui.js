@@ -534,7 +534,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
       background: transparent ? "transparent" : undefined,
       borderBottom: "1px solid var(--border-standard)" } },
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(children)) : each(children),
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
@@ -1742,6 +1742,8 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   const appleWebKit = () => typeof navigator !== "undefined" && /^(Mac|iPhone|iPad|iPod)/.test(navigator.platform ?? "")
     && /AppleWebKit/.test(navigator.userAgent ?? "") && !/Chrome|Chromium|Edg/.test(navigator.userAgent ?? "");
+  /** Keys are worth naming where there are keys: not on a phone. */
+  const keyHint = (text) => typeof matchMedia === "function" && matchMedia("(hover: none)").matches ? null : Caption(text);
   const stillMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   /** Buzz's avatar pack for a picture (its poster URL), if it is one. */
   const packOf = (picture) => AVATARS.find((avatar) => avatar.url === String(picture ?? "").split("#", 1)[0]);
@@ -3030,6 +3032,6 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
-    Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
+    Title, Heading, Paragraph, Caption, keyHint, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

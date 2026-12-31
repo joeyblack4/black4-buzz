@@ -6178,7 +6178,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
       background: transparent ? "transparent" : undefined,
       borderBottom: "1px solid var(--border-standard)" } },
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(children)) : each(children),
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
@@ -7386,6 +7386,8 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   const appleWebKit = () => typeof navigator !== "undefined" && /^(Mac|iPhone|iPad|iPod)/.test(navigator.platform ?? "")
     && /AppleWebKit/.test(navigator.userAgent ?? "") && !/Chrome|Chromium|Edg/.test(navigator.userAgent ?? "");
+  /** Keys are worth naming where there are keys: not on a phone. */
+  const keyHint = (text) => typeof matchMedia === "function" && matchMedia("(hover: none)").matches ? null : Caption(text);
   const stillMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   /** Buzz's avatar pack for a picture (its poster URL), if it is one. */
   const packOf = (picture) => AVATARS.find((avatar) => avatar.url === String(picture ?? "").split("#", 1)[0]);
@@ -8674,7 +8676,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
-    Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
+    Title, Heading, Paragraph, Caption, keyHint, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
 // ---- end buzz-ui kit ----
@@ -11355,6 +11357,7 @@ function reviewScreens(React, store, bridge) {
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
     const copyUrl = review ? reviewLink({ assetId: review.assetId, itemKey: item?.key, version: item?.version }) : null;
+    const steps = step?.previous || step?.next; // Nothing else in the list: no arrows, which on a phone take the row's room.
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
@@ -11363,8 +11366,8 @@ function reviewScreens(React, store, bridge) {
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         copyUrl ? h(CopyLinkButton, { key: "copy-link", url: copyUrl, large: true }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
-        step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
-        step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
+        steps ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
+        steps ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         ...accountActions,
       ].filter(Boolean) });
     // Each decision opens at its top, never as far down as the last one was read, so its question is seen before Approve.
@@ -13477,7 +13480,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
     const listFooter = picks.pending ? null : lane === "follow" ? removal.bar : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
-      ? ui.Caption("J / K step · A approve · C changes")
+      ? ui.keyHint("J / K step · A approve · C changes")
       : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
@@ -30146,7 +30149,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption(canMark ? "J / K step · D done" : "J / K step") : undefined,
+        listFooter: shown.length ? ui.keyHint(canMark ? "J / K step · D done" : "J / K step") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,

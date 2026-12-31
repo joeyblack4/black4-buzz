@@ -579,6 +579,7 @@ function reviewScreens(React, store, bridge) {
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
     const copyUrl = review ? reviewLink({ assetId: review.assetId, itemKey: item?.key, version: item?.version }) : null;
+    const steps = step?.previous || step?.next; // Nothing else in the list: no arrows, which on a phone take the row's room.
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
@@ -587,8 +588,8 @@ function reviewScreens(React, store, bridge) {
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         copyUrl ? h(CopyLinkButton, { key: "copy-link", url: copyUrl, large: true }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
-        step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
-        step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
+        steps ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
+        steps ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         ...accountActions,
       ].filter(Boolean) });
     // Each decision opens at its top, never as far down as the last one was read, so its question is seen before Approve.

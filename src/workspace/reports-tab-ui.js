@@ -682,7 +682,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption(canMark ? "J / K step · D done" : "J / K step") : undefined,
+        listFooter: shown.length ? ui.keyHint(canMark ? "J / K step · D done" : "J / K step") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,

@@ -168,7 +168,7 @@ function draw(options, answers, params) {
   const { store, calls } = rig(answers);
   return { calls, store, ...drawn((react) => companyTabScreens(react, store, options).CompanyView, { businessId: "larkfield", params: params ?? {}, openExternal() {} }) };
 }
-const writes = (screen) => screen.calls.filter(([name]) => !name.startsWith("list_"));
+const writes = (screen) => screen.calls.filter(([name]) => !name.startsWith("list_") && name !== "get_person_access");
 
 test("a role changes only after a confirmation that names the person and the role", async () => {
   const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }, { list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin" }), member("sam", { name: "Sam Lee" })] }) }, { person: "om_sam" });
@@ -617,4 +617,218 @@ test("removing a person with multiple sign-ins revokes every membership, reports
   assert.match(lostReplyRig.store.stateOf("larkfield").notice.text, /didn't get a reply confirming removal of pat\.alt@larkfield\.example/i);
   assert.doesNotMatch(lostReplyRig.store.stateOf("larkfield").notice.text, /still ha(?:s|ve) access/i);
   assert.doesNotMatch(lostReplyRig.store.stateOf("larkfield").notice.text, /no longer has access/i);
+});
+
+const samplePersonAccess = (over = {}) => ({
+  businessId: "larkfield",
+  person: { id: "user_sam", name: "Sam Lee", email: "sam@larkfield.example", status: "active", role: { slug: "business-reviewer", name: "Reviewer" } },
+  screens: [
+    { id: "work", shown: true, why: "Work is shown to every active member." },
+    { id: "context", shown: true, why: "Reviewers can read business context." },
+    { id: "home", shown: true, why: "Goals is shown to every active member." },
+    { id: "jobs", shown: true, why: "Reviewers can view jobs." },
+    { id: "reviews", shown: true, why: "Reviewers can approve work in Reviews." },
+    { id: "reports", shown: true, why: "Reviewers can read Reports." },
+    { id: "tools", shown: true, why: "Reviewers can inspect connected Tools." },
+    { id: "data", shown: true, why: "Reviewers can inspect Data." },
+    { id: "company", shown: false, why: "Only Admins manage Company settings." },
+    { id: "team", shown: false, why: "Agent building isn't switched on for them." },
+    { id: "roadmap", shown: true, why: "Roadmap is shown to every active member." },
+    { id: "you", shown: true, why: "You is shown to every signed-in person." },
+  ],
+  tools: {
+    known: true,
+    list: [
+      { connectionId: "shop", label: "Shopify", level: "work", why: "Granted read and edit by the Store team." },
+      { connectionId: "ads", label: "Meta Ads REST", level: "look", why: "Granted read only personally." },
+      { connectionId: "ga", label: "GA4", level: "numbers", why: "Limited to reports only." },
+      { connectionId: "klaviyo", label: "Klaviyo", level: "none", why: "Not included in their tool grants." },
+    ],
+  },
+  data: {
+    known: true,
+    areas: ["orders", "traffic"],
+    records: false,
+    why: "Their groups' data settings apply to them: only 2 data areas; single records are for the people who run the business.",
+  },
+  agents: { build: false, why: "It isn't switched on for them; an Admin can do that in Company → People." },
+  businessMap: { level: "view", why: "Viewing Business Map was given to them personally; the Reviewer role alone has none." },
+  ...over,
+});
+
+test("Person shows server get_person_access in menu order with tools, data, agents, Business Map and every why", async () => {
+  const screen = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: access({
+        memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { name: "Sam Lee" })],
+        toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
+      }),
+      get_person_access: () => samplePersonAccess(),
+    },
+    { person: "om_sam" },
+  );
+  const text = await screen.text();
+  assert.deepEqual(
+    screen.calls.filter(([name]) => name === "get_person_access").map(([, args]) => args),
+    [{ businessId: "larkfield", person: "user_sam" }],
+  );
+  assert.match(text, /What they see in Black 4/);
+  // Screens stay in server menu order.
+  const order = ["Work", "Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Team", "Roadmap", "You"];
+  let cursor = text.indexOf("Screens");
+  assert.ok(cursor >= 0);
+  for (const label of order) {
+    const next = text.indexOf(label, cursor);
+    assert.ok(next > cursor, `expected screen ${label} after offset ${cursor}`);
+    cursor = next + label.length;
+  }
+  assert.match(text, /Only Admins manage Company settings\./);
+  assert.match(text, /Shopify.*Granted read and edit by the Store team\..*Read and edit/);
+  assert.match(text, /Meta Ads.*Granted read only personally\..*Read only/);
+  assert.match(text, /GA4.*Limited to reports only\..*Reports only/);
+  assert.match(text, /Klaviyo.*Not included in their tool grants\..*No access/);
+  assert.match(text, /orders, traffic.*Their groups' data settings apply to them.*Totals only/);
+  assert.match(text, /Cloud agents.*It isn't switched on for them.*Off/);
+  assert.match(text, /Business Map.*Viewing Business Map was given to them personally.*View/);
+  assert.doesNotMatch(text, /Tools they can use/, "client-computed duplicate hides once server access loads");
+
+  // All data areas + single records + admin agent-building + edit Business Map.
+  const adminScreen = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" })] }),
+      get_person_access: () => samplePersonAccess({
+        person: { id: "user_pat", name: "Pat Doe", email: "pat@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
+        data: { known: true, areas: "all", records: true, why: "No data limits are set for this business, so they see every data area; they run the business, so they can also open single orders, customers and records." },
+        agents: { build: true, why: "Admins can always build agents." },
+        businessMap: { level: "edit", why: "Their role, Admin, includes editing Business Map." },
+      }),
+    },
+    { person: "om_pat" },
+  );
+  const adminText = await adminScreen.text();
+  assert.match(adminText, /What you see in Black 4/);
+  assert.match(adminText, /All data areas.*Includes single records/);
+  assert.match(adminText, /Cloud agents.*Admins can always build agents\..*Can build/);
+  assert.match(adminText, /Business Map.*Their role, Admin, includes editing Business Map\..*Edit/);
+});
+
+test("Person shows server sentences for unknown tools and data, never collapsing them to no access", async () => {
+  const screen = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      get_person_access: () => samplePersonAccess({
+        tools: { known: false, why: "Not known yet. They may have only just joined, or still need to confirm their email." },
+        data: { known: false, why: "Data settings couldn't be read just now, so which data areas they see is unknown." },
+      }),
+    },
+    { person: "om_sam" },
+  );
+  const text = await screen.text();
+  assert.match(text, /Tool access.*Not known yet\. They may have only just joined, or still need to confirm their email\..*Unknown/);
+  assert.match(text, /Data areas.*Data settings couldn't be read just now, so which data areas they see is unknown\..*Unknown/);
+  assert.doesNotMatch(text, /No tools are connected yet/);
+  assert.doesNotMatch(text, /No data areas/);
+  assert.doesNotMatch(text, /All data areas/);
+});
+
+test("stale, mismatched, unsupported, and failed get_person_access reads never display wrong or pre-edit explanations", async () => {
+  // 1. Mismatched businessId or person.id is rejected as an error and never rendered.
+  const wrongBiz = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example" },
+    { get_person_access: () => samplePersonAccess({ businessId: "other-biz" }) },
+    { person: "om_sam" },
+  );
+  const wrongBizText = await wrongBiz.text();
+  assert.match(wrongBizText, /unexpected access answer/i);
+  assert.doesNotMatch(wrongBizText, /Granted read and edit by the Store team/);
+
+  const wrongPerson = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example" },
+    { get_person_access: () => samplePersonAccess({ person: { id: "user_pat", name: "Pat", email: "pat@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } } }) },
+    { person: "om_sam" },
+  );
+  const wrongPersonText = await wrongPerson.text();
+  assert.match(wrongPersonText, /unexpected access answer/i);
+  assert.doesNotMatch(wrongPersonText, /Granted read and edit by the Store team/);
+
+  // 2. Older server returning unknown_tool falls back quietly to existing tools section.
+  const older = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example" },
+    {
+      list_customer_access: access({ toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] } }),
+      get_person_access: () => refuse("unknown_tool", "No tool get_person_access"),
+    },
+    { person: "om_sam" },
+  );
+  const olderText = await older.text();
+  assert.doesNotMatch(olderText, /What they see in Black 4/);
+  assert.doesNotMatch(olderText, /No tool get_person_access/);
+  assert.match(olderText, /Tools they can use/);
+
+  // 3. Out-of-order responses: older slow reply never overwrites a newer reply.
+  const resolvers = [];
+  const { store } = rig({
+    get_person_access: () => new Promise((done) => resolvers.push(done)),
+  });
+  const first = store.loadPersonAccess("larkfield", "user_sam", { force: true });
+  const second = store.loadPersonAccess("larkfield", "user_sam", { force: true });
+  resolvers[1](samplePersonAccess({ agents: { build: true, why: "Newer answer won." } }));
+  await second;
+  resolvers[0](samplePersonAccess({ agents: { build: false, why: "Stale answer lost." } }));
+  await first;
+  assert.equal(store.stateOf("larkfield").personAccess.get("user_sam").data.agents.why, "Newer answer won.");
+
+  // 4. Editing a person's role clears stale explanations and reloads; if reload fails, stale rows stay cleared.
+  let roleAccessCall = 0;
+  let samRole = "business-reviewer";
+  const editScreen = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: () => access({ memberships: [member("pat", { roleSlug: "business-admin" }), member("sam", { name: "Sam Lee", roleSlug: samRole })] }),
+      set_customer_role: () => { samRole = "business-admin"; return {}; },
+      get_person_access: () => {
+        roleAccessCall += 1;
+        if (roleAccessCall === 1) return samplePersonAccess({ agents: { build: false, why: "Pre-edit explanation." } });
+        return refuse("server_error", "Platform Control is busy.");
+      },
+    },
+    { person: "om_sam" },
+  );
+  assert.match(await editScreen.text(), /Pre-edit explanation\./);
+  await editScreen.pick("Admin");
+  await editScreen.click("Make an Admin");
+  const afterEdit = await editScreen.text();
+  assert.equal(roleAccessCall, 2, "reloaded person access after role edit");
+  assert.doesNotMatch(afterEdit, /Pre-edit explanation\./, "never leaves stale pre-edit explanation behind on reload failure");
+  assert.match(afterEdit, /Platform Control is busy\./);
+});
+
+test("Person with multiple sign-ins lets an Admin switch which sign-in to inspect", async () => {
+  const raw = access({
+    memberships: [
+      member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
+      member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin" }),
+      member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate" }),
+    ],
+  });
+  const screen = draw(
+    { manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: raw,
+      get_person_access: ({ person }) => samplePersonAccess({
+        person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
+        agents: { build: person === "user_pat_1", why: person === "user_pat_1" ? "Primary sign-in builds agents." : "Secondary sign-in cannot build agents." },
+      }),
+    },
+    { person: "om_pat_1" },
+  );
+  assert.match(await screen.text(), /Primary sign-in builds agents\./);
+  await screen.click("pat.alt@larkfield.example");
+  assert.match(await screen.text(), /Secondary sign-in cannot build agents\./);
+  assert.deepEqual(
+    screen.calls.filter(([name]) => name === "get_person_access").map(([, args]) => args.person),
+    ["user_pat_1", "user_pat_2"],
+  );
 });

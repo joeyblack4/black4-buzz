@@ -150,6 +150,98 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       changed ? h(ui.Actions, null, small("Save job title", () => { void store.setJobTitle(businessId, person, title); }, { disabled: busy, loading: state.busy === `title:${person.id}` }), small("Undo", () => setTitle(person.jobTitle ?? ""), { variant: "ghost", disabled: busy })) : null);
   }
 
+  function PersonAccessSummary({ businessId, state, person, inspectUserId, setInspectUserId, signIns, open }) {
+    const entry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
+    const busy = !!state.busy;
+    const data = entry?.data && companyValidPersonAccess(entry.data, businessId, inspectUserId) ? entry.data : null;
+
+    const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
+
+    if (!inspectUserId || entry?.unsupported) return null;
+
+    return h(ui.Stack, { gap: 3 },
+      h(ui.SectionTitle, {
+        title: person.you ? "What you see in Black 4" : "What they see in Black 4",
+        subtitle: "Every screen, tool and data area from Platform Control, and why.",
+      }),
+      signIns.length > 1
+        ? h(ui.SegmentedField, {
+            label: "Sign-in",
+            value: inspectUserId,
+            items: signIns.map((m) => ({ value: m.userId, label: m.email || m.userId })),
+            onChange: setInspectUserId,
+          })
+        : null,
+      entry?.error
+        ? h(ui.Failure, { message: entry.error, retry: () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }) })
+        : !data
+          ? h(ui.Skeleton, { layout: "list" })
+          : h(ui.Stack, { gap: 3 },
+              h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Screens" }),
+                h(ui.Group, null, ...data.screens.map((screen) => h(ui.Row, {
+                  key: screen.id,
+                  title: companyScreenLabel(screen.id),
+                  description: screen.why,
+                  trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
+                })))),
+              h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+                data.tools.known
+                  ? (data.tools.list.length
+                      ? h(ui.Group, null, ...data.tools.list.map((tool) => {
+                          const chip = companyToolLevelChip(tool.level);
+                          return h(ui.Row, {
+                            key: tool.connectionId,
+                            title: toolsName(tool.label),
+                            description: tool.why,
+                            trailing: h(ui.Chip, { label: chip.label, tone: chip.tone }),
+                          });
+                        }))
+                      : ui.Line("No tools are connected yet."))
+                  : h(ui.Group, null, h(ui.Row, {
+                      title: "Tool access",
+                      description: data.tools.why,
+                      trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                    }))),
+              h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Data" }),
+                data.data.known
+                  ? h(ui.Group, null, h(ui.Row, {
+                      title: data.data.areas === "all"
+                        ? "All data areas"
+                        : Array.isArray(data.data.areas) && data.data.areas.length
+                          ? data.data.areas.map((id) => areaLabels.get(id) ?? id).join(", ")
+                          : "No data areas",
+                      description: data.data.why,
+                      trailing: h(ui.Chip, { label: data.data.records ? "Includes single records" : "Totals only", tone: data.data.records ? "blue" : undefined }),
+                    }))
+                  : h(ui.Group, null, h(ui.Row, {
+                      title: "Data areas",
+                      description: data.data.why,
+                      trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                    }))),
+              h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Agents & Business Map" }),
+                h(ui.Group, null,
+                  h(ui.Row, {
+                    title: "Cloud agents",
+                    description: data.agents.why,
+                    trailing: h(ui.Chip, { label: data.agents.build ? "Can build" : "Off", tone: data.agents.build ? "green" : undefined }),
+                  }),
+                  h(ui.Row, {
+                    title: "Business Map",
+                    description: data.businessMap.why,
+                    trailing: h(ui.Chip, {
+                      label: data.businessMap.level === "edit" ? "Edit" : data.businessMap.level === "view" ? "View" : "Off",
+                      tone: data.businessMap.level === "edit" ? "green" : data.businessMap.level === "view" ? "blue" : undefined,
+                    }),
+                  }))),
+              h(ui.Actions, null,
+                person.leaving ? null : small("Change tools and data", () => open({ person: person.id, view: "tools" })),
+                small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
+  }
+
   function Person({ businessId, state, person, open, onDraft }) {
     const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
     const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
@@ -158,6 +250,19 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const activeSignIns = Array.isArray(person.memberships) && person.memberships.length
       ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
       : [];
+    const inspectableSignIns = (Array.isArray(person.memberships) ? person.memberships : [])
+      .filter((m) => m?.userId)
+      .filter((m, idx, arr) => arr.findIndex((other) => other.userId === m.userId) === idx);
+    const defaultInspectUserId = person.userId || inspectableSignIns[0]?.userId || null;
+    const [selectedUserId, setSelectedUserId] = React.useState(defaultInspectUserId);
+    const inspectUserId = inspectableSignIns.some((m) => m.userId === selectedUserId) ? selectedUserId : defaultInspectUserId;
+    const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
+    const hasServerPersonAccess = Boolean(
+      inspectUserId && personAccessEntry?.data && companyValidPersonAccess(personAccessEntry.data, businessId, inspectUserId),
+    );
+    React.useEffect(() => {
+      if (inspectUserId) void store.loadPersonAccess(businessId, inspectUserId, { force: true });
+    }, [businessId, inspectUserId, state.personAccessEpoch]);
     const removeTargetText = activeSignIns.length > 1
       ? `${activeSignIns.map((m) => m.email || m.id).join(" and ")} (${activeSignIns.length} sign-ins)`
       : (person.name === person.email ? "They" : person.email);
@@ -174,6 +279,15 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
         status: roleChip(person.role, person.roleName),
         detail: [signInEmails.length > 1 ? signInEmails.join(", ") : (person.name === person.email ? null : person.email), person.jobTitle, person.seen].filter(Boolean).join(" · "),
+      }),
+      h(PersonAccessSummary, {
+        businessId,
+        state,
+        person,
+        inspectUserId,
+        setInspectUserId: setSelectedUserId,
+        signIns: inspectableSignIns,
+        open,
       }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
         !person.editable || person.onlyAdmin
@@ -197,7 +311,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           disabled: busy || !person.editable || person.role === "business-admin",
           onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
         })),
-      person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+      person.leaving || hasServerPersonAccess ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
         h(ui.Actions, null, small("Change tools and data", () => open({ person: person.id, view: "tools" })))),

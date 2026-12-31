@@ -38,6 +38,7 @@
     "get_business_connections": { "tabs": ["tools"], "sends": ["businessId"] },
     "list_integration_catalog": { "tabs": ["tools"], "sends": ["businessId"] },
     "list_customer_access": { "tabs": ["jobs", "tools", "company"], "sends": ["businessId"] },
+    "get_person_access": { "tabs": ["company"], "sends": ["businessId", "person"] },
     "start_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "connectionId", "googleServices", "salesforceEnvironment", "salesforceAuthFlow", "agent", "model", "requestedBy"] },
     "finalize_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "externalConnectionId", "connectionId", "jiraSiteUrl", "prismicRepository", "agent", "model", "requestedBy"] },
     "verify_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },

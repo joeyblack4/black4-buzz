@@ -241,3 +241,57 @@ export function companyProblem(error) {
   if (code === "customer_invitation_outcome_unknown") return "Black 4 is still confirming an earlier invitation to this address. It won't be sent twice.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }
+
+const COMPANY_SCREEN_LABELS = Object.freeze({
+  work: "Work",
+  context: "Context",
+  home: "Goals",
+  jobs: "Jobs",
+  reviews: "Reviews",
+  reports: "Reports",
+  tools: "Tools",
+  data: "Data",
+  company: "Company",
+  team: "Team",
+  roadmap: "Roadmap",
+  you: "You",
+});
+
+/** Human label for a screen id returned by `get_person_access`. */
+export function companyScreenLabel(id) {
+  return COMPANY_SCREEN_LABELS[id] ?? String(id ?? "");
+}
+
+/** Label and chip tone for a tool access level returned by `get_person_access`. */
+export function companyToolLevelChip(level) {
+  if (level === "work") return { label: "Read and edit", tone: "green" };
+  if (level === "look") return { label: "Read only", tone: "blue" };
+  if (level === "numbers") return { label: "Reports only", tone: undefined };
+  return { label: "No access", tone: undefined };
+}
+
+/** True only when `value` is a complete `get_person_access` answer for `(businessId, userId)`. */
+export function companyValidPersonAccess(value, businessId, userId) {
+  if (!value || typeof value !== "object") return false;
+  if (value.businessId !== businessId) return false;
+  if (!value.person || value.person.id !== userId) return false;
+  if (!Array.isArray(value.screens)) return false;
+  if (!value.screens.every((s) => s && typeof s.id === "string" && typeof s.shown === "boolean" && typeof s.why === "string")) return false;
+  if (!value.tools || typeof value.tools.known !== "boolean") return false;
+  if (value.tools.known) {
+    if (!Array.isArray(value.tools.list)) return false;
+    if (!value.tools.list.every((t) => t && typeof t.connectionId === "string" && typeof t.label === "string" && typeof t.level === "string" && typeof t.why === "string")) return false;
+  } else if (typeof value.tools.why !== "string") {
+    return false;
+  }
+  if (!value.data || typeof value.data.known !== "boolean") return false;
+  if (value.data.known) {
+    const validAreas = value.data.areas === "all" || (Array.isArray(value.data.areas) && value.data.areas.every((a) => typeof a === "string"));
+    if (!validAreas || typeof value.data.records !== "boolean" || typeof value.data.why !== "string") return false;
+  } else if (typeof value.data.why !== "string") {
+    return false;
+  }
+  if (!value.agents || typeof value.agents.build !== "boolean" || typeof value.agents.why !== "string") return false;
+  if (!value.businessMap || !["off", "view", "edit"].includes(value.businessMap.level) || typeof value.businessMap.why !== "string") return false;
+  return true;
+}

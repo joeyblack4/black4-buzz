@@ -1299,8 +1299,8 @@ test("job threads use centered history visits and prefer a verified shared chann
 });
 
 test("retired Roadmap links, saved pins, and board routes land cleanly in Jobs without calling Roadmap tools", async () => {
-  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap"), { tab: "jobs", business: "b1" });
-  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?item=card-42"), { tab: "jobs", business: "b1" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap"), { tab: "jobs", business: "b1", view: "list" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?item=card-42"), { tab: "jobs", business: "b1", view: "list" });
   assert.equal(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?evil=1"), null);
 
   const sim = harness();

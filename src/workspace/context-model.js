@@ -97,7 +97,7 @@ function contextUnwrap(result) {
 }
 
 /** Parse a Platform Control Context URL or internal Context panel target.
- * Brand Kit URLs (/context/brand) stay on Platform Control web and return null. */
+ * Brand Kit URLs (/context/brand) open Company > Brand and return null here. */
 function contextUrlParse(target) {
   if (typeof target !== "string") return null;
   const raw = target.trim();

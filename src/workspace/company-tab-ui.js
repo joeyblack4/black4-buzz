@@ -705,7 +705,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
+    const [place, setPlace] = React.useState(() => {
+      const initial = companyPlace(params, manage);
+      return initial.section && initial.section !== "roles" && !parts[initial.section]
+        ? (manage ? {} : { section: "roles" })
+        : initial;
+    });
     const [draft, setDraft] = React.useState(false);
     const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);

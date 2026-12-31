@@ -12,6 +12,34 @@ function explorerTableName(d) { return String(d?.table || d?.name || ""); }
 /** Cleaned up and meant to be read, rather than as a tool sent it. */
 function explorerIsReady(d) { return EXPLORER_READY.has(String(d?.layer ?? "").toLowerCase()); }
 
+/** Find a dataset referenced by a legacy `/data/datasets/:layer/:name` bookmark. */
+function explorerFindDataset(datasets, { table = "", layer = "" } = {}) {
+  const wanted = String(table ?? "").trim().toLowerCase();
+  const wantedLayer = String(layer ?? "").trim().toLowerCase();
+  if (!wanted || !Array.isArray(datasets)) return null;
+  const rows = datasets.filter((d) => d && explorerTableName(d));
+  const qualified = wantedLayer ? `${wantedLayer}.${wanted}` : "";
+  const exactOf = (d) => {
+    const full = explorerTableName(d).toLowerCase();
+    const name = String(d.name ?? "").toLowerCase();
+    return full === wanted || name === wanted || (qualified && full === qualified);
+  };
+  const bareOf = (d) => explorerTableName(d).toLowerCase().replace(/^.*\./, "") === wanted;
+  if (wantedLayer) {
+    const inLayer = rows.filter((d) => String(d.layer ?? "").toLowerCase() === wantedLayer);
+    const layerExact = inLayer.find(exactOf);
+    if (layerExact) return layerExact;
+    const layerBare = inLayer.filter(bareOf);
+    if (layerBare.length === 1) return layerBare[0];
+    const qualifiedHit = rows.find((d) => explorerTableName(d).toLowerCase() === qualified);
+    if (qualifiedHit) return qualifiedHit;
+  }
+  const exact = rows.filter(exactOf);
+  if (exact.length === 1) return exact[0];
+  const bare = rows.filter(bareOf);
+  return bare.length === 1 ? bare[0] : null;
+}
+
 /** The tool a table came from: `id` finds its logo, and one tool the warehouse names two ways is one `label`. */
 function explorerSource(d, sources = []) {
   const id = String(d?.connector ?? "").replace(/--.*$/, "").replace(/_/g, "-").toLowerCase();

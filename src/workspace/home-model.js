@@ -390,7 +390,7 @@ function workMatchUrl(url) {
   let businessId;
   try { businessId = decodeURIComponent(business[1]); } catch { return null; }
   if (business[2] === "/skills") return { tab: "jobs", businessId, params: { view: "skills" } };
-  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
+  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: { view: "list" } };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
   if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };

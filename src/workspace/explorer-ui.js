@@ -51,19 +51,49 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [view, setView] = React.useState("ready");
+    const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
+    const initialMatch = initialTable && Array.isArray(state.datasets)
+      ? explorerFindDataset(state.datasets, { table: initialTable, layer: initialLayer })
+      : null;
+    const [view, setView] = React.useState(() => (initialMatch ? (explorerIsReady(initialMatch) ? "ready" : "tools") : "ready"));
     const [query, setQuery] = React.useState("");
-    const [selectedName, setSelectedName] = React.useState(null);
+    const [selectedName, setSelectedName] = React.useState(() => (initialMatch ? explorerTableName(initialMatch) : null));
     // Back from a table finds the list as it was left: the tools opened, and how far down.
     const kept = React.useRef({ open: {}, places: {} }).current;
+    const prevBusiness = React.useRef(businessId);
+    const applied = React.useRef(initialMatch ? targetKey : "");
 
     React.useEffect(() => {
-      setSelectedName(null);
+      if (prevBusiness.current !== businessId) {
+        prevBusiness.current = businessId;
+        setSelectedName(null);
+      }
       void store.load(businessId);
     }, [businessId]);
+
+    React.useEffect(() => {
+      if (!targetKey || applied.current === targetKey) return;
+      if (!Array.isArray(state.datasets) && !state.error) return;
+      applied.current = targetKey;
+      const hit = Array.isArray(state.datasets)
+        ? explorerFindDataset(state.datasets, { table: initialTable, layer: initialLayer })
+        : null;
+      if (hit) {
+        setView(explorerIsReady(hit) ? "ready" : "tools");
+        setSelectedName(explorerTableName(hit));
+      } else {
+        onTableMissing?.();
+      }
+    }, [targetKey, state.datasets, state.error, initialTable, initialLayer]);
+
+    const selectTable = (name) => {
+      applied.current = typeof name === "string" ? `${businessId}||${name}` : "";
+      setSelectedName(name);
+      onTableChange?.(typeof name === "string" ? name : null);
+    };
 
     const datasets = state.datasets ?? [], wanted = query.trim();
     const all = explorerGroups(datasets, sources), fromTools = datasets.length - all.ready.length;
@@ -72,19 +102,20 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const both = all.ready.length > 0 && fromTools > 0, side = both ? view : all.ready.length ? "ready" : "tools";
     const selected = typeof selectedName === "string" ? datasets.find((d) => explorerTableName(d) === selectedName) ?? null : null;
     const detail = selected ? state.details.get(selectedName) : null;
+    const waitingBookmark = Boolean(targetKey && applied.current !== targetKey && !Array.isArray(state.datasets) && !state.error);
 
-    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); setSelectedName(QUERY); } : undefined;
+    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
     const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
 
-    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => setSelectedName(null));
-    if (compact && selected) return table(() => setSelectedName(null));
+    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
+    if (compact && selected) return table(() => selectTable(null));
 
     const controls = h(ui.Stack, { gap: 3 },
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search your data, like orders or visits", value: query, onChange: setQuery }),
-        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null,
+        mayQuery ? small("Write a query", () => selectTable(QUERY)) : null,
         h(ui.IconButton, { label: "Refresh", glyph: "refresh", onClick: () => void store.load(businessId, { force: true }), disabled: state.loading })),
       both && !wanted ? h(ui.FilterPills, { label: "Which tables", value: side, onChange: setView,
         items: [{ value: "ready", label: `Ready to use (${all.ready.length})` }, { value: "tools", label: `Straight from your tools (${fromTools})` }] }) : null);
@@ -97,7 +128,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       quiet: d.row_count === 0,
       avatar: source && wanted ? mark(source) : undefined,
       selected: selectedName === explorerTableName(d),
-      onOpen: () => setSelectedName(explorerTableName(d)),
+      onOpen: () => selectTable(explorerTableName(d)),
     });
     const few = fromTools <= 12;
     const toolGroups = found.tools.map((group) => wanted || few
@@ -105,7 +136,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       : h(ui.Disclosure, { key: group.label, title: group.label, summary: toolsPlural(group.tables.length, "table", "tables"), defaultOpen: !!kept.open[group.label], onToggle: (open) => { kept.open[group.label] = open; } }, h(ui.ListGroup, null, ...group.tables.map((d) => rowOf(d)))));
     const readyList = found.ready.length ? h(ui.ListGroup, wanted && found.tools.length ? { label: "Ready to use", count: found.ready.length } : null, ...found.ready.map((d) => rowOf(d))) : null;
 
-    const listBody = state.loading && !state.datasets
+    const listBody = (state.loading || waitingBookmark) && !state.datasets
       ? h(ui.Skeleton, { layout: "list" })
       : state.error && !state.datasets
         ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
@@ -127,7 +158,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       listHeader: controls,
       list: listBody,
       showing: Boolean(selected) || (mayQuery && selectedName === QUERY),
-      detail: (narrow) => { const back = narrow ? () => setSelectedName(null) : undefined; return mayQuery && selectedName === QUERY ? queryPage(back) : selected ? table(back)
+      detail: (narrow) => { const back = narrow ? () => selectTable(null) : undefined; return mayQuery && selectedName === QUERY ? queryPage(back) : selected ? table(back)
         : h(ui.PanelBody, { narrow: true },
             h(ui.EmptyState, {
               glyph: "database",

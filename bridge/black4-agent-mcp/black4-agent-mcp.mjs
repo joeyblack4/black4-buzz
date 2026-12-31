@@ -9,7 +9,8 @@
 //   event = { kind: 27235, pubkey: <agent x-only key>, created_at: <now>,
 //             tags: [["u", <MCP URL without query>], ["method", "POST"],
 //                    ["payload", <hex SHA-256 of the exact body bytes>],
-//                    <the agent's NIP-OA auth tag from BUZZ_AUTH_TAG>],
+//                    <the agent's NIP-OA auth tag from BUZZ_AUTH_TAG>,
+//                    ["black4-request", <random, so no two requests share an id>]],
 //             content: "", id, sig }        (NIP-01 id, BIP-340 signature)
 //
 // Black 4 maps the attestation's owner to a linked Black 4 account and acts as
@@ -134,16 +135,18 @@ export function signedUrl(url) {
 }
 
 /** A fresh signed event and its Authorization header for one POST. */
-export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now(), queryNonce = undefined }) {
+export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now() }) {
   const pubkey = Buffer.from(schnorr.getPublicKey(secret)).toString("hex");
   const event = {
     pubkey,
     created_at: Math.floor(now / 1000),
     kind: 27235,
-    tags: [["u", signedUrl(url)], ["method", method], ["payload", sha256hex(body)], [...authTag]],
+    tags: [["u", signedUrl(url)], ["method", method], ["payload", sha256hex(body)], [...authTag],
+      // Two sessions of one agent often send the same words in the same second. Without this the second
+      // event has the first one's id, and the server refuses it as already used.
+      ["black4-request", randomBytes(16).toString("hex")]],
     content: "",
   };
-  if (queryNonce) event.tags.push(["black4-query", queryNonce]);
   event.id = eventId(event);
   event.sig = Buffer.from(schnorr.sign(Buffer.from(event.id, "hex"), secret)).toString("hex");
   return { event, header: `Nostr ${Buffer.from(JSON.stringify(event)).toString("base64")}` };
@@ -253,8 +256,7 @@ export function createConnector({ env = process.env, write = undefined, fetchFn 
     if (target.protocol !== "https:" && !(target.protocol === "http:" && target.hostname === "127.0.0.1")) return [];
     const url = new URL("/query", target).href;
     const body = Buffer.from(JSON.stringify(filters));
-    // Parallel tools may read the same filters in the same second.
-    const authorization = signRequest({ secret, authTag, url, body, now: now(), queryNonce: randomBytes(16).toString("hex") }).header;
+    const authorization = signRequest({ secret, authTag, url, body, now: now() }).header;
     const res = await fetchFn(url, { method: "POST", body, headers: { authorization, "content-type": "application/json" },
       redirect: "error", signal: AbortSignal.timeout(5000) });
     return res.ok ? res.json() : [];
@@ -393,9 +395,7 @@ export function createConnector({ env = process.env, write = undefined, fetchFn 
     const privateCall = turnUrl && ASKER_METHODS.has(outbound.method);
     const askerId = privateCall && outbound.params?._meta?.[ASKER_META_KEY]?.id;
     if (privateCall && reopened && askerId !== originalAsker) return { kind: "cancelled" };
-    // A trailing newline on reopen/retry keeps valid JSON while giving a
-    // distinct SHA-256 payload so same-second retries never trip replay checks.
-    const body = Buffer.from(JSON.stringify(outbound) + (reopened ? "\n" : ""));
+    const body = Buffer.from(JSON.stringify(outbound));
     const canRetry = RETRYABLE_METHODS.has(message?.method);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);

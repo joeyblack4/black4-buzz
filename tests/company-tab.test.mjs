@@ -672,6 +672,7 @@ test("Person shows server get_person_access in menu order with tools, data, agen
         toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
       }),
       get_person_access: () => samplePersonAccess(),
+      get_data_access: () => ({ businessId: "larkfield", enabled: true, areas: [{ id: "orders", label: "Orders & sales" }, { id: "traffic", label: "Website traffic" }], resources: [], policies: [] }),
     },
     { person: "om_sam" },
   );
@@ -695,7 +696,7 @@ test("Person shows server get_person_access in menu order with tools, data, agen
   assert.match(text, /Meta Ads.*Granted read only personally\..*Read only/);
   assert.match(text, /GA4.*Limited to reports only\..*Reports only/);
   assert.match(text, /Klaviyo.*Not included in their tool grants\..*No access/);
-  assert.match(text, /orders, traffic.*Their groups' data settings apply to them.*Totals only/);
+  assert.match(text, /Orders & sales, Website traffic.*Their groups' data settings apply to them.*Totals only/);
   assert.match(text, /Cloud agents.*It isn't switched on for them.*Off/);
   assert.match(text, /Business Map.*Viewing Business Map was given to them personally.*View/);
   assert.doesNotMatch(text, /Tools they can use/, "client-computed duplicate hides once server access loads");
@@ -717,10 +718,25 @@ test("Person shows server get_person_access in menu order with tools, data, agen
     { person: "om_pat" },
   );
   const adminText = await adminScreen.text();
+  assert.equal(adminScreen.calls.some(([name]) => name === "get_data_access"), false, "nobody to name data areas for");
   assert.match(adminText, /What you see in Black 4/);
   assert.match(adminText, /All data areas.*Includes single records/);
   assert.match(adminText, /Cloud agents.*Admins can always build agents\..*Can build/);
   assert.match(adminText, /Business Map.*Their role, Admin, includes editing Business Map\..*Edit/);
+
+  // Names that can't be read are counted, never shown as ids.
+  const unnamed = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { name: "Sam Lee" })] }),
+      get_person_access: () => samplePersonAccess(),
+      get_data_access: () => ({ businessId: "larkfield", enabled: true, areas: [{ id: "orders", label: "Orders & sales" }], resources: [], policies: [] }),
+    },
+    { person: "om_sam" },
+  );
+  const unnamedText = await unnamed.text();
+  assert.match(unnamedText, /2 data areas.*Totals only/);
+  assert.doesNotMatch(unnamedText, /orders, traffic|, traffic/);
 });
 
 test("Person shows only the server sentence when membership access is inactive, with no screens or rights", async () => {

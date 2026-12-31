@@ -33,12 +33,12 @@ function draw({ manage = true, staff = false, ...params } = {}, answers) {
 }
 
 test("who may change the brand comes from Platform Control", () => {
-  const account = (over) => ({ kind: "customer", businesses: [{ businessId: "larkfield", permissions: [], ...over }] });
-  assert.deepEqual(companyPermissions(account({ permissions: ["business:view"] }), "larkfield"), { staff: false, brand: false });
-  assert.deepEqual(companyPermissions(account({ permissions: ["business:manage"] }), "larkfield"), { staff: false, brand: true });
-  assert.deepEqual(companyPermissions(account({ admin: true }), "larkfield"), { staff: false, brand: true });
-  assert.equal(companyPermissions(account({ admin: true }), "wren").brand, false, "another business");
-  assert.equal(companyPermissions({ kind: "staff" }, "larkfield").brand, true);
+  const account = (can, kind = "customer") => ({ kind, screens: { larkfield: { views: ["company"], can } } });
+  assert.deepEqual(companyPermissions(account(["business:view"]), "larkfield"), { staff: false, brand: false });
+  assert.deepEqual(companyPermissions(account(["business:manage"]), "larkfield"), { staff: false, brand: true });
+  assert.equal(companyPermissions(account(["business:manage"]), "wren").brand, false, "another business");
+  assert.deepEqual(companyPermissions(account(["business:manage"], "staff"), "larkfield"), { staff: true, brand: true });
+  assert.deepEqual(companyPermissions({ kind: "staff" }, "larkfield"), { staff: true, brand: false }, "missing screens fails closed");
   assert.equal(companyPermissions(null, "larkfield").brand, false);
 });
 

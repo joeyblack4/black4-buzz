@@ -211,11 +211,29 @@ async function mountPlugin(t, { account, businesses, sidebar, signedIn = true, i
   let cleanup = null;
 
   const ui = fakeReact();
+  const defaultScreens = (acc, rows) => {
+    if (!acc) return null;
+    if (acc.screens) return acc.screens;
+    const list = Array.isArray(rows) ? rows : [];
+    if (acc.kind === "staff") {
+      return Object.fromEntries(list.map(b => [b.businessId, { views: ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "you"], can: ["business:manage", "connections:view", "connections:manage", "users:manage", "work:request", "data:view", "context:edit", "agents:build"] }]));
+    }
+    return Object.fromEntries((acc.businesses ?? []).map(b => [b.businessId, { views: ["context", "home", "jobs", "reviews", "reports", "you"], can: b.admin ? ["business:manage", "connections:view", "connections:manage", "users:manage", "work:request", "data:view", "context:edit", "agents:build"] : (b.permissions ?? []) }]));
+  };
   const ctx = {
     react: ui.React,
     pluginOwner: { id: "ai.black4", revision: "test" },
     provide: (name, value) => services.set(name, value),
-    host: { request: net.request },
+    host: { request: async input => {
+      if (new URL(input.url).pathname === "/api/v1/client/bootstrap" && account) {
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ viewer: { data: account }, businesses: { data: { businesses: businesses ?? [] } }, screens: defaultScreens(account, businesses) }),
+        };
+      }
+      return net.request(input);
+    } },
     agents: {
       snapshot: () => ({ running: [], agents: [] }),
       addTool: () => () => {},

@@ -32,6 +32,7 @@ export function createBlack4AppProvider({
   subscribeState,
   subscribeWorkspace,
   invokeRequest,
+  refreshAccount,
   formatCall = (name, args) => ({ name, arguments: args }),
   unwrapAnswer,
   readTimeoutMs = 30_000,
@@ -182,7 +183,7 @@ export function createBlack4AppProvider({
       },
       snapshot: () => entry.attached && !providerDisposed ? readSnapshot() : EMPTY_SNAPSHOT,
       SignInPrompt,
-      // Poll only the grant for this visit. Never hand the app the full identity.
+      // Poll only the grant for this visit from server bootstrap `screens`. Never hand the app the full identity.
       async checkMoneyMapAccess() {
         const visit = getWorkspaceVisit?.();
         if (!active() || !visit?.current || visit.account !== getState().account) return null;
@@ -190,11 +191,10 @@ export function createBlack4AppProvider({
         const initial = moneyMapAccess(visit.account, id);
         if (!initial) return null;
         const started = getGeneration?.();
-        const result = await invokeRequest("tools/call", formatCall("whoami", {}), { timeoutMs: readTimeoutMs });
+        if (typeof refreshAccount !== "function") return null;
+        const viewer = await refreshAccount();
         if (!active() || started !== getGeneration?.() || visit !== getWorkspaceVisit?.() ||
             visit.account !== getState().account) return null;
-        const answer = unwrapAnswer(result);
-        const viewer = answer?.data ?? answer;
         if (viewer?.kind !== visit.account.kind || viewer.email !== visit.account.email) return null;
         const live = moneyMapAccess(viewer, id);
         return live === "edit" ? initial : live;

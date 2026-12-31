@@ -317,7 +317,7 @@ test("ToolsView gives non-admins a direct button to their personal accounts in Y
   assert.match(await screen.text(), /You can still connect your own Google or Microsoft 365 account/);
   await screen.click("Open your accounts");
   assert.deepEqual(opened, [["you", { businessId: "meadowlark" }]]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ businessId: "meadowlark", permissions: [] }] }, "meadowlark", "you"), true);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: { meadowlark: { views: ["you"], can: [] } } }, "meadowlark", "you"), true);
 });
 
 test("ToolDetail renders IT handoff copy button, destructive effects, honest spend, and disconnect widening guard", async () => {

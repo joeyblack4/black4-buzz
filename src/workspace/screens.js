@@ -1,7 +1,6 @@
-// ---- Server-controlled screen visibility and permissions (Core/2) -----------
-// When Platform Control supplies `bootstrap.screens`, it is authoritative for
-// which screens and controls Core shows. Legacy local rules run only when an
-// older server (or `whoami` fallback) omits `screens`.
+// ---- Server-controlled screen visibility and permissions (2f) ---------------
+// Platform Control supplies `bootstrap.screens` on sign-in, and Core relies on
+// it exclusively: no local role, staff, admin, or unreleased-view shortcuts.
 
 /** Normalize raw `bootstrap.screens` into a clean map, or `null` when absent.
  * A valid empty `{}` stays `{}` so an account with no listed businesses gets nothing. */
@@ -31,7 +30,7 @@ export function screenEntry(account, businessId) {
   return entry;
 }
 
-/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when legacy. */
+/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when absent. */
 export function screenUnionViews(account) {
   if (!hasServerScreens(account)) return null;
   const views = new Set();
@@ -43,15 +42,20 @@ export function screenUnionViews(account) {
   return views;
 }
 
-/** Whether `account` holds `permission` for `businessId`.
- * With `account.screens`, only `screens[businessId].can` counts (no `staff` or `admin` shortcuts).
- * Without `account.screens` (older server or `whoami` fallback), falls back to the legacy local check. */
+/** Navigation policy for a selected business, strictly from `account.screens[businessId].views`.
+ * Fails closed when `account.screens` or `businessId` is absent. The API authorizes every call independently. */
+export function workspaceCanSee(account, businessId, view) {
+  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
+  if (view === "money-map") return false;
+  const entry = screenEntry(account, businessId);
+  const views = Array.isArray(entry?.views) ? entry.views : [];
+  if (!views.length) return false;
+  return view == null ? true : views.includes(view);
+}
+
+/** Whether `account` holds `permission` for `businessId`, strictly from `account.screens[businessId].can`.
+ * Fails closed when `account.screens` or `businessId` is absent (no `staff`, `admin`, or local permission fallbacks). */
 export function workspaceCan(account, businessId, permission) {
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
-  }
-  if (account?.kind === "staff") return true;
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  return row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  const entry = screenEntry(account, businessId);
+  return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
 }

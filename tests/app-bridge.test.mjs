@@ -53,7 +53,13 @@ function createUnitBridge(overrides = {}) {
   const current = { businessId: "biz_northwind", name: "Northwind Co", permissions: ["money-map:view"] };
   let state = {
     status: "connected",
-    account: { kind: "customer", email: "alex@northwind.example", name: "Alex Mercer", businesses: [current] },
+    account: {
+      kind: "customer",
+      email: "alex@northwind.example",
+      name: "Alex Mercer",
+      businesses: [current],
+      screens: { biz_northwind: { views: ["context", "home", "jobs", "reviews", "reports", "you"], can: ["money-map:view"] } },
+    },
     businesses: [
       { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } },
       { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { host: "larkfield.example.test" } },
@@ -87,6 +93,7 @@ function createUnitBridge(overrides = {}) {
     subscribeState: (fn) => { stateListeners.add(fn); return () => stateListeners.delete(fn); },
     subscribeWorkspace: (fn) => { relayListeners.add(fn); return () => relayListeners.delete(fn); },
     invokeRequest,
+    refreshAccount: overrides.refreshAccount,
     formatCall: (name, args) => ({ name, arguments: args, _meta: { "ai.black4/buzz-action": "person" } }),
     unwrapAnswer: readAnswer,
     readTimeoutMs: 15_000,
@@ -232,8 +239,8 @@ test("app-bridge: memoized snapshot() is stable for useSyncExternalStore and res
 test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps readAnswer, throws on isError and invalid JSON, and guards generation changes", async () => {
   let nextResponse = null;
   let pendingResolve = null;
-  const current = { businessId: "biz_northwind", permissions: ["money-map:view", "money-map:edit"] };
-  const account = { kind: "customer", businesses: [current] };
+  const current = { businessId: "biz_northwind" };
+  const account = { kind: "customer", screens: { biz_northwind: { views: ["reviews"], can: ["money-map:view", "money-map:edit"] } } };
   const visit = { account, current };
   const env = createUnitBridge({
     state: { account },
@@ -433,7 +440,8 @@ test("app-bridge: openWorkspace resolves defaults, validates tabs, and forwards 
 
 async function mountCore(t, {
   account,
-  bootstrap = false,
+  bootstrap = true,
+  screens,
   businesses,
   listed = ["whoami", "list_businesses", "call_tool", "get_business_context"],
   signedIn = true,
@@ -500,8 +508,17 @@ async function mountCore(t, {
     },
     host: { request: async input => {
       if (bootstrap && new URL(input.url).pathname === "/api/v1/client/bootstrap") {
+        const bootScreens = screens ?? (account?.screens ?? (account?.kind === "staff"
+          ? Object.fromEntries((businesses ?? []).map((b) => [b.businessId, {
+              views: ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "you", ...(account.businessPermissions?.[b.businessId]?.includes("money-map:view") ? ["money-map"] : [])],
+              can: ["business:manage", "connections:view", "connections:manage", "users:manage", "work:request", "data:view", "context:edit", "agents:build", ...(account.businessPermissions?.[b.businessId] ?? [])],
+            }]))
+          : Object.fromEntries((account?.businesses ?? []).map((b) => [b.businessId, {
+              views: ["context", "home", "jobs", "reviews", "reports", "you"],
+              can: [...(b.permissions ?? [])],
+            }]))));
         return { status: 200, headers: { "content-type": "application/json" },
-          body: JSON.stringify({ viewer: { data: account }, businesses: { businesses } }) };
+          body: JSON.stringify({ viewer: { data: account }, businesses: { businesses }, screens: bootScreens }) };
       }
       return net.request(input);
     } },
@@ -554,9 +571,9 @@ test("Core provides black4App for both customer and staff accounts, routes call_
   const northwind = { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } };
   const larkfield = { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { communityId: "relay:wss://larkfield.example.test/" } };
 
-  for (const [kind, bootstrap] of [["customer", false], ["staff", false], ["staff", true]]) {
+  for (const kind of ["customer", "staff"]) {
     const core = await mountCore(t, {
-      bootstrap,
+      bootstrap: true,
       account: { kind, email: `${kind}@northwind.example`, name: `${kind} User`, ...(kind === "staff"
         ? { businesses: "all", businessPermissions: { biz_northwind: ["money-map:view"] } }
         : { businesses: [{ ...northwind, permissions: ["money-map:view"] }, larkfield] }) },
@@ -638,8 +655,8 @@ test("Money Map requires a current workspace and grants on that account, includi
   const businessId = "biz_northwind";
   const current = { businessId, permissions: ["money-map:view", "money-map:edit"] };
   for (const listedNames of [["call_tool"], ["get_money_map", "update_money_map"]]) {
-    const business = { businessId, admin: true, permissions: ["business:view", "work:request"] };
-    const account = { kind: "customer", businesses: [business] };
+    const screen = { views: ["reviews"], can: ["business:view", "work:request"] };
+    const account = { kind: "customer", screens: { [businessId]: screen } };
     let visit = null;
     const env = createUnitBridge({ state: { account }, listedNames, getWorkspaceVisit: () => visit });
     const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
@@ -648,7 +665,7 @@ test("Money Map requires a current workspace and grants on that account, includi
     visit = { account, current };
     await denied("get_money_map");
     await denied("update_money_map");
-    business.permissions = ["money-map:view"];
+    screen.can = ["money-map:view"];
     await denied("get_money_map", { businessId: "biz_larkfield" });
     await denied("get_money_map", {});
     await denied("update_money_map");
@@ -659,15 +676,15 @@ test("Money Map requires a current workspace and grants on that account, includi
     visit = { account, current };
     await assert.rejects(pending, { code: "forbidden" });
     const revoked = handle.call("get_money_map", { businessId });
-    business.permissions = [];
+    screen.can = [];
     await assert.rejects(revoked, { code: "forbidden" });
     handle.dispose();
   }
 });
 
 test("Money Map discards a response for another business", async () => {
-  const current = { businessId: "biz_northwind", permissions: ["money-map:view"] };
-  const account = { kind: "customer", businesses: [current] };
+  const current = { businessId: "biz_northwind" };
+  const account = { kind: "customer", screens: { biz_northwind: { views: ["reviews"], can: ["money-map:view"] } } };
   const visit = { account, current };
   const env = createUnitBridge({
     state: { account }, getWorkspaceVisit: () => visit,
@@ -678,24 +695,26 @@ test("Money Map discards a response for another business", async () => {
   handle.dispose();
 });
 
-test("Map access refresh returns only this visit's effective grant and drops late replies", async () => {
-  let permissions = ["money-map:view", "money-map:edit"];
+test("Map access refresh reads live server screens and drops late replies", async () => {
+  let can = ["money-map:view", "money-map:edit"];
+  let calls = 0;
   const env = createUnitBridge({
-    async invokeRequest(method, params) {
-      assert.equal(method, "tools/call");
-      assert.deepEqual(params, { name: "whoami", arguments: {}, _meta: { "ai.black4/buzz-action": "person" } });
-      return { structuredContent: { data: {
-        kind: "customer", email: "alex@northwind.example",
-        businesses: [{ businessId: "biz_northwind", permissions }],
-      } } };
+    async refreshAccount() {
+      calls += 1;
+      return {
+        kind: "customer",
+        email: "alex@northwind.example",
+        screens: { biz_northwind: { views: ["reviews"], can } },
+      };
     },
   });
   const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
   assert.equal(handle.snapshot().moneyMapAccess, "view");
   assert.equal(await handle.checkMoneyMapAccess(), "view");
-  permissions = [];
+  assert.equal(calls, 1);
+  can = [];
   assert.equal(await handle.checkMoneyMapAccess(), null);
-  permissions = ["money-map:view"];
+  can = ["money-map:view"];
   const pending = handle.checkMoneyMapAccess();
   env.setOrigin("wss://elsewhere.example.test/");
   assert.equal(await pending, null);

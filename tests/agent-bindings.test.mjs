@@ -376,16 +376,22 @@ test("live server shapes: serverCode 409 keying, real black4-mcp actor refs, bui
 });
 
 test("viewer permissions stay scoped to the active business, and loadLiveBindings reads real list_customer_access + discover_business_tools contracts", async () => {
-  const viewerStaff = bindingViewerOf({ kind: "staff", email: "alex@black4.example", name: "Alex" });
+  const viewerStaff = bindingViewerOf({
+    kind: "staff", email: "alex@black4.example", name: "Alex",
+    screens: { biz_a: { views: ["jobs"], can: ["users:manage", "agents:build"] } },
+  });
   assert.deepEqual(viewerStaff, { email: "alex@black4.example", name: "Alex", staff: true, admin: true, canBuild: true });
+  assert.deepEqual(bindingViewerOf({ kind: "staff", email: "alex@black4.example", name: "Alex" }), {
+    email: "alex@black4.example", name: "Alex", staff: true, admin: false, canBuild: false,
+  }, "missing screens fails closed even for staff");
 
   // Multi-business customer: Admin in biz_a, Viewer without buildAgents in biz_b.
   const multiBizAccount = {
     kind: "customer", email: "maya@northwind.example", name: "Maya",
-    businesses: [
-      { businessId: "biz_a", name: "Northwind A", admin: true, permissions: ["business:view", "users:manage"], buildAgents: true },
-      { businessId: "biz_b", name: "Northwind B", admin: false, permissions: ["business:view"], buildAgents: false },
-    ],
+    screens: {
+      biz_a: { views: ["jobs", "tools", "company"], can: ["business:view", "users:manage", "agents:build"] },
+      biz_b: { views: ["jobs"], can: ["business:view"] },
+    },
   };
   assert.equal(bindingViewerOf(multiBizAccount, "biz_a").admin, true);
   assert.equal(bindingViewerOf(multiBizAccount, "biz_b").admin, false, "never falls back to Admin in another business");
@@ -394,7 +400,7 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
 
   const viewerBuilder = bindingViewerOf({
     kind: "customer", email: "dana@northwind.example", name: "Dana",
-    businesses: [{ businessId: "biz_northwind", name: "Northwind", admin: false, permissions: ["business:view"], buildAgents: true }],
+    screens: { biz_northwind: { views: ["jobs"], can: ["business:view", "agents:build"] } },
   }, "biz_northwind");
   assert.deepEqual(viewerBuilder, { email: "dana@northwind.example", name: "Dana", staff: false, admin: false, canBuild: true });
 

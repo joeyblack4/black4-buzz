@@ -320,11 +320,45 @@ function reviewServes(entry, goal) {
   if (goal === REVIEW_NO_GOAL) return !entry.goals?.length;
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
+/** Whether a waiting or follow-up entry matches a free-text search query
+ * (title, question, review title, brief, business, job, goals, maker, assignee,
+ * waiting-on note, or target tool). */
+function reviewMatchesSearch(entry, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  if (!entry) return false;
+  const destination = reviewDestination(entry);
+  const madeBy = typeof entry.madeBy === "string"
+    ? entry.madeBy
+    : [entry.madeBy?.name, entry.madeBy?.agent].filter(Boolean).join(" ");
+  const job = entry.producer?.job ?? entry.job ?? null;
+  const haystack = [
+    entry.title,
+    entry.question,
+    entry.reviewTitle,
+    entry.brief,
+    entry.businessName,
+    entry.workType,
+    entry.assigneeName,
+    entry.requestedBy,
+    madeBy,
+    entry.producer?.agent,
+    entry.producer?.requestedBy,
+    job?.jobName,
+    entry.waitingOn,
+    entry.why,
+    destination?.name,
+    destination?.shortLabel,
+    ...(Array.isArray(entry.goals) ? entry.goals.map((g) => `${g?.title ?? ""} ${g?.path ?? ""}`) : []),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return haystack.includes(q);
+}
+
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
- * approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
+ * goal (or all), one assignee scope (all or mine), and an optional search query.
+ * Next, previous, bulk approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
 }
 
 /** Why approved work sits in "Approved, not finished": the line under its
@@ -345,16 +379,18 @@ function reviewStalledWhy(entry) {
  * it waits for a decision. Work an agent reported it could not finish comes
  * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
  * only the newest), else what is shown. */
-function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  const searching = Boolean(String(search ?? "").trim());
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
-      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+      && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
       why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
-      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+      total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
   const open = lane(queue?.stalled, queue?.stalledTotal, false);

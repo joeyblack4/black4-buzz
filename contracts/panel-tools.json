@@ -2,6 +2,7 @@
   "about": "Every Black 4 MCP tool that Black 4 Core and the Black 4 Staff side panel call, and the input fields they send. Platform Control's contracts (joeyblack4/black4-retail-edge packages/contracts) must define each tool with each field; its tests read a byte-for-byte copy of this file. tests/contract-coverage.test.mjs fails when Core calls a tool that isn't here. The Staff bridge (tests/agent-link.test.mjs) must allow each one except query_warehouse, which only Core's own Data screen runs.",
   "tools": {
     "list_businesses": { "tabs": ["shell", "context"], "sends": [] },
+    "get_business": { "tabs": ["company"], "sends": ["businessId"] },
     "get_goals_and_jobs": { "tabs": ["home", "jobs"], "sends": ["businessId"] },
     "get_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "businessId"] },
     "create_standing_work": { "tabs": ["jobs", "work"], "sends": ["kind", "name", "summary", "why", "instructions", "businessIds", "goalPaths", "approval", "schedule", "sourceThreadUrl", "skills", "contextPaths", "businessNotes", "assigneeUserId", "endsAt", "sendTo", "private"] },

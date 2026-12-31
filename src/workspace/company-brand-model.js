@@ -20,7 +20,7 @@ const BRAND_KINDS = Object.freeze({
   rule: { add: "Add guidance", title: "Guidance", list: "rules", fields: [
     { id: "title", label: "Title", max: 200, placeholder: "Sound like a neighbor" }, { id: "guidance", label: "What agents should do", max: 6000, rows: 6 },
     { id: "appliesWhen", label: "Only when", max: 500, optional: true, placeholder: "An order is late", description: "Leave it empty if it always applies." }] },
-  file: { title: "Picture", list: "assets", fields: [
+  file: { add: "Add a logo or file", title: "Picture", list: "assets", fields: [
     { id: "role", label: "What it's for", max: 200, placeholder: "Logo for dark backgrounds" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
 });
 
@@ -40,12 +40,29 @@ function brandPicture(src, asset) {
 
 const brandFamily = (type) => String(type?.family ?? "").split(",")[0].replace(/["']/g, "").trim() || "Font";
 const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${type.weight}`].filter(Boolean).join(" · ");
-const brandAssetName = (asset) => {
-  const role = String(asset?.role ?? "").trim();
-  return !role || /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? String(asset?.name ?? "").trim() || "Picture" : role;
-};
+/** What a file's role says it is for, or "" while it only carries Black 4's own word for the kind of file. */
+const brandAssetSays = (asset) => { const role = String(asset?.role ?? "").trim(); return /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? "" : role; };
+const brandAssetName = (asset) => brandAssetSays(asset) || String(asset?.name ?? "").trim() || "Picture";
 
 /** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
+/** What a person can add as a file: a picture (a logo or not), or a guide to read. Null for anything else. */
+export const BRAND_FILE_ACCEPT = ".svg,.png,.jpg,.jpeg,.webp,.gif,.pdf";
+export function brandFileKind(file) {
+  const type = String(file?.contentType ?? ""), name = String(file?.name ?? "");
+  if (/^image\/(?:svg\+xml|png|jpeg|webp|gif)$/i.test(type) || /\.(?:svg|png|jpe?g|webp|gif)$/i.test(name)) return "picture";
+  return /^application\/pdf$/i.test(type) || /\.pdf$/i.test(name) ? "guide" : null;
+}
+/** The name Black 4 keeps a kit's own files under. Context leaves these out of its list, and the same file is only kept once. */
+const brandFilePath = async (file) => `brand/asset-${await contextFileSha256(file.bytes)}.${file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 10) || "bin"}`;
+/** The background a chosen logo is for, read from its role as Black 4 does, or null. */
+export function brandLogoFor(asset) {
+  if (asset?.kind !== "logo" || asset.status !== "approved") return null;
+  return /dark|reversed|inverse/i.test(asset.role ?? "") ? "dark" : /primary/i.test(asset.role ?? "") ? "light" : null;
+}
+/** What agents suggested and nobody has approved yet. */
+export const brandWaiting = (kit) => (kit?.state !== "recorded" ? [] : Object.entries(BRAND_KINDS).flatMap(([kind, { list }]) =>
+  (Array.isArray(kit[list]) ? kit[list] : []).filter((entry) => entry?.id && entry.status === "suggested" && entry.palette !== false).map((entry) => ({ kind, entry }))));
+
 export function brandParts(kit) {
   if (kit?.state !== "recorded") return null;
   const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);
@@ -80,10 +97,10 @@ function brandFind(kit, id) {
 }
 const brandEntryName = (kind, entry) => (kind === "font" ? brandFamily(entry) : kind === "file" ? brandAssetName(entry) : String((kind === "rule" ? entry.title : entry.name) ?? "").trim() || BRAND_KINDS[kind].title);
 
-/** Why this entry can't be changed here, or null. Black 4 refuses a change to what a person approved,
- * and sends long website readings cut short, so saving one would lose the rest. */
-export function brandLocked(kind, entry) {
-  if (entry?.status === "approved") return "approved";
+/** Why this entry can't be changed here, or null. Only someone who may approve changes what a person approved.
+ * Black 4 sends long website readings cut short, so saving one would lose the rest. */
+export function brandLocked(kind, entry, approver = false) {
+  if (entry?.status === "approved") return approver ? null : "approved";
   return kind === "rule" && entry?.status === "observed" ? "seen" : null;
 }
 
@@ -128,8 +145,6 @@ export function brandFound(found) {
 }
 /** Where a website read stands: "none", "running", "ready" to add, "added", or "failed". */
 const brandReadState = (run) => (!run ? "none" : run.status === "running" ? "running" : run.status !== "succeeded" ? "failed" : run.appliedAt ? "added" : "ready");
-
-const brandWebUrl = (businessId, brand) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context/brand${brand ? `?brand=${encodeURIComponent(brand)}` : ""}`;
 
 export function brandProblem(error) {
   const code = error?.serverCode ?? error?.code;

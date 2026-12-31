@@ -115,33 +115,11 @@ function contextScreens(React, store, helpers = {}) {
       setFileError("");
       setError("");
       if (!rawFile) return;
-      const sizeBytes = Number(rawFile.size ?? 0);
-      if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
-      if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
-        return;
-      }
       try {
-        const buffer = typeof rawFile.arrayBuffer === "function"
-          ? await rawFile.arrayBuffer()
-          : await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result);
-              reader.onerror = () => reject(new Error("Could not read file."));
-              reader.readAsArrayBuffer(rawFile);
-            });
-        const bytes = new Uint8Array(buffer);
-        const fileName = String(rawFile.name || "document");
-        const contentType = String(rawFile.type || "application/octet-stream");
-        setPickedFile({
-          name: fileName,
-          contentType,
-          sizeBytes: bytes.byteLength,
-          sizeLabel: contextFormatBytes(bytes.byteLength),
-          bytes,
-        });
+        const picked = await contextReadFile(rawFile);
+        setPickedFile(picked);
         if (!title.trim()) {
-          setTitle(fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+          setTitle(picked.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
         }
       } catch (err) {
         setFileError(String(err?.message ?? err ?? "Could not read file."));

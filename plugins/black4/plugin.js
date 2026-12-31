@@ -92,7 +92,7 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
+  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
   "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
 ]);
@@ -25205,6 +25205,38 @@ async function contextFileSha256(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** The file a person picked, read into memory. Throws the words to show when it can't be sent. */
+async function contextReadFile(rawFile) {
+  const sizeBytes = Number(rawFile.size ?? 0);
+  if (!sizeBytes) throw new Error("Choose a nonempty file.");
+  if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
+  const bytes = new Uint8Array(await rawFile.arrayBuffer());
+  return { name: String(rawFile.name || "document"), contentType: String(rawFile.type || "application/octet-stream"), sizeBytes: bytes.byteLength, sizeLabel: contextFormatBytes(bytes.byteLength), bytes };
+}
+/** A file as save_context_document takes it: with the save when it's small, else sent ahead in pieces small enough for Buzz. */
+async function contextFilePayload(invoke, { businessId, path, file, onProgress = (_share) => {} }) {
+  const { name, bytes } = file, contentType = file.contentType || "application/octet-stream";
+  if (bytes.length <= CONTEXT_INLINE_FILE_BYTES) return { name, contentType, contentBase64: contextFileBase64(bytes) };
+  const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
+  const uploadId = prepared?.uploadId;
+  if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
+  const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
+  let next = 0, sent = 0, failed = false;
+  onProgress(0);
+  const send = async () => {
+    while (next < parts && !failed) {
+      const part = next++;
+      const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
+      // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
+      try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
+      sent++;
+      onProgress(sent / parts);
+    }
+  };
+  await Promise.all([send(), send(), send()]);
+  return { name, contentType, uploadId };
+}
+
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
   { id: "Customers & market", label: "Customers & market", folder: "context", description: "Customers, competitors, common questions and online presence." },
@@ -26163,28 +26195,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     return saved;
   }
 
-  /** Sends a file ahead of its save, in pieces small enough for Buzz, and says which upload it is. */
-  async function sendFile({ businessId, path, name, contentType, bytes, onProgress }) {
-    const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
-    const uploadId = prepared?.uploadId;
-    if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
-    const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
-    let next = 0, sent = 0, failed = false;
-    onProgress?.(0);
-    const send = async () => {
-      while (next < parts && !failed) {
-        const part = next++;
-        const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
-        // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
-        try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
-        sent++;
-        onProgress?.(sent / parts);
-      }
-    };
-    await Promise.all([send(), send(), send()]);
-    return uploadId;
-  }
-
   /** A link that downloads a document's original for the next few minutes. A plugin can't save a file itself. */
   async function fileLink(businessId, documentId) {
     const link = await invoke("get_context_file_link", { businessId, documentId });
@@ -26200,10 +26210,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
     if (!bytes.length) throw new Error("Choose a nonempty file.");
     if (bytes.length > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB or smaller.`);
-    const contentType = file.contentType || "application/octet-stream";
-    const filePayload = { name: file.name, contentType, ...(bytes.length <= CONTEXT_INLINE_FILE_BYTES
-      ? { contentBase64: contextFileBase64(bytes) }
-      : { uploadId: await sendFile({ businessId, path, name: file.name, contentType, bytes, onProgress }) }) };
+    const filePayload = await contextFilePayload(invoke, { businessId, path, file: { ...file, bytes }, onProgress });
     return saveDocument({
       businessId,
       path,
@@ -27002,33 +27009,11 @@ function contextScreens(React, store, helpers = {}) {
       setFileError("");
       setError("");
       if (!rawFile) return;
-      const sizeBytes = Number(rawFile.size ?? 0);
-      if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
-      if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
-        return;
-      }
       try {
-        const buffer = typeof rawFile.arrayBuffer === "function"
-          ? await rawFile.arrayBuffer()
-          : await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result);
-              reader.onerror = () => reject(new Error("Could not read file."));
-              reader.readAsArrayBuffer(rawFile);
-            });
-        const bytes = new Uint8Array(buffer);
-        const fileName = String(rawFile.name || "document");
-        const contentType = String(rawFile.type || "application/octet-stream");
-        setPickedFile({
-          name: fileName,
-          contentType,
-          sizeBytes: bytes.byteLength,
-          sizeLabel: contextFormatBytes(bytes.byteLength),
-          bytes,
-        });
+        const picked = await contextReadFile(rawFile);
+        setPickedFile(picked);
         if (!title.trim()) {
-          setTitle(fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+          setTitle(picked.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
         }
       } catch (err) {
         setFileError(String(err?.message ?? err ?? "Could not read file."));
@@ -37567,7 +37552,7 @@ const BRAND_KINDS = Object.freeze({
   rule: { add: "Add guidance", title: "Guidance", list: "rules", fields: [
     { id: "title", label: "Title", max: 200, placeholder: "Sound like a neighbor" }, { id: "guidance", label: "What agents should do", max: 6000, rows: 6 },
     { id: "appliesWhen", label: "Only when", max: 500, optional: true, placeholder: "An order is late", description: "Leave it empty if it always applies." }] },
-  file: { title: "Picture", list: "assets", fields: [
+  file: { add: "Add a logo or file", title: "Picture", list: "assets", fields: [
     { id: "role", label: "What it's for", max: 200, placeholder: "Logo for dark backgrounds" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
 });
 
@@ -37587,12 +37572,29 @@ function brandPicture(src, asset) {
 
 const brandFamily = (type) => String(type?.family ?? "").split(",")[0].replace(/["']/g, "").trim() || "Font";
 const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${type.weight}`].filter(Boolean).join(" · ");
-const brandAssetName = (asset) => {
-  const role = String(asset?.role ?? "").trim();
-  return !role || /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? String(asset?.name ?? "").trim() || "Picture" : role;
-};
+/** What a file's role says it is for, or "" while it only carries Black 4's own word for the kind of file. */
+const brandAssetSays = (asset) => { const role = String(asset?.role ?? "").trim(); return /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? "" : role; };
+const brandAssetName = (asset) => brandAssetSays(asset) || String(asset?.name ?? "").trim() || "Picture";
 
 /** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
+/** What a person can add as a file: a picture (a logo or not), or a guide to read. Null for anything else. */
+export const BRAND_FILE_ACCEPT = ".svg,.png,.jpg,.jpeg,.webp,.gif,.pdf";
+export function brandFileKind(file) {
+  const type = String(file?.contentType ?? ""), name = String(file?.name ?? "");
+  if (/^image\/(?:svg\+xml|png|jpeg|webp|gif)$/i.test(type) || /\.(?:svg|png|jpe?g|webp|gif)$/i.test(name)) return "picture";
+  return /^application\/pdf$/i.test(type) || /\.pdf$/i.test(name) ? "guide" : null;
+}
+/** The name Black 4 keeps a kit's own files under. Context leaves these out of its list, and the same file is only kept once. */
+const brandFilePath = async (file) => `brand/asset-${await contextFileSha256(file.bytes)}.${file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 10) || "bin"}`;
+/** The background a chosen logo is for, read from its role as Black 4 does, or null. */
+export function brandLogoFor(asset) {
+  if (asset?.kind !== "logo" || asset.status !== "approved") return null;
+  return /dark|reversed|inverse/i.test(asset.role ?? "") ? "dark" : /primary/i.test(asset.role ?? "") ? "light" : null;
+}
+/** What agents suggested and nobody has approved yet. */
+export const brandWaiting = (kit) => (kit?.state !== "recorded" ? [] : Object.entries(BRAND_KINDS).flatMap(([kind, { list }]) =>
+  (Array.isArray(kit[list]) ? kit[list] : []).filter((entry) => entry?.id && entry.status === "suggested" && entry.palette !== false).map((entry) => ({ kind, entry }))));
+
 export function brandParts(kit) {
   if (kit?.state !== "recorded") return null;
   const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);
@@ -37627,10 +37629,10 @@ function brandFind(kit, id) {
 }
 const brandEntryName = (kind, entry) => (kind === "font" ? brandFamily(entry) : kind === "file" ? brandAssetName(entry) : String((kind === "rule" ? entry.title : entry.name) ?? "").trim() || BRAND_KINDS[kind].title);
 
-/** Why this entry can't be changed here, or null. Black 4 refuses a change to what a person approved,
- * and sends long website readings cut short, so saving one would lose the rest. */
-export function brandLocked(kind, entry) {
-  if (entry?.status === "approved") return "approved";
+/** Why this entry can't be changed here, or null. Only someone who may approve changes what a person approved.
+ * Black 4 sends long website readings cut short, so saving one would lose the rest. */
+export function brandLocked(kind, entry, approver = false) {
+  if (entry?.status === "approved") return approver ? null : "approved";
   return kind === "rule" && entry?.status === "observed" ? "seen" : null;
 }
 
@@ -37675,8 +37677,6 @@ export function brandFound(found) {
 }
 /** Where a website read stands: "none", "running", "ready" to add, "added", or "failed". */
 const brandReadState = (run) => (!run ? "none" : run.status === "running" ? "running" : run.status !== "succeeded" ? "failed" : run.appliedAt ? "added" : "ready");
-
-const brandWebUrl = (businessId, brand) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context/brand${brand ? `?brand=${encodeURIComponent(brand)}` : ""}`;
 
 export function brandProblem(error) {
   const code = error?.serverCode ?? error?.code;
@@ -37840,6 +37840,23 @@ function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms
       await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Removed “${name}” in Buzz.`, retire: [entry.id] });
       s.notice = { tone: "done", text: `Removed ${name}. Agents no longer use it.` };
     }, () => loadKit(businessId, brand)),
+    /** Adds a logo, picture or guide. Its value is the file's fingerprint, which the kit lists it by. */
+    addFile: (businessId, brand, { file, kind }) => change(businessId, "file", async (s) => {
+      const path = await brandFilePath(file);
+      // The name comes from what's in the file, so one that is there already is this same file.
+      await ask("save_context_document", { businessId, path, title: file.name, note: `Added “${file.name}” to the Brand Kit in Buzz.`, file: await contextFilePayload(ask, { businessId, path, file }) })
+        .catch((error) => { if ((error?.serverCode ?? error?.code) !== "context_document_exists") throw error; });
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Added “${file.name}” in Buzz.`, files: [{ path, kind }] });
+      s.notice = { tone: "done", text: `Added ${file.name}. Agents can use it from now on.` };
+      return /asset-([a-f0-9]{64})/.exec(path)[1];
+    }, () => loadKit(businessId, brand)),
+    /** A person's approval of what they opened. `logoFor` makes one logo the kit's logo on "light" or "dark" backgrounds. */
+    approve: (businessId, brand, found, logoFor = null) => change(businessId, "approve", async (s) => {
+      for (const { entry } of found) stillThere(businessId, brand, entry);
+      const name = found.length === 1 ? brandEntryName(found[0].kind, found[0].entry) : toolsPlural(found.length, "thing", "things");
+      await ask("approve_brand_entries", { ...kitArgs(businessId, brand), ids: found.map(({ entry }) => entry.id), ...(logoFor ? { logoFor } : {}) });
+      s.notice = { tone: "done", text: logoFor ? `${name} is ${logoFor === "light" ? "the main logo" : "the logo for dark backgrounds"} now.` : `Approved ${name}. What's approved wins over everything else.` };
+    }, () => loadKit(businessId, brand)),
     /** Starts reading a website. The kit doesn't change until what it found is added. */
     readWebsite: (businessId, brand, website) => change(businessId, "read", async () => {
       await ask("import_brand_from_website", { ...scope(businessId, brand), website });
@@ -37870,6 +37887,8 @@ function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms
 
 function brandScreens(React, store, { manage = false, staff = false, businessName = "your company" } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  // Black 4's own people approve what's in a kit, and change what was approved.
+  const approver = staff && manage;
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const at = (brand, rest = {}) => ({ section: "brand", ...(brand ? { brand } : {}), ...rest });
   const statusWord = (entry) => BRAND_STATUS[entry.status] ?? "";
@@ -37886,7 +37905,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     return src ? h(ui.LogoTile, { src, size: 32, title: brandAssetName(asset) }) : h(ui.GlyphTile, { glyph: "file", label: brandAssetName(asset) });
   };
 
-  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar, subtitle } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
+  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar = undefined, subtitle = undefined } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
 
   function Kit(props) {
     const { businessId, brand, open, openTab } = props;
@@ -37897,6 +37916,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         description: manage ? "Black 4 can read your logo, colors and fonts from your website. Every agent then uses them." : "Ask an admin at your company to set it up. Every agent then uses your logo, colors and voice.",
         action: manage ? h(ui.Button, { variant: "prominent", onClick: website }, waiting === "running" ? "See how it's going" : waiting === "ready" ? "See what it found" : "Read your website") : undefined });
     }
+    const toApprove = brandWaiting(kit).length;
     const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
     const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
     const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
@@ -37917,7 +37937,8 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         title: `Still missing: ${brandList(missing)}`,
         detail: "Add them below or read your website so every agent stays on-brand.",
       }) : null,
-      manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
+      manage ? h(ui.Actions, null, approver && toApprove ? small(`Approve ${toolsPlural(toApprove, "suggestion", "suggestions")}`, () => open(at(brand, { view: "approve" })), { variant: "prominent" }) : null,
+        ...["file", "rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
       parts.logos.length ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: `Logos (${parts.logos.length})` }),
         h(ui.CardGrid, { label: "Logos", min: "13rem" },
@@ -37967,7 +37988,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         : signIn ? h(ui.ListGroup, { label: "Your sign-in page" }, h(ui.SelectRow, { avatar: signIn.branding?.logoUrl ? h(ui.LogoTile, { src: new URL(signIn.branding.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : h(ui.GlyphTile, { glyph: "key", label: "Sign-in" }),
             title: signIn.branding?.displayName ?? "Black 4's own page", subtitle: !signIn.signInPath ? "Available once company sign-in is set up." : signIn.branding ? "The name and logo people see when they sign in." : "Put your company's name and logo on it.",
             onOpen: () => open(at(null, { view: "signin" })) })) : null,
-      !manage || !kit ? null : h(ui.Actions, null, kit.state === "recorded" ? null : small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" }))),
+      !manage || !kit ? null : h(ui.Actions, null, ...(kit.state === "recorded" ? [] : [small("Add a logo or file", () => open(at(brand, { add: "file" }))), small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" })))]),
         state.brands && !brands.length ? small("Add another brand", () => open(at(null, { view: state.brands.length ? "brands" : "brand" }))) : null));
   }
 
@@ -37989,15 +38010,70 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             dirty && problem && !problem.field ? ui.Caption(problem.text) : null)));
   }
 
+  function FileForm({ businessId, brand, state, open, onDraft, onCancel }) {
+    const [file, setFile] = React.useState(null), [kind, setKind] = React.useState(null), [problem, setProblem] = React.useState("");
+    const busy = !!state.busy, what = file ? brandFileKind(file) : null;
+    React.useEffect(() => { onDraft(!!file); return () => onDraft(false); }, [!!file]);
+    const pick = async (raw) => {
+      store.dismiss(businessId); setProblem("");
+      try {
+        const picked = await contextReadFile(raw), is = brandFileKind(picked);
+        if (!is) throw new Error("Use an SVG, PNG, JPG, WebP, GIF or PDF file.");
+        setFile(picked); setKind(is === "guide" ? "guide" : null);
+      } catch (error) { setProblem(error.message); }
+    };
+    const add = async () => {
+      const added = await store.addFile(businessId, brand, { file, kind });
+      if (!added.ok) return;
+      const entry = store.kitOf(businessId, brand).kit?.assets?.find((asset) => asset.original?.sha256 === added.value);
+      open(at(brand, entry ? { item: entry.id } : {}), { keepNotice: true });
+    };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.FileDropZone, { label: "Drop a logo or file, or click to choose", description: "SVG, PNG, JPG, WebP, GIF or PDF, up to 20 MB. For a logo, SVG is best.", accept: BRAND_FILE_ACCEPT, file, disabled: busy, error: problem, onPick: pick, onClear: () => { store.dismiss(businessId); setFile(null); setKind(null); setProblem(""); } }),
+      what === "picture" ? h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] }) : null,
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !file || !kind, loading: state.busy === "file", onClick: add }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel")));
+  }
+
+  /** Everything agents suggested, to read and approve in one go. */
+  function Approve({ businessId, brand, state, open }) {
+    const { kit } = store.kitOf(businessId, brand), found = brandWaiting(kit).slice(0, 100);
+    if (!found.length) return h(ui.EmptyState, { title: "Nothing is waiting", frame: "none", description: "Everything agents suggested is approved.", action: small("Back to Brand", () => open(at(brand))) });
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Agents suggested these and already use them. Once you approve one, it wins over everything else and agents can't change it. Open one to read all of it."),
+      h(ui.ListGroup, { label: "Suggested", count: found.length }, ...found.map(({ kind, entry }) => entryRow({ brand, open }, kind, entry, { meta: BRAND_KINDS[kind].title, avatar: kind === "color" ? swatch(entry) : undefined,
+        subtitle: kind === "rule" ? entry.guidance : kind === "font" ? brandFontLine(entry) : kind === "color" ? [entry.role, entry.value].filter(Boolean).join(" · ") : entry.usage || undefined }))),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, found)).ok) open(at(brand), { keepNotice: true }); } },
+        found.length === 1 ? "Approve it" : `Approve all ${found.length}`), h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => open(at(brand)) }, "Not now")));
+  }
+
+  /** One question before a logo is approved: where it is used. */
+  function LogoChoice({ businessId, brand, state, entry, kit, onDone, onCancel }) {
+    const logos = (kit.assets ?? []).filter((asset) => asset.id !== entry.id), holds = (slot) => logos.find((asset) => brandLogoFor(asset) === slot);
+    const approved = entry.status === "approved", now = brandLogoFor(entry);
+    const [slot, setSlot] = React.useState(now ?? (brandOnDark(entry) ? "dark" : !holds("light") ? "light" : approved ? null : "other"));
+    const replaces = (which) => (holds(which) ? `Takes the place of ${brandAssetName(holds(which))}, which stays in the kit.` : undefined);
+    return h(ui.Stack, { gap: 4 },
+      h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
+        { id: "light", title: "It's the main logo", description: replaces("light") }, { id: "dark", title: "On dark backgrounds", description: replaces("dark") },
+        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] }),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy || !slot || slot === now, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, [{ kind: "file", entry }], slot === "other" ? null : slot)).ok) onDone(); } }, approved ? "Save" : "Approve"),
+        h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: onCancel }, "Cancel")));
+  }
+
   function Entry(props) {
-    const { businessId, brand, state, open, openExternal, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
+    const { businessId, brand, state, open, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
     const [step, setStep] = React.useState(null);
     const asset = found?.kind === "file" ? found.entry : null, src = usePicture(businessId, brand, asset), back = () => open(at(brand), { keepNotice: true });
     if (!found) return h(ui.EmptyState, { title: "This isn't in the Brand Kit any more", frame: "none", action: small("Back to Brand", () => open(at(brand))) });
-    const { kind, entry } = found, locked = brandLocked(kind, entry), name = brandEntryName(kind, entry);
+    const { kind, entry } = found, locked = brandLocked(kind, entry, approver), name = brandEntryName(kind, entry);
     if (step === "edit") return h(EntryForm, { businessId, brand, state, kind, entry, kit, onDraft, onDone: back, onCancel: () => { store.dismiss(businessId); setStep(null); } });
+    const logo = asset?.kind === "logo", cancel = () => { store.dismiss(businessId); setStep(null); };
+    const approve = async () => { if ((await store.approve(businessId, brand, [found])).ok) back(); };
     const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
-    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && entry.role === name ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
+    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
       ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
       ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
     return h(ui.Stack, { gap: 4 },
@@ -38006,11 +38082,15 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       kind === "rule" ? ui.Permits(entry.guidance) : null,
       h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
       entry.note ? ui.Line(entry.note) : null,
-      locked === "approved" ? h(ui.Stack, { gap: 2 }, ui.Line(staff ? "A person approved this, so it can only be changed in the web app." : "A person approved this, so only your Black 4 team can change it."), staff ? h(ui.Actions, null, small("Change it on the web", () => openExternal(brandWebUrl(businessId, brand)))) : null)
+      locked === "approved" ? ui.Line("A person approved this, so only your Black 4 team can change it.")
         : !manage ? null
+        : step === "logo" ? h(LogoChoice, { businessId, brand, state, entry, kit, onDone: back, onCancel: cancel })
         : step === "remove" ? h(Confirm, { title: `Remove ${name}?`, lines: ["Agents stop using it right away. Black 4 keeps it in the kit's history."], yes: "Remove", no: "Keep it", danger: true, state, loading: state.busy === "remove",
             onYes: async () => { if ((await store.removeEntry(businessId, brand, kind, entry)).ok) back(); }, onNo: () => { store.dismiss(businessId); setStep(null); } })
-        : h(ui.Actions, null, locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy })));
+        : h(ui.Stack, { gap: 2 }, step ? null : h(Problem, { state }), h(ui.Actions, null,
+          !approver ? null : logo ? small(entry.status === "approved" ? "Change where it's used" : "Approve", () => { store.dismiss(businessId); setStep("logo"); }, { variant: entry.status === "approved" ? "outline" : "prominent", disabled: !!state.busy })
+            : entry.status === "approved" ? null : small("Approve", approve, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "approve" }),
+          locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy }))));
   }
 
   function Website({ businessId, brand, state, open, onDraft }) {
@@ -38100,7 +38180,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy sign-in link", copyLink)) : null),
       manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
       !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
-        : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
+        : ui.Line(approver ? "It shows Black 4's logo. To use the company's own, approve a main logo in the Brand Kit first." : "It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
       !manage ? null : asking === "save" ? h(Confirm, { title: "Change your sign-in page?", lines: [`Everyone at ${businessName} sees “${name.trim()}” with ${{ keep: "the logo it has now", kit: "your Brand Kit's main logo", black4: "Black 4's logo" }[logo]}.`, "Anyone with the link can see this page."], yes: "Save", no: "Go back", state, loading: state.busy === "signin",
             onYes: () => save({ name, logo }), onNo: () => ask(null) })
         : asking === "reset" ? h(Confirm, { title: "Go back to Black 4's sign-in page?", lines: ["Your name and logo come off it."], yes: "Go back to Black 4's", no: "Keep yours", state, loading: state.busy === "signin", onYes: () => save({ name: null, logo: "keep" }), onNo: () => ask(null) })
@@ -38123,6 +38203,8 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       // The form keeps what it opened with, so it waits for the list it edits.
       : place.view === "brand" && manage ? (state.brands ? h(BrandForm, shared) : h(Brands, shared))
       : place.view === "signin" ? h(SignIn, shared)
+      : place.view === "approve" && approver ? (ready ? h(Approve, shared) : h(ui.Skeleton, { layout: "list" }))
+      : place.add === "file" && manage ? (ready ? h(FileForm, { ...shared, onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
       : place.item ? (ready ? h(Entry, shared) : h(ui.Skeleton, { layout: "item" }))
       : place.add && manage && BRAND_KINDS[place.add]?.add ? (ready ? h(EntryForm, { ...shared, kind: place.add, entry: null, kit, onDone: () => open(at(brand), { keepNotice: true }), onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
       : h(Overview, shared);
@@ -38133,7 +38215,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
   const head = (place) => {
     const brand = place.brand ?? null;
     if (place.view === "brand") return { title: place.edit ? "Brand" : "Add a brand", back: "Brands", to: at(null, { view: "brands" }) };
-    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
+    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { approve: "Waiting for approval", website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
     return title ? { title, back: "Brand", to: at(brand) } : null;
   };
   return { View, head, dismiss: store.dismiss, load: (businessId, place) => store.load(businessId, place.brand ?? null, { manage }) };

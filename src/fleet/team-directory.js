@@ -102,12 +102,16 @@ async function fleetAgentOwner(event) {
  * origin and `session()` its relay session (to read an agent's profile for its owner attestation).
  */
 function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = () => null, session = () => null,
+  account = () => null,
   now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
   const listeners = new Set();
   let version = 0;
   let remote = null; // { at, community, available, hostAgents, hostsComplete, audience, names, communityBusiness }
   let reading = null;
   let failedAt = 0;
+  let bindingsCache = null; // { at, community, data }
+  let readingBindings = null;
+  let bindingsFailedAt = 0;
   const owners = new Map(); // agent key -> verified owner key, or null for none
   // agent key -> ms its newest profile was published. A host list read before an agent's profile
   // existed can't say the agent isn't on a host: it was likely just created there.
@@ -220,11 +224,54 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     return true;
   };
 
+  const readBindings = () => {
+    if (readingBindings) return readingBindings;
+    const person = account();
+    const viewer = typeof bindingViewerOf === "function" ? bindingViewerOf(person) : null;
+    if (!viewer || typeof loadLiveBindings !== "function") return null;
+    const where = fleetHost(community());
+    const bizId = remote?.communityBusiness?.id ?? null;
+    readingBindings = (async () => {
+      const data = await loadLiveBindings(call, /** @type {any} */ ({ viewer, businessId: bizId }));
+      bindingsCache = { at: now(), community: where, data };
+      if (!data?.supported) bindingsFailedAt = now();
+      readingBindings = null;
+      bump();
+    })().catch(() => { readingBindings = null; bindingsFailedAt = now(); });
+    return readingBindings;
+  };
+  const freshBindings = () => {
+    const where = fleetHost(community());
+    if (readingBindings) return;
+    if (bindingsCache && bindingsCache.community === where && now() - bindingsCache.at < (bindingsCache.data?.supported ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (!bindingsCache && bindingsFailedAt && now() - bindingsFailedAt < FLEET_TEAM_RETRY_MS) return;
+    void readBindings();
+  };
+
   return {
     version: () => version,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    refresh() { remote = null; failedAt = 0; return readRemote(); },
+    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailedAt = 0; return readRemote(); },
     ownerOf,
+    viewer() {
+      const person = account();
+      const base = typeof bindingViewerOf === "function" ? bindingViewerOf(person) : null;
+      if (!base) return null;
+      return {
+        ...base,
+        organizationId: person?.organizationId ?? null,
+        businesses: Array.isArray(person?.businesses) ? person.businesses : [],
+      };
+    },
+    communityBusinessId() {
+      fresh();
+      return remote?.communityBusiness?.id ?? null;
+    },
+    bindingsSnapshot() {
+      fresh();
+      freshBindings();
+      return bindingsCache?.data ?? null;
+    },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */
     ownerTeam(ownerKey) {
       fresh();
@@ -317,6 +364,9 @@ function fleetTeamSession() {
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
     hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
+    viewer: (...args) => current?.viewer?.(...args) ?? null,
+    communityBusinessId: (...args) => current?.communityBusinessId?.(...args) ?? null,
+    bindingsSnapshot: (...args) => current?.bindingsSnapshot?.(...args) ?? null,
   };
 }
 
@@ -402,6 +452,63 @@ function fleetTeamMarks(ctx, teams) {
         h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));
     },
   });
+
+  /** 1h: Private one-line hint under the author's own message when they @mention
+   * someone else's personal agent (Q3) or a Black 4 staff agent as a customer (Q2).
+   * Zero-hook fast path for messages authored by anyone else or with no @mentions. */
+  function PersonalAgentHintBody({ mentionKeys, viewerPubkey, session }) {
+    useTeams();
+    const viewer = teams.viewer?.();
+    if (!viewer) return null;
+    const snap = teams.bindingsSnapshot?.();
+    const relay = relayOf(session);
+    const profiles = session?.profiles?.snapshot?.();
+    const profileName = (key) => {
+      try {
+        const p = profiles?.get?.(key);
+        return (typeof p?.name === "string" && p.name.trim()) ? p.name.trim() : null;
+      } catch {
+        return null;
+      }
+    };
+    const hints = personalAgentMentionHints({
+      mentions: mentionKeys,
+      bindings: snap?.bindings ?? [],
+      people: snap?.people ?? [],
+      businesses: (viewer.businesses ?? []).map((b) => ({ id: b.businessId ?? b.id, name: b.name })),
+      viewer,
+      viewerPubkey,
+      communityBusinessId: teams.communityBusinessId?.() ?? null,
+      ownerOf: (key) => {
+        if (!isAgent(session?.profiles, key)) return null;
+        return teams.ownerOf?.(key, relay);
+      },
+      ownerTeam: (ownerKey) => teams.ownerTeam?.(ownerKey) ?? null,
+      profileName,
+    });
+    if (!hints.length) return null;
+    return h(ui.Stack, { gap: 1 }, ...hints.map((line, i) => h(ui.QuietLine, { key: `hint-${i}`, glyph: "lock" }, line)));
+  }
+
+  function PersonalAgentHint({ message, session }) {
+    if (!message || message.agentEnvelope === true) return null;
+    const mentionKeys = personalHintMentionKeys(message);
+    if (!mentionKeys.length) return null;
+    let viewerPubkey = null;
+    try { viewerPubkey = ctx.relay?.snapshot?.()?.viewer ?? null; } catch {}
+    if (!viewerPubkey || String(message.authorId ?? "").toLowerCase() !== String(viewerPubkey).toLowerCase()) return null;
+    return h(PersonalAgentHintBody, { mentionKeys, viewerPubkey, session });
+  }
+
+  if (typeof conversation.registerAccessory === "function") {
+    conversation.registerAccessory({
+      id: "black4-personal-agent-hint",
+      title: "Personal agent hint",
+      order: -5,
+      placement: "message",
+      component: PersonalAgentHint,
+    });
+  }
 }
 
 const FLEET_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";

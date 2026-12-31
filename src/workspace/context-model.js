@@ -134,15 +134,10 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
   return query ? `${base}?${query}` : base;
 }
 
-/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, folder linking). */
-function contextPlatformUrl(businessId, { docId, brand = false, folders = null } = {}) {
+/** Black 4's one folder screen, opened for "sharepoint" or "google-drive": linking a folder is the only part of Context that stays on the web. */
+function contextFoldersUrl(businessId, from) {
   if (!businessId) return CONTEXT_HOME;
-  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
-  if (brand) return `${base}/brand`;
-  // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
-  if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
-  if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
-  return base;
+  return `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context?inbox=${encodeURIComponent(from)}`;
 }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */

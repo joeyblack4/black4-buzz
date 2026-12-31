@@ -1337,7 +1337,7 @@ test("old approved work can be taken off Not finished: ticked, asked once, then 
   const boxes = (view) => a.all(view, (node) => /^Select (Approved|Quiet|Sent) change/.test(node.props?.["aria-label"] ?? node.props?.label ?? "")).map((node) => node.props["aria-label"] ?? node.props.label);
   let view = a.page();
   assert.deepEqual([...new Set(boxes(view))], ["Select Approved change 1", "Select Approved change 2", "Select Approved change 3", "Select Quiet change 3"], "a change that ran still owes its report");
-  assert.match(a.label(view), /Sent change 1.*?Ran · Waiting on Menu agent.*Sent change 2.*?May have run · Waiting on Menu agent/);
+  assert.match(a.label(view), /Sent change 1.*?Ran · Waiting on Menu agent.*Sent change 2.*?We're not sure it went out · Waiting on Menu agent/);
   a.button(view, "Select the 3 that never ran").props.onClick();
   view = a.page();
   assert.match(a.label(view), /3 selected/);

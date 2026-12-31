@@ -16,6 +16,7 @@ function reviewPastState(decision) {
   if (decision.verdict === "changes_requested") return decision.superseded ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
   if (decision.status === "completed") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
     : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
+  if (reviewUncertain(decision)) return { tone: "attention", label: "We're not sure it went out" };
   if (decision.status === "blocked") return { tone: "attention", label: "Couldn't finish" };
   if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
   // Approved, then a newer version came before anyone ran it: this one no longer applies.

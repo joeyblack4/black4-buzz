@@ -386,7 +386,8 @@ function reviewScreens(React, store, bridge) {
       }
       const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
       const after = reviewAfterApproval(decision, follow);
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after) : null,
+      const uncertain = reviewUncertain(decision, follow);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, uncertain ? { danger: true, role: "alert" } : undefined) : null,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,

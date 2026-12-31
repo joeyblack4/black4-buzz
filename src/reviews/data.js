@@ -379,7 +379,7 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
-  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
   if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
@@ -398,12 +398,21 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
       && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
-      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
+      why: stuck ? [{ ran: "Ran", uncertain: "We're not sure it went out", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
       total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
   const open = lane(queue?.stalled, queue?.stalledTotal, false);
   return { stuck, open, total: stuck.total + open.total };
+}
+
+/** Whether an approved decision's provider attempt is uncertain and no outcome has been recorded yet. */
+function reviewUncertain(decision, follow = null) {
+  if (decision?.verdict !== "approved") return false;
+  const status = decision.executionStatus ?? decision.status;
+  const outcome = decision.releaseOutcome ?? decision.outcome ?? null;
+  const attempt = decision.attempt ?? follow?.attempt ?? null;
+  return status !== "completed" && status !== "not_applicable" && !outcome && attempt === "uncertain";
 }
 
 /** What an approved item's state means, in one plain sentence: approving
@@ -413,15 +422,18 @@ function reviewAfterApproval(decision, follow = null) {
   if (decision?.verdict !== "approved") return null;
   const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
   const status = decision.executionStatus;
+  const attempt = decision.attempt ?? follow?.attempt ?? null;
   if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
   if (status === "not_applicable") return null;
+  if (reviewUncertain(decision, follow)) {
+    return `We're not sure it went out. Check what happened before running it again.${who}`;
+  }
   if (status === "blocked") {
     return `${decision.releaseOutcome === "went_live" ? "The change is live, but the agent couldn't finish checking it."
       : decision.releaseOutcome === "did_not_go_live" ? "The agent couldn't make this change, so it isn't live."
         : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
   }
-  if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
-  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
+  if (attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
   if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
   return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
 }
@@ -907,8 +919,9 @@ function reviewState(item, receipt) {
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
-  const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
+  const run = reviewUncertain(decision) ? "we're not sure it went out"
+    : ({ pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+      blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run");
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 

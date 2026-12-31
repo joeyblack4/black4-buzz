@@ -3799,8 +3799,51 @@ class ModelAndEffort(DeviceBase):
         self.assertEqual(env["ANTHROPIC_MODEL"], "opus")
         status = self.req(op="status", pubkey=agent.name)
         self.assertIn("rolling alias", status["modelNote"])
+        # Unrelated settings edits preserve an existing legacy-alias agent.
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        # Picking a rolling alias explicitly is refused.
         self.assertIn("rolling and cannot be pinned", self.req(op="settings.set", pubkey=agent.name, model="opus")["error"])
         self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")["ok"])
+
+    def test_claude_rolling_alias_rejected_before_lookup_when_models_unavailable(self):
+        # Model list unavailable (offered() is None): reject new rolling aliases before lookup.
+        self.assertIsNone(self.a.offered("claude"))
+        refused_provision = self.req(op="provision", name="AliasNoCache", community="wss://relay.example.com",
+                                     config={"harness": "claude", "model": "opus", "effort": "high"})
+        self.assertFalse(refused_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_provision["error"])
+        agent = self.make_agent("claude")
+        refused_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_set["error"])
+        # Existing agent with a saved legacy alias is preserved on start, status, and unrelated settings edits.
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+
+    def test_claude_rolling_alias_rejected_under_older_cli_fallback_models(self):
+        # Older CLI fallback (models cache contains rolling alias "opus"): still reject new picks, preserve existing.
+        (self.home / "claude-no-stream-models").write_text("x")
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertIn("opus", [m["id"] for m in row["models"]])
+        refused_fb_provision = self.req(op="provision", name="AliasFallback", community="wss://relay.example.com",
+                                        config={"harness": "claude", "model": "opus"})
+        self.assertFalse(refused_fb_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_provision["error"])
+        agent = self.make_agent("claude")
+        refused_fb_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_fb_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_set["error"])
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="high")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-fable-5-2")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "claude-fable-5-2")
 
     def test_claude_falls_back_to_buzz_acp_when_stream_initialize_is_unavailable(self):
         (self.home / "claude-no-stream-models").write_text("x")

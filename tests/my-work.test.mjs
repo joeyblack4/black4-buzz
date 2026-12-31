@@ -1007,7 +1007,7 @@ test("each row says where it came from, opens it there, and From narrows by pers
   assert.doesNotMatch(await page.text(), /Invoice question/);
 });
 
-test("customers don't see unfinished pinned daily choices, and roles without work:request don't see job-backed Work controls", async () => {
+test("customers don't see unfinished pinned daily choices or local-Claude job controls, and roles without work:request never see job-backed Work controls", async () => {
   const pinnedRow = row("p", { title: "Spring prices", pin: 0, pinnedMode: "next_step" });
 
   // Customer Viewer: no work:request and not staff
@@ -1027,23 +1027,30 @@ test("customers don't see unfinished pinned daily choices, and roles without wor
   assert.match(viewerSettingsText, /What feeds Work/);
   assert.doesNotMatch(viewerSettingsText, /Your own tools|Slack|Gmail|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
 
-  // Customer Admin / Teammate: has work:request, not staff
+  // Customer Admin / Teammate: has work:request, not staff — still hidden until customers have a guided agent runner
   const adminRig = rig([pinnedRow]);
   await adminRig.store.load("larkfield");
   const adminView = screen(adminRig.store, { staff: false, canRequestWork: true }).page;
   assert.doesNotMatch(await adminView.text(), /Daily check-in|Auto next step/);
   await adminView.click("Work settings"); await tick();
   const adminSettingsText = await adminView.text();
-  assert.match(adminSettingsText, /Your own tools/);
-  assert.match(adminSettingsText, /Prioritize Work automatically/);
-  assert.doesNotMatch(adminSettingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+  assert.match(adminSettingsText, /What feeds Work/);
+  assert.doesNotMatch(adminSettingsText, /Your own tools|Slack|Gmail|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+
+  // Staff without work:request: job-backed controls still gated on work:request
+  const limitedStaffRig = rig([pinnedRow]);
+  await limitedStaffRig.store.load("larkfield");
+  const limitedStaffView = screen(limitedStaffRig.store, { staff: true, canRequestWork: false }).page;
+  await limitedStaffView.click("Work settings"); await tick();
+  const limitedStaffText = await limitedStaffView.text();
+  assert.match(limitedStaffText, /Pinned threads and jobs/);
+  assert.doesNotMatch(limitedStaffText, /Your own tools|Prioritize Work automatically/);
 });
 
-test("workspace wires staff and work:request permissions into Work for customer roles", async () => {
+test("workspace wires staff and work:request permissions into Work for customer roles and staff", async () => {
   const biz = { businessId: "larkfield", status: "active", name: "Larkfield", buzzCommunity: { communityId: "relay:wss://larkfield.example" } };
-  const openSettings = async (can) => {
+  const openSettings = async (person) => {
     let page;
-    const person = { kind: "customer", email: "pat@larkfield.example", businesses: [{ businessId: "larkfield", permissions: can }], screens: { larkfield: { views: ["work", "jobs"], can } } };
     const view = drawn((React) => {
       const ctx = { react: React, effect() {}, relay: { snapshot: () => ({ origin, viewer, session: buzz([]) }), subscribe: () => () => {} }, reflect: { get: () => undefined },
         pages: { register(p) { page = p; } }, panels: { register() {} } };
@@ -1059,13 +1066,15 @@ test("workspace wires staff and work:request permissions into Work for customer 
     return { listText, settingsText: await view.text() };
   };
 
-  const viewerOut = await openSettings(["business:view"]);
-  assert.doesNotMatch(viewerOut.listText, /Daily check-in|Auto next step/);
-  assert.doesNotMatch(viewerOut.settingsText, /Your own tools|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+  for (const can of [["business:view"], ["business:view", "work:request"]]) {
+    const out = await openSettings({ kind: "customer", email: "pat@larkfield.example", businesses: [{ businessId: "larkfield", permissions: can }], screens: { larkfield: { views: ["work", "jobs"], can } } });
+    assert.doesNotMatch(out.listText, /Daily check-in|Auto next step/);
+    assert.doesNotMatch(out.settingsText, /Your own tools|Slack|Gmail|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+  }
 
-  const adminOut = await openSettings(["business:view", "work:request"]);
-  assert.doesNotMatch(adminOut.listText, /Daily check-in|Auto next step/);
-  assert.match(adminOut.settingsText, /Your own tools/);
-  assert.match(adminOut.settingsText, /Prioritize Work automatically/);
-  assert.doesNotMatch(adminOut.settingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+  const staffOut = await openSettings({ kind: "staff", email: "staff@black4.ai", screens: { larkfield: { views: ["work", "jobs"], can: ["business:view", "work:request"] } } });
+  assert.match(staffOut.listText, /Auto next step/);
+  assert.match(staffOut.settingsText, /Your own tools/);
+  assert.match(staffOut.settingsText, /Prioritize Work automatically/);
+  assert.match(staffOut.settingsText, /Pinned threads and jobs/);
 });

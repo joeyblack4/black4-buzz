@@ -265,8 +265,9 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
   const { store, named } = rig({
     list_customer_access: access({
       memberships: [
-        member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+        member("pat", { roleSlug: "business-admin", name: "Pat Doe", buildAgents: true }),
         member("sam", { name: "Sam Lee", buildAgents: false }),
+        member("ada", { roleSlug: "business-admin", name: "Ada Cole" }),
         member("bot", { name: "Scout", agent: { agentKey, label: "Scout", linkId: "lnk-1", seatedAt: "2026-12-01T00:00:00Z" } }),
       ],
       invitations: [invitation("new", { roleSlug: "business-reviewer", tools: { all: false, allowed: ["shop"] }, jobTitle: "Ops" })],
@@ -280,6 +281,7 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
   const list = companyPeople(store.stateOf("larkfield").access, "pat@larkfield.example");
   assert.equal(list.people.find((p) => p.id === "om_sam").buildAgents, false);
   assert.equal(list.people.find((p) => p.id === "om_pat").buildAgents, true);
+  assert.equal(list.people.find((p) => p.id === "om_ada").buildAgents, false, "what the server didn't say is never guessed from a role");
 
   await store.setBuildAgents("larkfield", list.people.find((p) => p.id === "om_sam"), true);
   assert.deepEqual(named("set_customer_role"), [{ businessId: "larkfield", membershipId: "om_sam", buildAgents: true }]);
@@ -312,11 +314,29 @@ test("Company shows map access only when supported and changes only this members
   pick.props.onChange({ target: { value: "view" } });
   await screen.settle();
   assert.deepEqual(writes(screen), [["set_customer_role", { businessId: "larkfield", membershipId: "om_sam", moneyMapAccess: "view" }]]);
-  for (const person of [{ editable: false }, { editable: true, role: "business-viewer" }]) {
-    const result = await screen.store.setMoneyMapAccess("larkfield", { ...person, moneyMapAccess: "off" }, "edit");
-    assert.equal(result.ok, false);
-  }
+  const result = await screen.store.setMoneyMapAccess("larkfield", { editable: false, moneyMapAccess: "off" }, "edit");
+  assert.equal(result.ok, false);
   assert.equal(writes(screen).length, 1);
+});
+
+test("what may be changed for a person comes from Black 4's answer, whatever their role", async () => {
+  const shown = async (roleSlug, answer, building) => {
+    const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example" }, {
+      list_customer_access: access({ memberships: [member("sam", { roleSlug, moneyMapAccess: "view", buildAgents: true })] }),
+      get_person_access: samplePersonAccess({ access: { businessMap: { known: true, level: "view", why: "Said by the server.", ...answer }, agents: { build: true, why: "Said by the server.", ...building } } }),
+    }, { person: "om_sam" });
+    await screen.settle();
+    const nodes = await screen.settle();
+    const map = nodes.find((n) => n.type === "select" && n.props["aria-label"] === "Business Map access");
+    const agents = nodes.find((n) => n.props?.role === "switch" && n.props?.["aria-label"] === "Can build cloud agents");
+    return { closed: map.props.children.flat().filter((option) => option.props.disabled).map((option) => option.props.value), fixed: Boolean(agents.props.disabled), on: agents.props["aria-checked"] };
+  };
+  // The server's answer for a Viewer's grant and for an Admin's own access, each under the other's role.
+  const viewOnly = { change: { off: "off", view: "view", edit: "view" } }, all = { change: { off: "edit", view: "edit", edit: "edit" } };
+  assert.deepEqual(await shown("business-admin", viewOnly, { change: true }), { closed: ["edit"], fixed: false, on: true });
+  assert.deepEqual(await shown("business-viewer", all, { change: false }), { closed: ["off"], fixed: true, on: true });
+  // No word on it: nothing is guessed, and Black 4 decides on the save.
+  assert.deepEqual(await shown("business-viewer", {}, {}), { closed: [], fixed: false, on: true });
 });
 
 test("staff choose their own business grant explicitly and refresh sign-in only on confirmation", async () => {

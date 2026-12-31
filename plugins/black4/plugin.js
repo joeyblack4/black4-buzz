@@ -35424,7 +35424,7 @@ export function companyPeople(access, viewerEmail = null) {
       status: m.status,
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
     };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
@@ -35476,7 +35476,7 @@ export function companyPeople(access, viewerEmail = null) {
       roleName: companyRoleName(m.roleSlug),
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
       you,
       leaving,
       onlyAdmin: admins.length === 1 && admins[0].id === m.id,
@@ -35917,8 +35917,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       s.notice = { tone: "done", text: "Your Business Map access has changed." };
     }),
     setMoneyMapAccess: (businessId, person, moneyMapAccess) => change(businessId, `money-map:${person.id}`, async (s) => {
-      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess) ||
-          (moneyMapAccess === "edit" && person.role === "business-viewer")) throw new Error("This access change is unavailable.");
+      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess)) throw new Error("This access change is unavailable.");
       await ask("set_customer_role", { businessId, membershipId: person.id, moneyMapAccess });
       s.notice = { tone: "done", text: `Business Map access updated for ${person.name}.` };
     }),
@@ -36709,6 +36708,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const canNameOwnTeam = ownPicked.all === false && ownPicked.allowed.length > 0 && Boolean(inspected.userId);
     const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
     const showLegacyTools = !inspected.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
+    // What Black 4 says may be changed for them. Until it answers, nothing here guesses from their role: Black 4 decides on every save.
+    const allowed = personAccessEntry?.data?.access?.active ? personAccessEntry.data.access : null;
+    const mapChange = allowed?.businessMap.known ? allowed.businessMap.change : null;
+    const buildingIsFixed = allowed?.agents.change === false;
     React.useEffect(() => {
       setRolePick(null);
       setRemovePick(null);
@@ -36779,15 +36782,13 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       inspected.leaving ? null : h(ui.Group, null,
         inspected.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: inspectableSignIns.length > 1 ? `Access for ${inspected.email} at this business only.` : "Access for this business only.",
           trailing: h(ui.Native, { label: "Business Map access", value: inspected.moneyMapAccess, disabled: busy || !inspected.editable || !!next,
-            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: inspected.role === "business-viewer" }],
+            options: [["off", "Off"], ["view", "View"], ["edit", "Edit"]].map(([id, label]) => ({ id, label, unavailable: mapChange ? mapChange[id] !== id : false })),
             onChange: value => { void store.setMoneyMapAccess(businessId, inspected, value); } }) }) : null,
         h(ui.SwitchRow, {
           label: "Can build cloud agents",
-          description: inspected.role === "business-admin"
-            ? "Admins can always set up cloud agents. Anyone can make a local agent on their own computer."
-            : "Lets them create their own cloud agent in Buzz. Anyone can make a local agent on their own computer.",
-          checked: inspected.role === "business-admin" || !!inspected.buildAgents,
-          disabled: busy || !inspected.editable || inspected.role === "business-admin",
+          description: `${buildingIsFixed ? allowed.agents.why : "Lets them create their own cloud agent in Buzz."} Anyone can make a local agent on their own computer.`,
+          checked: inspected.buildAgents,
+          disabled: busy || !inspected.editable || buildingIsFixed,
           onCheckedChange: (checked) => { void store.setBuildAgents(businessId, inspected, checked); },
         })),
       !showLegacyTools ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),

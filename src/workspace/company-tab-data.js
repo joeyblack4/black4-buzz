@@ -161,8 +161,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       s.notice = { tone: "done", text: "Your Business Map access has changed." };
     }),
     setMoneyMapAccess: (businessId, person, moneyMapAccess) => change(businessId, `money-map:${person.id}`, async (s) => {
-      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess) ||
-          (moneyMapAccess === "edit" && person.role === "business-viewer")) throw new Error("This access change is unavailable.");
+      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess)) throw new Error("This access change is unavailable.");
       await ask("set_customer_role", { businessId, membershipId: person.id, moneyMapAccess });
       s.notice = { tone: "done", text: `Business Map access updated for ${person.name}.` };
     }),

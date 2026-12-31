@@ -19436,12 +19436,29 @@ function workWebUrl(businessId, { area, jobId, goalId, skills = false } = {}) {
   return base;
 }
 
-/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs area / Skills page. */
+/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs / Skills / Activity pages. */
 function workMatchUrl(url) {
   let parsed;
   try { parsed = new URL(String(url ?? "")); } catch { return null; }
   if (parsed.origin !== WORK_ORIGIN) return null;
   const path = parsed.pathname.replace(/\/+$/, "");
+  const queryBiz = () => {
+    const raw = (parsed.searchParams.get("businessId") ?? parsed.searchParams.get("business") ?? "").trim();
+    return raw && !raw.includes("/") ? raw : null;
+  };
+  const standing = /^\/standing-work(?:\/([^/]+))?$/.exec(path);
+  if (standing) {
+    const businessId = queryBiz();
+    if (!businessId) return null;
+    if (!standing[1]) return { tab: "jobs", businessId, params: { view: "list" } };
+    let job;
+    try { job = decodeURIComponent(standing[1]); } catch { return null; }
+    return job ? { tab: "jobs", businessId, params: { job } } : null;
+  }
+  if (path === "/agent-activity") {
+    const businessId = queryBiz();
+    return businessId ? { tab: "jobs", businessId, params: { view: "activity" } } : null;
+  }
   const business = /^\/businesses\/([^/]+)(\/skills|\/roadmap)?$/.exec(path);
   if (!business) return null;
   let businessId;
@@ -19450,7 +19467,7 @@ function workMatchUrl(url) {
   if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
-  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };
   if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
   return null;
 }
@@ -24605,6 +24622,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "activity") {
+      title = "Activity";
+      subtitle = "Recent agent work for this business";
     }
     const project = job && workIsProject(job);
     const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
@@ -24699,12 +24719,12 @@ function contextUrlParse(target) {
   if (url.origin !== CONTEXT_ORIGIN) return null;
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/context") {
-    const businessId = url.searchParams.get("business")?.trim() || null;
+    const businessId = (url.searchParams.get("business") ?? url.searchParams.get("businessId"))?.trim() || null;
     const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
     const mode = url.searchParams.get("mode")?.trim() || null;
     return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
   }
-  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  const match = pathname.match(/^\/businesses\/([^/]+)\/(?:context|brain)$/);
   if (!match) return null;
   let businessId;
   try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }
@@ -38265,36 +38285,92 @@ function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
 
-// Only claim canonical business links. Query parameters can identify an item,
-// never supply its title, content, visibility or an editing action.
+// Only claim canonical business links and verified legacy bookmarks. Query parameters
+// can identify an item, never supply its title, content, visibility or an editing action.
 export function workspaceChatTarget(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.origin !== BLACK4_PANEL_ORIGIN || url.username || url.password || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, "") || "/";
   const keys = [...url.searchParams.keys()].sort().join(",");
   const valid = ref => !!ref && ref.trim() === ref && ref.length <= 1024 && !/[\\\x00-\x1f\x7f\uFFFD]/.test(ref);
+  const validBiz = ref => valid(ref) && !ref.includes("/");
+  const singleBizQuery = () => {
+    if (keys !== "businessId" && keys !== "business") return null;
+    const business = url.searchParams.get(keys);
+    return validBiz(business) ? business : null;
+  };
   const context = contextUrlParse(url.href);
-  if (context && /^\/businesses\/[^/]+\/context$/.test(url.pathname)) {
+  if (context && /^\/businesses\/[^/]+\/(?:context|brain)$/.test(path)) {
     const business = context.businessId;
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "context", business };
     const doc = url.searchParams.get("doc");
     return keys === "doc" && valid(doc) ? { tab: "context", business, doc } : null;
   }
-  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap\/?$/.exec(url.pathname);
+  if (context && path === "/context") {
+    const bizKey = url.searchParams.has("business") ? "business" : url.searchParams.has("businessId") ? "businessId" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "context", business };
+    const doc = url.searchParams.get("doc");
+    const expected = [bizKey, "doc"].sort().join(",");
+    return keys === expected && valid(doc) ? { tab: "context", business, doc } : null;
+  }
+  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
     try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "jobs", business };
     const item = url.searchParams.get("item");
     return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
   }
-  if (url.searchParams.size !== 2) return null;
+  const settings = /^\/businesses\/([^/]+)\/settings$/.exec(path);
+  if (settings) {
+    let business;
+    try { business = decodeURIComponent(settings[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "company", business } : null;
+  }
+  if (path === "/integrations") {
+    const bizKey = url.searchParams.has("businessId") ? "businessId" : url.searchParams.has("business") ? "business" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "tools", business };
+    const tool = url.searchParams.get("connection");
+    const expected = [bizKey, "connection"].sort().join(",");
+    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+  }
+  if (path === "/data" || path === "/data/sources") {
+    const business = singleBizQuery();
+    return business ? { tab: "data", business } : null;
+  }
+  const bareStandingJob = /^\/standing-work\/([^/]+)$/.exec(path);
+  if (bareStandingJob && !url.search) {
+    let job;
+    try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
+    return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
+  }
   const work = workMatchUrl(url.href);
-  if (keys !== "item,zoom" || !valid(work?.businessId) || work.businessId.includes("/")) return null;
-  if (!valid(work.params.job ?? work.params.goal)) return null;
-  return { tab: work.tab, business: work.businessId, ...work.params };
+  if (!work || !validBiz(work.businessId)) return null;
+  if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (work.params.job && !valid(work.params.job)) return null;
+    return { tab: work.tab, business, ...work.params };
+  }
+  if (/^\/businesses\/[^/]+\/skills$/.test(path)) {
+    return !url.search ? { tab: "jobs", business: work.businessId, view: "skills" } : null;
+  }
+  if (keys === "zoom" && !work.params.job && !work.params.goal) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  if (keys === "item,zoom" && valid(work.params.job ?? work.params.goal)) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  return null;
 }
 
 // Resolve thread destinations only from the signed-in business directory.
@@ -38566,17 +38642,18 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     const member = hasServerScreens(person)
       ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
       : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [], all: [] };
     emit();
     if (!member) return;
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      const all = rows.filter(b => b?.businessId && b.status !== "retired" && workspaceCanSee(person, b.businessId));
       if (opening && opening.origin !== selected) settle(false);
       const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
       if (made) selection.current = made;
-      state = { ...state, ...selection, loading: false };
+      state = { ...state, ...selection, all, loading: false };
       emit();
       if (made) settle(true); else later();
     }).catch(() => {
@@ -39043,9 +39120,12 @@ export function installWorkspace(ctx, options) {
         // An intentional picker change leaves the linked item for the new
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
-        if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
-          void launch(next, linked.tab, visit);
+        if (visit?.kind === "conversation" && linked && next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+          if (!linked.business && linked.job) {
+            void beside(visit, { ...linked, business: id });
+          } else if (linked.business === s.current?.businessId) {
+            void launch(next, linked.tab, visit);
+          }
         }
       } });
   }
@@ -39356,6 +39436,62 @@ export function installWorkspace(ctx, options) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = asked.tab === "team" ? { ...asked, tab: "tools" }
       : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
+    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
+    const inCommunity = s.choices.length ? s.choices : (s.current ? [s.current] : []);
+    const allOpenable = (Array.isArray(s.all) && s.all.length ? s.all : inCommunity).filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const hereOpenable = inCommunity.filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const soleBusiness = needsBusiness && s.account && !s.loading && !s.error && allOpenable.length === 1 ? allOpenable[0] : null;
+    const autoSole = soleBusiness && !s.current && hereOpenable.some(b => b.businessId === soleBusiness.businessId) ? soleBusiness : null;
+    React.useEffect?.(() => {
+      if (autoSole) scope.choose(s, autoSole);
+    }, [s, autoSole]);
+    const openJobIn = choice => {
+      if (!choice || !scope.valid(s) || editing(s)) return;
+      const nextParams = { ...params, business: choice.businessId };
+      if (s.current?.businessId !== choice.businessId) scope.choose(s, choice);
+      const dest = target(params.tab, nextParams);
+      if (compact) {
+        void Promise.resolve(beside(nav?.snapshot?.()?.entry?.target, nextParams)).then(ok => {
+          if (!ok && scope.valid(scope.snapshot())) void navigate(dest);
+        });
+      } else {
+        void navigate(dest);
+      }
+    };
+    if (needsBusiness && s.account && !s.loading && !s.error) {
+      if (soleBusiness) {
+        if (s.current?.businessId === soleBusiness.businessId) {
+          const resolved = { ...params, business: soleBusiness.businessId };
+          const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
+          return options.outdated?.()
+            ? h(React.Fragment, null,
+                h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+                content)
+            : content;
+        }
+        return autoSole
+          ? h(ui.EmptyState, { title: "Open this job in " + businessName(autoSole), frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => openJobIn(autoSole) }, "Open in " + businessName(autoSole)) })
+          : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      if (!hereOpenable.length) {
+        return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      const pickerAction = hereOpenable.length === 1
+        ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
+        : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
+            title: "Select business", value: "", placeholder: "Select business",
+            options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+            onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
+      return h(ui.EmptyState, {
+        title: "Choose a business for this job",
+        description: hereOpenable.length === 1
+          ? "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community."
+          : "This link doesn’t name a business. Pick one to open the job there.",
+        frame: "none",
+        action: pickerAction,
+      });
+    }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
@@ -39464,11 +39600,15 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { context: "Context", home: "Goal", jobs: "Job" };
+    const labels = { context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
+      : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
+      : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
     ctx.conversation.registerLink?.({ ...reference,
-      component: ({ url }) => h(ui.LinkChip, { label: labels[workspaceChatTarget(url)?.tab] ?? "Black 4" }) });
+      component: ({ url }) => h(ui.LinkChip, { label: linkLabel(workspaceChatTarget(url)) }) });
     const openCard = (url, open) => {
       // The host's default opener reuses the thread's own tab in Activity.
       // Use it only when there is no conversation to put beside the card.
@@ -39531,7 +39671,7 @@ export function installWorkspace(ctx, options) {
         } else void load();
         return () => { active = false; observer?.disconnect(); };
       }, [s, choice, url, viewer, title]);
-      return h("span", { ref: marker }, title || labels[ref.tab]);
+      return h("span", { ref: marker }, title || linkLabel(ref));
     }
     // Buzz clips link previews to a fixed rail. Its SmallCard reserves one
     // line each for title and caption, even while a document is loading.
@@ -39571,14 +39711,16 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
+      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
-      const choice = s.choices.find(b => b.businessId === ref.business);
+      const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
+      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
-      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
-      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
+      const subtitle = choice?.name || sole?.name || (!ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

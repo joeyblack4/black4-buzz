@@ -167,6 +167,7 @@ test("chat links open a specific business item, with a switch before another bus
     ["/context?doc=context%2Fpolicy.md", { tab: "context", doc: "context/policy.md" }],
     ["?zoom=work&item=goal%3Agoals%2Fsales.md", { tab: "home", goal: "goals/sales.md" }],
     ["?item=job:abc&zoom=jobs", { tab: "jobs", job: "abc" }],
+    ["/skills", { tab: "jobs", view: "skills" }],
   ]) {
     const url = base + suffix;
     assert.equal(cards.filter(c => c.matches(url)).length, 1);
@@ -176,7 +177,7 @@ test("chat links open a specific business item, with a switch before another bus
   }
   for (const suffix of ["/context?doc=x&doc=y", "/context?doc=x&mode=new", "/context?doc=", "/context/brand",
       "?zoom=jobs&item=goal:x", "?zoom=work&item=goal:", "?zoom=jobs&item=job:x&business=other",
-      "/context?doc=%00", "/context?doc=x#save", "/context?doc=%FF", "/skills"]) {
+      "/context?doc=%00", "/context?doc=x#save", "/context?doc=%FF", "/skills?evil=1"]) {
     assert.ok(!panel.matches(base + suffix) && !cards.some(c => c.matches(base + suffix)), suffix);
   }
   const other = "https://app.black4.ai/businesses/other/context?doc=ctx-secret";

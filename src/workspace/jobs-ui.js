@@ -2135,6 +2135,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "activity") {
+      title = "Activity";
+      subtitle = "Recent agent work for this business";
     }
     const project = job && workIsProject(job);
     const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";

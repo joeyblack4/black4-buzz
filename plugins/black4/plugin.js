@@ -36348,6 +36348,11 @@ function accessDataSelectionWords(selection, areas) {
   return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
 }
 
+/** What saving "Selected areas only" with nothing picked would do, or null when it isn't so. */
+function accessNothingPicked(mode, picked, who) {
+  return mode === "areas" && !picked.length ? `Nothing is picked, so ${who} can't read any data.` : null;
+}
+
 /** Whether the signed-in admin can grant a given data area based on ownAccess. */
 function accessCanGrantArea(ownAccess, areaId) {
   if (!ownAccess || ownAccess.all) return true;
@@ -36759,6 +36764,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
     const areaGroups = accessAreasBySource(dataAccess?.areas);
+    const nothingPicked = accessNothingPicked(dataMode, pickedAreas, "this group");
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
@@ -36834,6 +36840,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               : null)
         : null,
 
+      dataAccess?.enabled && nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
       problem ? ui.ErrorLine(problem) : null,
 
       confirmDelete && group
@@ -36871,6 +36878,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     };
 
     const areaGroups = accessAreasBySource(dataAccess?.areas);
+    const nothingPicked = accessNothingPicked(mode, pickedAreas, "people without a rule of their own");
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
       h(ui.SectionTitle, {
@@ -36903,6 +36911,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               });
             }))))
         : null,
+      nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
       h(ui.Actions, null,
         small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
         small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));

@@ -35,13 +35,13 @@ for a list. It has no network of its own. The app hands it the tool's answer and
 sends what the person presses under their own sign-in. An app that takes no calls
 gets the decision sent straight to Black 4 with that decision's single-use token.
 
-- The page has to be one file, so the server puts `style.css`, `core.js` and
-  `card.js` inside it. Nothing can import a script that sits in a page, so it
-  hands over Core's exports, read off the end of the packed file, as
-  `globalThis.black4Core`. `tests/card.test.mjs` holds the packed file to that.
+- An app keeps `card.html` for weeks, so it holds nothing that may change. It
+  fetches `style.css` and `card.js` from the server each time it opens, and
+  `card.js` fetches `core.js` beside it. The server writes full addresses for the
+  two names in the page, so they stay as they are. The card's own styles are in
+  `card.css`, built into `card.js`.
 - Core's regular look for news never calls the app, because an app may ask the
   person each time. Only a press does.
-- People see it only where the server serves it. That is a setting there.
 
 ```sh
 npm ci --prefix browser

@@ -31,9 +31,9 @@ export function brandSwatch(value) {
   if (!brandColorOk(value)) return null;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x=".5" y=".5" width="23" height="23" rx="5" fill="${String(value).trim()}" stroke="#808080" stroke-opacity=".4"/></svg>`)}`;
 }
-const brandOnDark = (asset) => /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`);
+const brandOnDark = (asset) => brandLogoFor(asset) === "dark" || (!brandLogoFor(asset) && /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`));
 /** A logo on the background it was made for, whatever theme Buzz is in. Other pictures fill their own frame. */
-function brandPicture(src, asset) {
+export function brandPicture(src, asset) {
   if (!src || asset?.kind !== "logo") return src;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" rx="16" fill="${brandOnDark(asset) ? "#18181b" : "#fff"}"/><image href="${src}" x="40" y="40" width="400" height="160"/></svg>`)}`;
 }
@@ -44,7 +44,6 @@ const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${
 const brandAssetSays = (asset) => { const role = String(asset?.role ?? "").trim(); return /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? "" : role; };
 const brandAssetName = (asset) => brandAssetSays(asset) || String(asset?.name ?? "").trim() || "Picture";
 
-/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
 /** What a person can add as a file: a picture (a logo or not), or a guide to read. Null for anything else. */
 export const BRAND_FILE_ACCEPT = ".svg,.png,.jpg,.jpeg,.webp,.gif,.pdf";
 export function brandFileKind(file) {
@@ -56,13 +55,14 @@ export function brandFileKind(file) {
 const brandFilePath = async (file) => `brand/asset-${await contextFileSha256(file.bytes)}.${file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 10) || "bin"}`;
 /** The background a chosen logo is for, read from its role as Black 4 does, or null. */
 export function brandLogoFor(asset) {
-  if (asset?.kind !== "logo" || asset.status !== "approved") return null;
+  if (asset?.kind !== "logo" || asset.status !== "approved" || /alternate/i.test(asset.role ?? "")) return null;
   return /dark|reversed|inverse/i.test(asset.role ?? "") ? "dark" : /primary/i.test(asset.role ?? "") ? "light" : null;
 }
 /** What agents suggested and nobody has approved yet. */
 export const brandWaiting = (kit) => (kit?.state !== "recorded" ? [] : Object.entries(BRAND_KINDS).flatMap(([kind, { list }]) =>
   (Array.isArray(kit[list]) ? kit[list] : []).filter((entry) => entry?.id && entry.status === "suggested" && entry.palette !== false).map((entry) => ({ kind, entry }))));
 
+/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
 export function brandParts(kit) {
   if (kit?.state !== "recorded") return null;
   const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);

@@ -9,7 +9,7 @@ import { drawn } from "./drawn.mjs";
 
 const copy = join(mkdtempSync(join(tmpdir(), "brand-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { companyTabStore, companyTabScreens, brandStore, brandScreens };`);
-const { companyTabStore, companyTabScreens, brandStore, brandScreens, companyPermissions, brandColorOk, brandSwatch, brandParts, brandMissing, brandLocked, brandDraftProblem, brandEdit, brandWebsite, brandFound, brandProblem, workspaceCall } = await import(pathToFileURL(copy));
+const { companyTabStore, companyTabScreens, brandStore, brandScreens, companyPermissions, brandColorOk, brandSwatch, brandParts, brandMissing, brandLocked, brandDraftProblem, brandEdit, brandWebsite, brandFound, brandProblem, brandLogoFor, brandPicture, workspaceCall } = await import(pathToFileURL(copy));
 
 const entry = (id, over = {}) => ({ id, status: "suggested", evidence: [], channels: [], ...over });
 const moss = entry("moss", { status: "approved", name: "Moss", value: "#2d7a58", role: "Primary", usage: "" });
@@ -231,7 +231,8 @@ test("approving a logo asks one thing: where it is used", async () => {
   const answers = { get_brand_context: kit({ assets: [main, fresh] }) };
   const second = draw({ item: "fresh", staff: true }, answers);
   await second.click("Approve");
-  assert.match(await second.text(), /Where is this logo used\?|It's the main logo.*Takes the place of Primary logo, which stays in the kit/);
+  assert.match(await second.text(), /Where is this logo used\?.*It's the main logo.*Takes the place of Primary logo, which stays in the kit/s);
+  assert.doesNotMatch(await second.text(), /Nobody has approved it yet/, "only the question is asked");
   assert.deepEqual(second.named("approve_brand_entries"), []);
   await second.click("Approve");
   assert.deepEqual(second.named("approve_brand_entries").at(-1), { businessId: "larkfield", kitRevision: 4, ids: ["fresh"] }, "it replaces the main logo only when a person says so");
@@ -246,6 +247,15 @@ test("approving a logo asks one thing: where it is used", async () => {
   await assert.rejects(moved.click("Save"), /can be pressed/, "nothing changed yet");
   await moved.pick("On dark backgrounds"); await moved.click("Save");
   assert.equal(moved.named("approve_brand_entries")[0].logoFor, "dark");
+});
+
+test("a chosen logo is known by what a person chose, a replaced one is not, and each stands on its own background", () => {
+  const as = (role, over = {}) => ({ ...logo, status: "approved", role, name: "mark.svg", ...over });
+  const said = [["Primary logo", "light"], ["Logo for dark backgrounds (reversed)", "dark"], ["Alternate logo", null], ["Alternate logo for dark backgrounds", null], ["Site icon", null]];
+  for (const [role, slot] of said) assert.equal(brandLogoFor(as(role)), slot, role);
+  assert.equal(brandLogoFor(as("Primary logo", { status: "suggested" })), null, "agents don't choose");
+  const dark = (asset) => decodeURIComponent(brandPicture("data:,x", asset)).includes("#18181b");
+  assert.deepEqual([as("Alternate logo for dark backgrounds"), as("Logo for dark backgrounds (reversed)"), as("Primary logo", { name: "logo-white.svg" }), as("Logo candidate", { name: "logo-white.svg" })].map(dark), [true, true, false, true]);
 });
 
 const picked = (name, type, bytes = [1, 2, 3]) => ({ name, type, size: bytes.length, arrayBuffer: async () => new Uint8Array(bytes).buffer });

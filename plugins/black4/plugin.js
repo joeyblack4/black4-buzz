@@ -37563,9 +37563,9 @@ export function brandSwatch(value) {
   if (!brandColorOk(value)) return null;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x=".5" y=".5" width="23" height="23" rx="5" fill="${String(value).trim()}" stroke="#808080" stroke-opacity=".4"/></svg>`)}`;
 }
-const brandOnDark = (asset) => /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`);
+const brandOnDark = (asset) => brandLogoFor(asset) === "dark" || (!brandLogoFor(asset) && /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`));
 /** A logo on the background it was made for, whatever theme Buzz is in. Other pictures fill their own frame. */
-function brandPicture(src, asset) {
+export function brandPicture(src, asset) {
   if (!src || asset?.kind !== "logo") return src;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" rx="16" fill="${brandOnDark(asset) ? "#18181b" : "#fff"}"/><image href="${src}" x="40" y="40" width="400" height="160"/></svg>`)}`;
 }
@@ -37576,7 +37576,6 @@ const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${
 const brandAssetSays = (asset) => { const role = String(asset?.role ?? "").trim(); return /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? "" : role; };
 const brandAssetName = (asset) => brandAssetSays(asset) || String(asset?.name ?? "").trim() || "Picture";
 
-/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
 /** What a person can add as a file: a picture (a logo or not), or a guide to read. Null for anything else. */
 export const BRAND_FILE_ACCEPT = ".svg,.png,.jpg,.jpeg,.webp,.gif,.pdf";
 export function brandFileKind(file) {
@@ -37588,13 +37587,14 @@ export function brandFileKind(file) {
 const brandFilePath = async (file) => `brand/asset-${await contextFileSha256(file.bytes)}.${file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 10) || "bin"}`;
 /** The background a chosen logo is for, read from its role as Black 4 does, or null. */
 export function brandLogoFor(asset) {
-  if (asset?.kind !== "logo" || asset.status !== "approved") return null;
+  if (asset?.kind !== "logo" || asset.status !== "approved" || /alternate/i.test(asset.role ?? "")) return null;
   return /dark|reversed|inverse/i.test(asset.role ?? "") ? "dark" : /primary/i.test(asset.role ?? "") ? "light" : null;
 }
 /** What agents suggested and nobody has approved yet. */
 export const brandWaiting = (kit) => (kit?.state !== "recorded" ? [] : Object.entries(BRAND_KINDS).flatMap(([kind, { list }]) =>
   (Array.isArray(kit[list]) ? kit[list] : []).filter((entry) => entry?.id && entry.status === "suggested" && entry.palette !== false).map((entry) => ({ kind, entry }))));
 
+/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
 export function brandParts(kit) {
   if (kit?.state !== "recorded") return null;
   const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);
@@ -38030,7 +38030,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     };
     return h(ui.Stack, { gap: 4 },
       h(ui.FileDropZone, { label: "Drop a logo or file, or click to choose", description: "SVG, PNG, JPG, WebP, GIF or PDF, up to 20 MB. For a logo, SVG is best.", accept: BRAND_FILE_ACCEPT, file, disabled: busy, error: problem, onPick: pick, onClear: () => { store.dismiss(businessId); setFile(null); setKind(null); setProblem(""); } }),
-      what === "picture" ? h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] }) : null,
+      what === "picture" ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What is it?" }), h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] })) : null,
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !file || !kind, loading: state.busy === "file", onClick: add }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel")));
   }
@@ -38055,9 +38055,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const [slot, setSlot] = React.useState(now ?? (brandOnDark(entry) ? "dark" : !holds("light") ? "light" : approved ? null : "other"));
     const replaces = (which) => (holds(which) ? `Takes the place of ${brandAssetName(holds(which))}, which stays in the kit.` : undefined);
     return h(ui.Stack, { gap: 4 },
-      h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where is this logo used?" }), h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
         { id: "light", title: "It's the main logo", description: replaces("light") }, { id: "dark", title: "On dark backgrounds", description: replaces("dark") },
-        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] }),
+        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] })),
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy || !slot || slot === now, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, [{ kind: "file", entry }], slot === "other" ? null : slot)).ok) onDone(); } }, approved ? "Save" : "Approve"),
         h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: onCancel }, "Cancel")));
@@ -38080,8 +38080,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
       h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
       kind === "rule" ? ui.Permits(entry.guidance) : null,
-      h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
-      entry.note ? ui.Line(entry.note) : null,
+      // While one question is asked, only the picture and that question are on the page.
+      step === "logo" ? null : h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
+      entry.note && step !== "logo" ? ui.Line(entry.note) : null,
       locked === "approved" ? ui.Line("A person approved this, so only your Black 4 team can change it.")
         : !manage ? null
         : step === "logo" ? h(LogoChoice, { businessId, brand, state, entry, kit, onDone: back, onCancel: cancel })

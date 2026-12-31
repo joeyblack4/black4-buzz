@@ -146,7 +146,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     };
     return h(ui.Stack, { gap: 4 },
       h(ui.FileDropZone, { label: "Drop a logo or file, or click to choose", description: "SVG, PNG, JPG, WebP, GIF or PDF, up to 20 MB. For a logo, SVG is best.", accept: BRAND_FILE_ACCEPT, file, disabled: busy, error: problem, onPick: pick, onClear: () => { store.dismiss(businessId); setFile(null); setKind(null); setProblem(""); } }),
-      what === "picture" ? h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] }) : null,
+      what === "picture" ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What is it?" }), h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] })) : null,
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !file || !kind, loading: state.busy === "file", onClick: add }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel")));
   }
@@ -171,9 +171,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const [slot, setSlot] = React.useState(now ?? (brandOnDark(entry) ? "dark" : !holds("light") ? "light" : approved ? null : "other"));
     const replaces = (which) => (holds(which) ? `Takes the place of ${brandAssetName(holds(which))}, which stays in the kit.` : undefined);
     return h(ui.Stack, { gap: 4 },
-      h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where is this logo used?" }), h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
         { id: "light", title: "It's the main logo", description: replaces("light") }, { id: "dark", title: "On dark backgrounds", description: replaces("dark") },
-        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] }),
+        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] })),
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy || !slot || slot === now, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, [{ kind: "file", entry }], slot === "other" ? null : slot)).ok) onDone(); } }, approved ? "Save" : "Approve"),
         h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: onCancel }, "Cancel")));
@@ -196,8 +196,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
       h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
       kind === "rule" ? ui.Permits(entry.guidance) : null,
-      h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
-      entry.note ? ui.Line(entry.note) : null,
+      // While one question is asked, only the picture and that question are on the page.
+      step === "logo" ? null : h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
+      entry.note && step !== "logo" ? ui.Line(entry.note) : null,
       locked === "approved" ? ui.Line("A person approved this, so only your Black 4 team can change it.")
         : !manage ? null
         : step === "logo" ? h(LogoChoice, { businessId, brand, state, entry, kit, onDone: back, onCancel: cancel })

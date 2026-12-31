@@ -66,11 +66,12 @@ function shortcuts(apple = /Mac|iP/.test(navigator.platform)) {
   } };
 }
 
-/** Starts Core and gives back its pages, and its sidebar card, which is the menu here. `go(target)` shows another
- * place in it, `entry()` is the place on screen, and `showing(target)` hears what the person opened there. */
-export async function startCore(core, { go, entry = () => null, showing }) {
-  Object.assign(core.signInStore, { load: async () => "browser", save: async () => {}, clear: signOut });
-  const pages = new Map(), agents = { running: [] };
+/** Starts Core and gives back its pages, its side panels, what it puts on a chat message (`cards`), and its sidebar card, which is the menu
+ * here. `go(target)` shows another place in it, `entry()` is the place on screen, and `showing(target)` hears what the
+ * person opened there. Inside an AI app (card.js), `ask` takes the requests and nothing is framed. */
+export async function startCore(core, { go, entry = () => null, showing, ask = request, end = signOut, browser = { available: true, View } }) {
+  Object.assign(core.signInStore, { load: async () => "browser", save: async () => {}, clear: end });
+  const pages = new Map(), cards = new Map(), panels = new Map(), agents = { running: [] };
   const session = { scope: [], channels: { list: () => ({ channels: [] }), get: () => undefined, subscribeList: nothing }, canvas: {}, subscribeLive: nothing, readRemote: async () => [] };
   // Black 4's own address stands in for a community: Core then lets people open every business they belong to.
   const relay = { status: "ready", origin: core.BLACK4_APP_URL, viewer: null, session };
@@ -82,16 +83,16 @@ export async function startCore(core, { go, entry = () => null, showing }) {
     sidebarSections: { registerCard: card => { menu.card = card; menu.changed(); } },
   };
   const ctx = {
-    react: React, pluginOwner: { id: "ai.black4", revision: "browser" }, host: { request }, browser: { available: true, View },
+    react: React, pluginOwner: { id: "ai.black4", revision: "browser" }, host: { request: ask }, browser,
     relay: { snapshot: () => relay, subscribe: nothing },
     agents: { snapshot: () => agents, subscribe: nothing, addTool: nothing, addInstructions: nothing, register: nothing, types: () => [] },
     // Team Agents shows the agents running in Buzz, so it has no page here, and Core then leaves it out of the menu.
     pages: { register: page => { if (page.id !== "black4-agents") pages.set(page.id, { ...page, pluginId: "ai.black4" }); return () => pages.delete(page.id); }, snapshot: () => [...pages.values()], subscribe: nothing },
-    panels: { register: nothing, requestOpen: () => false }, settingsCards: { register: nothing }, sidebarSections: services.sidebarSections,
-    conversation: { registerLink: nothing, registerLinkPreview: nothing, registerAccessory: nothing, registerMessageAction: nothing, registerTool: nothing, ui: {} },
+    panels: { register: panel => { panels.set(panel.id, panel); return () => panels.delete(panel.id); }, requestOpen: () => false }, settingsCards: { register: nothing }, sidebarSections: services.sidebarSections,
+    conversation: { registerLink: nothing, registerLinkPreview: nothing, registerAccessory: card => { cards.set(card.id, card); return () => cards.delete(card.id); }, registerMessageAction: nothing, registerTool: nothing, ui: {} },
     reflect: { get: name => services[name] ?? null }, provide: (name, service) => { services[name] = service; },
     effect: start => { start(); }, plugin: part => { part.apply(ctx); return { dispose() {} }; },
   };
   core.apply(ctx);
-  return { pages, menu, press: keys.press };
+  return { pages, panels, cards, menu, press: keys.press };
 }

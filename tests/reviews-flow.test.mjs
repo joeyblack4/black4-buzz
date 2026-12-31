@@ -283,6 +283,23 @@ test("without tokens on this connection: one quiet line and Retry, never the web
   assert.doesNotMatch(JSON.stringify(view), /browser-view|app\.black4\.ai\/reviews|text-danger/);
 });
 
+test("outside Buzz: nothing opens beside a chat, the page around it has Sign out, and an app that can't send decisions says where to decide", async (t) => {
+  const outside = { relay: { snapshot: () => ({ status: "ready", viewer: null, origin: "https://app.black4.ai", session: { channels: { list: () => ({ channels: [] }) } } }), subscribe: () => () => {} }, stateful: true };
+  const inline = async (more) => {
+    const a = await app(t, { ...outside, ...more }), draw = () => a.expand(a.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+    for (let i = 0; i < 3; i += 1) { draw(); await settle(); }
+    return { ...a, view: draw() };
+  };
+  const card = await inline();
+  assert.ok(card.button(card.view, "Approve"));
+  assert.ok(card.button(card.view, "Full view"));
+  assert.equal(card.button(card.view, "Open beside the chat"), null);
+  assert.doesNotMatch(card.label(await card.shown()), /Sign out/);
+  const alone = await inline({ reviews: { cardClient: false } });
+  assert.match(alone.label(alone.view), /This app can't send your decision\. Open Full view to decide it\./);
+  assert.deepEqual(["Approve", "Retry"].map((name) => alone.button(alone.view, name)), [null, null]);
+});
+
 test("the Goal filter: drawn only when the server counts goals; a goal is asked of the server, and stepping and counts follow its answer", async (t) => {
   const plain = await app(t);
   plain.page(); await settle();

@@ -161,7 +161,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const removeTargetText = activeSignIns.length > 1
       ? `${activeSignIns.map((m) => m.email || m.id).join(" and ")} (${activeSignIns.length} sign-ins)`
       : (person.name === person.email ? "They" : person.email);
-    const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
+    const remove = async () => {
+      const result = await store.remove(businessId, person);
+      if (result.ok || result.unconfirmed || (Array.isArray(result.retained) && result.retained.length)) {
+        open({}, { keepNotice: true });
+      }
+    };
     const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {

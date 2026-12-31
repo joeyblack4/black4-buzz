@@ -471,7 +471,15 @@ test("removing a person with multiple sign-ins revokes every membership, reports
   assert.equal(companyPeople(store.stateOf("biz-b").access).people.length, 1, "another business stays untouched");
   assert.equal(companyPeople(store.stateOf("biz-b").access).people[0].id, "om_pat_b");
 
-  // 3. Partial failure: first sign-in revoked, second fails -> NEVER claims all access gone; names the sign-in that retains access.
+  // Helper to click a People list row button containing the person's name.
+  const openRow = async (screen, name) => {
+    const words = (node) => typeof node === "string" ? node : node?.text ?? (Array.isArray(node) ? node.map(words).join(" ") : node && typeof node === "object" ? words(node.props?.children) : "");
+    const row = (await screen.settle()).find((n) => n.type === "button" && typeof n.props?.onClick === "function" && words(n).includes(name));
+    assert.ok(row, `a ${name} row button`);
+    await row.props.onClick({ stopPropagation() {} });
+  };
+
+  // 3. Partial failure via People list row click: first sign-in revoked, second fails -> returns to People with notice preserved (never "isn't in the company any more") and names the sign-in that retains access.
   let partialMembers = twoSignIns();
   const partialScreen = draw({ manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" }, {
     list_customer_access: () => access({ memberships: partialMembers }),
@@ -482,15 +490,37 @@ test("removing a person with multiple sign-ins revokes every membership, reports
       }
       return refuse("revoke_failed", "WorkOS rejected removal.");
     },
-  }, { person: "per_pat" });
+  });
+  await openRow(partialScreen, "Pat Doe");
   await partialScreen.click("Remove from company");
   const confirmText = await partialScreen.text();
   assert.match(confirmText, /pat@larkfield\.example and pat\.alt@larkfield\.example \(2 sign-ins\)/);
   await partialScreen.click("Remove");
   const afterPartialText = await partialScreen.text();
+  assert.doesNotMatch(afterPartialText, /isn't in the company any more/i);
   assert.doesNotMatch(afterPartialText, /no longer has access/);
   assert.match(afterPartialText, /Removed pat@larkfield\.example, but pat\.alt@larkfield\.example still has access/);
   assert.match(afterPartialText, /WorkOS rejected removal/);
+  assert.match(afterPartialText, /Pat Doe/);
+
+  // 3b. Lost reply via People list row click: both removals take effect server-side, second reply is lost -> returns to People with unconfirmed warning visible (never "isn't in the company any more" or "still has access").
+  let lostUiMembers = twoSignIns();
+  const lostUiScreen = draw({ manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" }, {
+    list_customer_access: () => access({ memberships: lostUiMembers }),
+    revoke_customer_access: ({ membershipId }) => {
+      lostUiMembers = lostUiMembers.filter((m) => m.id !== membershipId);
+      if (membershipId === "om_pat_2") return offline();
+      return {};
+    },
+  });
+  await openRow(lostUiScreen, "Pat Doe");
+  await lostUiScreen.click("Remove from company");
+  await lostUiScreen.click("Remove");
+  const afterLostUiText = await lostUiScreen.text();
+  assert.doesNotMatch(afterLostUiText, /isn't in the company any more/i);
+  assert.doesNotMatch(afterLostUiText, /still ha(?:s|ve) access/i);
+  assert.doesNotMatch(afterLostUiText, /no longer has access/i);
+  assert.match(afterLostUiText, /didn't get a reply confirming removal of pat\.alt@larkfield\.example/i);
 
   // 4. Server still returns another active sign-in for the same personId after single-id revoke -> explicitly names the retained sign-in.
   const retainedRig = rig({

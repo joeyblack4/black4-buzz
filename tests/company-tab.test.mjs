@@ -420,3 +420,85 @@ test("switching businesses during a slow Company load never shows the previous b
   const peopleB = companyPeople(storeB.stateOf("biz-b").access);
   assert.deepEqual(peopleB.people.map((p) => p.name), ["Bea Only-B"]);
 });
+
+test("removing a person with multiple sign-ins revokes every membership, reports any sign-in that retains access, and leaves other businesses unchanged", async () => {
+  const twoSignIns = () => [
+    member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", name: "Admin One", roleSlug: "business-admin" }),
+    member("pat_google", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-reviewer" }),
+    member("pat_ms", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate" }),
+  ];
+
+  // 1. Secondary sign-in email is also treated as already in the company when inviting.
+  const initialList = companyPeople(access({ memberships: twoSignIns() }), "admin@larkfield.example");
+  assert.match(companyInviteProblem(initialList, companyEmails("pat.alt@larkfield.example")), /already in the company/);
+
+  // 2. Full removal across two sign-ins in business A leaves business B completely untouched.
+  let bizAMembers = twoSignIns();
+  const bizBMembers = [member("pat_b", { id: "om_pat_b", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-reviewer" })];
+  const revokedCalls = [];
+  const store = companyTabStore(async (name, args) => {
+    if (name === "list_customer_access") {
+      return access({ businessId: args.businessId, binding: { businessId: args.businessId }, memberships: args.businessId === "biz-a" ? bizAMembers : bizBMembers });
+    }
+    if (name === "list_access_requests") return { requests: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    if (name === "revoke_customer_access") {
+      revokedCalls.push(args);
+      if (args.businessId === "biz-a") bizAMembers = bizAMembers.filter((m) => m.id !== args.membershipId);
+      return { offboarding: { jobsTheyOwn: args.membershipId === "om_pat_1" ? [{ jobId: "j1", name: "Weekly digest" }] : [] } };
+    }
+    return {};
+  });
+  await store.load("biz-a");
+  await store.load("biz-b");
+  const patA = companyPeople(store.stateOf("biz-a").access, "admin@larkfield.example").people.find((p) => p.personId === "per_pat");
+  assert.equal(patA.memberships.length, 2);
+
+  const fullResult = await store.remove("biz-a", patA);
+  assert.equal(fullResult.ok, true);
+  assert.deepEqual(revokedCalls, [
+    { businessId: "biz-a", membershipId: "om_pat_1" },
+    { businessId: "biz-a", membershipId: "om_pat_2" },
+  ]);
+  assert.match(store.stateOf("biz-a").notice.text, /Pat Doe no longer has access.*Weekly digest/);
+  assert.equal(companyPeople(store.stateOf("biz-b").access).people.length, 1, "another business stays untouched");
+  assert.equal(companyPeople(store.stateOf("biz-b").access).people[0].id, "om_pat_b");
+
+  // 3. Partial failure: first sign-in revoked, second fails -> NEVER claims all access gone; names the sign-in that retains access.
+  let partialMembers = twoSignIns();
+  const partialScreen = draw({ manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" }, {
+    list_customer_access: () => access({ memberships: partialMembers }),
+    revoke_customer_access: ({ membershipId }) => {
+      if (membershipId === "om_pat_1") {
+        partialMembers = partialMembers.filter((m) => m.id !== "om_pat_1");
+        return {};
+      }
+      return refuse("revoke_failed", "WorkOS rejected removal.");
+    },
+  }, { person: "per_pat" });
+  await partialScreen.click("Remove from company");
+  const confirmText = await partialScreen.text();
+  assert.match(confirmText, /pat@larkfield\.example and pat\.alt@larkfield\.example \(2 sign-ins\)/);
+  await partialScreen.click("Remove");
+  const afterPartialText = await partialScreen.text();
+  assert.doesNotMatch(afterPartialText, /no longer has access/);
+  assert.match(afterPartialText, /Removed pat@larkfield\.example, but pat\.alt@larkfield\.example still has access/);
+  assert.match(afterPartialText, /WorkOS rejected removal/);
+
+  // 4. Server still returns another active sign-in for the same personId after single-id revoke -> explicitly names the retained sign-in.
+  const retainedRig = rig({
+    list_customer_access: () => access({
+      memberships: [
+        member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
+        member("pat_ms", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe" }),
+      ],
+    }),
+    revoke_customer_access: {},
+  });
+  const stalePerson = { id: "om_pat_1", personId: "per_pat", name: "Pat Doe", email: "pat@larkfield.example", memberIds: ["om_pat_1"] };
+  const retainedResult = await retainedRig.store.remove("larkfield", stalePerson);
+  assert.equal(retainedResult.ok, false);
+  assert.equal(retainedRig.store.stateOf("larkfield").notice.tone, "problem");
+  assert.match(retainedRig.store.stateOf("larkfield").notice.text, /pat\.alt@larkfield\.example still has access/);
+  assert.doesNotMatch(retainedRig.store.stateOf("larkfield").notice.text, /no longer has access/);
+});

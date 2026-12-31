@@ -170,11 +170,62 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
-    remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
-      const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
-      const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);
-      s.notice = { tone: "done", text: `${person.name} no longer has access.${jobs.length ? ` ${jobs.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${jobs.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
-    }),
+    async remove(businessId, person) {
+      const rawTargets = Array.isArray(person.memberships) && person.memberships.length
+        ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
+        : Array.isArray(person.memberIds) && person.memberIds.length
+          ? person.memberIds.map((id) => ({ id, email: person.email }))
+          : [{ id: person.id, email: person.email }];
+      const targets = rawTargets.length ? rawTargets : [{ id: person.id, email: person.email }];
+      const revoked = [], failed = [], jobs = new Set();
+      const s = stateOf(businessId);
+      const result = await change(businessId, `remove:${person.id}`, async () => {
+        if (targets.length === 1) {
+          const done = await ask("revoke_customer_access", { businessId, membershipId: targets[0].id });
+          revoked.push(targets[0]);
+          for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          return;
+        }
+        for (const [at, target] of targets.entries()) {
+          try {
+            const done = await ask("revoke_customer_access", { businessId, membershipId: target.id });
+            revoked.push(target);
+            for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          } catch (error) {
+            failed.push({ ...target, text: companyProblem(error) });
+            if ((error?.serverCode ?? error?.code) === "offline") {
+              for (const rest of targets.slice(at + 1)) failed.push({ ...rest, text: "Not removed yet." });
+              break;
+            }
+          }
+        }
+      });
+      if (!result.ok) return result;
+      const revokedIds = new Set(revoked.map((entry) => entry.id));
+      const knownIds = new Set([...(person.memberIds ?? []), ...targets.map((entry) => entry.id)].filter(Boolean));
+      const otherRetained = (s.access?.memberships ?? []).filter((m) =>
+        m?.id && !revokedIds.has(m.id) && !companyIsAgentMembership(m)
+        && m.status !== "inactive" && m.status !== "removal_pending"
+        && ((person.personId && m.personId === person.personId) || knownIds.has(m.id)));
+      if (failed.length || otherRetained.length) {
+        const retainedLabels = [...new Set([
+          ...failed.map((entry) => entry.email || entry.id),
+          ...otherRetained.map((m) => m.email || m.id),
+        ].filter(Boolean))];
+        const removedLabels = [...new Set(revoked.map((entry) => entry.email || entry.id).filter(Boolean))];
+        const reasons = [...new Set(failed.map((entry) => entry.text).filter(Boolean))];
+        const verb = retainedLabels.length === 1 ? "still has access" : "still have access";
+        const prefix = removedLabels.length ? `Removed ${removedLabels.join(", ")}, but ` : "";
+        const suffix = reasons.length ? ` (${reasons.join(" ")})` : ".";
+        s.notice = { tone: "problem", text: `${prefix}${retainedLabels.join(", ")} ${verb}${suffix}` };
+        emit();
+        return { ok: false, retained: retainedLabels, failed };
+      }
+      const owned = [...jobs];
+      s.notice = { tone: "done", text: `${person.name} no longer has access.${owned.length ? ` ${owned.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${owned.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
+      emit();
+      return { ok: true };
+    },
     setUp: (businessId) => change(businessId, "setup", async (s) => {
       await ask("setup_customer_access", { businessId });
       s.notice = { tone: "done", text: "Company sign-in is ready. Invite its first Admin." };

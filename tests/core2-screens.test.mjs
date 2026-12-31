@@ -377,6 +377,7 @@ test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry
         return { result: { content: [{ type: "text", text: "{}" }] } };
       },
     });
+    mcp.agentHosts = [{ id: "northwind", label: "Northwind Cloud", kind: "cloud", canManage: true }]; // staff see Agents once a host is known
     const net = https({ authkit, mcp });
     let bootCalls = 0;
     let bootMode = "fail"; // "fail" -> "empty" -> "ready"
@@ -393,7 +394,7 @@ test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry
           body: JSON.stringify({
             viewer: { data: viewer },
             businesses: { data: { businesses: [biz] } },
-            screens: bootMode === "empty" ? {} : { "biz-a": { views: ["jobs", "tools"], can: ["connections:view", "money-map:view"] } },
+            screens: bootMode === "empty" ? {} : { "biz-a": { views: ["jobs", "tools"], can: ["connections:view", "money-map:view", "users:manage"] } },
             plugin: { oldest: CORE_CONTRACT },
             reviewQueue: null,
           }),
@@ -487,11 +488,12 @@ test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry
     const { apply: apply2, signInStore: store2 } = await freshPlugin();
     await store2.save(authkit.issue().refresh_token);
     let page2 = null;
+    let agents2 = null;
     let cleanup2 = null;
     const provided2 = new Map();
     const ctx2 = {
       ...ctx,
-      pages: { ...ctx.pages, register: (entry) => { if (entry?.id === "workspace") page2 = entry; } },
+      pages: { ...ctx.pages, register: (entry) => { if (entry?.id === "workspace") page2 = entry; if (entry?.id === "black4-agents") agents2 = entry; } },
       provide: (name, value) => { provided2.set(name, value); return () => provided2.delete(name); },
       effect: (fn) => { const off = fn(); if (off) cleanup2 = cleanup2 ? ((a, b) => () => { b(); a(); })(cleanup2, off) : off; },
     };
@@ -500,6 +502,8 @@ test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry
     await settle(25);
     const retryToReady = findButton(page2.component({ route: { params: { tab: "jobs" } } }), "Retry");
     assert.equal(typeof retryToReady, "function");
+    const agentsPage = () => { const page = new agents2.component({}); page.props = {}; page.state ??= {}; return page.render(); };
+    assert.equal(findButton(agentsPage(), "Business tools"), null, `${kind}: Agents offers nothing of the business without screens`);
     bootMode = "ready";
     retryToReady();
     const handle2 = provided2.get("black4App").attach({ pluginId: "ai.black4.money-map", version: 2 });
@@ -507,5 +511,7 @@ test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry
     for (let i = 0; i < 40 && !handle2.snapshot().activeBusinessId; i++) await settle(5);
     assert.equal(handle2.snapshot().activeBusinessId, "biz-a", `${kind}: bootstrap retry restores the exact business`);
     assert.equal(handle2.openWorkspace({ businessId: "biz-a", tab: "tools" }), true, `${kind}: restored screens unlock allowed tab`);
+    await settle(25);
+    assert.equal(typeof findButton(agentsPage(), "Business tools"), "function", `${kind}: Agents works with the recovered account`);
   }
 });

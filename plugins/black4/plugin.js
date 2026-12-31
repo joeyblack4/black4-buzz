@@ -2501,11 +2501,14 @@ export function apply(ctx) {
         const rows = businessesAnswer?.businesses;
         if (Array.isArray(rows)) seedListBusinesses(attempt, businessesAnswer);
         if (boot.data.reviewQueue?.kind === "black4_review_queue") noteQueue(boot.data.reviewQueue);
+        // The same person, now with their screens: Agents and the team list move to this account too, on the hosts already found.
+        if (hostAccount === state.account) hostAccount = nextAccount;
         update({
           account: nextAccount,
           outdated: coreOutdated(boot.data.plugin),
           ...(Array.isArray(rows) ? { businesses: rows } : {}),
         });
+        syncHardware();
         return hasServerScreens(nextAccount);
       } catch {
         return false;
@@ -19178,7 +19181,8 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
   let offerGen = 0;
   let disposing = null;
   const fail = (error) => { failed = true; report(error); onChange?.(); };
-  const keyOf = (hosts, account) => JSON.stringify([account?.kind ?? "staff", hosts ?? MACHINES]);
+  // What a person may do is part of it: the pages keep the account they were made with.
+  const keyOf = (hosts, account) => JSON.stringify([account?.kind ?? "staff", hosts ?? MACHINES, account?.screens ?? null]);
   const mount = (hosts, account, nextSig) => {
     signature = nextSig;
     try {

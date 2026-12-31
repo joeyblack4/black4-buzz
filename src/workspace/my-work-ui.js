@@ -41,7 +41,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
-        staff && canRequestWork && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
+        canRequestWork && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
             disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
@@ -53,7 +53,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
               options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null) : null,
-        staff && canRequestWork && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
+        canRequestWork && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Prioritize Work automatically", description: "Your own Claude judges what matters most for your goals, in their order. It never moves pins, marks anything done or replies.",
             checked: settings.prioritize.on, disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.prioritize(on, stopped, paths)) }),
             settings.prioritize.on ? h(ui.Row, { title: "How often", trailing: h(ui.Popup, { label: "How often to prioritize", value: settings.prioritize.cadence, options: MY_WORK_CADENCES,

@@ -7327,6 +7327,8 @@ def handle(req):
         if (not isinstance(auth, list) or len(auth) != 4 or auth[0] != "auth"
                 or not HEX64.match(str(auth[1])) or not re.match(r"^[0-9a-f]{128}$", str(auth[3]))):
             fail("auth must be a NIP-OA tag: [auth, owner, conditions, signature]")
+        prev_harness = s.get("harness") or "claude"
+        prev_model = s.get("model").strip() if isinstance(s.get("model"), str) else ""
         s["auth"] = auth
         s["community"] = community_url(req.get("community") or s["community"])
         for key in ("harness", "model", "effort", "instructions", "heartbeat", "pays", "compactAt"):
@@ -7365,8 +7367,14 @@ def handle(req):
         harness = s.get("harness") or "claude"
         if harness not in HARNESS: fail(f"unknown harness {str(harness)[:40]!r}")
         s["pays"] = checked_pays(harness, s.get("pays"))
+        next_model = s.get("model").strip() if isinstance(s.get("model"), str) else ""
+        keep_legacy = (
+            prev_harness == "claude" and harness == "claude"
+            and prev_model.lower() in CLAUDE_LEGACY_ALIASES
+            and next_model == prev_model
+        )
         s["model"], s["effort"] = checked_choice(harness, s.get("model"), s.get("effort"), s["pays"],
-                                                 allow_legacy_alias=bool(s.get("model")))
+                                                 allow_legacy_alias=keep_legacy)
         if "compactAt" in s: s["compactAt"] = checked_compact(harness, s.get("compactAt"), s.get("model") or None)
         write_settings(d, s)
         # In a community that admits agents only with their owner's Builderlab

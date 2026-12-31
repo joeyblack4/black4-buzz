@@ -5,7 +5,7 @@
 const MY_WORK_HEX = /^[0-9a-f]{64}$/;
 /** What Black 4 takes in one update. */
 const MY_WORK_BATCH = 100;
-/** A project job nobody has touched for this long should be moving. */
+/** Work with nothing new for this long has stopped moving. */
 const MY_WORK_QUIET_MS = 3 * 24 * 60 * 60 * 1000;
 /** One direct conversation. */
 const MY_WORK_DM = "dm:";
@@ -204,6 +204,10 @@ function myWorkStalled(jobs, now) {
 /** The threads a job names: where it is being talked about now, and where it started. */
 const myWorkJobThreads = (job) => [job.nextStep?.threadUrl, job.sourceThreadUrl].map(workParseBuzzLink).filter((link) => link?.messageId).map((link) => myWorkKey({ channelId: link.channelId, rootId: link.messageId }));
 
+/** Not waiting on this person and not moving either: a job of theirs that stalled or can't run, or anything with nothing new for days.
+ * `at`: when something last happened on it (myWorkAt). One with no known time isn't called stuck. */
+export const myWorkStuck = (item, at, now = Date.now()) => item.stalled === true || (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
+
 /** The three lists. A job with a row of its own, or whose thread has one, is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
 export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null, me = null, runner = null }) {
@@ -234,22 +238,23 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: [...items.filter((item) => item.row.pin === null && !moves(item)), ...loose.map((job) => ofJob(job, { waits: true }))],
-    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job))],
+    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job, { stalled: true }))],
   };
 }
 
-/** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
-export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => []) {
+/** The rows a filter leaves, with what isn't waiting split into what is stuck and what really moves (`stuckOf`), how many each status has within the goal and job picked, and the goals and jobs to pick from. */
+export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => [], stuckOf = (item) => myWorkStuck(item, myWorkAt(item))) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
   const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job) && (!from || fromOf(item).some((one) => one.id === from));
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
   const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
-  const within = { all: () => true, waiting: waits, moving: (item) => !waits(item), proactive }[status] ?? (() => true);
+  const stuck = (item) => !waits(item) && stuckOf(item), moves = (item) => !waits(item) && !stuckOf(item);
+  const within = { all: () => true, waiting: waits, stuck, moving: moves, proactive }[status] ?? (() => true);
   const keep = (list) => list.filter((item) => fits(item) && within(item));
   const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
-  return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
-    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
+  return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), stuck: keep(groups.moving).filter(stuck), moving: keep(groups.moving).filter(moves),
+    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, stuck: fitting.filter(stuck).length, moving: fitting.filter(moves).length, proactive: fitting.filter(proactive).length },
     goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))),
     // People first, then agents, then where it came from.
     froms: [...new Map(all.flatMap(fromOf).map((one) => [one.id, one])).values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.label.localeCompare(b.label)).map(({ id, label }) => ({ id, label })) };

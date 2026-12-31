@@ -100,7 +100,7 @@ to trust its signer.
 ## Release one workspace change while staging moves
 
 Use [Core independent releases and hotfixes](../.github/workflows/hotfix-stable.yml)
-for a self-contained Core view such as Money Map. It uses the same Core
+for a self-contained Core view such as Reports. It uses the same Core
 installation, sign-in and production download. A feature preview is a pinned
 prerelease. It never moves the shared staging branch or puts customers on a new
 update feed. This path covers stock Buzz and Git installs. Managed desktop

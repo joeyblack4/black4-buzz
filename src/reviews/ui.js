@@ -895,7 +895,7 @@ function reviewScreens(React, store, bridge) {
 
   /** Approved work that isn't finished. One short line each; opening an item
    * explains where it stands. */
-  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee }) {
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, removal }) {
     const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
@@ -904,18 +904,20 @@ function reviewScreens(React, store, bridge) {
         const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
         return h(SelectRow, { key: entry.decisionId, title: row.title, subtitle: [named ? entry.businessName : null, row.line].filter(Boolean).join(" · "), meta: reviewAgeWords(entry.age),
           avatar: rowTile(row), selected: selectedId === entry.id,
+          ...(removal?.can(entry) ? { picked: removal.ticked.has(entry.id), pickLabel: `Select ${row.full}`, onPick: (on) => removal.pick(entry, on) } : {}),
           onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
       })),
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
     if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
     return h(Stack, { gap: 4 },
-      Note("Already approved. An agent still has to finish these."),
+      Note(removal ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
+      removal && stuck.entries.length > 1 && stuck.entries.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(stuck.entries) }, `Select the ${stuck.entries.length} that couldn't finish`)) : null,
       lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
   }
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
@@ -929,7 +931,7 @@ function reviewScreens(React, store, bridge) {
     const known = exact && Number.isInteger(queue.total);
     const team = mineOnly ? Math.max(known ? queue.total : 0, reviewShown(queue, { businessId: filter, goal }).length) - drawn : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
-    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee }));
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, removal }));
     return h(Stack, { gap: 4 },
       menus,
       // One business chosen: its name and count are already above the list.

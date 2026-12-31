@@ -77,7 +77,7 @@ const press = (node, name) => { const hit = buttons(node).find((button) => words
 
 for (const compact of [true, false]) {
   const place = compact ? "side panel" : "full page";
-  const tabs = (view) => buttons(view.draw()).map(words).filter((name) => /^(All|On-demand|Recurring)$/.test(name));
+  const tabs = (view) => buttons(view.draw()).map(words).map((name) => name.replace(/ · \d+$/, "")).filter((name) => /^(All|On-demand|Recurring)$/.test(name));
   test(`${place}: a business with one job has the same tabs as one with every kind`, () => {
     for (const jobs of [[job("a", "recurring")], [job("a", "recurring", { health: "late" }), job("b", "project"), job("c", "recurring", { status: "paused" })]]) {
       assert.deepEqual(tabs(screen(jobs, { compact })), ["All", "On-demand", "Recurring"]);
@@ -112,8 +112,11 @@ for (const compact of [true, false]) {
     assert.doesNotMatch(words(view.draw()), /Job b|Job c/);
     assert.equal(jobsAttention(businessId, data), 0, "the sidebar counts what the list shows");
     press(view.draw(), "On-demand");
-    assert.match(words(view.draw()), /None of the on-demand jobs are yours Yours are the ones assigned to you/);
-    press(view.draw(), "Show all jobs");
+    assert.match(words(view.draw()), /On-demand · 0 Recurring · 1 .*You have no on-demand jobs Your team has 1\. Yours are the ones assigned to you/, "the tab says it is empty, and where the others are");
+    press(view.draw(), "Show everyone's");
+    assert.match(words(view.draw()), /On-demand · 1 Recurring · 2 .*Job c/, "still on-demand, now everyone's");
+    assert.doesNotMatch(words(view.draw()), /Job a|Job b/);
+    press(view.draw(), "All");
     assert.match(words(view.draw()), /Job b.*Job c.*Job a/);
     assert.equal(jobsAttention(businessId, data), 1);
     const next = screen(jobs, { compact, businessId, params: { view: "list" } });

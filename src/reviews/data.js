@@ -31,6 +31,7 @@ const REVIEW_CONFLICTS = Object.freeze(["stale_review", "decision_exists"]);
 const REVIEW_TOKEN_CODES = Object.freeze(["decision_token_expired", "decision_token_used", "decision_token_invalid", "decision_token_required"]);
 /** Decisions sent at once at most, leaving room for interactive reads. */
 const REVIEW_PARALLEL = 3;
+const REVIEW_REMOVE_REASON = "Removed from Not finished by a person in Reviews";
 /** Reviews read again after one poll at most, when the queue stops listing what a card still shows as waiting. */
 const REVIEW_MISSING_READS = 12;
 const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejected"]);
@@ -1381,6 +1382,38 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     }
   };
 
+  /** Takes approved work off Not finished for good: the approval stays on record, and no agent will do it. The ones Black 4
+   * confirmed leave every list here at once, before the next read. */
+  const withdraw = async (entries) => {
+    const at = epoch, waiting = [...entries], gone = [], left = [];
+    await Promise.all(Array.from({ length: REVIEW_PARALLEL }, async () => {
+      for (let entry = waiting.shift(); entry && at === epoch; entry = waiting.shift()) {
+        try {
+          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
+          if (data?.withdrawn !== true || data.assetId !== entry.assetId || data.itemKey !== entry.key) throw new Error("Black 4 didn't confirm it. Try again.");
+          gone.push(entry);
+        } catch (error) { left.push({ entry, why: plain(error?.message ?? error, 200) }); }
+      }
+    }));
+    if (at !== epoch) return null;
+    const same = (row) => gone.some((entry) => entry.businessId === row.businessId && entry.assetId === row.assetId && entry.key === row.key && entry.version === row.version);
+    const without = (value) => {
+      if (!value) return value;
+      const next = { ...value };
+      for (const [list, count] of [["blocked", "blockedTotal"], ["stalled", "stalledTotal"]]) {
+        if (!Array.isArray(value[list])) continue;
+        next[list] = value[list].filter((row) => !same(row));
+        if (Number.isInteger(value[count])) next[count] = Math.max(0, value[count] - (value[list].length - next[list].length));
+      }
+      return next;
+    };
+    queue = without(queue);
+    for (const known of scoped.values()) { known.queue = without(known.queue); if (known.flight) known.again = true; }
+    for (const entry of gone) reviews.delete(reviewAssetKey(entry.businessId, entry.assetId)); // read again when it is opened next
+    changed();
+    return { gone, left };
+  };
+
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
   const shelve = async (review, { unshelve = false, note = "" } = {}) => {
@@ -1741,7 +1774,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);

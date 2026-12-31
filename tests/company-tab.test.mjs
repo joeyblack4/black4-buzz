@@ -305,9 +305,9 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
 test("Company shows map access only when supported and changes only this membership", async () => {
   const options = { manage: true, viewerEmail: "pat@larkfield.example" }, place = { person: "om_sam" };
   const legacy = draw(options, {}, place);
-  assert.doesNotMatch(await legacy.text(), /Money Map/);
+  assert.doesNotMatch(await legacy.text(), /Business Map/);
   const screen = draw(options, { list_customer_access: access({ memberships: [member("sam", { moneyMapAccess: "off" })] }) }, place);
-  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Money Map access");
+  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Business Map access");
   assert.equal(pick.props.value, "off");
   pick.props.onChange({ target: { value: "view" } });
   await screen.settle();
@@ -324,11 +324,11 @@ test("staff choose their own business grant explicitly and refresh sign-in only 
   const answers = { list_customer_access: access({ binding: null, staff: [{ email, moneyMapAccess: "off" }] }),
     set_money_map_access: { businessId, email, access: "view" } };
   for (const options of [{ staff: false, viewerEmail: email }, { staff: true, viewerEmail: "other@black4.example" }]) {
-    assert.doesNotMatch(await draw({ manage: true, ...options }, answers).text(), /Your Money Map access/);
+    assert.doesNotMatch(await draw({ manage: true, ...options }, answers).text(), /Your Business Map access/);
   }
   let renewals = 0;
   const screen = draw({ manage: true, staff: true, viewerEmail: email, renew: () => { renewals++; } }, answers);
-  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Your Money Map access");
+  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Your Business Map access");
   assert.equal(pick.props.value, "off");
   assert.deepEqual(writes(screen), []);
   await pick.props.onChange({ target: { value: "view" } });

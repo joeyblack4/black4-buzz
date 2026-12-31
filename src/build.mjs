@@ -13,7 +13,6 @@ export const MODULES = [
   { name: "app-bridge", files: ["src/app-bridge/bridge.js"] },
   { name: "workspace", files: [
     "src/workspace/screens.js",
-    "src/workspace/money-map.js",
     "src/workspace/home-model.js",
     "src/workspace/job-look-model.js",
     "src/workspace/home-data.js",
@@ -74,7 +73,7 @@ export const MODULES = [
     "src/workspace/shortcuts.js",
     "src/workspace/part.js",
   ] },
-  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/context.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/past.js", "src/reviews/carry.js", "src/reviews/part.js"] },
+  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/context.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/past.js", "src/reviews/carry.js", "src/reviews/remove.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js", "src/updates/staff-move.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },

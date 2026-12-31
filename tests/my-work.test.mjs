@@ -77,7 +77,7 @@ const job = (id, over = {}) => ({ id, name: `Job ${id}`, kind: "project", status
 const data = { goals: [{ id: "g1", path: "goals/growth.md", title: "Growth", jobs: [job("quiet"), job("fresh", { updatedAt: at }), job("theirs", { mine: false }), job("done", { status: "done" }),
   job("held", { sourceThreadUrl: `buzz://message?channel=sales&id=${hex("a")}` })] }], unlinkedJobs: [job("asked", { latestUpdate: { kind: "question", body: "Which?", createdAt: old } })] };
 
-test("a quiet job of theirs should be moving, unless its thread already has a row or it waits on an answer", () => {
+test("a quiet job of theirs is listed as stalled, unless its thread already has a row or it waits on an answer", () => {
   const groups = myWorkGroups({ rows: [row("p2", { pin: 1, thread: thread(hex("c")) }), row("p1", { pin: 0, thread: thread(hex("d")), jobId: "gone" }), row("w"), row("m", { state: "moving", thread: null })], data, now });
   assert.deepEqual([groups.pinned, groups.waiting, groups.moving].map((list) => list.map((item) => item.id)), [["p1", "p2"], ["w"], ["m", "job:quiet"]]);
   assert.equal(groups.waiting[0].job.id, "held");
@@ -87,13 +87,17 @@ test("a quiet job of theirs should be moving, unless its thread already has a ro
 test("goal, job and status narrow the lists together, and the counts follow the goal and job", () => {
   const groups = myWorkGroups({ rows: [row("w"), row("plain", { thread: thread(hex("e")), proactive: true }), row("p", { pin: 0, thread: thread(hex("d")), sources: [] })], data, now });
   const by = (filter) => { const out = myWorkFilter(groups, filter); return [out.pinned, out.waiting, out.moving].map((list) => list.map((item) => item.id)); };
-  assert.deepEqual(by({}), [["p"], ["w", "plain"], ["job:quiet"]]);
+  assert.deepEqual(by({}), [["p"], ["w", "plain"], []], "a quiet job isn't moving");
+  assert.deepEqual(myWorkFilter(groups, {}).stuck.map((item) => item.id), ["job:quiet"]);
   assert.deepEqual(by({ status: "waiting" }), [[], ["w", "plain"], []]);
-  assert.deepEqual(by({ status: "moving" }), [["p"], [], ["job:quiet"]]);
+  assert.deepEqual(by({ status: "moving" }), [["p"], [], []]);
+  assert.deepEqual(by({ status: "stuck" }), [[], [], []]);
+  assert.deepEqual(myWorkFilter(groups, { status: "stuck" }).stuck.map((item) => item.id), ["job:quiet"]);
+  assert.deepEqual(myWorkFilter(groups, { status: "moving" }).stuck, []);
   assert.deepEqual(by({ status: "proactive" }), [[], ["plain"], []]);
-  assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], ["job:quiet"]]);
+  assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], []]);
   assert.deepEqual(by({ goal: "goals/growth.md", job: "held" }), [[], ["w"], []]);
-  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { any: 4, all: 1, waiting: 1, moving: 0, proactive: 0 });
+  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { any: 4, all: 1, waiting: 1, stuck: 0, moving: 0, proactive: 0 });
 });
 
 test("a pinned row moves one step or to where it is dropped", () => {

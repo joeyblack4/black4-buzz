@@ -8652,6 +8652,7 @@ const REVIEW_CONFLICTS = Object.freeze(["stale_review", "decision_exists"]);
 const REVIEW_TOKEN_CODES = Object.freeze(["decision_token_expired", "decision_token_used", "decision_token_invalid", "decision_token_required"]);
 /** Decisions sent at once at most, leaving room for interactive reads. */
 const REVIEW_PARALLEL = 3;
+const REVIEW_REMOVE_REASON = "Removed from Not finished by a person in Reviews";
 /** Reviews read again after one poll at most, when the queue stops listing what a card still shows as waiting. */
 const REVIEW_MISSING_READS = 12;
 const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejected"]);
@@ -10002,6 +10003,38 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     }
   };
 
+  /** Takes approved work off Not finished for good: the approval stays on record, and no agent will do it. The ones Black 4
+   * confirmed leave every list here at once, before the next read. */
+  const withdraw = async (entries) => {
+    const at = epoch, waiting = [...entries], gone = [], left = [];
+    await Promise.all(Array.from({ length: REVIEW_PARALLEL }, async () => {
+      for (let entry = waiting.shift(); entry && at === epoch; entry = waiting.shift()) {
+        try {
+          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
+          if (data?.withdrawn !== true || data.assetId !== entry.assetId || data.itemKey !== entry.key) throw new Error("Black 4 didn't confirm it. Try again.");
+          gone.push(entry);
+        } catch (error) { left.push({ entry, why: plain(error?.message ?? error, 200) }); }
+      }
+    }));
+    if (at !== epoch) return null;
+    const same = (row) => gone.some((entry) => entry.businessId === row.businessId && entry.assetId === row.assetId && entry.key === row.key && entry.version === row.version);
+    const without = (value) => {
+      if (!value) return value;
+      const next = { ...value };
+      for (const [list, count] of [["blocked", "blockedTotal"], ["stalled", "stalledTotal"]]) {
+        if (!Array.isArray(value[list])) continue;
+        next[list] = value[list].filter((row) => !same(row));
+        if (Number.isInteger(value[count])) next[count] = Math.max(0, value[count] - (value[list].length - next[list].length));
+      }
+      return next;
+    };
+    queue = without(queue);
+    for (const known of scoped.values()) { known.queue = without(known.queue); if (known.flight) known.again = true; }
+    for (const entry of gone) reviews.delete(reviewAssetKey(entry.businessId, entry.assetId)); // read again when it is opened next
+    changed();
+    return { gone, left };
+  };
+
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
   const shelve = async (review, { unshelve = false, note = "" } = {}) => {
@@ -10362,7 +10395,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -11488,7 +11521,7 @@ function reviewScreens(React, store, bridge) {
 
   /** Approved work that isn't finished. One short line each; opening an item
    * explains where it stands. */
-  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee }) {
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, removal }) {
     const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
@@ -11497,18 +11530,20 @@ function reviewScreens(React, store, bridge) {
         const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
         return h(SelectRow, { key: entry.decisionId, title: row.title, subtitle: [named ? entry.businessName : null, row.line].filter(Boolean).join(" · "), meta: reviewAgeWords(entry.age),
           avatar: rowTile(row), selected: selectedId === entry.id,
+          ...(removal?.can(entry) ? { picked: removal.ticked.has(entry.id), pickLabel: `Select ${row.full}`, onPick: (on) => removal.pick(entry, on) } : {}),
           onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
       })),
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
     if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
     return h(Stack, { gap: 4 },
-      Note("Already approved. An agent still has to finish these."),
+      Note(removal ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
+      removal && stuck.entries.length > 1 && stuck.entries.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(stuck.entries) }, `Select the ${stuck.entries.length} that couldn't finish`)) : null,
       lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
   }
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
@@ -11522,7 +11557,7 @@ function reviewScreens(React, store, bridge) {
     const known = exact && Number.isInteger(queue.total);
     const team = mineOnly ? Math.max(known ? queue.total : 0, reviewShown(queue, { businessId: filter, goal }).length) - drawn : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
-    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee }));
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, removal }));
     return h(Stack, { gap: 4 },
       menus,
       // One business chosen: its name and count are already above the list.
@@ -12605,6 +12640,51 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
   return { Carrier };
 }
 
+// Taking approved work off Not finished when nobody wants it any more. The approval and what an agent reported stay on
+// record under Decided; only the work left to do ends, for good. Black 4 decides who may, and refuses one being run now.
+
+/** A change that ran, or may have run, still owes a report on what is live, so it never goes this way. */
+const reviewRemovable = (entry) => !["running", "ran", "uncertain"].includes(entry.attempt);
+
+/** `store.withdraw` takes them off; `refresh` then reads what comes next in the list. */
+function reviewRemoval(React, store, { ui, refresh }) {
+  const h = React.createElement;
+  /** `entries`: what Not finished shows. Gives the boxes to draw and the bar for what is ticked. */
+  return function useRemoval(entries, { onRemoved } = {}) {
+    const [picked, setPicked] = React.useState(() => new Map()); // id -> the version that was on screen when it was ticked
+    const [step, setStep] = React.useState(null); // null, "confirm" or "sending"
+    const [failed, setFailed] = React.useState(null); // { left, why }
+    const chosen = entries.filter((entry) => reviewRemovable(entry) && picked.has(entry.id) && picked.get(entry.id) === entry.version);
+    const busy = step === "sending";
+    const clear = () => { if (!busy) { setPicked(new Map()); setStep(null); setFailed(null); } };
+    const pick = (entry, on) => { if (busy) return; setStep(null); setFailed(null); setPicked((now) => { const next = new Map(now); if (on) next.set(entry.id, entry.version); else next.delete(entry.id); return next; }); };
+    const pickAll = (some) => { if (busy) return; setStep(null); setFailed(null); setPicked((now) => new Map([...now, ...some.filter(reviewRemovable).map((entry) => [entry.id, entry.version])])); };
+    const send = async () => {
+      if (busy || !chosen.length) return;
+      setStep("sending"); setFailed(null);
+      const done = await store.withdraw(chosen);
+      if (!done) return; // signed out, or another account
+      const { gone, left } = done;
+      if (gone.length) { onRemoved?.(gone); refresh(); }
+      // What couldn't go stays ticked, so trying again is one press.
+      setPicked(new Map(left.map(({ entry }) => [entry.id, entry.version])));
+      setFailed(left.length ? { left: left.length, why: left[0].why } : null);
+      setStep(null);
+    };
+    const count = chosen.length;
+    const bar = !count ? null
+      : step ? h(ui.DecisionBar, { stacked: true, status: ui.Line(busy ? `Removing ${count}…` : `Remove ${count === 1 ? `“${chosen[0].title}”` : `these ${count}`}? No agent will do ${count === 1 ? "it" : "them"}, and you can't undo this. The approval stays on record under Decided.`) },
+        h(ui.Actions, null,
+          h(ui.Button, { key: "remove", variant: "destructive", loading: busy, onClick: () => void send() }, `Remove ${count}`),
+          h(ui.Button, { key: "cancel", variant: "outline", disabled: busy, onClick: () => setStep(null) }, "Cancel")))
+      : h(ui.DecisionBar, { status: ui.Strong(count === 1 ? `Selected · ${chosen[0].title}` : `${count} selected`), notice: failed ? ui.Alert(`${failed.left} couldn't be removed. ${failed.why}`) : null },
+        h(ui.Actions, null,
+          h(ui.Button, { key: "ask", variant: "outline", shape: "capsule", onClick: () => { setFailed(null); setStep("confirm"); } }, `Remove ${count}`),
+          h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear")));
+    return { can: reviewRemovable, ticked: new Set(chosen.map((entry) => entry.id)), pick, pickAll, clear, bar };
+  };
+}
+
 // ---- Reviews: what it gives Buzz -----------------------------------------------
 // The dock page (Activity's list and preview), the side panel, the message
 // card, key commands and OS notifications. Started in its own scope
@@ -12745,6 +12825,12 @@ function reviewsPart(ctx, bridge, services = {}) {
     void bridge.queue.refresh();
   })];
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
+  const useRemoval = reviewRemoval(React, store, { ui, refresh });
+  /** Not finished as a surface shows it, with the boxes and bar to take work off it. */
+  const useFollowUps = (work, queue, businessId, assignee, onRemoved) => {
+    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee });
+    return { total, removal: useRemoval([...stuck.entries, ...open.entries], { onRemoved }) };
+  };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
@@ -13082,6 +13168,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const toggleList = () => { setOpened(false); setFocus(!focused); };
     surface = { kind: "page", hasEntry: !!current.entry, toggleList, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
+    // Work taken off Not finished closes if it was the one open.
+    const { total: following, removal } = useFollowUps(work, queue, current.filter, current.assignee, (gone) => {
+      if (gone.some((one) => one.assetId === current.entry?.assetId && one.key === current.entry.itemKey)) { setOpened(false); setEntry(null); }
+    });
     const order = work.order;
     const here = reviewStep(order, current.entry);
     // A new goal, job or label: its first decision opens, and picks from the old one drop.
@@ -13099,7 +13189,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     const onFilter = locked ? null : (filter) => { picks.clear(); setView({ filter, entry: null }); };
     // Picks belong to the decisions on screen: they don't follow you to the other list.
-    const onLane = (next) => { picks.clear(); setLane(next); };
+    const onLane = (next) => { picks.clear(); removal.clear(); setLane(next); };
     const onFilters = (next) => setView({ past: next });
     const openPast = (entry) => openEntry({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key });
     let list;
@@ -13113,10 +13203,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact, removal });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
-    const following = reviewFollowUps(work.queue ?? queue, { businessId: current.filter, goal: work.goal, assignee: current.assignee }).total;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
         h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting, past: !!current.filter }),
@@ -13141,7 +13230,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
-    const listFooter = picks.pending ? null : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
+    const listFooter = picks.pending ? null : lane === "follow" ? removal.bar : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
       : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
@@ -13213,8 +13302,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
     React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
+    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee);
     // What is picked belongs to the list on screen.
-    const relist = (change) => (value) => { picks.clear(); change(value); };
+    const relist = (change) => (value) => { picks.clear(); removal.clear(); change(value); };
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
@@ -13235,13 +13325,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact });
+      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
-      const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
-        actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
+        actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : lane === "follow" ? removal.bar : null },
         h(ui.PanelBody, { place: visit?.place }, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,
@@ -18986,573 +19075,6 @@ export function workspaceCan(account, businessId, permission) {
   return row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
 }
 
-const MAP_MARKS = {
-  wordpress: {
-    id: "wordpress",
-    name: "WordPress",
-    color: "#21759B",
-    tint: "rgba(33, 117, 155, 0.13)",
-    border: "rgba(33, 117, 155, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M12 2a10 10 0 1 0 0 20a10 10 0 0 0 0-20Z",
-      "M5.2 9.2l3.4 9.2",
-      "M10.4 9.2l3.1 8.8",
-      "M15.8 9.2l-2.3 8.8",
-      "M10.4 9.2l-1.8 9.2",
-      "M16.2 7.2c1.2 1.2 1.4 3 .5 5.2l-1.2 3.2",
-    ],
-  },
-  framer: {
-    id: "framer",
-    name: "Framer",
-    color: "#0099FF",
-    tint: "rgba(0, 153, 255, 0.13)",
-    border: "rgba(0, 153, 255, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M6 3h12v6h-6z",
-      "M6 9h6l6 6H6z",
-      "M6 15h6v6z",
-    ],
-  },
-  hubspot: {
-    id: "hubspot",
-    name: "HubSpot",
-    color: "#FF7A59",
-    tint: "rgba(255, 122, 89, 0.14)",
-    border: "rgba(255, 122, 89, 0.35)",
-    shape: "rounded",
-    paths: [
-      "M16.5 7.5a2 2 0 1 0 0-4a2 2 0 0 0 0 4Z",
-      "M16.5 7.5v3",
-      "M16.5 14a3.5 3.5 0 1 0 0-7a3.5 3.5 0 0 0 0 7Z",
-      "M13.2 12.2l-4.2 2.4",
-      "M6.5 17a2.5 2.5 0 1 0 0-5a2.5 2.5 0 0 0 0 5Z",
-      "M16.5 14v4",
-      "M16.5 20a1.5 1.5 0 1 0 0-3a1.5 1.5 0 0 0 0 3Z",
-    ],
-  },
-  gtm: {
-    id: "gtm",
-    name: "Google Tag Manager",
-    color: "#4285F4",
-    tint: "rgba(66, 133, 244, 0.13)",
-    border: "rgba(66, 133, 244, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M12 3l8 8l-8 8l-8-8z",
-      "M12 8v8",
-      "M8 12h8",
-    ],
-  },
-  ga4: {
-    id: "ga4",
-    name: "Google Analytics 4",
-    color: "#F9AB00",
-    tint: "rgba(249, 171, 0, 0.14)",
-    border: "rgba(249, 171, 0, 0.36)",
-    shape: "rounded",
-    paths: [
-      "M18 20V6a2 2 0 0 0-4 0v14",
-      "M12 20v-8a2 2 0 0 0-4 0v8",
-      "M6 20a2 2 0 1 0 0-4a2 2 0 0 0 0 4Z",
-    ],
-  },
-  "google-ads": {
-    id: "google-ads",
-    name: "Google & Paid Ads",
-    color: "#34A853",
-    tint: "rgba(52, 168, 83, 0.13)",
-    border: "rgba(52, 168, 83, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M4 18l6-12l4 8",
-      "M14 6l6 12",
-      "M6 18a2 2 0 1 0 0-4a2 2 0 0 0 0 4Z",
-    ],
-  },
-  sheets: {
-    id: "sheets",
-    name: "Google Sheets",
-    color: "#0F9D58",
-    tint: "rgba(15, 157, 88, 0.13)",
-    border: "rgba(15, 157, 88, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z",
-      "M4 10h16",
-      "M4 15h16",
-      "M10 10v10",
-    ],
-  },
-  slack: {
-    id: "slack",
-    name: "Slack",
-    color: "#E01E5A",
-    tint: "rgba(224, 30, 90, 0.13)",
-    border: "rgba(224, 30, 90, 0.32)",
-    shape: "rounded",
-    paths: [
-      "M9 4v16",
-      "M15 4v16",
-      "M4 9h16",
-      "M4 15h16",
-    ],
-  },
-  shipstation: {
-    id: "shipstation",
-    name: "ShipStation",
-    color: "#67B246",
-    tint: "rgba(103, 178, 70, 0.14)",
-    border: "rgba(103, 178, 70, 0.34)",
-    shape: "rounded",
-    paths: [
-      "M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z",
-      "M12 12l8-4.5",
-      "M12 12v9",
-      "M12 12L4 7.5",
-    ],
-  },
-  sage: {
-    id: "sage",
-    name: "Sage ERP",
-    color: "#00D639",
-    tint: "rgba(0, 214, 57, 0.13)",
-    border: "rgba(0, 214, 57, 0.34)",
-    shape: "rounded",
-    paths: [
-      "M16.5 7.5c-.8-1.5-2.6-2.5-4.5-2.5c-2.5 0-4.5 1.5-4.5 3.4c0 2 1.8 2.8 4.5 3.4c2.8 .6 4.5 1.5 4.5 3.6c0 2-2 3.6-4.7 3.6c-2.2 0-4-.9-4.8-2.4",
-      "M12 3v2",
-      "M12 19v2",
-    ],
-  },
-  warehouse: {
-    id: "warehouse",
-    name: "Black 4 Warehouse",
-    color: "#8B5CF6",
-    tint: "rgba(139, 92, 246, 0.14)",
-    border: "rgba(139, 92, 246, 0.34)",
-    shape: "rounded",
-    paths: [
-      "M12 5c4.4 0 8 1.3 8 3s-3.6 3-8 3s-8-1.3-8-3s3.6-3 8-3Z",
-      "M4 8v8c0 1.7 3.6 3 8 3s8-1.3 8-3V8",
-      "M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
-    ],
-  },
-  agent: {
-    id: "agent",
-    name: "AI Agent",
-    color: "#5F55FA",
-    tint: "rgba(95, 85, 250, 0.14)",
-    border: "rgba(95, 85, 250, 0.36)",
-    shape: "squircle",
-    paths: [
-      "M6 7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V7Z",
-      "M12 2v3",
-      "M9.5 9.5h.01",
-      "M14.5 9.5h.01",
-      "M9 14v5",
-      "M15 14v5",
-    ],
-  },
-  human: {
-    id: "human",
-    name: "Sales / Human",
-    color: "#0EA5E9",
-    tint: "rgba(14, 165, 233, 0.14)",
-    border: "rgba(14, 165, 233, 0.34)",
-    shape: "circle",
-    paths: [
-      "M12 11a4 4 0 1 0 0-8a4 4 0 0 0 0 8Z",
-      "M5 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1",
-    ],
-  },
-};
-
-// Keep the original map's stage geometry and nested ports. IDs of forms and
-// workflows are scoped to the parent since separate tools may reuse an ID.
-const MAP_STATES = { live: "Live", attention: "Attention", risk: "At risk", planned: "Planned", staged: "Staged", retiring: "Retiring" };
-const mapMark = id => Object.hasOwn(MAP_MARKS, id) ? MAP_MARKS[id] : null;
-const mapPort = (id, child) => JSON.stringify([id, child]);
-const mapTool = n => n.toolLabel || mapMark(n.tool)?.name || n.tool;
-
-export function moneyMapLayout(map, query = "", filter = "all", expanded = new Map(), tool = "all") {
-  const term = query.trim().toLowerCase();
-  const order = (a, b) => a.order - b.order;
-  const lanes = new Map([...map.lanes].sort(order).map(lane => [lane.id, { ...lane, nodes: [] }]));
-  const match = n => {
-    if (filter === "attention") return ["attention", "risk", "retiring"].includes(n.status) || ["disconnected", "warning"].includes(n.connectionHealth);
-    if (filter === "live") return ["live", "risk", "retiring"].includes(n.status);
-    return filter === "all" || n.status === filter;
-  };
-  for (const node of [...map.nodes].sort(order)) {
-    const records = [node, ...(node.children ?? [])];
-    if (!records.some(match) || (tool !== "all" && !records.some(n => n.tool === tool))) continue;
-    if (term && !records.some(n => [n.title, n.subtitle, n.tool, mapTool(n), n.summary, n.externalId, n.meta, ...(n.fields ?? []),
-      ...Object.values(n.attributes ?? {})].some(v => String(v ?? "").toLowerCase().includes(term)))) continue;
-    lanes.get(node.laneId)?.nodes.push(node);
-  }
-  const columns = [...lanes.values()].filter(l => l.nodes.length);
-  const points = new Map(), ports = new Map();
-  let height = 0;
-  for (const [i, lane] of columns.entries()) {
-    let y = 80;
-    const x = 44 + i * 406;
-    for (const node of lane.nodes) {
-      const count = node.children?.length ?? 0;
-      const open = count > 0 && (expanded.get(node.id) ?? (!!node.defaultExpanded || !!term || (tool !== "all" && tool !== node.tool)));
-      const head = (node.subtitle || node.summary || "").length > 42 ? 136 : 122;
-      const size = head + (count ? 31 : 0) + (open ? 13 + count * 49 : 0);
-      points.set(node.id, { node, x, y, w: 278, h: size, head, open });
-      if (open) node.children.forEach((child, idx) => ports.set(mapPort(node.id, child.id), y + head + 62 + idx * 49));
-      y += size + 18;
-    }
-    lane.x = x - 16;
-    lane.height = Math.max(380, y - 4);
-    height = Math.max(height, lane.height + 40);
-  }
-  const visible = e => points.has(e.fromNodeId) && points.has(e.toNodeId);
-  const edges = map.edges.filter(visible);
-  const explicit = new Set(edges.map(e => JSON.stringify([e.fromNodeId, e.fromChildId, e.toNodeId])));
-  for (const { node } of points.values()) for (const c of node.children ?? []) {
-    for (const id of c.targetNodeIds ?? []) {
-      const key = JSON.stringify([node.id, c.id, id]);
-      if (!points.has(id) || explicit.has(key)) continue;
-      edges.push({ id: key, fromNodeId: node.id, fromChildId: c.id, toNodeId: id, status: c.status });
-      explicit.add(key);
-    }
-  }
-  const covered = new Set(edges.filter(e => e.fromChildId && points.get(e.fromNodeId).open)
-    .map(e => mapPort(e.fromNodeId, e.toNodeId)));
-  const wires = edges.filter(e => e.fromChildId || e.toChildId || !covered.has(mapPort(e.fromNodeId, e.toNodeId)));
-  return { columns, points, ports, edges, wires, width: columns.length * 406 - 28, height };
-}
-
-export async function readMoneyMap(call, businessId, mapKey) {
-  const map = contextUnwrap(await call("get_money_map", { businessId, ...(mapKey ? { mapKey } : {}) }));
-  if (!map?.mapKey || map.businessId !== businessId || (mapKey && map.mapKey !== mapKey) ||
-      ![map.lanes, map.nodes, map.edges, map.notes].every(Array.isArray)) throw new Error("Map unavailable");
-  return map;
-}
-
-export function moneyMapScreen(React, call, { access, tools, data, loading }) {
-  const h = React.createElement, ui = buzzUi(React);
-  const button = (text, onClick, props) => h(ui.Button, { size: "sm", variant: "outline", onClick, ...props }, text);
-  const label = node => Object.hasOwn(MAP_STATES, node.status) ? MAP_STATES[node.status] : "Unknown";
-  const trim = (value, size) => value?.length > size ? value.slice(0, size - 1) + "…" : value;
-  const ink = "var(--text-standard)", muted = "var(--text-secondary)", accent = ui.brandBlue;
-  const MAP_DOTS = { live: accent, attention: ink, risk: "var(--text-danger)", planned: "var(--text-subtle)", staged: muted, retiring: muted };
-  const panel = "var(--surface-panel)", inset = "var(--surface-inset)", border = "var(--border-standard)";
-  const text = (x, y, value, size = 12, weight = 400, fill = muted, extra) =>
-    h("text", { x, y, fontSize: size, fontWeight: weight, fill, ...extra }, value);
-  const tile = (tool, size = 22) => {
-    const t = mapMark(tool);
-    const logo = !t && typeof bindingToolLogo === "function" && bindingToolLogo(tool)?.src;
-    return h("svg", { width: size, height: size, viewBox: "0 0 30 30", "aria-hidden": true },
-      h("rect", { x: 1, y: 1, width: 28, height: 28, rx: t?.shape === "circle" ? 14 : 7, fill: t?.tint ?? inset, stroke: t?.border ?? border }),
-      t ? h("g", { transform: "translate(6 6) scale(.75)", fill: "none", stroke: t.color, strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
-        t.paths.map((d, i) => h("path", { key: i, d }))) :
-        logo ? h("image", { x: 5, y: 5, width: 20, height: 20, href: logo }) : text(15, 20, tool?.slice(0, 2).toUpperCase(), 13, 600, ink, { textAnchor: "middle" }));
-  };
-  const activate = (name, fn) => ({ role: "button", tabIndex: 0, "aria-label": name, cursor: "pointer",
-    onClick: e => { e.stopPropagation(); fn(); }, onKeyDown: e => { if (["Enter", " "].includes(e.key)) { e.preventDefault(); fn(); } } });
-
-  function Diagram({ layout, selected, child, choose, toggle, camera, setCamera, view, measure, map }) {
-    const { columns, points, ports, wires, width, height } = layout;
-    const [hover, highlight] = React.useState(null);
-    const ref = React.useRef(null), drag = React.useRef(null);
-    const pattern = React.useId().replace(/[^a-zA-Z0-9]/g, "") + "grid";
-    React.useLayoutEffect(() => {
-      const el = ref.current;
-      if (!el || typeof ResizeObserver !== "function") return undefined;
-      const observer = new ResizeObserver(([entry]) => {
-        const { width, height } = entry.contentRect;
-        if (width && height) measure({ width, height });
-      });
-      observer.observe(el);
-      return () => observer.disconnect();
-    }, []);
-    const focus = hover?.id || selected, sub = hover ? hover.child : child;
-    const active = e => (focus === e.fromNodeId && (!sub || sub === e.fromChildId)) || (focus === e.toNodeId && (!sub || sub === e.toChildId));
-    const related = new Set([focus]);
-    for (const e of wires) if (active(e)) { related.add(e.fromNodeId); related.add(e.toNodeId); }
-    const { x, y, scale } = camera;
-    const wire = (edge, i) => {
-      const a = points.get(edge.fromNodeId), b = points.get(edge.toNodeId);
-      const same = a.x === b.x, on = active(edge);
-      const ax = same ? a.x : a.x + a.w, bx = b.x;
-      const ay = ports.get(mapPort(a.node.id, edge.fromChildId)) ?? a.y + 62;
-      const by = ports.get(mapPort(b.node.id, edge.toChildId)) ?? b.y + 62;
-      const dx = Math.max(46, Math.abs(bx - ax) * .48);
-      const d = same ? `M${ax} ${ay} C${ax-46} ${ay} ${bx-46} ${by} ${bx} ${by}`
-        : `M${ax} ${ay} C${ax+dx} ${ay} ${bx-dx} ${by} ${bx} ${by}`;
-      const status = edge.status ?? a.node.status, color = MAP_DOTS[status] ?? accent;
-      const mx = same ? ax - 34 : (ax + bx) / 2, my = (ay + by) / 2;
-      return h("g", { key: i, opacity: on ? 1 : focus ? .09 : .49 },
-        h("title", null, edge.label || a.node.title + " → " + b.node.title),
-        h("path", { d, stroke: color, strokeWidth: on ? 2.7 : 1.7, fill: "none", strokeDasharray: status === "live" ? undefined : "6 4" }),
-        h("path", { d: `M${bx} ${by}l-8 -4v8z`, fill: color }),
-        on && edge.label ? h("g", null, h("rect", { x: mx - 45, y: my - 11, width: 90, height: 21, rx: 9, fill: panel, stroke: color }),
-          text(mx, my + 3, trim(edge.label, 14), 10, 500, ink, { textAnchor: "middle" })) : null);
-    };
-    const card = ({ node: n, x, y, w, h: height, head, open }) => {
-      const picked = selected === n.id, count = n.children?.length ?? 0;
-      const tone = MAP_DOTS[n.status] ?? muted;
-      const status = ["warning", "disconnected"].includes(n.connectionHealth) ? "Check tool" : label(n);
-      const detail = n.subtitle || n.summary || n.connectionStatus || "";
-      const cut = detail.length > 42 ? Math.max(24, detail.lastIndexOf(" ", 42)) : detail.length;
-      const notes = map.notes.filter(note => note.nodeId === n.id).length;
-      return h("g", { key: n.id, transform: `translate(${x} ${y})`, opacity: focus && !related.has(n.id) ? .33 : 1,
-        onMouseLeave: () => highlight(null) },
-        h("rect", { width: w, height, rx: 13, fill: panel, stroke: picked ? accent : n.status === "risk" ? tone : focus === n.id ? muted : border,
-          strokeWidth: picked ? 2.4 : 1.3, strokeDasharray: n.status === "planned" ? "6 4" : undefined }),
-        h("g", { ...activate(n.title + ", " + status, () => choose(n.id)), onMouseEnter: () => highlight({ id: n.id }), "aria-pressed": picked && !child },
-          h("title", null, [n.title, detail].filter(Boolean).join(" · ")),
-          h("rect", { width: w, height: head, fill: "transparent" }),
-          h("g", { transform: "translate(13 12)" }, tile(n.tool, 24)),
-          text(44, 28, trim(mapTool(n), 19), 11.5, 500),
-          h("rect", { x: 181, y: 13, width: 85, height: 21, rx: 11, fill: tone, fillOpacity: .12, stroke: tone, strokeOpacity: .32 }),
-          h("circle", { cx: 192, cy: 23.5, r: 3.5, fill: tone }), text(201, 27, status, 10.5, 600, ink),
-          text(13, 57, trim(n.title, 31), 14, 600, ink), text(13, 77, trim(detail.slice(0, cut), 42), 11.5),
-          cut < detail.length ? text(13, 92, trim(detail.slice(cut).trim(), 42), 11.5) : null,
-          text(13, head - 14, trim(n.externalId || n.connectionStatus || n.metrics?.[0]?.value, 28), 10.5, 500, muted, { fontFamily: "monospace" }),
-          notes ? text(258, head - 14, notes === 1 ? "1 note" : notes + " notes", 11, 500, ink, { textAnchor: "end" }) : null),
-        count ? h("g", { ...activate((open ? "Collapse " : "Expand ") + n.title, () => toggle(n)), "aria-expanded": open,
-          onMouseEnter: () => highlight({ id: n.id }) },
-          h("rect", { x: 1, y: head, width: w - 2, height: 30, rx: 8, fill: inset }),
-          text(14, head + 20, count + " " + trim(n.expandableLabel || "items", 20), 12, 500, ink),
-          text(262, head + 20, open ? "Collapse  ▴" : "Expand  ▾", 11.5, 500, muted, { textAnchor: "end" })) : null,
-        open ? n.children.map((c, i) => h("g", { key: c.id, transform: `translate(9 ${head + 40 + i * 49})`,
-          ...activate(c.title, () => choose(n.id, c.id)), onMouseEnter: () => highlight({ id: n.id, child: c.id }) },
-          h("rect", { width: 260, height: 44, rx: 9, fill: inset, stroke: picked && child === c.id ? accent : border }),
-          h("g", { transform: "translate(8 12)" }, tile(c.tool || n.tool, 20)),
-          text(36, 18, trim(c.title, 30), 12, 500, ink), text(36, 33, trim(c.meta || c.externalId || c.summary, 35), 10.5),
-          h("circle", { cx: 247, cy: 22, r: 4, fill: MAP_DOTS[c.status] ?? muted }))) : null);
-    };
-    const mini = Math.min(150 / width, 96 / height);
-    const reset = () => setCamera(null);
-    return h("svg", { ref, width: "100%", height: "100%", role: "group", "aria-label": "Business flow", cursor: "grab",
-      onPointerDown: e => {
-        if (e.button !== 0 || e.target.closest('[role="button"]')) return;
-        drag.current = { x: e.clientX - x, y: e.clientY - y };
-        e.currentTarget.setPointerCapture(e.pointerId);
-      },
-      onPointerMove: e => { if (drag.current) setCamera({ scale, x: e.clientX - drag.current.x, y: e.clientY - drag.current.y }); },
-      onLostPointerCapture: () => { drag.current = null; },
-      onDoubleClick: e => { if (!e.target.closest('[role="button"]')) reset(); },
-      onWheel: e => {
-        const rect = e.currentTarget.getBoundingClientRect();
-        if (e.ctrlKey || e.metaKey) setCamera(zoomAt(camera, e.deltaY < 0 ? 1.09 : .92, e.clientX - rect.left, e.clientY - rect.top));
-        else setCamera({ scale, x: x - e.deltaX, y: y - e.deltaY });
-      } },
-      h("defs", null, h("pattern", { id: pattern, width: 18, height: 18, patternUnits: "userSpaceOnUse", x: x % 18, y: y % 18 },
-        h("circle", { cx: 2, cy: 2, r: 1, fill: muted, opacity: .14 }))),
-      h("rect", { width: "100%", height: "100%", fill: inset, rx: 12 }),
-      h("rect", { width: "100%", height: "100%", fill: "url(#" + pattern + ")" }),
-      h("g", { transform: `translate(${x} ${y}) scale(${scale})` },
-        columns.map(l => h("g", { key: l.id }, h("rect", { x: l.x, y: 16, width: 310, height: l.height, rx: 16, fill: panel, fillOpacity: .52, stroke: border, strokeDasharray: "5 4" }),
-          text(l.x + 16, 41, trim(l.title, 36), 13, 600, ink), text(l.x + 16, 58, trim(l.subtitle || l.nodes.length + " steps", 42), 11))),
-        wires.map(wire), [...points.values()].map(card)),
-      view.width > 550 && (x > 175 || y + scale * height < view.height - height * mini - 20 || scale * width > view.width || scale * height > view.height) ? h("g", { transform: `translate(14 ${view.height - height * mini - 17})`, role: "button", "aria-label": "Overview. Click to center, Enter to fit.",
-        tabIndex: 0, cursor: "crosshair", onKeyDown: e => { if (e.key === "Enter") reset(); },
-        onClick: e => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setCamera({ scale, x: view.width / 2 - (e.clientX - r.left - 6) / mini * scale, y: view.height / 2 - (e.clientY - r.top - 6) / mini * scale });
-        } },
-        h("rect", { x: -6, y: -6, width: width * mini + 12, height: height * mini + 12, rx: 7, fill: panel, stroke: border }),
-        [...points.values()].map(b => h("rect", { key: b.node.id, x: b.x * mini, y: b.y * mini, width: b.w * mini, height: b.h * mini, rx: 2,
-          fill: selected === b.node.id ? accent : MAP_DOTS[b.node.status], fillOpacity: selected === b.node.id ? 1 : .5 }))) : null);
-  }
-
-  function zoomAt(camera, factor, mx, my) {
-    const scale = Math.max(.2, Math.min(2.5, camera.scale * factor)), ratio = scale / camera.scale;
-    return { scale, x: mx - (mx - camera.x) * ratio, y: my - (my - camera.y) * ratio };
-  }
-  function Sources({ businessId, node, openTab }) {
-    React.useSyncExternalStore(data.subscribe, () => data.revision, () => data.revision);
-    React.useEffect(() => { void data.load(businessId, { loading: true }); }, [businessId, node.connectionId]);
-    const s = data.stateOf(businessId);
-    if (s.loadingError) return ui.Note("Loading history unavailable.");
-    const sources = s.loading?.sources.filter(source => source.connectionId === node.connectionId) ?? [];
-    return sources.length ? h(ui.Group, null, sources.map(source => h(ui.Row, { key: source.sourceKey, title: source.tool,
-      description: dataSourceLine(source), trailing: button("History", () => openTab("data", { params: { source: source.sourceKey } })) }))) : null;
-  }
-
-  function Inspector({ map, node, child, choose, toggle, open, openTab, copyText, openExternal, save, busy, note, setNote, links }) {
-    const [tab, switchTab] = React.useState("overview"), [copied, setCopied] = React.useState("");
-    const byId = new Map(map.nodes.map(n => [n.id, n]));
-    const target = node.children?.find(c => c.id === child) ?? node;
-    const item = target !== node;
-    const notes = map.notes.filter(n => n.nodeId === node.id);
-    const attrs = [...(target.metrics ?? []), ...Object.entries(target.attributes ?? {}).map(([key, value]) => ({ label: key, value }))];
-    const inbound = links.filter(e => e.toNodeId === node.id && (!item || e.toChildId === child));
-    const outbound = links.filter(e => e.fromNodeId === node.id && (!item || e.fromChildId === child));
-    const paths = (rows, out) => rows.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: out ? "Downstream" : "Upstream" }),
-      rows.map((edge, i) => {
-        const next = byId.get(out ? edge.toNodeId : edge.fromNodeId);
-        const nextChild = out ? edge.toChildId : edge.fromChildId;
-        const name = next?.children?.find(c => c.id === nextChild)?.title || next?.title;
-        return next && h(ui.NavItem, { key: i, label: name, icon: tile(next.tool, 18), trailing: trim(edge.label, 20),
-          onClick: () => choose(next.id, nextChild, true) });
-      })) : null;
-    const copy = async () => {
-      const value = [`Money Map · ${map.businessName || map.title} · ${map.mapKey}`, `Business ${map.businessId} · Node ${node.id}`,
-        item && "Item " + target.id, target.title, target.externalId, target.url].filter(Boolean).join("\n");
-      try { await copyText(value); setCopied("Copied"); } catch { setCopied("Copy failed"); }
-    };
-    const tabs = [{ value: "overview", label: "Overview" },
-      ...(!item && node.children?.length ? [{ value: "items", label: node.expandableLabel || "Items", count: node.children.length }] : []),
-      { value: "notes", label: "Notes", count: notes.length }];
-    const toolName = item && target.tool ? mapTool(target) : mapTool(node);
-    return h(ui.PanelBody, null,
-      h(ui.StatusHeader, { mark: tile(target.tool || node.tool, 30), title: target.title, detail: [toolName, label(target)].join(" · "),
-        action: button("Close", () => choose(null), { disabled: busy || !!note }) }),
-      item ? button("← " + node.title, () => choose(node.id), { disabled: !!note || busy }) : null,
-      h(ui.Actions, null,
-        copyText && button(copied || "Copy for agent", copy),
-        /^https:\/\//i.test(target.url ?? "") && openExternal ? button("Open in " + toolName, () => openExternal(target.url)) : null),
-      h(ui.Tabs, { label: "Step details", fit: true, value: tab, items: tabs, onChange: value => { if (!note && !busy) switchTab(value); } }),
-      tab === "notes" ? h(ui.Stack, { gap: 4 },
-        item ? ui.Note("Notes are shared with " + node.title + ".") : null,
-        notes.length ? notes.map(n => h(ui.Stack, { gap: 2, key: n.id }, ui.Paragraph(n.text), ui.Note([n.author, n.createdAt?.slice(0, 10)].filter(Boolean).join(" · ")))) : ui.Note("No notes yet."),
-        access === "edit" ? h(ui.Stack, { gap: 2 }, h(ui.TextField, { label: "Add a note", value: note, onChange: setNote, rows: 4, disabled: busy }),
-          h(ui.Actions, null, button("Save note", () => save({ action: "add_note", nodeId: node.id, noteText: note.trim() }),
-            { variant: "prominent", disabled: !note.trim() || busy }), note ? button("Cancel", () => setNote(""), { disabled: busy }) : null)) : null)
-      : tab === "items" ? h(ui.Stack, { gap: 2 }, (node.children ?? []).map(c =>
-        h(ui.NavItem, { key: c.id, label: c.title, icon: tile(c.tool || node.tool, 18), trailing: label(c), onClick: () => choose(node.id, c.id, true) })))
-      : h(ui.Stack, { gap: 4 },
-        (target.summary || target.meta || node.subtitle) && ui.Paragraph(target.summary || target.meta || node.subtitle),
-        h(ui.Group, null,
-          h(ui.Row, { title: "Tool", trailing: ui.Value(toolName) }),
-          target.externalId ? h(ui.Row, { title: "Object ID", description: target.externalId }) : null,
-          !item && node.connectionStatus ? h(ui.Row, { title: "Connection", trailing: ui.Value(node.connectionStatus) }) : null,
-          !item && node.verifiedAt ? h(ui.Row, { title: "Verified", description: [node.verifiedAt.slice(0, 10), node.verifiedBy].filter(Boolean).join(" · ") }) : null,
-          ...attrs.map((a, i) => h(ui.Row, { key: i, title: a.label, description: String(a.value ?? "—") }))),
-        target.fields?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Fields" }), ui.Paragraph(target.fields.join(" · "))) : null,
-        !item && node.connectionId && tools.view ? button("Open connection", () => openTab("tools", { params: { tool: node.connectionId } })) :
-          !item && !node.connectionId && tools.manage ? button("Connect a tool", () => openTab("tools", { params: { view: "add" } })) : null,
-        !item && loading && node.connectionId ? h(Sources, { businessId: map.businessId, node, openTab }) : null,
-        !item && node.children?.length ? button((open ? "Collapse " : "Expand ") + node.children.length + " " + (node.expandableLabel || "items") + " on map", () => toggle(node)) : null,
-        paths(inbound, false), paths(outbound, true)));
-  }
-  return function MoneyMap({ businessId, compact = false, params = {}, openTab, copyText, openExternal, registerCommands }) {
-    const [map, setMap] = React.useState(null), [error, setError] = React.useState("");
-    const [selected, select] = React.useState(params.node), [term, search] = React.useState(""), [filter, setFilter] = React.useState("all");
-    const [child, pickChild] = React.useState(params.child), [tool, setTool] = React.useState("all");
-    const [expanded, expand] = React.useState(new Map()), [manual, setCamera] = React.useState(null);
-    const [view, measure] = React.useState({ width: 1100, height: 700 });
-    const [note, setNote] = React.useState(""), [busy, setBusy] = React.useState(false);
-    const [key, setKey] = React.useState(params.mapKey), [reload, refresh] = React.useState(0);
-    const writing = React.useRef(false);
-    React.useEffect(() => {
-      if (!access) return undefined;
-      let valid = true, pending = false;
-      const load = async () => {
-        if (pending || writing.current || !valid) return;
-        pending = true;
-        try {
-          const result = await readMoneyMap(call, businessId, key);
-          if (valid && !writing.current) { setMap(result); setError(""); }
-        } catch {
-          if (valid) { setMap(null); setNote(""); setError("Couldn’t open Money Map. Check your access and try again."); }
-        } finally { pending = false; }
-      };
-      void load();
-      const timer = setInterval(load, 60000);
-      timer.unref?.();
-      globalThis.addEventListener?.("focus", load);
-      return () => { valid = false; clearInterval(timer); globalThis.removeEventListener?.("focus", load); };
-    }, [businessId, key, reload]);
-    const node = map?.nodes.find(n => n.id === selected);
-    React.useEffect(() => {
-      registerCommands?.({ editing: !!note || busy, getParams: () => ({ ...(key ? { mapKey: key } : {}), ...(selected ? { node: selected } : {}), ...(child ? { child } : {}) }) });
-      return () => registerCommands?.(null);
-    }, [registerCommands, selected, child, key, note, busy]);
-    React.useEffect(() => { if (map && !node) setNote(""); }, [map, node]);
-    const reloadMap = () => { setError(""); setMap(null); refresh(n => n + 1); };
-    if (!access) return h(ui.EmptyState, { title: "Money Map is unavailable." });
-    if (!map) return h(ui.PanelBody, null, error ? h(ui.Failure, { message: error, retry: reloadMap }) : ui.Status("Loading Money Map"));
-    const blocked = !!note || busy;
-    const save = async change => {
-      if (writing.current || access !== "edit") return;
-      writing.current = true;
-      setBusy(true);
-      try {
-        const result = contextUnwrap(await call("update_money_map", { businessId, mapKey: map.mapKey, ...change }));
-        if (!result?.ok || result.businessId !== businessId || result.mapKey !== map.mapKey) throw new Error("No confirmation");
-        setNote(""); refresh(n => n + 1);
-      } catch {
-        setMap(null); setNote(""); setError("Couldn’t confirm the change. Reload the map to check before trying again.");
-      } finally { writing.current = false; setBusy(false); }
-    };
-    const layout = moneyMapLayout(map, term, filter, expanded, tool);
-    const full = term || filter !== "all" || tool !== "all" ? moneyMapLayout(map, "", "all", expanded) : layout;
-    const scale = Math.max(.36, Math.min(1, (view.width - 12) / Math.max(1, layout.width), (view.height - 12) / Math.max(1, layout.height)));
-    const camera = manual ?? { scale, x: Math.max(0, (view.width - layout.width * scale) / 2), y: Math.max(0, (view.height - layout.height * scale) / 2) };
-    const zoom = factor => setCamera(zoomAt(camera, factor, view.width / 2, view.height / 2));
-    const clear = () => { search(""); setTool("all"); setFilter("all"); setCamera(null); };
-    const choose = (id, item, focus = false) => {
-      if (blocked) return;
-      select(id); pickChild(item);
-      const point = full.points.get(id);
-      if (!point) return;
-      if (point.node.children?.length) expand(new Map(expanded).set(id, true));
-      if (focus) {
-        clear();
-        const scale = Math.min(1.1, Math.max(.75, camera.scale));
-        setCamera({ scale, x: view.width / 2 - (point.x + 139) * scale, y: view.height / 2 - (point.y + 65) * scale });
-      }
-    };
-    const toggle = n => {
-      if (blocked) return;
-      const open = layout.points.get(n.id)?.open;
-      expand(new Map(expanded).set(n.id, !open));
-      select(n.id); pickChild(null);
-    };
-    const expandable = [...layout.points.values()].filter(p => p.node.children?.length);
-    const collapse = expandable.every(p => p.open);
-    const marks = new Map();
-    for (const n of map.nodes) for (const c of [n, ...(n.children ?? [])]) {
-      if (c.tool) marks.set(c.tool, { name: mapTool(c), count: (marks.get(c.tool)?.count ?? 0) + 1 });
-    }
-    const maps = new Map([[map.mapKey, map.title], ...(map.availableMaps ?? []).map(m => [m.mapKey, m.title])]);
-    const narrow = compact || view.width < 700;
-    const modes = [{ value: "all", label: "All" }, { value: "live", label: "Live" }, { value: "staged", label: "Staged" },
-      { value: "attention", label: "Attention" }, { value: "planned", label: "Planned" }];
-    const change = (set, value) => { if (!blocked) { choose(null); set(value); setCamera(null); } };
-    return h(React.Fragment, null,
-      h(ui.Toolbar, null,
-        ui.Caption("by Black 4"),
-        maps.size > 1 ? h(ui.Native, { label: "Map", value: map.mapKey, disabled: blocked,
-          options: [...maps].map(([id, label]) => ({ id, label })), onChange: id => { choose(null); clear(); expand(new Map()); setKey(id); reloadMap(); } }) : null,
-        narrow ? h(ui.Native, { label: "Map view", value: filter, disabled: blocked, onChange: mode => change(setFilter, mode),
-          options: modes.map(({ value, label }) => ({ id: value, label })) }) : h(ui.FilterPills, { label: "Map view", items: modes, value: filter, onChange: mode => change(setFilter, mode) }),
-        h(ui.SearchField, { label: "Search map", placeholder: "Find form, workflow, ID…", value: term, disabled: blocked, width: "13rem", onChange: value => change(search, value) }),
-        marks.size && (narrow || marks.size > 15) ? h(ui.Native, { label: "Filter by tool", value: tool, disabled: blocked,
-          options: [{ id: "all", label: "All tools" }, ...[...marks].map(([id, m]) => ({ id, label: m.name + " (" + m.count + ")" }))],
-          onChange: id => change(setTool, id) }) : null,
-        expandable.length ? button(collapse ? "Collapse all" : "Expand all", () => {
-          expand(new Map([...expanded, ...expandable.map(p => [p.node.id, !collapse])])); pickChild(null); setCamera(null);
-        }, { disabled: blocked }) : null,
-        button("−", () => zoom(.84), { "aria-label": "Zoom out" }),
-        button(Math.round(camera.scale * 100) + "%", () => setCamera(null), { title: "Fit map", "aria-label": "Fit map" }),
-        button("+", () => zoom(1.18), { "aria-label": "Zoom in" }),
-        button("Refresh", reloadMap, { disabled: blocked }),
-        access === "edit" ? button("Sync connections", () => save({ action: "sync_connections" }), { disabled: blocked }) : ui.Note("View only")),
-      marks.size && !narrow && marks.size <= 15 ? h(ui.Toolbar, null,
-        button("All tools", () => change(setTool, "all"), { variant: tool === "all" ? "subtle" : "ghost", disabled: blocked }),
-        ...[...marks].map(([id, m]) => button(h(React.Fragment, null, tile(id, 18), m.name, ui.Value(m.count)),
-          () => change(setTool, tool === id ? "all" : id), { key: id, variant: id === tool ? "prominent" : "outline", disabled: blocked }))) : null,
-      h(ui.BoardWorkspace, { label: "Money Map", showing: !!node,
-        board: layout.points.size ? h(Diagram, { layout, selected, child, choose, toggle, camera, setCamera, view, measure, map }) :
-          h(ui.EmptyState, { title: map.nodes.length ? "No matching steps" : "No connections on this map",
-            action: map.nodes.length ? button("Clear filters", clear) : tools.manage ? button("Connect a tool", () => openTab("tools", { params: { view: "add" } })) : null }),
-        detail: node ? h(Inspector, { key: mapPort(node.id, child), map, node, child, choose, toggle, open: layout.points.get(node.id)?.open,
-          openTab, copyText, openExternal, save, busy, note, setNote, links: full.edges }) : null }));
-  };
-}
-
 // ---- Black 4 Home & Jobs: pure model for goals, jobs and skills --------------
 // Zero React, zero network. Shared by the Home tab (src/home) and the Jobs & Skills tab (src/jobs).
 // Reads Platform Control's get_goals_and_jobs and get_business_skills answers as they are.
@@ -24757,8 +24279,9 @@ function jobsScreens(React, store, helpers = {}) {
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
     // Counts what the tiles count: paused and finished jobs are folded away below.
-    const mineCount = goalJobs.filter((job) => job.mine === true && (workNeedsAttention(job) || !["paused", "done"].includes(job.status))).length;
-    const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
+    const running = goalJobs.filter((job) => workNeedsAttention(job) || !["paused", "done"].includes(job.status)), ofType = (jobs, type) => jobs.filter((job) => type === "all" || (type === "projects") === workIsProject(job));
+    const mineCount = running.filter((job) => job.mine === true).length;
+    const standing = ofType(goalJobs.filter(matchesWhose), filter.type);
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
     const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
@@ -24774,22 +24297,28 @@ function jobsScreens(React, store, helpers = {}) {
       value: filter.type,
       items: [
         { value: "all", label: "All" },
-        { value: "projects", label: "On-demand" },
-        { value: "recurring", label: "Recurring" },
+        // Counted like My jobs, so an empty one says so before it is opened.
+        ...[["projects", "On-demand"], ["recurring", "Recurring"]].map(([value, label]) => ({ value, label: `${label} · ${ofType(running.filter(matchesWhose), value).length}` })),
       ],
       onChange: (type) => selectFilter({ type }),
     });
     const filters = whose ? h(ui.Stack, { gap: 2 }, whose, types) : types;
     const kindWords = filter.type === "projects" ? "on-demand jobs" : filter.type === "recurring" ? "recurring jobs" : "jobs";
-    const noMatch = (query) => h(ui.EmptyState, {
-      glyph: "search",
-      title: query ? "No matching jobs" : onlyMine ? `None of the ${kindWords} are yours` : `No ${kindWords} yet`,
-      description: query ? `Nothing matched "${query}"${onlyMine ? " in your jobs" : ""}.`
-        : onlyMine ? "Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days."
-        : filter.type === "projects" ? "On-demand jobs are work you and your agents move forward until it's done." : "Recurring jobs are work an agent repeats on a schedule.",
-      frame: "none",
-      action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: "all" }) }, "Show all jobs") : undefined,
-    });
+    const noMatch = (query) => {
+      if (query) return h(ui.EmptyState, { glyph: "search", title: "No matching jobs", description: `Nothing matched "${query}"${onlyMine ? " in your jobs" : ""}.`, frame: "none",
+        action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: "all" }) }, "Show all jobs") : undefined });
+      // None of theirs, but others have some: the way to those keeps the type they picked. None at all: back to every type.
+      const others = onlyMine ? ofType(goalJobs, filter.type).length : 0;
+      return h(ui.EmptyState, {
+        glyph: "clock",
+        title: others ? `You have no ${kindWords}` : `No ${kindWords} yet`,
+        description: others ? `Your team has ${others}. Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days.`
+          : filter.type === "projects" ? "On-demand jobs are work you and your agents move forward until it's done." : "Recurring jobs are work an agent repeats on a schedule.",
+        frame: "none",
+        action: others ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ whose: "all" }) }, "Show everyone's")
+          : filter.type !== "all" ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all" }) }, onlyMine ? "Show all my jobs" : "Show all jobs") : undefined,
+      });
+    };
     const listGroups = (groups, row) => h(ui.Stack, { gap: 4 }, ...groups.map((group) => group.folded
       ? h(ui.Disclosure, { key: group.key, title: `${group.label} (${group.jobs.length})`, glyph: "clock", defaultOpen: Boolean(search.trim()) || groups.length === 1 },
           h(ui.ListGroup, null, ...group.jobs.map(row)))
@@ -34589,13 +34118,13 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       if (!email || !member?.moneyMapAccess || !["off", "view", "edit"].includes(access)) throw new Error("This access change is unavailable.");
       const saved = await ask("set_money_map_access", { businessId, email, access });
       if (saved?.businessId !== businessId || companyEmail(saved.email) !== email || saved.access !== access) throw new Error("Could not confirm access.");
-      s.notice = { tone: "done", text: "Your Money Map access has changed." };
+      s.notice = { tone: "done", text: "Your Business Map access has changed." };
     }),
     setMoneyMapAccess: (businessId, person, moneyMapAccess) => change(businessId, `money-map:${person.id}`, async (s) => {
       if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess) ||
           (moneyMapAccess === "edit" && person.role === "business-viewer")) throw new Error("This access change is unavailable.");
       await ask("set_customer_role", { businessId, membershipId: person.id, moneyMapAccess });
-      s.notice = { tone: "done", text: `Money Map access updated for ${person.name}.` };
+      s.notice = { tone: "done", text: `Business Map access updated for ${person.name}.` };
     }),
     setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
@@ -35069,8 +34598,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
       !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
       person.leaving ? null : h(ui.Group, null,
-        person.moneyMapAccess ? h(ui.Row, { title: "Money Map", description: "Access for this business only.",
-          trailing: h(ui.Native, { label: "Money Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
+        person.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: "Access for this business only.",
+          trailing: h(ui.Native, { label: "Business Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
             options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: person.role === "business-viewer" }],
             onChange: value => { void store.setMoneyMapAccess(businessId, person, value); } }) }) : null,
         h(ui.SwitchRow, {
@@ -35245,8 +34774,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
         ["off", "view", "edit"].includes(myAccess) ? h(ui.Group, null, h(ui.Row, {
-          title: "Your Money Map access", description: "For your staff account at " + businessName + " only.",
-          trailing: h(ui.Native, { label: "Your Money Map access", value: myAccess, disabled: !!state.busy,
+          title: "Your Business Map access", description: "For your staff account at " + businessName + " only.",
+          trailing: h(ui.Native, { label: "Your Business Map access", value: myAccess, disabled: !!state.busy,
             options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit" }],
             onChange: async level => { if ((await store.setOwnStaffMapAccess(businessId, email, level)).ok) renew?.(); } }),
         })) : null,
@@ -36964,7 +36493,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
 const MY_WORK_HEX = /^[0-9a-f]{64}$/;
 /** What Black 4 takes in one update. */
 const MY_WORK_BATCH = 100;
-/** A project job nobody has touched for this long should be moving. */
+/** Work with nothing new for this long has stopped moving. */
 const MY_WORK_QUIET_MS = 3 * 24 * 60 * 60 * 1000;
 /** One direct conversation. */
 const MY_WORK_DM = "dm:";
@@ -37163,6 +36692,10 @@ function myWorkStalled(jobs, now) {
 /** The threads a job names: where it is being talked about now, and where it started. */
 const myWorkJobThreads = (job) => [job.nextStep?.threadUrl, job.sourceThreadUrl].map(workParseBuzzLink).filter((link) => link?.messageId).map((link) => myWorkKey({ channelId: link.channelId, rootId: link.messageId }));
 
+/** Not waiting on this person and not moving either: a job of theirs that stalled or can't run, or anything with nothing new for days.
+ * `at`: when something last happened on it (myWorkAt). One with no known time isn't called stuck. */
+export const myWorkStuck = (item, at, now = Date.now()) => item.stalled === true || (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
+
 /** The three lists. A job with a row of its own, or whose thread has one, is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
 export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null, me = null, runner = null }) {
@@ -37193,22 +36726,23 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: [...items.filter((item) => item.row.pin === null && !moves(item)), ...loose.map((job) => ofJob(job, { waits: true }))],
-    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job))],
+    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job, { stalled: true }))],
   };
 }
 
-/** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
-export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => []) {
+/** The rows a filter leaves, with what isn't waiting split into what is stuck and what really moves (`stuckOf`), how many each status has within the goal and job picked, and the goals and jobs to pick from. */
+export function myWorkFilter(groups, { status = "all", goal = "", job = "", from = "" } = {}, fromOf = () => [], stuckOf = (item) => myWorkStuck(item, myWorkAt(item))) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
   const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job) && (!from || fromOf(item).some((one) => one.id === from));
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
   const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
-  const within = { all: () => true, waiting: waits, moving: (item) => !waits(item), proactive }[status] ?? (() => true);
+  const stuck = (item) => !waits(item) && stuckOf(item), moves = (item) => !waits(item) && !stuckOf(item);
+  const within = { all: () => true, waiting: waits, stuck, moving: moves, proactive }[status] ?? (() => true);
   const keep = (list) => list.filter((item) => fits(item) && within(item));
   const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
-  return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
-    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
+  return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), stuck: keep(groups.moving).filter(stuck), moving: keep(groups.moving).filter(moves),
+    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, stuck: fitting.filter(stuck).length, moving: fitting.filter(moves).length, proactive: fitting.filter(proactive).length },
     goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))),
     // People first, then agents, then where it came from.
     froms: [...new Map(all.flatMap(fromOf).map((one) => [one.id, one])).values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.label.localeCompare(b.label)).map(({ id, label }) => ({ id, label })) };
@@ -37909,13 +37443,16 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       for (const source of sourcesOf(item)) out.push({ id: `source:${source.id}`, label: source.label, order: 2 });
       return out;
     };
-    let shown = myWorkFilter(sorted(), filter, fromOf);
+    const stuckOf = (item) => myWorkStuck(item, atOf(item), now);
+    let shown = myWorkFilter(sorted(), filter, fromOf, stuckOf);
     const gone = (part) => filter[part] && !shown[`${part}s`].some((choice) => choice.id === filter[part]);
     // A goal or job with nothing left in Work would hide everything else, so its filter goes with it. Who it's from stays: it may still be loading.
     if (data && (gone("goal") || gone("job"))) {
       state.view.filter = filter = { ...filter, goal: gone("goal") ? "" : filter.goal, job: gone("job") ? "" : filter.job };
-      shown = myWorkFilter(sorted(), filter, fromOf);
+      shown = myWorkFilter(sorted(), filter, fromOf, stuckOf);
     }
+    // What isn't waiting on the person: either can be pushed along.
+    const running = [...shown.stuck, ...shown.moving];
     const picks = (part, all = `All ${part}s`) => [{ id: "", label: all }, ...shown[`${part}s`], ...(gone(part) ? [{ id: filter[part], label: `Chosen ${part}` }] : [])];
     const pinnedIds = groups.pinned.map((item) => item.id);
     const open = async (item) => {
@@ -37957,13 +37494,13 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     };
     /** The person wrote there last, a moment ago: from here before a restart, or in the thread itself. */
     const justAsked = (item) => { const last = wordsOf(item)?.live; return !!last && last.pubkey === viewer() && now - last.at < MY_WORK_NUDGED_MS; };
-    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
-    lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
+    const pushable = new Map(running.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
+    lookup.current = canPost ? [...running.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
     const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
     // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
     const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
-    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...shown.moving].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
+    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...running].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
     const chosen = [...new Set([...pushable.keys(), ...linkable.keys()])].filter((id) => ticked.has(id)).slice(0, MY_WORK_PUSH);
     const toPush = chosen.map((id) => pushable.get(id)).filter(Boolean), toLink = chosen.map((id) => linkable.get(id)).filter(Boolean);
     const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; if (!ticked.size) state.view.linkTo = null; tick(); };
@@ -38050,17 +37587,17 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const asked = (item) => { const last = wordsOf(item)?.live; return !!last?.pubkey && last.pubkey !== viewer() && !isAgent(last.pubkey) && /\?/.test(last.text ?? ""); };
     const older = shown.waiting.filter((item) => myWorkOlder(item, atOf(item), { now, asked: asked(item) })), recent = shown.waiting.filter((item) => !older.includes(item));
     const { counts } = shown, set = (part) => setFilter({ ...filter, ...part });
-    const any = shown.pinned.length + shown.waiting.length + shown.moving.length;
+    const any = shown.pinned.length + shown.waiting.length + running.length;
     const pill = (value, label) => ({ value, label: `${label} ${counts[value]}` });
 
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
-        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
+        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving, from Buzz, Reviews and Jobs. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
-          items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
+          items: [pill("all", "All"), pill("waiting", "Waiting"), pill("stuck", "Stuck"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: picks("goal"), onChange: (goal) => set({ goal }) }),
         h(ui.Pill, { label: "Job", value: filter.job, options: picks("job"), onChange: (job) => set({ job }) }),
         h(ui.Pill, { label: "From", value: filter.from ?? "", options: picks("from", "Anyone, anywhere"), onChange: (from) => set({ from }) }),
@@ -38071,7 +37608,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => act.undo() }, "Undo"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         list("Pinned", shown.pinned), list("Waiting on you", recent, "attention"),
         older.length ? h(ui.Disclosure, { key: "older", title: `Older (${older.length})`, summary: "Quiet for over a week, and nothing on them is urgent" }, h(ui.Stack, { gap: 2 }, ...older.map(card))) : null,
-        list("Should be moving", shown.moving),
+        list("Stuck: nothing new for 3 days, or it can't run", shown.stuck), list("Moving", shown.moving),
         any ? null : h(ui.EmptyState, { title: counts.any ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
           action: filter.status !== "all" || filter.goal || filter.job || filter.from ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "", from: "" }) }, "Clear filters") : undefined }),
@@ -38161,7 +37698,7 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
@@ -38343,8 +37880,8 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-// Money Map is opt-in for each business, including for administrators and
-// staff. Only the signed-in account supplies grants. Platform Control must
+// Business Map is its own plugin (ai.black4.money-map), and reads and saves through Core's sign-in. It is opt-in
+// for each business, including for administrators and staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
   if (typeof businessId !== "string" || !businessId.trim()) return null;
@@ -38374,31 +37911,25 @@ export function moneyMapAccess(account, businessId) {
 function requireMoneyMapAccess(account, businessId, name) {
   const access = moneyMapAccess(account, businessId);
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
-    throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
+    throw Object.assign(new Error("You don’t have permission for this Business Map action."), { code: "forbidden" });
   }
 }
 
 /** Navigation policy for a selected business. The API authorizes each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
+  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
+  if (view === "money-map") return false;
   if (hasServerScreens(account)) {
     const entry = screenEntry(account, businessId);
     const views = Array.isArray(entry?.views) ? entry.views : [];
     if (!views.length) return false;
     return view == null ? true : views.includes(view);
   }
-  // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
-  if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
   return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
-}
-
-/** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
-export function moneyMapLinks(account, businessId) {
-  return { tools: workspaceCanSee(account, businessId, "tools") ? toolsPermissions(account, businessId) : { view: false, manage: false },
-    loading: workspaceCanSee(account, businessId, "data") && dataPermissions(account, businessId).loading };
 }
 
 /** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
@@ -39088,7 +38619,7 @@ export function installWorkspace(ctx, options) {
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : (id !== "money-map" && !UNRELEASED_VIEWS.has(id)));
+      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : !UNRELEASED_VIEWS.has(id));
     };
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
@@ -39183,8 +38714,6 @@ export function installWorkspace(ctx, options) {
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
-        "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
@@ -39331,7 +38860,8 @@ export function installWorkspace(ctx, options) {
   // Every row of the menu opens, plus screens reached elsewhere. Buzz refuses a tab that isn't here.
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide"]);
+  // "money-map" is gone, so its old links still open and say so.
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"
@@ -39841,7 +39371,7 @@ export function createBlack4AppProvider({
         const checkVisit = () => {
           if (!visit?.current?.businessId || visit !== getWorkspaceVisit?.() ||
               visit.current.businessId !== safeArgs?.businessId || visit.account !== getState()?.account) {
-            throw Object.assign(new Error("Reopen Money Map in the selected business."), { code: "forbidden" });
+            throw Object.assign(new Error("Reopen Business Map in the selected business."), { code: "forbidden" });
           }
           requireMoneyMapAccess(visit.account, visit.current.businessId, name);
         };
@@ -39872,7 +39402,7 @@ export function createBlack4AppProvider({
         checkVisit();
         const parsed = unwrapAnswer(result);
         if ((parsed?.businessId ?? parsed?.data?.businessId ?? safeArgs.businessId) !== safeArgs.businessId) {
-          throw Object.assign(new Error("Money Map returned a different business."), { code: "forbidden" });
+          throw Object.assign(new Error("Business Map returned a different business."), { code: "forbidden" });
         }
         if (parsed === undefined) {
           const rawText = (result?.content ?? [])

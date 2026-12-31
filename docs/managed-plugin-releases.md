@@ -54,7 +54,11 @@ separate from the plugin policy feed.
 The [Core staging and production workflow](../.github/workflows/promote-stable.yml)
 packs `black4-core.json` and `black4-local-subscriptions.json` once on staging.
 The annotated staging tag records both SHA-256 digests. Production downloads
-the staged files and checks them against the tag before publishing. Stock
+the staged files and checks them against the tag before publishing. A commit
+that changes only `browser/site` gets a release too, because the browser and the
+Review card in AI apps are served from the production release. It carries
+production's two downloads unchanged, so nobody in Buzz is offered an update
+(`scripts/what-to-publish.sh`). Stock
 and managed Buzz have distinct update mechanisms within the same two channels.
 
 On stock Buzz 1.0.14 and later, a browser link in the form

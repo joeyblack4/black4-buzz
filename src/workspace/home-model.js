@@ -367,7 +367,7 @@ function workMatchUrl(url) {
   if (standing) {
     const businessId = queryBiz();
     if (!businessId) return null;
-    if (!standing[1]) return { tab: "jobs", businessId, params: {} };
+    if (!standing[1]) return { tab: "jobs", businessId, params: { view: "list" } };
     let job;
     try { job = decodeURIComponent(standing[1]); } catch { return null; }
     return job ? { tab: "jobs", businessId, params: { job } } : null;
@@ -384,7 +384,7 @@ function workMatchUrl(url) {
   if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
-  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };
   if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
   return null;
 }

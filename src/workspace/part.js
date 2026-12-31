@@ -94,7 +94,7 @@ export function workspaceChatTarget(value) {
     return !url.search ? { tab: "jobs", business: work.businessId, view: "skills" } : null;
   }
   if (keys === "zoom" && !work.params.job && !work.params.goal) {
-    return { tab: work.tab, business: work.businessId };
+    return { tab: work.tab, business: work.businessId, ...work.params };
   }
   if (keys === "item,zoom" && valid(work.params.job ?? work.params.goal)) {
     return { tab: work.tab, business: work.businessId, ...work.params };

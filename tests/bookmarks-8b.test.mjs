@@ -71,9 +71,9 @@ test("8b: legacy bookmarks route to matching Buzz workspace screens in both side
       ["/buzz-workspace?tab=team&business=meadow", { tab: "tools", business: "meadow" }],
       ["/buzz-workspace?tab=jobs&business=meadow&job=sw_42", { tab: "jobs", business: "meadow", job: "sw_42" }],
       // Newly routed 8b legacy bookmarks
-      ["/standing-work?businessId=meadow", { tab: "jobs", business: "meadow" }],
+      ["/standing-work?businessId=meadow", { tab: "jobs", business: "meadow", view: "list" }],
       ["/standing-work/sw_42?businessId=meadow", { tab: "jobs", business: "meadow", job: "sw_42" }],
-      ["/businesses/meadow?zoom=jobs", { tab: "jobs", business: "meadow" }],
+      ["/businesses/meadow?zoom=jobs", { tab: "jobs", business: "meadow", view: "list" }],
       ["/businesses/meadow?zoom=work", { tab: "home", business: "meadow" }],
       ["/businesses/meadow/skills", { tab: "jobs", business: "meadow", view: "skills" }],
       ["/businesses/meadow/context/", { tab: "context", business: "meadow" }],

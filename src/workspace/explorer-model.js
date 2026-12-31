@@ -27,12 +27,14 @@ function explorerFindDataset(datasets, { table = "", layer = "" } = {}) {
   const bareOf = (d) => explorerTableName(d).toLowerCase().replace(/^.*\./, "") === wanted;
   if (wantedLayer) {
     const inLayer = rows.filter((d) => String(d.layer ?? "").toLowerCase() === wantedLayer);
-    const layerExact = inLayer.find(exactOf);
-    if (layerExact) return layerExact;
+    const layerExact = inLayer.filter(exactOf);
+    if (layerExact.length === 1) return layerExact[0];
+    if (layerExact.length > 1) return null;
     const layerBare = inLayer.filter(bareOf);
     if (layerBare.length === 1) return layerBare[0];
-    const qualifiedHit = rows.find((d) => explorerTableName(d).toLowerCase() === qualified);
-    if (qualifiedHit) return qualifiedHit;
+    if (layerBare.length > 1) return null;
+    const qualifiedHits = rows.filter((d) => explorerTableName(d).toLowerCase() === qualified);
+    return qualifiedHits.length === 1 ? qualifiedHits[0] : null;
   }
   const exact = rows.filter(exactOf);
   if (exact.length === 1) return exact[0];

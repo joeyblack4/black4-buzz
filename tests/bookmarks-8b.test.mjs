@@ -354,6 +354,18 @@ test("8b: /data/datasets/... opens that table in Data when Explorer can show it,
   assert.equal(explorerFindDataset(datasets, { layer: "raw", table: "orders" })?.table, "raw.orders");
   assert.equal(explorerFindDataset(datasets, { layer: "semantic", table: "orders" })?.table, "semantic.orders");
   assert.equal(explorerFindDataset(datasets, { layer: "other", table: "orders" }), null, "ambiguous table across layers refuses to guess");
+  assert.equal(explorerFindDataset(datasets, { layer: "raw", table: "sales" }), null, "supplied layer never falls through to another layer");
+  assert.equal(
+    explorerFindDataset(
+      [
+        { name: "sales", table: "raw.sales_a", layer: "raw" },
+        { name: "sales", table: "raw.sales_b", layer: "raw" },
+      ],
+      { layer: "raw", table: "sales" },
+    ),
+    null,
+    "ambiguous match inside supplied layer refuses to guess",
+  );
   assert.equal(explorerFindDataset(datasets, { layer: "reporting", table: "missing" }), null);
 
   const openData = async ({ url, returnedDatasets = datasets, withExplorer = true, compact = true }) => {
@@ -386,15 +398,22 @@ test("8b: /data/datasets/... opens that table in Data when Explorer can show it,
   assert.match(foundPage, /Daily net sales/);
   assert.match(foundPage, /revenue/);
 
-  // 2. Table missing from Explorer: falls back cleanly to Data itself.
+  // 2. Wrong layer (raw/sales when only reporting.sales exists): never opens reporting.sales, falls back to Data in both layouts.
+  for (const compact of [true, false]) {
+    const wrongLayer = await openData({ url: "/data/datasets/raw/sales?businessId=meadow", compact });
+    assert.doesNotMatch(wrongLayer, /Daily net sales|revenue/, `wrong layer must not show reporting.sales (compact=${compact})`);
+    assert.match(wrongLayer, /Nothing is loading yet|Where your data lives/, `wrong layer falls back to Data (compact=${compact})`);
+  }
+
+  // 3. Table missing from Explorer: falls back cleanly to Data itself.
   const missingText = await openData({ url: "/data/datasets/reporting/missing?businessId=meadow", compact: true });
   assert.match(missingText, /Nothing is loading yet|Where your data lives/);
 
-  // 3. Explorer fails to load datasets: falls back cleanly to Data itself.
+  // 4. Explorer fails to load datasets: falls back cleanly to Data itself.
   const errorText = await openData({ url: "/data/datasets/reporting/sales?businessId=meadow", returnedDatasets: new Error("offline") });
   assert.match(errorText, /Nothing is loading yet|Where your data lives/);
 
-  // 4. Data screen without Explorer: opens Data itself.
+  // 5. Data screen without Explorer: opens Data itself.
   const noExplorerText = await openData({ url: "/data/datasets/reporting/sales?businessId=meadow", withExplorer: false });
   assert.match(noExplorerText, /Nothing is loading yet|Where your data lives/);
 });
@@ -677,5 +696,60 @@ test("8b: unknown, duplicate, or cross-business bookmark parameters fail closed"
     }
   } finally {
     shared.scope.dispose();
+  }
+});
+
+test("8b: JobDetail detects standing_work_not_found by code in panel and page, never leaking server text", async () => {
+  const renderJobDetail = async ({ error, compact }) => {
+    const store = workStore(async (name) => {
+      if (name === "get_standing_work") throw error;
+      return { businessId: "meadow", goals: [], unlinkedJobs: [], activeJobs: [] };
+    });
+    const view = drawn((react) => jobsScreens(react, store).JobsView, {
+      businessId: "meadow",
+      params: { job: "sw_other" },
+      compact,
+    });
+    try {
+      return await view.text();
+    } finally {
+      view.close?.();
+    }
+  };
+
+  for (const compact of [true, false]) {
+    const label = compact ? "panel" : "page";
+    const missing = await renderJobDetail({
+      compact,
+      error: Object.assign(new Error("No standing work sw_other."), { serverCode: "standing_work_not_found" }),
+    });
+    const otherBusiness = await renderJobDetail({
+      compact,
+      error: Object.assign(new Error("No standing work sw_other for this business."), { serverCode: "standing_work_not_found" }),
+    });
+    const viaCode = await renderJobDetail({
+      compact,
+      error: Object.assign(new Error("No standing work sw_other for this business."), { code: "standing_work_not_found" }),
+    });
+    assert.equal(missing, otherBusiness, `${label}: both standing_work_not_found outcomes must render identically`);
+    assert.equal(missing, viaCode, `${label}: code=standing_work_not_found must render identically`);
+    assert.match(missing, /This job isn't here/);
+    assert.match(missing, /It may have been removed, or it belongs to another business\./);
+    assert.doesNotMatch(missing, /No standing work|sw_other|for this business/);
+
+    // A non-standing_work_not_found error (even if its message mentions "not found") must still show Failure + Retry.
+    const transportFailure = await renderJobDetail({
+      compact,
+      error: Object.assign(new Error("Upstream route not found."), { serverCode: "offline" }),
+    });
+    assert.match(transportFailure, /Upstream route not found\./);
+    assert.doesNotMatch(transportFailure, /This job isn't here/);
+
+    const plainTextOnly = await renderJobDetail({
+      compact,
+      error: new Error("No such gateway"),
+    });
+    assert.match(plainTextOnly, /No such gateway/);
+    assert.doesNotMatch(plainTextOnly, /This job isn't here/);
   }
 });

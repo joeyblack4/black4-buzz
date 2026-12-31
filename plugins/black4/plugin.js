@@ -20669,6 +20669,11 @@ function workErrorText(error) {
   return String(error?.message ?? error ?? "Black 4 didn't answer.").slice(0, 260);
 }
 
+function workErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
 /** The store for this bridge, created once and shared by every tab that asks. */
 function workStoreFor(call) {
   if (typeof call !== "function") return workStore(call);
@@ -20694,7 +20699,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const skills = new Map();
   const jobs = new Map();
   const inflight = new Map();
-  const blank = () => ({ data: null, loading: false, error: null, loadedAt: 0 });
+  const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
     if (!map.has(key)) map.set(key, blank());
     return map.get(key);
@@ -20733,6 +20738,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       if (!silent) {
         state.loading = true;
         state.error = null;
+        state.errorCode = null;
         emit();
       }
       let changed = !silent;
@@ -20743,10 +20749,14 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -20768,7 +20778,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
     const silent = quiet && Boolean(state.data);
     return dedup(flight, async () => {
-      if (!silent) { state.loading = true; state.error = null; emit(); }
+      if (!silent) { state.loading = true; state.error = null; state.errorCode = null; emit(); }
       let changed = !silent;
       try {
         const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
@@ -20779,6 +20789,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           const ts = now();
           if (synced.notModified && state.data) {
             state.error = null;
+            state.errorCode = null;
             state.loadedAt = ts;
             const sk = entry(skills, businessId);
             if (sk.data) sk.loadedAt = ts;
@@ -20790,6 +20801,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
             changed = true;
           }
           state.error = null;
+          state.errorCode = null;
           state.loadedAt = ts;
           if (synced.data?.skills !== undefined) {
             const sk = entry(skills, businessId);
@@ -20798,6 +20810,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
               changed = true;
             }
             sk.error = null;
+            sk.errorCode = null;
             sk.loadedAt = ts;
           }
           return state.data;
@@ -20808,10 +20821,14 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -23819,7 +23836,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (fullState.loading) return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) }, h(ui.PanelBody, { narrow: !compact }, h(ui.Skeleton, { layout: "item" })));
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) },
         h(ui.PanelBody, { narrow: !compact },
-          fullState.error && !/not[ _]found|no such|doesn.t exist|does not exist|no longer/i.test(fullState.error)
+          fullState.error && fullState.errorCode !== "standing_work_not_found"
             ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
             : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it belongs to another business.", frame: "none",
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
@@ -33435,12 +33452,14 @@ function explorerFindDataset(datasets, { table = "", layer = "" } = {}) {
   const bareOf = (d) => explorerTableName(d).toLowerCase().replace(/^.*\./, "") === wanted;
   if (wantedLayer) {
     const inLayer = rows.filter((d) => String(d.layer ?? "").toLowerCase() === wantedLayer);
-    const layerExact = inLayer.find(exactOf);
-    if (layerExact) return layerExact;
+    const layerExact = inLayer.filter(exactOf);
+    if (layerExact.length === 1) return layerExact[0];
+    if (layerExact.length > 1) return null;
     const layerBare = inLayer.filter(bareOf);
     if (layerBare.length === 1) return layerBare[0];
-    const qualifiedHit = rows.find((d) => explorerTableName(d).toLowerCase() === qualified);
-    if (qualifiedHit) return qualifiedHit;
+    if (layerBare.length > 1) return null;
+    const qualifiedHits = rows.filter((d) => explorerTableName(d).toLowerCase() === qualified);
+    return qualifiedHits.length === 1 ? qualifiedHits[0] : null;
   }
   const exact = rows.filter(exactOf);
   if (exact.length === 1) return exact[0];

@@ -753,7 +753,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (fullState.loading) return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) }, h(ui.PanelBody, { narrow: !compact }, h(ui.Skeleton, { layout: "item" })));
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) },
         h(ui.PanelBody, { narrow: !compact },
-          fullState.error && !/not[ _]found|no such|doesn.t exist|does not exist|no longer/i.test(fullState.error)
+          fullState.error && fullState.errorCode !== "standing_work_not_found"
             ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
             : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it belongs to another business.", frame: "none",
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));

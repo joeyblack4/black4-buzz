@@ -117,8 +117,9 @@ Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.
 For verified shared business-seat, team-bound, and staff agents running Claude
 (`claude-agent-acp`, Host 1), Codex (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`,
 Host 2), Antigravity (`agy acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 3), Grok
-(`grok agent --always-approve stdio` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 4), or
-Goose (`goose acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 5)
+(`grok agent --always-approve stdio` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 4),
+Goose (`goose acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 5), or Qwen Code
+(`qwen --acp --approval-mode yolo` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 6)
 without a `$ROOT/private-turns/<agent>.json` personal-tool policy, `agentctl`
 automatically runs `private-turn.mjs` in `"asker"` mode:
 

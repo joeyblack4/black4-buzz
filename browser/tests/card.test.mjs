@@ -95,6 +95,18 @@ test("the list opens its Reviews from what came with it, and asks the app again 
   assert.deepEqual(there.calls, [["review_queue", { embed: false, businessId: "business-shop" }]], "still the list the person asked for");
 });
 
+test("the open problems on a Review's job come with it; without them Core says it couldn't check", async () => {
+  const updates = [{ id: "u1", kind: "blocker", body: "The price is wrong", createdAt: "2026-12-30T10:00:00Z" }], ofJob = { businessId: "business-shop", standingWorkId: "sw_1" }, there = app();
+  const card = cardCalls(opened({ extras: { job: { id: "sw_1", name: "Weekly page", updates } } }), there);
+  assert.deepEqual(dataOf(await card.call("list_reviews", { businessId: "business-shop", limit: 100 })).reviews, [{ id: "rv_abcdefghijkl", job: { id: "sw_1", name: "Weekly page" } }]);
+  assert.deepEqual(dataOf(await card.call("get_standing_work", ofJob)).updates, updates);
+  for (const other of [{ ...ofJob, standingWorkId: "sw_2" }, { ...ofJob, businessId: "business-other" }]) assert.equal((await card.call("get_standing_work", other)).isError, true);
+  assert.equal(dataOf(await cardCalls(opened({ extras: { job: null } }), there).call("list_reviews", ofJob)).reviews[0].job, null, "made without a job: nothing to warn of");
+  assert.equal((await cardCalls(opened({ extras: { job: { id: "sw_1", name: "Weekly page" } } }), there).call("get_standing_work", ofJob)).isError, true);
+  assert.equal((await cardCalls(opened(), there).call("list_reviews", ofJob)).isError, true);
+  assert.deepEqual(there.calls, []);
+});
+
 test("the card asks for nothing else about the business, and says who can review is not its to change", async () => {
   const there = app(), card = cardCalls(opened(), there);
   for (const name of ["list_businesses", "get_business_context", "call_provider", "void_review", "assign_review"]) assert.equal((await card.call(name, {})).isError, true, name);

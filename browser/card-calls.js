@@ -91,6 +91,11 @@ export function cardCalls(first, app, { now = Date.now, send = globalThis.fetch.
       return result;
     }
     if (DOES.has(name) && app.call) return app.call(name, args);
+    // The job behind a Review and its open problems came along with it, so Core warns of them here as in Buzz.
+    const jobs = [...held].map(([id, result]) => ({ id, businessId: dataOf(result).businessId, job: extrasOf(result).job })).filter(({ businessId, job }) => job !== undefined && businessId === args.businessId);
+    if (name === "list_reviews" && jobs.length) return answer({ reviews: jobs.map(({ id, job }) => ({ id, job: job && { id: job.id, name: job.name } })) });
+    const job = name === "get_standing_work" && jobs.find(({ job }) => job?.updates && job.id === args.standingWorkId)?.job;
+    if (job) return answer({ job: { id: job.id, name: job.name }, updates: job.updates });
     return refusal("This isn't in the card. Open it in Black 4.");
   }
 
@@ -101,7 +106,7 @@ export function cardCalls(first, app, { now = Date.now, send = globalThis.fetch.
     if (url.pathname !== "/mcp" || !body) return json(404, {});
     const { id, method, params } = JSON.parse(body), result = value => json(200, { jsonrpc: "2.0", id, result: value });
     if (method === "initialize") return result({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "black4", version: "1" } });
-    if (method === "tools/list") return result({ tools: ["review_queue", "open_review", "decide_review_item", ...(app.call ? DOES : [])].map(name => ({ name, inputSchema: { type: "object" } })) });
+    if (method === "tools/list") return result({ tools: ["review_queue", "open_review", "decide_review_item", "list_reviews", "get_standing_work", ...(app.call ? DOES : [])].map(name => ({ name, inputSchema: { type: "object" } })) });
     if (method === "tools/call") return result(await call(params.name, params.arguments));
     return { status: 202, headers: {}, body: "" };
   }

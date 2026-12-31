@@ -587,7 +587,7 @@ test("every request says which Core is asking, to Black 4 only", async (t) => {
 
 test("the plugin header carries a build and nothing that could break a header", async () => {
   const { pluginHeader, CORE_CONTRACT } = await freshPlugin();
-  assert.equal(CORE_CONTRACT, 2);
+  assert.equal(CORE_CONTRACT, 3);
   assert.deepEqual(pluginHeader("b15745633a54a969a989c87c5c11"), { "black4-plugin": `core/${CORE_CONTRACT} b15745633a54` });
   assert.deepEqual(pluginHeader("a\r\nx: y"), { "black4-plugin": `core/${CORE_CONTRACT} axy` }); assert.deepEqual(pluginHeader(null), { "black4-plugin": `core/${CORE_CONTRACT} unknown` });
 });

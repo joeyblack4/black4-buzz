@@ -221,3 +221,40 @@ test("createClientSync: an optional address missing on an older Black 4 doesn't 
   assert.deepEqual((await sync.get("/api/v1/client/businesses/b1/workspace"))?.data, { ok: true });
   assert.equal(asked.length, 2);
 });
+
+test("read: a screen's read is whole and names its business in the address; what it isn't for goes to /mcp", async () => {
+  const requests = [];
+  let answer = () => ({ status: 200, headers: { etag: 'W/"one"' }, body: JSON.stringify({ result: { metrics: [] } }) });
+  const sync = createClientSync({
+    origin: "https://api.black4.ai", session: { accessToken: async () => "tok" },
+    request: async (input) => { requests.push(input); return answer(input); },
+  });
+  assert.deepEqual((await sync.read("inspect_warehouse", { businessId: "b/1", operation: "semantics" }, { timeoutMs: 90_000 })).data, { result: { metrics: [] } });
+  const url = new URL(requests[0].url);
+  assert.equal(url.pathname, "/api/v1/client/businesses/b%2F1/read/inspect_warehouse");
+  assert.deepEqual(JSON.parse(url.searchParams.get("input")), { operation: "semantics" });
+  assert.deepEqual([requests[0].method, requests[0].timeoutMs], ["GET", 90_000]);
+  await sync.read("get_my_work", { businessId: "b1" });
+  assert.equal(requests[1].url, "https://api.black4.ai/api/v1/client/businesses/b1/read/get_my_work");
+
+  requests.length = 0;
+  for (const [name, args] of [["save_goal", { businessId: "b1", goal: "Grow" }], ["query_metric", { businessId: "b1", name: "sales" }], ["toString", { businessId: "b1" }],
+    ["list_integration_catalog", {}], ["inspect_warehouse", { businessId: "b1", operation: "connections" }], ["inspect_warehouse", { businessId: "b1", operation: "sample_query", sql: "select 1" }]])
+    assert.equal(await sync.read(name, args), null, name);
+  assert.equal(requests.length, 0, "nothing else is asked at that address");
+
+  // A Black 4 without the address: /mcp is asked, and the other addresses still work.
+  answer = ({ url: at }) => (at.includes("/read/") ? { status: 404, headers: {}, body: JSON.stringify({ code: "not_found", error: "Unknown client sync route." }) } : { status: 200, headers: {}, body: "{}" });
+  assert.equal(await sync.read("get_my_work", { businessId: "b1" }), null);
+  assert.deepEqual((await sync.get("/api/v1/client/businesses/b1/workspace"))?.data, {});
+  // So is a sign-in that needs something, which /mcp tells the person about.
+  for (const [status, code] of [[401, "invalid_token"], [403, "signin_idle"], [403, "no_black4_access"]]) {
+    answer = () => ({ status, headers: {}, body: JSON.stringify({ code, error: "No." }) });
+    assert.equal(await sync.read("get_my_work", { businessId: "b1" }), null, code);
+  }
+  // Black 4's own refusal reads the same here as over /mcp.
+  const fails = (respond) => { answer = respond; return sync.read("inspect_warehouse", { businessId: "b1", operation: "semantics" }).then(() => assert.fail("refused"), (error) => [error.code, error.serverCode, error.status, error.message]); };
+  assert.deepEqual(await fails(() => ({ status: 409, headers: {}, body: JSON.stringify({ code: "warehouse_not_provisioned", error: "No warehouse yet." }) })), [undefined, "warehouse_not_provisioned", 409, "No warehouse yet."]);
+  assert.deepEqual(await fails(() => { throw new Error("socket hang up"); }), ["offline", undefined, undefined, "Couldn't reach Black 4. Check your connection and try again."]);
+  assert.equal((await fails(() => ({ status: 200, headers: {}, body: "<html>" })))[3], "Black 4 couldn't do this just now. Try again.");
+});

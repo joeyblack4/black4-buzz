@@ -445,9 +445,11 @@ function reviewScreens(React, store, bridge) {
   };
 
   // ---- one item --------------------------------------------------------------------
-  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
-  function ReportBar({ review }) {
+  const canMarkReport = (account, review) => (typeof bridge.canMarkReport === "function" ? bridge.canMarkReport(account, review?.businessId) : true);
+  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). Viewers cannot mark reports. */
+  function ReportBar({ review, canMark = true }) {
     useStore();
+    if (!canMark) return h(DecisionBar, { status: Caption("A report: nothing to approve") });
     const report = review.report ?? { read: false, done: false };
     const status = store.reportStatus?.(review) ?? null;
     const saving = status?.state === "saving";
@@ -537,12 +539,13 @@ function reviewScreens(React, store, bridge) {
     const item = entry?.itemKey ? review?.items.find(candidate => candidate.key === entry.itemKey)
       : review?.items.find(candidate => candidate.key === review.focusItemKey) ?? review?.items[0];
     const isReport = Boolean(review && item && reviewIsReport(review, item));
+    const canMark = canMarkReport(link.account, review);
     // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
     React.useEffect(() => {
-      if (!bar && isReport && review && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
+      if (!bar && isReport && review && canMark && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
         void store.markReport(review, "read");
       }
-    }, [bar, isReport, review?.businessId, review?.assetId, review?.version]);
+    }, [bar, isReport, canMark, review?.businessId, review?.assetId, review?.version]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
     // A saved decision moves on by itself, only within its own review and job (`step.after`), and only when
@@ -631,7 +634,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview, onFull }));
-    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -753,8 +756,9 @@ function reviewScreens(React, store, bridge) {
     // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
     if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
     const isReport = reviewIsReport(review, item);
+    const canMark = canMarkReport(link.account, review);
     const markReadIfNeeded = () => {
-      if (isReport && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
+      if (isReport && canMark && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
     };
     const onOpenFull = onFullView ? () => { markReadIfNeeded(); onFullView(); } : null;
     const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
@@ -763,7 +767,7 @@ function reviewScreens(React, store, bridge) {
     const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
     const badgeText = isReport
-      ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report")
+      ? (canMark ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report") : "Report")
       : (!decision && review.shelved ? "Shelved" : state.text);
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
@@ -798,8 +802,8 @@ function reviewScreens(React, store, bridge) {
           actions: [
             destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             // Only what waits shows in chat, so a card says its state once there is something to say.
-            isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
-            isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
+            isReport ? h(Badge, { key: "state", tone: !canMark || review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
+            isReport && canMark ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
             // Folding it away never hides the way back while it counts down.
             receipt?.state === "pending" && bar !== "none" ? h(Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(id) }, "Undo") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
@@ -841,7 +845,7 @@ function reviewScreens(React, store, bridge) {
       label: headline,
       header,
       footer: isReport
-        ? h(ReportBar, { review })
+        ? h(ReportBar, { review, canMark })
         : bar === "none" ? null : bar === "picking" ? h(SelectedPreview, { review, item }) : h(Decide, { review, item, compose, setCompose, progress: grouped ? null : reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
     },
       h(Stack, { gap: 2 },

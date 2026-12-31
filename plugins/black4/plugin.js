@@ -2922,7 +2922,7 @@ export function apply(ctx) {
     openJob: (businessId, jobId) => businessWorkspace?.jobOpener?.(businessId, jobId) ?? null,
     openBeside: (url, open) => (businessWorkspace?.openBeside ? void businessWorkspace.openBeside(url, open) : void open?.()),
     use: () => { const current = useBridgeState(); return { status: current.status, detail: current.detail, waiting: current.waiting, connect: reconnect,
-      account: current.account?.email ? { email: String(current.account.email) } : null }; },
+      account: current.account?.email ? { email: String(current.account.email), ...(current.account.kind ? { kind: current.account.kind } : {}), ...(current.account.screens ? { screens: current.account.screens } : {}) } : null }; },
     // The person's own Sign out, the same one Settings → Black 4 runs: on every Reviews surface, not only there.
     signOut: () => void signOut(),
     call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
@@ -11207,9 +11207,11 @@ function reviewScreens(React, store, bridge) {
   };
 
   // ---- one item --------------------------------------------------------------------
-  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
-  function ReportBar({ review }) {
+  const canMarkReport = (account, review) => (typeof bridge.canMarkReport === "function" ? bridge.canMarkReport(account, review?.businessId) : true);
+  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). Viewers cannot mark reports. */
+  function ReportBar({ review, canMark = true }) {
     useStore();
+    if (!canMark) return h(DecisionBar, { status: Caption("A report: nothing to approve") });
     const report = review.report ?? { read: false, done: false };
     const status = store.reportStatus?.(review) ?? null;
     const saving = status?.state === "saving";
@@ -11299,12 +11301,13 @@ function reviewScreens(React, store, bridge) {
     const item = entry?.itemKey ? review?.items.find(candidate => candidate.key === entry.itemKey)
       : review?.items.find(candidate => candidate.key === review.focusItemKey) ?? review?.items[0];
     const isReport = Boolean(review && item && reviewIsReport(review, item));
+    const canMark = canMarkReport(link.account, review);
     // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
     React.useEffect(() => {
-      if (!bar && isReport && review && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
+      if (!bar && isReport && review && canMark && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
         void store.markReport(review, "read");
       }
-    }, [bar, isReport, review?.businessId, review?.assetId, review?.version]);
+    }, [bar, isReport, canMark, review?.businessId, review?.assetId, review?.version]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
     // A saved decision moves on by itself, only within its own review and job (`step.after`), and only when
@@ -11393,7 +11396,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview, onFull }));
-    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -11515,8 +11518,9 @@ function reviewScreens(React, store, bridge) {
     // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
     if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
     const isReport = reviewIsReport(review, item);
+    const canMark = canMarkReport(link.account, review);
     const markReadIfNeeded = () => {
-      if (isReport && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
+      if (isReport && canMark && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
     };
     const onOpenFull = onFullView ? () => { markReadIfNeeded(); onFullView(); } : null;
     const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
@@ -11525,7 +11529,7 @@ function reviewScreens(React, store, bridge) {
     const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
     const badgeText = isReport
-      ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report")
+      ? (canMark ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report") : "Report")
       : (!decision && review.shelved ? "Shelved" : state.text);
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
@@ -11560,8 +11564,8 @@ function reviewScreens(React, store, bridge) {
           actions: [
             destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             // Only what waits shows in chat, so a card says its state once there is something to say.
-            isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
-            isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
+            isReport ? h(Badge, { key: "state", tone: !canMark || review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
+            isReport && canMark ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
             // Folding it away never hides the way back while it counts down.
             receipt?.state === "pending" && bar !== "none" ? h(Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(id) }, "Undo") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
@@ -11603,7 +11607,7 @@ function reviewScreens(React, store, bridge) {
       label: headline,
       header,
       footer: isReport
-        ? h(ReportBar, { review })
+        ? h(ReportBar, { review, canMark })
         : bar === "none" ? null : bar === "picking" ? h(SelectedPreview, { review, item }) : h(Decide, { review, item, compose, setCompose, progress: grouped ? null : reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
     },
       h(Stack, { gap: 2 },
@@ -12470,7 +12474,7 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
 }
 
 /** The Reports dock page and its badge. `ReviewItem` draws the report's own page; its footer is Done, never Approve. */
-function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {} }) {
+function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {}, canMarkReport = (_account, _businessId) => true }) {
   const h = React.createElement;
   const useReports = () => {
     const [, setTick] = React.useState(0);
@@ -12495,14 +12499,15 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     const connected = link.status === "connected";
     React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
     const now = reports.state(who);
+    const canMark = (report) => canMarkReport(link.account, report?.businessId);
     const all = coreReportsShown(now.lists, { showDone: true });
-    const shown = coreReportsShown(now.lists, { showDone });
-    const doneCount = all.filter((report) => report.done === true).length;
+    const shown = all.filter((report) => !canMark(report) || showDone || report.done !== true);
+    const doneCount = all.filter((report) => canMark(report) && report.done === true).length;
     const several = now.lists.length > 1;
     const open = all.find((report) => report.id === openId) ?? null;
     const openReport = (report) => {
       setOpenId(report.id);
-      if (!report.read && !report.done) markAs(report, "read");
+      if (canMark(report) && !report.read && !report.done) markAs(report, "read");
     };
 
     let list;
@@ -12517,7 +12522,7 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
       subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
       meta: age(report.updatedAt),
       selected: report.id === openId,
-      chips: coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : report.done ? [{ label: "Done" }] : undefined,
+      chips: canMark(report) && coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : canMark(report) && report.done ? [{ label: "Done" }] : undefined,
       onOpen: () => openReport(report),
     })));
 
@@ -12526,14 +12531,19 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
         onChange: (value) => { setWho(value); setOpenId(null); } }),
       doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
 
-    const bar = open ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
-      h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done")) : null;
+    const bar = open
+      ? (canMark(open)
+        ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
+            h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done"))
+        : h(ui.DecisionBar, { status: ui.Caption("A report: nothing to approve") }))
+      : null;
     const detail = open
       ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
       : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
-    const unread = reports.unread();
+    const anyMarkable = now.lists.some((entry) => canMarkReport(link.account, entry.businessId));
+    const unread = coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length;
     return h(ui.Page, { label: "Reports", fill: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox",
-      meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
+      meta: connected && now.loaded && anyMarkable ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
       actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
       h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));
   }
@@ -12543,7 +12553,9 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     useReports();
     const link = useConnection();
     React.useEffect(() => { if (link.status === "connected") void reports.load("me"); }, [link.status]);
-    const unread = link.status === "connected" ? reports.unread() : 0;
+    const unread = link.status === "connected"
+      ? coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length
+      : 0;
     return unread ? ui.CountBadge({ count: unread, label: `${unread} new Black 4 report${unread === 1 ? "" : "s"}` }) : null;
   }
 
@@ -13020,8 +13032,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       return true;
     } catch { return false; }
   };
+  const canMarkReport = (account, businessId) => (hasServerScreens(account) ? workspaceCan(account, businessId, "work:request") : account?.kind === "staff");
   const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, copyLink, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
-    businessName: (id) => businessNames.get(id) });
+    businessName: (id) => businessNames.get(id), canMarkReport });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
   const past = reviewPast(bridge.call);
@@ -13580,7 +13593,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
   const reportsData = coreReportsData(bridge.call);
   own(store.onReportMarked(({ businessId, assetId, as }) => reportsData.syncMark(businessId, assetId, as)));
-  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
+  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions, canMarkReport,
     say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
   ctx.pages.register({ id: "reports", title: "Reports", conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
   // New reports arrive with the queue's poll, at most every five minutes.
@@ -24078,7 +24091,7 @@ function jobsScreens(React, store, helpers = {}) {
                 // Its finding, never the agent's version note.
                 subtitle: reportsTakeaway(latest) || undefined,
                 meta: reviewsTabFormatAge(latest.updatedAt),
-                chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
+                chips: canLog && reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
               })))
         : null,
@@ -29120,7 +29133,7 @@ function reportsStore(call, { sync, changes = null } = {}) {
 function reportsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null } = helpers;
+  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null, canMark = true } = helpers;
   const say = (message) => { try { toast?.({ message }); } catch {} };
   function useStoreTick() {
     const [, setTick] = React.useState(0);
@@ -29205,7 +29218,7 @@ function reportsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "ghost", disabled: sharing === "saving", onClick: () => setSharing(null) }, "Keep private")))
       : h(ui.Stack, { gap: 1 },
           h(ui.QuietLine, { glyph: "lock" }, keptTo),
-          report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
+          canMark && report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
     const titleBlock = h(ui.TitleBlock, {
       title: report.title || "Report",
       subtitle: metaText || undefined,
@@ -29236,20 +29249,26 @@ function reportsScreens(React, store, helpers = {}) {
       : done ? ui.Caption("Moved to Done")
       : null;
     const buttonSize = compact ? "sm" : "md";
-    const footer = h(ui.Stack, { gap: 1 },
-      warning,
-      undoNotice,
-      markFailure,
-      navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
-      h(ui.DecisionBar, { stacked: false, status: statusNode },
-        h(ui.Button, {
-          key: "done",
-          size: buttonSize,
-          variant: done ? "outline" : "prominent",
-          disabled: saving,
-          title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
-          onClick: () => markReport(done ? "new" : "done"),
-        }, done ? "Restore to inbox" : "Done")));
+    const footer = canMark
+      ? h(ui.Stack, { gap: 1 },
+          warning,
+          undoNotice,
+          markFailure,
+          navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
+          h(ui.DecisionBar, { stacked: false, status: statusNode },
+            h(ui.Button, {
+              key: "done",
+              size: buttonSize,
+              variant: done ? "outline" : "prominent",
+              disabled: saving,
+              title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
+              onClick: () => markReport(done ? "new" : "done"),
+            }, done ? "Restore to inbox" : "Done")))
+      : (warning || navError
+        ? h(ui.Stack, { gap: 1 },
+            warning,
+            navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null)
+        : undefined);
 
     const showTakeaway = Boolean(takeaway && !reportsBodyStartsWithTakeaway(workState?.text, takeaway));
 
@@ -29341,18 +29360,20 @@ function reportsScreens(React, store, helpers = {}) {
 
     const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
     const all = (state?.reports ?? []).filter((r) => !r.voided);
-    const doneCount = all.filter(reportsIsDone).length;
-    const filtered = reportsFilter(all, { showDone, query: search });
-    const shown = pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
+    const doneCount = canMark ? all.filter(reportsIsDone).length : 0;
+    const filtered = reportsFilter(all, { showDone: !canMark || showDone, query: search });
+    const shown = canMark && pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
     const shownKey = shown.map((r) => r.id).join("\u0000");
-    const sections = reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 });
+    const sections = canMark
+      ? reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 })
+      : (shown.length ? [{ id: "all", label: null, items: shown }] : []);
     const searching = Boolean(search.trim());
     const picked = all.find((r) => r.id === reportId);
     const visiblePicked = searching ? (shown.find((r) => r.id === reportId) ?? null) : picked;
     // A missing deep link must never silently open a different report; while actively searching,
     // preview the first matching report in wide view (or empty state when nothing matches).
     const report = visiblePicked ?? ((!reportId || searching) && !compact ? shown[0] ?? null : null);
-    const hiddenDoneMatches = searching && !shown.length && !showDone && doneCount > 0
+    const hiddenDoneMatches = canMark && searching && !shown.length && !showDone && doneCount > 0
       ? reportsFilter(all, { showDone: true, query: search }).filter(reportsIsDone).length
       : 0;
     // Wide view opens the first report before a row is clicked. Keep that
@@ -29369,7 +29390,7 @@ function reportsScreens(React, store, helpers = {}) {
     const autoReadMarkedRef = React.useRef(new Set());
     const autoReadInflightRef = React.useRef(new Map());
     const markReadOnOpen = (target) => {
-      if (!businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
       const versionKey = `${businessId}:${target.id}:${target.latestVersion ?? 0}`;
       if (autoReadMarkedRef.current.has(versionKey)) return;
       autoReadMarkedRef.current.add(versionKey);
@@ -29434,7 +29455,7 @@ function reportsScreens(React, store, helpers = {}) {
 
     // `fromList`: cleared from its row, so the list stays and the report doesn't open.
     const performMark = (target, as, { fromList = false } = {}) => {
-      if (!businessId || !target || userSavingId === target.id) return;
+      if (!canMark || !businessId || !target || userSavingId === target.id) return;
       const inflightAuto = autoReadInflightRef.current.get(target.id);
       if (!inflightAuto && store.saving?.(businessId, target.id)) return;
       setMarkError(null);
@@ -29491,7 +29512,7 @@ function reportsScreens(React, store, helpers = {}) {
     };
 
     const undoDone = (target = undoItem) => {
-      if (!target || !businessId || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !target || !businessId || store.saving?.(businessId, target.id)) return;
       setMarkError(null);
       setUndoItem(null);
       const restoreAs = target.wasRead ? "read" : "new";
@@ -29588,10 +29609,10 @@ function reportsScreens(React, store, helpers = {}) {
         } else if (key === "k") {
           event.preventDefault();
           stepReport(-1);
-        } else if (key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, reportsIsDone(report) ? "new" : "done");
-        } else if (key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, "read");
         }
@@ -29687,13 +29708,13 @@ function reportsScreens(React, store, helpers = {}) {
         subtitle: reportsRowSubtitle(r),
         meta: reviewsTabFormatAge(r.updatedAt),
         selected: !compact && report?.id === r.id,
-        quiet: !reportsIsNew(r),
+        quiet: canMark ? !reportsIsNew(r) : false,
         onOpen: () => openReport(r.id),
-        trailing: compact && !reportsIsDone(r)
+        trailing: canMark && compact && !reportsIsDone(r)
           ? h(ui.IconButton, { label: `Mark "${r.title || "Report"}" done`, title: "Done", glyph: "check", disabled: userSavingId === r.id, onClick: () => performMark(r, "done", { fromList: true }) })
           : undefined,
       });
-      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox";
+      const showSectionHeadings = canMark && (sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox");
       listNode = h(ui.Stack, { gap: 3 },
         ...sections.map((section) => h(ui.ListGroup, {
           key: section.id,
@@ -29791,7 +29812,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption("J / K step · D done") : undefined,
+        listFooter: shown.length ? ui.Caption(canMark ? "J / K step · D done" : "J / K step") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,
@@ -40434,7 +40455,7 @@ export function installWorkspace(ctx, options) {
     const counts = { // The same number the Waiting filter shows.
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
-      reports: reports.unreadCount(businessId),
+      reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
     const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
@@ -40571,7 +40592,7 @@ export function installWorkspace(ctx, options) {
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
-        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
+        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
           staff: s.staff, canRequestWork: jobAccess.run,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),

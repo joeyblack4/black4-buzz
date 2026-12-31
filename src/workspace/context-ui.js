@@ -6,7 +6,7 @@ function contextScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const ContextSourceView = typeof contextSourceScreens === "function"
-    ? contextSourceScreens(React, store, helpers).ContextSourceView
+    ? contextSourceScreens(React, store).ContextSourceView
     : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
@@ -564,7 +564,6 @@ function contextScreens(React, store, helpers = {}) {
       { label: "Copy link", onSelect: handleCopy },
       ...(compact && onOpenFull ? [{ label: "Open full workspace", onSelect: () => onOpenFull(doc?.path ?? path) }] : []),
       { label: "Refresh document", onSelect: () => void store.loadDocument(businessId, doc?.path ?? path, { force: true }).catch(() => {}) },
-      ...(doc?.origin?.url && openExternal ? [{ label: "Open in SharePoint", onSelect: () => openExternal(doc.origin.url) }] : []),
       ...(openExternal ? [
         { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
         { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
@@ -1003,7 +1002,6 @@ function contextScreens(React, store, helpers = {}) {
     search,
     onSearch,
     onSelectDoc,
-    onOpenSource,
     openTab,
     showRecent,
     openExternal,
@@ -1048,8 +1046,6 @@ function contextScreens(React, store, helpers = {}) {
     };
 
     const organized = contextOrganize(biz?.documents ?? [], biz?.defaults, { filter, search });
-    const sourceInfo = biz?.source;
-    const isSharePoint = sourceInfo && sourceInfo.provider && sourceInfo.provider !== "black4" && sourceInfo.provider !== "black4.context";
     const activeTopic = selectedSection
       && (selectedSection === "__foundations__" || organized.groups.some((g) => g.name === selectedSection))
       ? selectedSection
@@ -1079,32 +1075,7 @@ function contextScreens(React, store, helpers = {}) {
         ? h(ui.Tabs, {
             variant: "segmented", label: "Filter context documents", value: filter, onChange: onFilter,
             items: [{ value: "all", label: "All" }, { value: "foundations", label: "Foundations" }],
-          }) : null,
-      (() => {
-        const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
-        if (isSharePoint) {
-          if (standing?.failure) {
-            return h(ui.Callout, {
-              tone: "attention",
-              eyebrow: "SharePoint sync",
-              title: standing.word || "Sync needs attention",
-              detail: "Open source settings to check permissions or re-sync.",
-              onOpen: onOpenSource || undefined,
-            });
-          }
-          return h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
-            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
-        }
-        if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
-          return h(ui.Callout, {
-            tone: sourceInfo.switch.state === "blocked" ? "attention" : "moving",
-            eyebrow: "Context source",
-            title: standing?.word || "SharePoint switch",
-            onOpen: onOpenSource || undefined,
-          });
-        }
-        return null;
-      })());
+          }) : null);
 
     let listNavigation = null;
     let listContent;
@@ -1477,7 +1448,6 @@ function contextScreens(React, store, helpers = {}) {
       search,
       onSearch: setSearch,
       onSelectDoc: (docPath) => { setSourceOpen(false); setSelectedPath(docPath); },
-      onOpenSource: openSource,
       openTab,
       showRecent: !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
@@ -1512,10 +1482,8 @@ function contextScreens(React, store, helpers = {}) {
           key: `source:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff), sync: Boolean(helpers.staff) },
-          compact,
+          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) },
           onBack: () => setSourceOpen(false),
-          onOpenReview: helpers.openCoreReview,
           openExternal,
           onCopyLink,
         })
@@ -1549,7 +1517,7 @@ function contextScreens(React, store, helpers = {}) {
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        { label: "Where Context lives", onSelect: openSource },
+        { label: "Linked folders", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [

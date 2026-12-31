@@ -619,42 +619,49 @@ test("removing a person with multiple sign-ins revokes every membership, reports
   assert.doesNotMatch(lostReplyRig.store.stateOf("larkfield").notice.text, /no longer has access/i);
 });
 
-const samplePersonAccess = (over = {}) => ({
-  businessId: "larkfield",
-  person: { id: "user_sam", name: "Sam Lee", email: "sam@larkfield.example", status: "active", role: { slug: "business-reviewer", name: "Reviewer" } },
-  screens: [
-    { id: "work", shown: true, why: "Work is shown to every active member." },
-    { id: "context", shown: true, why: "Reviewers can read business context." },
-    { id: "home", shown: true, why: "Goals is shown to every active member." },
-    { id: "jobs", shown: true, why: "Reviewers can view jobs." },
-    { id: "reviews", shown: true, why: "Reviewers can approve work in Reviews." },
-    { id: "reports", shown: true, why: "Reviewers can read Reports." },
-    { id: "tools", shown: true, why: "Reviewers can inspect connected Tools." },
-    { id: "data", shown: true, why: "Reviewers can inspect Data." },
-    { id: "company", shown: false, why: "Only Admins manage Company settings." },
-    { id: "team", shown: false, why: "Agent building isn't switched on for them." },
-    { id: "roadmap", shown: true, why: "Roadmap is shown to every active member." },
-    { id: "you", shown: true, why: "You is shown to every signed-in person." },
-  ],
-  tools: {
-    known: true,
-    list: [
-      { connectionId: "shop", label: "Shopify", level: "work", why: "Granted read and edit by the Store team." },
-      { connectionId: "ads", label: "Meta Ads REST", level: "look", why: "Granted read only personally." },
-      { connectionId: "ga", label: "GA4", level: "numbers", why: "Limited to reports only." },
-      { connectionId: "klaviyo", label: "Klaviyo", level: "none", why: "Not included in their tool grants." },
+const samplePersonAccess = (over = {}) => {
+  const { access: accessOver, ...rest } = over;
+  const activeAccess = {
+    active: true,
+    screens: [
+      { id: "work", shown: true, why: "Work is shown to every active member." },
+      { id: "context", shown: true, why: "Reviewers can read business context." },
+      { id: "home", shown: true, why: "Goals is shown to every active member." },
+      { id: "jobs", shown: true, why: "Reviewers can view shared jobs." },
+      { id: "reviews", shown: true, why: "Reviewers can decide items they are eligible for." },
+      { id: "reports", shown: true, why: "Reviewers can read shared Reports." },
+      { id: "tools", shown: true, why: "Reviewers can inspect connected Tools." },
+      { id: "data", shown: true, why: "Reviewers can inspect Data." },
+      { id: "company", shown: false, why: "Only Admins manage Company settings." },
+      { id: "team", shown: false, why: "Agent building isn't switched on for them." },
+      { id: "roadmap", shown: true, why: "Roadmap is shown to every active member." },
+      { id: "you", shown: true, why: "You is shown to every signed-in person." },
     ],
-  },
-  data: {
-    known: true,
-    areas: ["orders", "traffic"],
-    records: false,
-    why: "Their groups' data settings apply to them: only 2 data areas; single records are for the people who run the business.",
-  },
-  agents: { build: false, why: "It isn't switched on for them; an Admin can do that in Company → People." },
-  businessMap: { level: "view", why: "Viewing Business Map was given to them personally; the Reviewer role alone has none." },
-  ...over,
-});
+    tools: {
+      known: true,
+      list: [
+        { connectionId: "shop", label: "Shopify", level: "work", why: "Granted read and edit by the Store team." },
+        { connectionId: "ads", label: "Meta Ads REST", level: "look", why: "Granted read only personally." },
+        { connectionId: "ga", label: "GA4", level: "numbers", why: "Limited to reports only." },
+        { connectionId: "klaviyo", label: "Klaviyo", level: "none", why: "Not included in their tool grants." },
+      ],
+    },
+    data: {
+      known: true,
+      areas: ["orders", "traffic"],
+      records: false,
+      why: "Their groups' data settings apply to them: only 2 data areas; single records are for the people who run the business.",
+    },
+    agents: { build: false, why: "It isn't switched on for them; an Admin can do that in Company → People." },
+    businessMap: { known: true, level: "view", why: "Viewing Business Map was given to them personally; the Reviewer role alone has none." },
+  };
+  return {
+    businessId: "larkfield",
+    person: { id: "user_sam", name: "Sam Lee", email: "sam@larkfield.example", status: "active", role: { slug: "business-reviewer", name: "Reviewer" } },
+    access: accessOver?.active === false ? accessOver : { ...activeAccess, ...(accessOver ?? {}) },
+    ...rest,
+  };
+};
 
 test("Person shows server get_person_access in menu order with tools, data, agents, Business Map and every why", async () => {
   const screen = draw(
@@ -700,9 +707,11 @@ test("Person shows server get_person_access in menu order with tools, data, agen
       list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" })] }),
       get_person_access: () => samplePersonAccess({
         person: { id: "user_pat", name: "Pat Doe", email: "pat@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
-        data: { known: true, areas: "all", records: true, why: "No data limits are set for this business, so they see every data area; they run the business, so they can also open single orders, customers and records." },
-        agents: { build: true, why: "Admins can always build agents." },
-        businessMap: { level: "edit", why: "Their role, Admin, includes editing Business Map." },
+        access: {
+          data: { known: true, areas: "all", records: true, why: "No data limits are set for this business, so they see every data area; they run the business, so they can also open single orders, customers and records." },
+          agents: { build: true, why: "Admins can always build agents." },
+          businessMap: { known: true, level: "edit", why: "Their role, Admin, includes editing Business Map." },
+        },
       }),
     },
     { person: "om_pat" },
@@ -714,13 +723,40 @@ test("Person shows server get_person_access in menu order with tools, data, agen
   assert.match(adminText, /Business Map.*Their role, Admin, includes editing Business Map\..*Edit/);
 });
 
-test("Person shows server sentences for unknown tools and data, never collapsing them to no access", async () => {
+test("Person shows only the server sentence when membership access is inactive, with no screens or rights", async () => {
+  const screen = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: access({
+        memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { name: "Sam Lee", status: "removal_pending" })],
+        toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
+      }),
+      get_person_access: () => samplePersonAccess({
+        person: { id: "user_sam", name: "Sam Lee", email: "sam@larkfield.example", status: "removal_pending", role: { slug: "business-reviewer", name: "Reviewer" } },
+        access: { active: false, why: "Their membership is being removed, so they have no active screens or access in this business." },
+      }),
+    },
+    { person: "om_sam" },
+  );
+  const text = await screen.text();
+  assert.match(text, /No active access.*Their membership is being removed, so they have no active screens or access in this business\..*Inactive/);
+  assert.doesNotMatch(text, /Screens/);
+  assert.doesNotMatch(text, /Cloud agents/);
+  assert.doesNotMatch(text, /Business Map/);
+  assert.doesNotMatch(text, /Change tools and data/);
+  assert.doesNotMatch(text, /Tools they can use/);
+});
+
+test("Person shows server sentences for unknown tools, data, and Business Map, never collapsing them to no access", async () => {
   const screen = draw(
     { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
     {
       get_person_access: () => samplePersonAccess({
-        tools: { known: false, why: "Not known yet. They may have only just joined, or still need to confirm their email." },
-        data: { known: false, why: "Data settings couldn't be read just now, so which data areas they see is unknown." },
+        access: {
+          tools: { known: false, why: "Not known yet. They may have only just joined, or still need to confirm their email." },
+          data: { known: false, why: "Data settings couldn't be read just now, so which data areas they see is unknown." },
+          businessMap: { known: false, why: "Personal Business Map grants couldn't be read just now, so their Business Map access is unknown." },
+        },
       }),
     },
     { person: "om_sam" },
@@ -728,13 +764,15 @@ test("Person shows server sentences for unknown tools and data, never collapsing
   const text = await screen.text();
   assert.match(text, /Tool access.*Not known yet\. They may have only just joined, or still need to confirm their email\..*Unknown/);
   assert.match(text, /Data areas.*Data settings couldn't be read just now, so which data areas they see is unknown\..*Unknown/);
+  assert.match(text, /Business Map.*Personal Business Map grants couldn't be read just now, so their Business Map access is unknown\..*Unknown/);
   assert.doesNotMatch(text, /No tools are connected yet/);
   assert.doesNotMatch(text, /No data areas/);
   assert.doesNotMatch(text, /All data areas/);
+  assert.doesNotMatch(text, /Business Map \| Personal Business Map grants[^|]*\| (?:Off|View|Edit)\b/);
 });
 
 test("stale, mismatched, unsupported, and failed get_person_access reads never display wrong or pre-edit explanations", async () => {
-  // 1. Mismatched businessId or person.id is rejected as an error and never rendered.
+  // 1. Mismatched businessId, mismatched person.id, or legacy flat payload without `access` is rejected as an error.
   const wrongBiz = draw(
     { manage: true, viewerEmail: "pat@larkfield.example" },
     { get_person_access: () => samplePersonAccess({ businessId: "other-biz" }) },
@@ -752,6 +790,13 @@ test("stale, mismatched, unsupported, and failed get_person_access reads never d
   const wrongPersonText = await wrongPerson.text();
   assert.match(wrongPersonText, /unexpected access answer/i);
   assert.doesNotMatch(wrongPersonText, /Granted read and edit by the Store team/);
+
+  const missingAccessEnvelope = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example" },
+    { get_person_access: () => ({ businessId: "larkfield", person: { id: "user_sam" }, screens: [] }) },
+    { person: "om_sam" },
+  );
+  assert.match(await missingAccessEnvelope.text(), /unexpected access answer/i);
 
   // 2. Older server returning unknown_tool falls back quietly to existing tools section.
   const older = draw(
@@ -774,11 +819,11 @@ test("stale, mismatched, unsupported, and failed get_person_access reads never d
   });
   const first = store.loadPersonAccess("larkfield", "user_sam", { force: true });
   const second = store.loadPersonAccess("larkfield", "user_sam", { force: true });
-  resolvers[1](samplePersonAccess({ agents: { build: true, why: "Newer answer won." } }));
+  resolvers[1](samplePersonAccess({ access: { agents: { build: true, why: "Newer answer won." } } }));
   await second;
-  resolvers[0](samplePersonAccess({ agents: { build: false, why: "Stale answer lost." } }));
+  resolvers[0](samplePersonAccess({ access: { agents: { build: false, why: "Stale answer lost." } } }));
   await first;
-  assert.equal(store.stateOf("larkfield").personAccess.get("user_sam").data.agents.why, "Newer answer won.");
+  assert.equal(store.stateOf("larkfield").personAccess.get("user_sam").data.access.agents.why, "Newer answer won.");
 
   // 4. Editing a person's role clears stale explanations and reloads; if reload fails, stale rows stay cleared.
   let roleAccessCall = 0;
@@ -790,7 +835,7 @@ test("stale, mismatched, unsupported, and failed get_person_access reads never d
       set_customer_role: () => { samRole = "business-admin"; return {}; },
       get_person_access: () => {
         roleAccessCall += 1;
-        if (roleAccessCall === 1) return samplePersonAccess({ agents: { build: false, why: "Pre-edit explanation." } });
+        if (roleAccessCall === 1) return samplePersonAccess({ access: { agents: { build: false, why: "Pre-edit explanation." } } });
         return refuse("server_error", "Platform Control is busy.");
       },
     },
@@ -819,7 +864,7 @@ test("Person with multiple sign-ins lets an Admin switch which sign-in to inspec
       list_customer_access: raw,
       get_person_access: ({ person }) => samplePersonAccess({
         person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
-        agents: { build: person === "user_pat_1", why: person === "user_pat_1" ? "Primary sign-in builds agents." : "Secondary sign-in cannot build agents." },
+        access: { agents: { build: person === "user_pat_1", why: person === "user_pat_1" ? "Primary sign-in builds agents." : "Secondary sign-in cannot build agents." } },
       }),
     },
     { person: "om_pat_1" },

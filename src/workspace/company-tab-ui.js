@@ -154,7 +154,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const entry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
     const busy = !!state.busy;
     const data = entry?.data && companyValidPersonAccess(entry.data, businessId, inspectUserId) ? entry.data : null;
-
+    const access = data?.access ?? null;
     const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
 
     if (!inspectUserId || entry?.unsupported) return null;
@@ -174,72 +174,87 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         : null,
       entry?.error
         ? h(ui.Failure, { message: entry.error, retry: () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }) })
-        : !data
+        : !access
           ? h(ui.Skeleton, { layout: "list" })
-          : h(ui.Stack, { gap: 3 },
-              h(ui.Stack, { gap: 2 },
-                h(ui.SectionTitle, { title: "Screens" }),
-                h(ui.Group, null, ...data.screens.map((screen) => h(ui.Row, {
-                  key: screen.id,
-                  title: companyScreenLabel(screen.id),
-                  description: screen.why,
-                  trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
-                })))),
-              h(ui.Stack, { gap: 2 },
-                h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
-                data.tools.known
-                  ? (data.tools.list.length
-                      ? h(ui.Group, null, ...data.tools.list.map((tool) => {
-                          const chip = companyToolLevelChip(tool.level);
-                          return h(ui.Row, {
-                            key: tool.connectionId,
-                            title: toolsName(tool.label),
-                            description: tool.why,
-                            trailing: h(ui.Chip, { label: chip.label, tone: chip.tone }),
-                          });
-                        }))
-                      : ui.Line("No tools are connected yet."))
-                  : h(ui.Group, null, h(ui.Row, {
-                      title: "Tool access",
-                      description: data.tools.why,
-                      trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
-                    }))),
-              h(ui.Stack, { gap: 2 },
-                h(ui.SectionTitle, { title: "Data" }),
-                data.data.known
-                  ? h(ui.Group, null, h(ui.Row, {
-                      title: data.data.areas === "all"
-                        ? "All data areas"
-                        : Array.isArray(data.data.areas) && data.data.areas.length
-                          ? data.data.areas.map((id) => areaLabels.get(id) ?? id).join(", ")
-                          : "No data areas",
-                      description: data.data.why,
-                      trailing: h(ui.Chip, { label: data.data.records ? "Includes single records" : "Totals only", tone: data.data.records ? "blue" : undefined }),
-                    }))
-                  : h(ui.Group, null, h(ui.Row, {
-                      title: "Data areas",
-                      description: data.data.why,
-                      trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
-                    }))),
-              h(ui.Stack, { gap: 2 },
-                h(ui.SectionTitle, { title: "Agents & Business Map" }),
-                h(ui.Group, null,
-                  h(ui.Row, {
-                    title: "Cloud agents",
-                    description: data.agents.why,
-                    trailing: h(ui.Chip, { label: data.agents.build ? "Can build" : "Off", tone: data.agents.build ? "green" : undefined }),
-                  }),
-                  h(ui.Row, {
-                    title: "Business Map",
-                    description: data.businessMap.why,
-                    trailing: h(ui.Chip, {
-                      label: data.businessMap.level === "edit" ? "Edit" : data.businessMap.level === "view" ? "View" : "Off",
-                      tone: data.businessMap.level === "edit" ? "green" : data.businessMap.level === "view" ? "blue" : undefined,
+          : !access.active
+            ? h(ui.Stack, { gap: 2 },
+                h(ui.Group, null, h(ui.Row, {
+                  title: "No active access",
+                  description: access.why,
+                  trailing: h(ui.Chip, { label: "Inactive" }),
+                })),
+                h(ui.Actions, null,
+                  small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) })))
+            : h(ui.Stack, { gap: 3 },
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Screens" }),
+                  h(ui.Group, null, ...access.screens.map((screen) => h(ui.Row, {
+                    key: screen.id,
+                    title: companyScreenLabel(screen.id),
+                    description: screen.why,
+                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
+                  })))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+                  access.tools.known
+                    ? (access.tools.list.length
+                        ? h(ui.Group, null, ...access.tools.list.map((tool) => {
+                            const chip = companyToolLevelChip(tool.level);
+                            return h(ui.Row, {
+                              key: tool.connectionId,
+                              title: toolsName(tool.label),
+                              description: tool.why,
+                              trailing: h(ui.Chip, { label: chip.label, tone: chip.tone }),
+                            });
+                          }))
+                        : ui.Line("No tools are connected yet."))
+                    : h(ui.Group, null, h(ui.Row, {
+                        title: "Tool access",
+                        description: access.tools.why,
+                        trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                      }))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Data" }),
+                  access.data.known
+                    ? h(ui.Group, null, h(ui.Row, {
+                        title: access.data.areas === "all"
+                          ? "All data areas"
+                          : Array.isArray(access.data.areas) && access.data.areas.length
+                            ? access.data.areas.map((id) => areaLabels.get(id) ?? id).join(", ")
+                            : "No data areas",
+                        description: access.data.why,
+                        trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
+                      }))
+                    : h(ui.Group, null, h(ui.Row, {
+                        title: "Data areas",
+                        description: access.data.why,
+                        trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                      }))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Agents & Business Map" }),
+                  h(ui.Group, null,
+                    h(ui.Row, {
+                      title: "Cloud agents",
+                      description: access.agents.why,
+                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "green" : undefined }),
                     }),
-                  }))),
-              h(ui.Actions, null,
-                person.leaving ? null : small("Change tools and data", () => open({ person: person.id, view: "tools" })),
-                small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
+                    access.businessMap.known
+                      ? h(ui.Row, {
+                          title: "Business Map",
+                          description: access.businessMap.why,
+                          trailing: h(ui.Chip, {
+                            label: access.businessMap.level === "edit" ? "Edit" : access.businessMap.level === "view" ? "View" : "Off",
+                            tone: access.businessMap.level === "edit" ? "green" : access.businessMap.level === "view" ? "blue" : undefined,
+                          }),
+                        })
+                      : h(ui.Row, {
+                          title: "Business Map",
+                          description: access.businessMap.why,
+                          trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                        }))),
+                h(ui.Actions, null,
+                  person.leaving ? null : small("Change tools and data", () => open({ person: person.id, view: "tools" })),
+                  small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
   }
 
   function Person({ businessId, state, person, open, onDraft }) {

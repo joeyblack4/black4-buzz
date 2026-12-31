@@ -275,23 +275,31 @@ export function companyValidPersonAccess(value, businessId, userId) {
   if (!value || typeof value !== "object") return false;
   if (value.businessId !== businessId) return false;
   if (!value.person || value.person.id !== userId) return false;
-  if (!Array.isArray(value.screens)) return false;
-  if (!value.screens.every((s) => s && typeof s.id === "string" && typeof s.shown === "boolean" && typeof s.why === "string")) return false;
-  if (!value.tools || typeof value.tools.known !== "boolean") return false;
-  if (value.tools.known) {
-    if (!Array.isArray(value.tools.list)) return false;
-    if (!value.tools.list.every((t) => t && typeof t.connectionId === "string" && typeof t.label === "string" && typeof t.level === "string" && typeof t.why === "string")) return false;
-  } else if (typeof value.tools.why !== "string") {
+  const a = value.access;
+  if (!a || typeof a !== "object" || typeof a.active !== "boolean") return false;
+  if (!a.active) return typeof a.why === "string";
+  if (!Array.isArray(a.screens)) return false;
+  if (!a.screens.every((s) => s && typeof s.id === "string" && typeof s.shown === "boolean" && typeof s.why === "string")) return false;
+  if (!a.tools || typeof a.tools.known !== "boolean") return false;
+  if (a.tools.known) {
+    if (!Array.isArray(a.tools.list)) return false;
+    if (!a.tools.list.every((t) => t && typeof t.connectionId === "string" && typeof t.label === "string" && typeof t.level === "string" && typeof t.why === "string")) return false;
+  } else if (typeof a.tools.why !== "string") {
     return false;
   }
-  if (!value.data || typeof value.data.known !== "boolean") return false;
-  if (value.data.known) {
-    const validAreas = value.data.areas === "all" || (Array.isArray(value.data.areas) && value.data.areas.every((a) => typeof a === "string"));
-    if (!validAreas || typeof value.data.records !== "boolean" || typeof value.data.why !== "string") return false;
-  } else if (typeof value.data.why !== "string") {
+  if (!a.data || typeof a.data.known !== "boolean") return false;
+  if (a.data.known) {
+    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
+  } else if (typeof a.data.why !== "string") {
     return false;
   }
-  if (!value.agents || typeof value.agents.build !== "boolean" || typeof value.agents.why !== "string") return false;
-  if (!value.businessMap || !["off", "view", "edit"].includes(value.businessMap.level) || typeof value.businessMap.why !== "string") return false;
+  if (!a.agents || typeof a.agents.build !== "boolean" || typeof a.agents.why !== "string") return false;
+  if (!a.businessMap || typeof a.businessMap.known !== "boolean") return false;
+  if (a.businessMap.known) {
+    if (!["off", "view", "edit"].includes(a.businessMap.level) || typeof a.businessMap.why !== "string") return false;
+  } else if (typeof a.businessMap.why !== "string") {
+    return false;
+  }
   return true;
 }

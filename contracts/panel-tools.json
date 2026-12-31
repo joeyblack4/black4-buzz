@@ -119,7 +119,6 @@
     "discover_business_tools": { "tabs": ["core"], "sends": ["businessId"] },
     "list_staff_fleet_devices": { "tabs": ["core"], "sends": [] },
     "report_staff_fleet_device": { "tabs": ["core"], "sends": ["deviceId", "inventory"] },
-    "save_staff_subscription_account": { "tabs": ["core"], "sends": ["accountKey", "provider", "label", "payer", "sourceKeys", "manualQuota"] },
     "sign_hardware_request": { "tabs": ["core"], "sends": ["machine", "op", "bodySha256", "ownerKey"] },
     "renew_signin": { "tabs": ["core"], "sends": ["approvalId"] }
   }

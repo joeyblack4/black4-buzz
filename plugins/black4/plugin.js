@@ -92,7 +92,7 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
+  "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
   "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
 ]);
@@ -3054,10 +3054,9 @@ export function apply(ctx) {
           return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
             ? JSON.stringify([viewer, email.toLowerCase()]) : null;
         },
-        canSaveSubscriptionAccount: () => allowed() && listedNames.has("save_staff_subscription_account"),
         async deviceReporting(name, args = {}) {
           staffOnly();
-          if (!["list_staff_fleet_devices", "report_staff_fleet_device", "save_staff_subscription_account"].includes(name) || !listedNames.has(name))
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device"].includes(name) || !listedNames.has(name))
             throw new Error("Staff device reporting is unavailable.");
           const started = generation;
           const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });

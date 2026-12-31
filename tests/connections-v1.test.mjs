@@ -167,7 +167,7 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
     ],
   );
 
-  const guideHandoff = connectionHandoff({
+  const beforeConnecting = {
     version: 1,
     slot: "personal",
     standing: "disconnected",
@@ -188,9 +188,16 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
       },
     },
     nextAction: null,
-  });
+  };
+  const guideHandoff = connectionHandoff(beforeConnecting);
   assert.equal(guideHandoff?.headline, "Need IT approval for Microsoft 365?");
   assert.equal(guideHandoff?.requestedAccess, "Read-only mail and calendar");
+  // The same general advice comes with an account that works, or one that needs something else: no help box for it.
+  for (const standing of ["ready", "paused", "needs_attention", "unknown"]) assert.equal(connectionHandoff({ ...beforeConnecting, standing }), null, standing);
+  // Help this connection really needs still shows, whatever its standing.
+  const needed = { ...beforeConnecting.setupSpec.setupGuide.handoff, plainHeadline: "An admin has to approve this" };
+  assert.equal(connectionHandoff({ ...beforeConnecting, standing: "needs_attention", nextAction: { handoff: needed } })?.headline, "An admin has to approve this");
+  assert.equal(connectionHandoff({ ...beforeConnecting, standing: "needs_attention", resumableSetup: { handoff: needed } })?.headline, "An admin has to approve this");
 
   assert.match(connectionUsageSummary({ payer: "Black 4", calls: 5, otherReceipts: 2, coverage: "unknown" }).activity, /5 calls · 2 other receipts/);
 

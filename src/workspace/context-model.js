@@ -456,9 +456,10 @@ function contextDraftFromMessage(message, { channelName = "", isPublic = false, 
 
 /** Check whether an error looks like an optimistic-concurrency revision conflict. */
 function contextIsRevisionConflict(error) {
-  const code = String(error?.serverCode ?? "").toLowerCase();
+  const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+  const status = Number(error?.status ?? error?.httpStatus ?? 0);
   const msg = String(error?.message ?? error ?? "").toLowerCase();
-  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+  return status === 409 || code.includes("revision") || code.includes("conflict") || /expectedrevision|revision (?:mismatch|conflict)|stale revision|changed since you read/i.test(msg);
 }
 
 /** Look up a plain-English description for a Context group (from defaults or canonical table). */

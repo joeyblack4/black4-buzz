@@ -141,5 +141,7 @@ export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace
 export function dataProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  // The server names a page of the website; in Buzz an agent switches it on.
+  if (code === "warehouse_reads_disabled") return "This business's data isn't switched on in Black 4 yet. Someone at Black 4 can ask their agent to switch it on.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }

@@ -29905,7 +29905,7 @@ export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
 /** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
 export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
-/** Honest per-row explanation for a social/ads action policy so "Allowed" never contradicts the live Review gate. */
+/** Honest per-row explanation for a social/ads action policy matching server enforcement. */
 export function toolsSocialActionHint(row) {
   if (!row) return undefined;
   if (row.locked) return row.locked;
@@ -29914,7 +29914,9 @@ export function toolsSocialActionHint(row) {
     if (row.mode === "approval_required") return "Always asks in Reviews first.";
     return "Policy allows this action; live changes still ask in Reviews first.";
   }
-  return row.mode === "disabled" ? "Blocked." : "Look action — runs without a Review.";
+  if (row.mode === "disabled") return "Blocked.";
+  if (row.mode === "approval_required") return "Blocked while set to Ask first — reads cannot run through Reviews. Choose Allowed or Never.";
+  return "Look action — allowed by this setting when reading is on above.";
 }
 /** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
 export function toolsConnectNotice(signIn, connection) {
@@ -29941,9 +29943,9 @@ export function toolsConnectNotice(signIn, connection) {
   };
 }
 const TOOL_CARD_BUCKET_META = Object.freeze([
-  { kind: "look", title: "Look", subtitle: "Read or measure. No yes needed." },
-  { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
-  { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
+  { kind: "look", title: "Look", subtitle: "Reads or measures data." },
+  { kind: "draft", title: "Draft", subtitle: "Creates or edits an unpublished draft." },
+  { kind: "publish", title: "Publish", subtitle: "Changes or publishes live data." },
 ]);
 /** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
 export function toolsCatalogCard(record, catalog = null) {
@@ -29959,15 +29961,15 @@ export function toolsCatalogCard(record, catalog = null) {
   return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
 }
 /** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Describes only what each action kind is (never predicts server runtime outcome).
  * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
-export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+export function toolsCardSummary(record, { catalog = null } = {}) {
   const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
   const what = String(raw.what ?? "").trim();
   const unproven = raw.unproven === true;
   const grouped = { look: [], draft: [], publish: [] };
   let hasMoney = false;
-  let hasBlockedDrafts = false;
   for (const item of raw.actions) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id ?? "").trim();
@@ -29975,34 +29977,17 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     if (!name) continue;
     const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
     const money = item.money === true;
-    const blocked = item.blocked === true;
     if (money) hasMoney = true;
-    if (kind === "draft" && blocked) hasBlockedDrafts = true;
-    grouped[kind].push({ id: id || name, name, kind, money, blocked });
+    grouped[kind].push({ id: id || name, name, kind, money });
   }
   const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
   if (!counts.total && !what) return null;
   const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
-  const effectiveFor = (kind, items) => {
-    if (!access) return null;
-    const paused = access.reads === false && access.writes === false;
-    if (kind === "look") return access.reads === false ? { label: "Paused", tone: "off" } : { label: "Allowed", tone: "good" };
-    if (canWrite === false) return { label: "Read-only tool", tone: "off" };
-    if (paused) return { label: "Paused", tone: "off" };
-    if (access.writes !== true) return { label: "Read only", tone: "off" };
-    if (kind === "draft") {
-      if (access.draftsWithoutReview === false) return { label: "Ask first", tone: "attention" };
-      if (items.length && items.every((item) => item.blocked)) return { label: "Ask first today", tone: "attention" };
-      return { label: "Allowed", tone: "good" };
-    }
-    return { label: "Ask first", tone: "attention" };
-  };
   const buckets = TOOL_CARD_BUCKET_META
     .filter(({ kind }) => grouped[kind].length > 0)
     .map((meta) => ({
       ...meta,
       items: grouped[meta.kind],
-      effective: effectiveFor(meta.kind, grouped[meta.kind]),
     }));
   const summaryParts = readOnly
     ? ["Look only"]
@@ -30016,7 +30001,6 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     unproven,
     readOnly,
     hasMoney,
-    hasBlockedDrafts,
     counts,
     buckets,
     summaryLine: summaryParts.join(" · "),
@@ -31203,24 +31187,22 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
   }
-  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool. */
-  function ToolCardPanel({ record, catalog = null, access = null, canWrite = null, defaultOpen = false }) {
-    const card = toolsCardSummary(record, { catalog, access, canWrite });
+  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool.
+   * Shows only what each action kind is (never predicts runtime allow/review/paused outcomes). */
+  function ToolCardPanel({ record, catalog = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog });
     if (!card) return null;
-    const actionDescription = (item) => [
-      item.money ? "Spends credits or money" : null,
-      item.blocked ? "Still asks for a Review today" : null,
-    ].filter(Boolean).join(" · ") || undefined;
-    const wordPill = (bucket) => bucket.effective
-      ? h(ui.SignalPill, { tone: bucket.effective.tone }, bucket.effective.label)
-      : h(ui.SignalPill, { tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention" }, bucket.title);
+    const actionDescription = (item) => (item.money ? "Spends credits or money" : undefined);
+    const kindPill = (bucket) => h(ui.SignalPill, {
+      tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention",
+    }, bucket.title);
     return h(ui.Disclosure, {
       title: "Look, Draft, and Publish",
       summary: card.summaryLine || undefined,
       defaultOpen,
     }, h(ui.Stack, { gap: 3 },
       card.what ? ui.Paragraph(card.what) : null,
-      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet, so every change asks in Reviews first.") : null,
+      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet.") : null,
       card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
       ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
         h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
@@ -31228,7 +31210,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           key: item.id,
           title: item.name,
           description: actionDescription(item),
-          trailing: wordPill(bucket),
+          trailing: kindPill(bucket),
         })))))));
   }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
@@ -31677,7 +31659,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Row, { title: "Connected", description: facts.connected }),
         h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
         h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
-      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite, defaultOpen: false }) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, defaultOpen: false }) : null,
       effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
@@ -31798,7 +31780,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
         ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
         ui.Paragraph("3. Return here and press Check again.")) : null,
-      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite: toolsCanWrite(connection, state.catalog) }) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,

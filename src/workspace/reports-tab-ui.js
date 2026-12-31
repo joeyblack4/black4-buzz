@@ -3,7 +3,7 @@
 function reportsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null } = helpers;
+  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null, canMark = true } = helpers;
   const say = (message) => { try { toast?.({ message }); } catch {} };
   function useStoreTick() {
     const [, setTick] = React.useState(0);
@@ -88,7 +88,7 @@ function reportsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "ghost", disabled: sharing === "saving", onClick: () => setSharing(null) }, "Keep private")))
       : h(ui.Stack, { gap: 1 },
           h(ui.QuietLine, { glyph: "lock" }, keptTo),
-          report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
+          canMark && report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
     const titleBlock = h(ui.TitleBlock, {
       title: report.title || "Report",
       subtitle: metaText || undefined,
@@ -119,20 +119,26 @@ function reportsScreens(React, store, helpers = {}) {
       : done ? ui.Caption("Moved to Done")
       : null;
     const buttonSize = compact ? "sm" : "md";
-    const footer = h(ui.Stack, { gap: 1 },
-      warning,
-      undoNotice,
-      markFailure,
-      navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
-      h(ui.DecisionBar, { stacked: false, status: statusNode },
-        h(ui.Button, {
-          key: "done",
-          size: buttonSize,
-          variant: done ? "outline" : "prominent",
-          disabled: saving,
-          title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
-          onClick: () => markReport(done ? "new" : "done"),
-        }, done ? "Restore to inbox" : "Done")));
+    const footer = canMark
+      ? h(ui.Stack, { gap: 1 },
+          warning,
+          undoNotice,
+          markFailure,
+          navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
+          h(ui.DecisionBar, { stacked: false, status: statusNode },
+            h(ui.Button, {
+              key: "done",
+              size: buttonSize,
+              variant: done ? "outline" : "prominent",
+              disabled: saving,
+              title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
+              onClick: () => markReport(done ? "new" : "done"),
+            }, done ? "Restore to inbox" : "Done")))
+      : (warning || navError
+        ? h(ui.Stack, { gap: 1 },
+            warning,
+            navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null)
+        : undefined);
 
     const showTakeaway = Boolean(takeaway && !reportsBodyStartsWithTakeaway(workState?.text, takeaway));
 
@@ -224,18 +230,20 @@ function reportsScreens(React, store, helpers = {}) {
 
     const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
     const all = (state?.reports ?? []).filter((r) => !r.voided);
-    const doneCount = all.filter(reportsIsDone).length;
-    const filtered = reportsFilter(all, { showDone, query: search });
-    const shown = pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
+    const doneCount = canMark ? all.filter(reportsIsDone).length : 0;
+    const filtered = reportsFilter(all, { showDone: !canMark || showDone, query: search });
+    const shown = canMark && pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
     const shownKey = shown.map((r) => r.id).join("\u0000");
-    const sections = reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 });
+    const sections = canMark
+      ? reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 })
+      : (shown.length ? [{ id: "all", label: null, items: shown }] : []);
     const searching = Boolean(search.trim());
     const picked = all.find((r) => r.id === reportId);
     const visiblePicked = searching ? (shown.find((r) => r.id === reportId) ?? null) : picked;
     // A missing deep link must never silently open a different report; while actively searching,
     // preview the first matching report in wide view (or empty state when nothing matches).
     const report = visiblePicked ?? ((!reportId || searching) && !compact ? shown[0] ?? null : null);
-    const hiddenDoneMatches = searching && !shown.length && !showDone && doneCount > 0
+    const hiddenDoneMatches = canMark && searching && !shown.length && !showDone && doneCount > 0
       ? reportsFilter(all, { showDone: true, query: search }).filter(reportsIsDone).length
       : 0;
     // Wide view opens the first report before a row is clicked. Keep that
@@ -252,7 +260,7 @@ function reportsScreens(React, store, helpers = {}) {
     const autoReadMarkedRef = React.useRef(new Set());
     const autoReadInflightRef = React.useRef(new Map());
     const markReadOnOpen = (target) => {
-      if (!businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
       const versionKey = `${businessId}:${target.id}:${target.latestVersion ?? 0}`;
       if (autoReadMarkedRef.current.has(versionKey)) return;
       autoReadMarkedRef.current.add(versionKey);
@@ -317,7 +325,7 @@ function reportsScreens(React, store, helpers = {}) {
 
     // `fromList`: cleared from its row, so the list stays and the report doesn't open.
     const performMark = (target, as, { fromList = false } = {}) => {
-      if (!businessId || !target || userSavingId === target.id) return;
+      if (!canMark || !businessId || !target || userSavingId === target.id) return;
       const inflightAuto = autoReadInflightRef.current.get(target.id);
       if (!inflightAuto && store.saving?.(businessId, target.id)) return;
       setMarkError(null);
@@ -374,7 +382,7 @@ function reportsScreens(React, store, helpers = {}) {
     };
 
     const undoDone = (target = undoItem) => {
-      if (!target || !businessId || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !target || !businessId || store.saving?.(businessId, target.id)) return;
       setMarkError(null);
       setUndoItem(null);
       const restoreAs = target.wasRead ? "read" : "new";
@@ -471,10 +479,10 @@ function reportsScreens(React, store, helpers = {}) {
         } else if (key === "k") {
           event.preventDefault();
           stepReport(-1);
-        } else if (key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, reportsIsDone(report) ? "new" : "done");
-        } else if (key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, "read");
         }
@@ -570,13 +578,13 @@ function reportsScreens(React, store, helpers = {}) {
         subtitle: reportsRowSubtitle(r),
         meta: reviewsTabFormatAge(r.updatedAt),
         selected: !compact && report?.id === r.id,
-        quiet: !reportsIsNew(r),
+        quiet: canMark ? !reportsIsNew(r) : false,
         onOpen: () => openReport(r.id),
-        trailing: compact && !reportsIsDone(r)
+        trailing: canMark && compact && !reportsIsDone(r)
           ? h(ui.IconButton, { label: `Mark "${r.title || "Report"}" done`, title: "Done", glyph: "check", disabled: userSavingId === r.id, onClick: () => performMark(r, "done", { fromList: true }) })
           : undefined,
       });
-      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox";
+      const showSectionHeadings = canMark && (sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox");
       listNode = h(ui.Stack, { gap: 3 },
         ...sections.map((section) => h(ui.ListGroup, {
           key: section.id,
@@ -674,7 +682,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption("J / K step · D done") : undefined,
+        listFooter: shown.length ? ui.Caption(canMark ? "J / K step · D done" : "J / K step") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,

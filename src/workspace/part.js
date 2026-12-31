@@ -922,7 +922,7 @@ export function installWorkspace(ctx, options) {
     const counts = { // The same number the Waiting filter shows.
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
-      reports: reports.unreadCount(businessId),
+      reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
     const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
@@ -1059,7 +1059,7 @@ export function installWorkspace(ctx, options) {
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
-        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
+        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
           staff: s.staff, canRequestWork: jobAccess.run,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),

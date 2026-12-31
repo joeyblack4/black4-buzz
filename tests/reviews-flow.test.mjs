@@ -66,7 +66,7 @@ async function app(t, options = {}) {
   apply({
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
-    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
+    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; if (value.id === "reports") registered.reportsPage = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
       registerLinkPreview: (value) => { registered[value.id] = value; },
@@ -1662,6 +1662,86 @@ test("inline chat report cards show Mark read / Done instead of Approve / Reject
   assert.equal(renderCard(), null, "a report marked Done clears from chat");
   assert.equal(decided(a).length, 0, "marking a report Read/Done must never call decide_review_item");
   assert.equal(relayPosts.length, 0, "marking a report Read/Done must never trigger an approval wake ping in chat");
+});
+
+test("a Viewer without work:request makes zero mark_report calls and sees no Done or New marks on inline cards, side panel, or Reports page", async (t) => {
+  const reportMarks = [];
+  const viewerBootstrap = {
+    viewer: { kind: "customer", email: "viewer@crumb.example", businesses: [{ businessId: "business-crumb", name: "Crumb", role: "business-viewer" }] },
+    screens: { "business-crumb": { views: ["home", "jobs", "context", "reviews", "reports", "work", "company", "you"], can: ["business:view", "reviews:view"] } },
+  };
+  const a = await app(t, {
+    stateful: true,
+    http: (input) => {
+      if (new URL(input.url).pathname === "/api/v1/client/bootstrap") {
+        return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(viewerBootstrap) };
+      }
+      return undefined;
+    },
+    tool: (message) => {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      if (name === "mark_report") {
+        reportMarks.push(args);
+        return { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "tool_not_found" } }) }] } };
+      }
+      if (name === "list_businesses") return { result: { structuredContent: { data: { businesses: [{ businessId: "business-crumb", name: "Crumb" }] } } } };
+      if (name === "list_reviews") {
+        return { result: { structuredContent: { data: { reviews: [{ id: "rv_vrep", title: "Weekly Sales Summary", kind: "report", updatedAt: "2026-12-31T10:00:00Z", read: false, done: false }] } } } };
+      }
+      return { result: {} };
+    },
+  });
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_vrep",
+    title: "Weekly Sales Summary",
+    reviewKind: "report",
+    report: { read: false, done: false },
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Weekly Sales Summary",
+      workType: "document_feedback",
+      reviewType: "report",
+      action: "Read only.",
+      brief: { reviewType: "report", why: "Weekly recap", expectedResult: "Read only", before: "Prior week", after: "Nothing changes" },
+      card: null,
+      decidable: false,
+      reviewUrl: "https://app.black4.ai/r/rv_vrep?v=1&item=document-feedback",
+    }],
+  };
+  const reportUrl = "https://app.black4.ai/r/rv_vrep?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_vrep", content: `Report:\n${reportUrl}`, authorId: "agent_pub", channelId: "ch1" }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  const card = renderCard();
+  assert.equal(a.button(card, "Done"), null, "Viewer inline report card hides Done");
+  assert.equal(a.button(card, "Mark read"), null, "Viewer inline report card hides Mark read");
+
+  const panelView = () => a.expand({ type: a.registered.panel.component, props: { target: reportUrl }, children: [] });
+  panelView();
+  for (let n = 0; n < 4; n++) await settle();
+  const side = panelView();
+  assert.equal(a.button(side, "Done"), null, "Viewer side panel report hides Done");
+  assert.equal(a.button(side, "Mark read"), null, "Viewer side panel report hides Mark read");
+
+  const renderReports = () => a.expand({ type: a.registered.reportsPage.component, props: {}, children: [] });
+  renderReports();
+  for (let n = 0; n < 5; n++) await settle();
+  const reportsView = renderReports();
+  const reportsText = a.label(reportsView);
+  assert.match(reportsText, /Weekly Sales Summary/);
+  assert.doesNotMatch(reportsText, /\b1 new\b|\bNew\b/, "Viewer Reports page hides New chip and count");
+  assert.equal(a.button(reportsView, "Done"), null, "Viewer Reports page hides Done");
+  const badge = a.expand({ type: a.registered.reportsPage.badge, props: {}, children: [] });
+  assert.equal(badge, null, "Viewer Reports dock badge stays hidden");
+  assert.equal(reportMarks.length, 0, "Viewer triggers zero mark_report calls across every surface");
 });
 
 test("inline chat report cards still detect reports on older servers without reviewKind", async (t) => {

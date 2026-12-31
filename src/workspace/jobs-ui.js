@@ -1381,7 +1381,7 @@ function jobsScreens(React, store, helpers = {}) {
                 // Its finding, never the agent's version note.
                 subtitle: reportsTakeaway(latest) || undefined,
                 meta: reviewsTabFormatAge(latest.updatedAt),
-                chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
+                chips: canLog && reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
               })))
         : null,

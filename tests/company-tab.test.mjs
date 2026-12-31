@@ -168,7 +168,7 @@ function draw(options, answers, params) {
   const { store, calls } = rig(answers);
   return { calls, store, ...drawn((react) => companyTabScreens(react, store, options).CompanyView, { businessId: "larkfield", params: params ?? {}, openExternal() {} }) };
 }
-const writes = (screen) => screen.calls.filter(([name]) => !name.startsWith("list_") && name !== "get_person_access");
+const writes = (screen) => screen.calls.filter(([name]) => !/^(list|get)_/.test(name));
 
 test("a role changes only after a confirmation that names the person and the role", async () => {
   const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }, { list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin" }), member("sam", { name: "Sam Lee" })] }) }, { person: "om_sam" });
@@ -745,6 +745,7 @@ test("Person shows only the server sentence when membership access is inactive, 
   assert.doesNotMatch(text, /Business Map/);
   assert.doesNotMatch(text, /Change tools and data/);
   assert.doesNotMatch(text, /Tools they can use/);
+  assert.doesNotMatch(text, /Shopify/, "inactive answer never falls back to legacy client tool rows");
 });
 
 test("Person shows server sentences for unknown tools, data, and Business Map, never collapsing them to no access", async () => {
@@ -772,15 +773,30 @@ test("Person shows server sentences for unknown tools, data, and Business Map, n
 });
 
 test("stale, mismatched, unsupported, and failed get_person_access reads never display wrong or pre-edit explanations", async () => {
-  // 1. Mismatched businessId, mismatched person.id, or legacy flat payload without `access` is rejected as an error.
+  // 1. Mismatched businessId, mismatched person.id, legacy flat payload, or server error never falls back to legacy client tools.
+  const withLegacyTools = access({
+    toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
+  });
+  const failedRead = draw(
+    { manage: true, viewerEmail: "pat@larkfield.example" },
+    { list_customer_access: withLegacyTools, get_person_access: () => refuse("server_error", "Platform Control timed out.") },
+    { person: "om_sam" },
+  );
+  const failedText = await failedRead.text();
+  assert.match(failedText, /Platform Control timed out\./);
+  assert.doesNotMatch(failedText, /Tools they can use/, "failed read never falls back to legacy tools");
+  assert.doesNotMatch(failedText, /Shopify/, "failed read never displays legacy Shopify Read and edit");
+
   const wrongBiz = draw(
     { manage: true, viewerEmail: "pat@larkfield.example" },
-    { get_person_access: () => samplePersonAccess({ businessId: "other-biz" }) },
+    { list_customer_access: withLegacyTools, get_person_access: () => samplePersonAccess({ businessId: "other-biz" }) },
     { person: "om_sam" },
   );
   const wrongBizText = await wrongBiz.text();
   assert.match(wrongBizText, /unexpected access answer/i);
   assert.doesNotMatch(wrongBizText, /Granted read and edit by the Store team/);
+  assert.doesNotMatch(wrongBizText, /Tools they can use/);
+  assert.doesNotMatch(wrongBizText, /Shopify/);
 
   const wrongPerson = draw(
     { manage: true, viewerEmail: "pat@larkfield.example" },
@@ -850,30 +866,48 @@ test("stale, mismatched, unsupported, and failed get_person_access reads never d
   assert.match(afterEdit, /Platform Control is busy\./);
 });
 
-test("Person with multiple sign-ins lets an Admin switch which sign-in to inspect", async () => {
+test("Person with multiple sign-ins binds inspection and Change tools and data Save to the selected membership", async () => {
   const raw = access({
     memberships: [
       member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
       member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin" }),
       member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate" }),
     ],
+    toolAccess: {
+      tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }],
+      people: [
+        { workosUserId: "user_pat_1", all: true, allowed: [], readOnly: [] },
+        { workosUserId: "user_pat_2", all: false, allowed: ["shop"], readOnly: [] },
+      ],
+    },
   });
   const screen = draw(
     { manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" },
     {
       list_customer_access: raw,
+      get_data_access: { businessId: "larkfield", enabled: true, areas: [], policies: [], resources: [], ownAccess: { all: true, areas: [] } },
       get_person_access: ({ person }) => samplePersonAccess({
-        person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
+        person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: person === "user_pat_1" ? "business-admin" : "business-teammate", name: person === "user_pat_1" ? "Admin" : "Teammate" } },
         access: { agents: { build: person === "user_pat_1", why: person === "user_pat_1" ? "Primary sign-in builds agents." : "Secondary sign-in cannot build agents." } },
       }),
+      set_customer_role: {},
     },
     { person: "om_pat_1" },
   );
   assert.match(await screen.text(), /Primary sign-in builds agents\./);
   await screen.click("pat.alt@larkfield.example");
   assert.match(await screen.text(), /Secondary sign-in cannot build agents\./);
+  await screen.click("Change tools and data");
+  assert.match(await screen.text(), /pat\.alt@larkfield\.example · Teammate/);
+  await screen.choose("Access to Shopify", "Read only");
+  await screen.click("Save");
+  assert.deepEqual(writes(screen), [
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", tools: { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: [] } }],
+  ]);
+  // Returning after save keeps user_pat_2 selected and reloads its access.
+  assert.match(await screen.text(), /Secondary sign-in cannot build agents\./);
   assert.deepEqual(
     screen.calls.filter(([name]) => name === "get_person_access").map(([, args]) => args.person),
-    ["user_pat_1", "user_pat_2"],
+    ["user_pat_1", "user_pat_2", "user_pat_2"],
   );
 });

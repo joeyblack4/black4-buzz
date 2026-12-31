@@ -34017,6 +34017,22 @@ export function companyToolLevelChip(level) {
   return { label: "No access", tone: undefined };
 }
 
+/** Returns `person` bound to the specific membership matching `target` (membership id or userId), when present. */
+function companyPersonForSignIn(person, target) {
+  if (!person || !target || !Array.isArray(person.memberships) || person.memberships.length < 2) return person;
+  const match = person.memberships.find((m) => m && (m.id === target || m.userId === target));
+  if (!match) return person;
+  return {
+    ...person,
+    id: match.id,
+    userId: match.userId ?? person.userId,
+    email: match.email ?? person.email,
+    role: match.role ?? person.role,
+    roleName: match.roleName ?? person.roleName,
+    leaving: match.status === "removal_pending",
+  };
+}
+
 /** True only when `value` is a complete `get_person_access` answer for `(businessId, userId)`. */
 export function companyValidPersonAccess(value, businessId, userId) {
   if (!value || typeof value !== "object") return false;
@@ -34673,6 +34689,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const busy = !!state.busy;
     const data = entry?.data && companyValidPersonAccess(entry.data, businessId, inspectUserId) ? entry.data : null;
     const access = data?.access ?? null;
+    const selectedSignIn = signIns.find((m) => m.userId === inspectUserId) ?? null;
+    const editTargetId = selectedSignIn?.id ?? person.id;
+    const canEditTools = !person.leaving && selectedSignIn?.status !== "removal_pending";
     const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
 
     if (!inspectUserId || entry?.unsupported) return null;
@@ -34771,11 +34790,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                           trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
                         }))),
                 h(ui.Actions, null,
-                  person.leaving ? null : small("Change tools and data", () => open({ person: person.id, view: "tools" })),
+                  canEditTools ? small("Change tools and data", () => open({ person: editTargetId, view: "tools" })) : null,
                   small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
   }
 
-  function Person({ businessId, state, person, open, onDraft }) {
+  function Person({ businessId, state, person, initialSignIn = null, open, onDraft }) {
     const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
     const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
     const tools = companyMemberTools(state.access, person.userId);
@@ -34786,13 +34805,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const inspectableSignIns = (Array.isArray(person.memberships) ? person.memberships : [])
       .filter((m) => m?.userId)
       .filter((m, idx, arr) => arr.findIndex((other) => other.userId === m.userId) === idx);
-    const defaultInspectUserId = person.userId || inspectableSignIns[0]?.userId || null;
+    const defaultInspectUserId = (initialSignIn && inspectableSignIns.some((m) => m.userId === initialSignIn) ? initialSignIn : null)
+      || person.userId || inspectableSignIns[0]?.userId || null;
     const [selectedUserId, setSelectedUserId] = React.useState(defaultInspectUserId);
     const inspectUserId = inspectableSignIns.some((m) => m.userId === selectedUserId) ? selectedUserId : defaultInspectUserId;
     const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
-    const hasServerPersonAccess = Boolean(
-      inspectUserId && personAccessEntry?.data && companyValidPersonAccess(personAccessEntry.data, businessId, inspectUserId),
-    );
+    const showLegacyTools = !person.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
     React.useEffect(() => {
       if (inspectUserId) void store.loadPersonAccess(businessId, inspectUserId, { force: true });
     }, [businessId, inspectUserId, state.personAccessEpoch]);
@@ -34844,7 +34862,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           disabled: busy || !person.editable || person.role === "business-admin",
           onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
         })),
-      person.leaving || hasServerPersonAccess ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+      !showLegacyTools ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
         h(ui.Actions, null, small("Change tools and data", () => open({ person: person.id, view: "tools" })))),
@@ -34959,7 +34977,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       const person = list.people.find((p) =>
         p.id === place.person || p.userId === place.person || p.personId === place.person
         || p.memberIds?.includes(place.person) || p.userIds?.includes(place.person));
-      return person ? h(place.view === "tools" && !person.leaving ? PersonAccess : Person, { key: person.id, ...shared, person, onDraft }) : gone("This person isn't in the company any more");
+      if (!person) return gone("This person isn't in the company any more");
+      const target = companyPersonForSignIn(person, place.person);
+      if (place.view === "tools" && !target.leaving) return h(PersonAccess, { key: target.id, ...shared, person: target, onDraft });
+      return h(Person, { key: person.id, ...shared, person, initialSignIn: target.userId, onDraft });
     }
     if (place.invitation) {
       const invitation = list.invited.find((i) => i.id === place.invitation);

@@ -270,6 +270,22 @@ export function companyToolLevelChip(level) {
   return { label: "No access", tone: undefined };
 }
 
+/** Returns `person` bound to the specific membership matching `target` (membership id or userId), when present. */
+function companyPersonForSignIn(person, target) {
+  if (!person || !target || !Array.isArray(person.memberships) || person.memberships.length < 2) return person;
+  const match = person.memberships.find((m) => m && (m.id === target || m.userId === target));
+  if (!match) return person;
+  return {
+    ...person,
+    id: match.id,
+    userId: match.userId ?? person.userId,
+    email: match.email ?? person.email,
+    role: match.role ?? person.role,
+    roleName: match.roleName ?? person.roleName,
+    leaving: match.status === "removal_pending",
+  };
+}
+
 /** True only when `value` is a complete `get_person_access` answer for `(businessId, userId)`. */
 export function companyValidPersonAccess(value, businessId, userId) {
   if (!value || typeof value !== "object") return false;

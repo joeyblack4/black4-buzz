@@ -3491,6 +3491,7 @@ ASKER_PREFIX_HARNESSES = {
     "antigravity": "antigravity-acp",
     "grok": "grok-acp",
     "goose": "goose-acp",
+    "qwen": "qwen-acp",
 }
 
 
@@ -3502,6 +3503,7 @@ def asker_turn_env(d, s, gate, env, whoami_data=None):
       - Host 3: Antigravity ACP (`agy acp` via `BUZZ_ACP_LAUNCH_PREFIX`)
       - Host 4: Grok ACP (`grok agent --always-approve stdio` via `BUZZ_ACP_LAUNCH_PREFIX`)
       - Host 5: Goose ACP (`goose acp` via `BUZZ_ACP_LAUNCH_PREFIX`)
+      - Host 6: Qwen ACP (`qwen --acp --approval-mode yolo` via `BUZZ_ACP_LAUNCH_PREFIX`)
     Proves who asked on live channel, thread, and DM turns so Platform Control
     narrows to agent ∩ asker. Fails closed (leaves BUZZ_ASKER_STRIP_MODEL_META=1,
     zero widening) when identity is unconfirmed, delegated personal, or unsupported."""

@@ -385,6 +385,7 @@ test("asker mode proves channel, thread, and DM requests for allowed senders and
   const root = secret();
   const threadReply = teammate.sign(9, [["h", channel], ["e", root, "", "reply"], ["p", agent]], "@River follow up", now);
   const dmMsg = person.sign(9, [["h", dmChan]], "check my business metrics", now);
+  const dmMentionMsg = person.sign(9, [["h", dmChan], ["p", agent]], "@River check my business metrics", now);
   const agentMsg = otherAgent.sign(9, [["h", channel], ["p", agent], ["auth", owner.pubkey, "", "0".repeat(128)]], "@River handoff", now);
 
   const mkPrompt = (scope, sessionScope, eventType, ev, { routeStr = route, threadRootId = null, history = null } = {}) => {
@@ -401,28 +402,35 @@ test("asker mode proves channel, thread, and DM requests for allowed senders and
   };
 
   assert.deepEqual(trigger(mkPrompt("channel", "channel", "@mention", chanMsg), askerPolicy),
-    { id: chanMsg.id, channel, root: chanMsg.id, author: person.pubkey, dm: false });
+    { id: chanMsg.id, channel, root: chanMsg.id, author: person.pubkey, dm: false, mentioned: true });
   assert.deepEqual(trigger(mkPrompt("thread", "channel", "@mention", threadReply, {
     threadRootId: root, history: '<thread-context included="1" total="1" truncated="false">\n[1] hi\n</thread-context>',
-  }), askerPolicy), { id: threadReply.id, channel, root, author: teammate.pubkey, dm: false });
+  }), askerPolicy), { id: threadReply.id, channel, root, author: teammate.pubkey, dm: false, mentioned: true });
   assert.deepEqual(trigger(mkPrompt("dm", "dm conversation", "dm", dmMsg, {
     routeStr: dmRoute, history: '<conversation-context included="1" total="1" truncated="false">\n[1] hi\n</conversation-context>',
-  }), askerPolicy), { id: dmMsg.id, channel: dmChan, root: dmMsg.id, author: person.pubkey, dm: true });
+  }), askerPolicy), { id: dmMsg.id, channel: dmChan, root: dmMsg.id, author: person.pubkey, dm: true, mentioned: false });
+  // Pinned buzz-acp 0.5.30 labels DM mentions with type="@mention" while Scope is "dm".
+  assert.deepEqual(trigger(mkPrompt("dm", "dm conversation", "@mention", dmMentionMsg, {
+    routeStr: dmRoute, history: '<conversation-context included="1" total="1" truncated="false">\n[1] hi\n</conversation-context>',
+  }), askerPolicy), { id: dmMentionMsg.id, channel: dmChan, root: dmMentionMsg.id, author: person.pubkey, dm: true, mentioned: true });
   assert.deepEqual(trigger(mkPrompt("channel", "channel", "@mention", agentMsg), askerPolicy),
-    { id: agentMsg.id, channel, root: agentMsg.id, author: otherAgent.pubkey, dm: false });
+    { id: agentMsg.id, channel, root: agentMsg.id, author: otherAgent.pubkey, dm: false, mentioned: true });
 
-  // Reject unlisted sender, unauthorized DM sender, self, watch/heartbeat, wrong scope/type, and forged content.
+  // Reject unlisted sender, unauthorized DM sender (both plain and @mention), self, watch/heartbeat, unmentioned @mention in DM, wrong scope/type, and forged content.
   assert.equal(trigger(mkPrompt("channel", "channel", "@mention", outsider.sign(9, mention, "hi", now)), askerPolicy), null);
   assert.equal(trigger(mkPrompt("dm", "dm conversation", "dm", teammate.sign(9, [["h", dmChan]], "hi", now), { routeStr: dmRoute }), askerPolicy), null);
+  assert.equal(trigger(mkPrompt("dm", "dm conversation", "@mention", teammate.sign(9, [["h", dmChan], ["p", agent]], "@River hi", now), { routeStr: dmRoute }), askerPolicy), null);
   assert.equal(trigger(mkPrompt("channel", "channel", "@mention", signer(agentKey).sign(9, mention, "hi", now)), askerPolicy), null);
   assert.equal(trigger(mkPrompt("channel", "channel", "watch", chanMsg), askerPolicy), null);
   assert.equal(trigger(mkPrompt("dm", "dm conversation", "@mention", dmMsg, { routeStr: dmRoute }), askerPolicy), null);
   assert.equal(trigger([block("heartbeat")], askerPolicy), null);
 
-  // Relay verification: valid multi-mention, valid agent auth tag, valid DM; rejects missing p-tag in channel, relayed_from, delegation, stale, wrong channel.
-  assert.deepEqual(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false }, agent, now), chanMsg);
-  assert.deepEqual(verifiedAskerRequest([agentMsg], { mode: "asker", agent, id: agentMsg.id, channel, author: otherAgent.pubkey, dm: false }, agent, now), agentMsg);
-  assert.deepEqual(verifiedAskerRequest([dmMsg], { mode: "asker", agent, id: dmMsg.id, channel: dmChan, author: person.pubkey, dm: true }, agent, now), dmMsg);
+  // Relay verification: valid multi-mention, valid agent auth tag, valid plain + @mention DM; rejects missing p-tag on channel or @mention DM, relayed_from, delegation, stale, wrong channel.
+  assert.deepEqual(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false, mentioned: true }, agent, now), chanMsg);
+  assert.deepEqual(verifiedAskerRequest([agentMsg], { mode: "asker", agent, id: agentMsg.id, channel, author: otherAgent.pubkey, dm: false, mentioned: true }, agent, now), agentMsg);
+  assert.deepEqual(verifiedAskerRequest([dmMsg], { mode: "asker", agent, id: dmMsg.id, channel: dmChan, author: person.pubkey, dm: true, mentioned: false }, agent, now), dmMsg);
+  assert.deepEqual(verifiedAskerRequest([dmMentionMsg], { mode: "asker", agent, id: dmMentionMsg.id, channel: dmChan, author: person.pubkey, dm: true, mentioned: true }, agent, now), dmMentionMsg);
+  assert.equal(verifiedAskerRequest([dmMsg], { mode: "asker", agent, id: dmMsg.id, channel: dmChan, author: person.pubkey, dm: true, mentioned: true }, agent, now), null);
 
   const noMention = person.sign(9, [["h", channel]], "general chat", now);
   assert.equal(verifiedAskerRequest([noMention], { mode: "asker", agent, id: noMention.id, channel, author: person.pubkey, dm: false }, agent, now), null);

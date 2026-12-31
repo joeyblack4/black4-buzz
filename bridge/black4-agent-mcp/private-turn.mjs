@@ -94,7 +94,7 @@ function parseAskerPrompt(blocks) {
     if ((sessionScope !== "thread" && sessionScope !== "channel") || eventType !== "@mention" || !root) return null;
     if (history !== null && (!(history.startsWith("<thread-context ") && history.endsWith("\n</thread-context>")) || root === id)) return null;
   } else if (scope === "dm") {
-    if (sessionScope !== "dm conversation" || eventType !== "dm") return null;
+    if (sessionScope !== "dm conversation" || (eventType !== "dm" && eventType !== "@mention")) return null;
     if (history !== null && !(
       (history.startsWith("<conversation-context ") && history.endsWith("\n</conversation-context>")) ||
       (history.startsWith("<thread-context ") && history.endsWith("\n</thread-context>"))
@@ -111,13 +111,14 @@ function parseAskerPrompt(blocks) {
     if (scope === "thread" && derivedRoot !== root) return null;
     if (scope === "channel" && derivedRoot !== id) return null;
     if (scope === "dm" && root && derivedRoot !== root) return null;
-    return { id, channel: channelId, root: root ?? id, author, scope };
+    return { id, channel: channelId, root: root ?? id, author, scope, mentioned: eventType === "@mention", tags: parsedTags };
   } catch { return null; }
 }
 
 function matchesPolicy(event, policy) {
   if (policy.mode === "asker") {
     if (!hex.test(policy.agent) || event.author === policy.agent) return false;
+    if (event.mentioned && !tags(event, "p").some(t => t[1] === policy.agent)) return false;
     const allow = event.scope === "dm" ? policy.dmAllowed : policy.allowed;
     return Array.isArray(allow) && allow.includes(event.author);
   }
@@ -129,8 +130,8 @@ export function trigger(blocks, policy) {
   const event = policy.mode === "asker" ? parseAskerPrompt(blocks) : parseMention(blocks);
   if (!event || !matchesPolicy(event, policy)) return null;
   if (policy.mode === "asker") {
-    const { id, channel, root, author, scope } = event;
-    return { id, channel, root, author, dm: scope === "dm" };
+    const { id, channel, root, author, scope, mentioned } = event;
+    return { id, channel, root, author, dm: scope === "dm", mentioned };
   }
   const { id, channel, root } = event;
   return { id, channel, root };
@@ -173,7 +174,7 @@ export function verifiedAskerRequest(rows, ref, agent, now, continuing = false) 
       event.created_at > now + 30 || now - event.created_at > (continuing ? 900 : 300) ||
       !only(event, "h", ref.channel) ||
       ["relayed_from", "delegation"].some(key => tags(event, key).length)) return null;
-  if (!ref.dm && !tags(event, "p").some(t => t[1] === agent)) return null;
+  if ((!ref.dm || ref.mentioned) && !tags(event, "p").some(t => t[1] === agent)) return null;
   const { id, pubkey, created_at, kind, content, sig } = event;
   return { id, pubkey, created_at, kind, tags: event.tags, content, sig };
 }
@@ -260,11 +261,13 @@ export function broker(policy, origin, command) {
         if (!isAsker) {
           session.root = event.root;
           session.channel = event.channel;
+          session.seen.add(event.id);
+        } else {
+          rememberSeen(session.seen, event.id);
         }
-        rememberSeen(session.seen, event.id);
         if (session.running !== 1) return;
         active.set(session.token, isAsker
-          ? { mode: "asker", agent: policy.agent, id: event.id, channel: event.channel, author: event.author, dm: event.scope === "dm", turn: nonce() }
+          ? { mode: "asker", agent: policy.agent, id: event.id, channel: event.channel, author: event.author, dm: event.scope === "dm", mentioned: event.mentioned, turn: nonce() }
           : { ...policy, id: event.id, channel: event.channel, turn: nonce() });
       } else if (/close|delete|load|resume/i.test(method)) {
         close(session);

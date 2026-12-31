@@ -36,6 +36,38 @@ async function contextFileSha256(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** The file a person picked, read into memory. Throws the words to show when it can't be sent. */
+async function contextReadFile(rawFile) {
+  const sizeBytes = Number(rawFile.size ?? 0);
+  if (!sizeBytes) throw new Error("Choose a nonempty file.");
+  if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
+  const bytes = new Uint8Array(await rawFile.arrayBuffer());
+  return { name: String(rawFile.name || "document"), contentType: String(rawFile.type || "application/octet-stream"), sizeBytes: bytes.byteLength, sizeLabel: contextFormatBytes(bytes.byteLength), bytes };
+}
+/** A file as save_context_document takes it: with the save when it's small, else sent ahead in pieces small enough for Buzz. */
+async function contextFilePayload(invoke, { businessId, path, file, onProgress = (_share) => {} }) {
+  const { name, bytes } = file, contentType = file.contentType || "application/octet-stream";
+  if (bytes.length <= CONTEXT_INLINE_FILE_BYTES) return { name, contentType, contentBase64: contextFileBase64(bytes) };
+  const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
+  const uploadId = prepared?.uploadId;
+  if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
+  const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
+  let next = 0, sent = 0, failed = false;
+  onProgress(0);
+  const send = async () => {
+    while (next < parts && !failed) {
+      const part = next++;
+      const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
+      // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
+      try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
+      sent++;
+      onProgress(sent / parts);
+    }
+  };
+  await Promise.all([send(), send(), send()]);
+  return { name, contentType, uploadId };
+}
+
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
   { id: "Customers & market", label: "Customers & market", folder: "context", description: "Customers, competitors, common questions and online presence." },
@@ -102,15 +134,10 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
   return query ? `${base}?${query}` : base;
 }
 
-/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, folder linking). */
-function contextPlatformUrl(businessId, { docId, brand = false, folders = null } = {}) {
+/** Black 4's one folder screen, opened for "sharepoint" or "google-drive": linking a folder is the only part of Context that stays on the web. */
+function contextFoldersUrl(businessId, from) {
   if (!businessId) return CONTEXT_HOME;
-  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
-  if (brand) return `${base}/brand`;
-  // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
-  if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
-  if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
-  return base;
+  return `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context?inbox=${encodeURIComponent(from)}`;
 }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */

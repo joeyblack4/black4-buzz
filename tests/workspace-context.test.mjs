@@ -261,6 +261,55 @@ test("Context reader keeps the document first and opens History and Links from t
   assert.ok(find(properties(), "Staff only"));
 });
 
+test("History opens what a document said before, and says agents use the newest version", () => {
+  const doc = { title: "Policy", path: "policy.md", revision: 5, body: "Now.", audience: "customer" };
+  const rows = [5, 2].map(revision => ({ revision, path: doc.path, title: "Policy", changeSource: "staff", changedBy: "Alex Gray", changeNote: "Shorter", changedAt: "2026-12-01T00:00:00Z", bodyBytes: 40 }));
+  const opened = {}, loads = [];
+  const render = contextPanelFixture({
+    docState: () => ({ doc }), businessState: () => ({}), historyState: () => ({ data: { revision: 5, revisions: rows } }),
+    versionState: (business, path, revision) => opened[`${business}|${path}|${revision}`],
+    loadVersion: async (...args) => { loads.push(args); },
+  }, { Markdown() {} });
+  const draw = () => render("ContextDocView", { path: doc.path, onBack() {} });
+  const header = () => draw().props.header.props;
+  const history = () => find(header().actions, "Document actions").items.find(i => i.label === "History").onSelect();
+  const row = version => elementIn(draw(), n => n.props?.onOpen && String(n.props.title).includes(`v${version}`)).props;
+  history();
+  assert.deepEqual([row(5).meta, /Shorter/.test(row(2).subtitle)], ["Now", true]);
+  row(5).onOpen();
+  assert.equal(header().title, undefined, "the newest version is the document itself");
+  history(); row(2).onOpen();
+  assert.equal(header().title, "Version 2");
+  assert.equal(elementIn(draw(), n => n.type?.name === "ContextMarkdown"), undefined, "nothing is shown as that version before it is read");
+  opened["alpine|policy.md|2"] = { error: "Couldn't load." };
+  elementIn(draw(), n => n.props?.retry).props.retry();
+  assert.deepEqual(loads, [["alpine", "policy.md", 2]]);
+  opened["alpine|policy.md|2"] = { data: { ...rows[1], body: "# Policy\nBefore." } };
+  assert.equal(elementIn(draw(), n => n.type?.name === "ContextMarkdown").props.content.trim(), "Before.");
+  assert.equal(JSON.stringify(draw()).match(/"Policy"/g).length, 1, "the name is said once");
+  const properties = elementIn(draw(), n => n.props?.properties).props.properties;
+  assert.match(JSON.stringify(properties), /Alex Gray.*Shorter.*Your agents use the newest version/);
+  opened["alpine|policy.md|2"] = { data: { ...rows[1], body: "" } };
+  assert.ok(find(draw(), "No text in this version") || elementIn(draw(), n => n.props?.title === "No text in this version"));
+  header().navigation.props.onClick();
+  assert.equal(header().title, "History");
+  header().navigation.props.onClick();
+  assert.equal(header().title, undefined);
+});
+
+test("one version is asked for by number and kept, a failure can be tried again, and only that version counts", async () => {
+  const calls = [], answers = [new Error("gone"), { revisions: [{ revision: 3, body: "Three" }] }, { revisions: [{ revision: 2, body: "Two" }] }];
+  const store = contextStore(async (name, args) => { calls.push([name, args]); const answer = answers.shift(); if (answer instanceof Error) throw answer; return answer; });
+  await assert.rejects(store.loadVersion("alpine", "Policy.md", 2));
+  assert.ok(store.versionState("alpine", "policy.md", 2).error);
+  await assert.rejects(store.loadVersion("alpine", "policy.md", 2), "an answer without that version is never shown as it");
+  assert.equal((await store.loadVersion("alpine", "policy.md", 2)).body, "Two");
+  assert.equal((await store.loadVersion("alpine", "policy.md", 2)).body, "Two");
+  assert.deepEqual(calls.at(-1), ["get_context_history", { businessId: "alpine", path: "policy.md", revision: 2 }]);
+  assert.equal(calls.length, 3, "a version never changes, so it is read once");
+  assert.equal(store.versionState("brook", "policy.md", 2), null);
+});
+
 test("Context offers New document when editable, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
   const calls = [];
   let finish;
@@ -290,6 +339,21 @@ test("Context offers New document when editable, keeps Refresh in the list menu 
   assert.equal(find(draw(), "Yesterday's answer"), undefined);
   menu.find(i => i.label === "Refresh").onSelect();
   assert.deepEqual(calls.at(-1), ["refresh", "alpine"]);
+});
+
+test("a page too narrow for the list and a document gives the document a way back; Context stays in Buzz", () => {
+  const doc = { title: "Policy", path: "policy.md", revision: 5, body: "Now.", audience: "customer" }, went = [];
+  const render = contextPanelFixture({ businesses: [business], businessState: () => ({ documents: [doc] }), docState: () => ({ doc }), historyState: () => null });
+  const draw = () => render("ContextWorkspace", { compact: false, initialPath: doc.path, openExternal() {}, openTab: (...to) => went.push(to) });
+  const split = () => elementIn(draw(), n => typeof n.props?.detail === "function").props;
+  assert.equal(split().detail(false).props.onBack, null, "the list is beside it");
+  split().detail(true).props.onBack();
+  assert.equal(split().showing, false);
+  const menu = elementIn(draw(), n => n.props?.label === "Context actions") ?? find(split().listHeader, "Context actions");
+  const items = (menu.props ?? menu).items;
+  assert.ok(!items.some(i => / on web|in Black 4/.test(i.label)));
+  items.find(i => i.label === "Brand Kit").onSelect();
+  assert.deepEqual(went, [["company", { businessId: "alpine", params: { section: "brand" } }]]);
 });
 
 test("only somebody who may link a folder is offered it in the Context menu", () => {

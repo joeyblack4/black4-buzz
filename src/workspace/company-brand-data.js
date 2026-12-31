@@ -150,6 +150,23 @@ function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms
       await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Removed “${name}” in Buzz.`, retire: [entry.id] });
       s.notice = { tone: "done", text: `Removed ${name}. Agents no longer use it.` };
     }, () => loadKit(businessId, brand)),
+    /** Adds a logo, picture or guide. Its value is the file's fingerprint, which the kit lists it by. */
+    addFile: (businessId, brand, { file, kind }) => change(businessId, "file", async (s) => {
+      const path = await brandFilePath(file);
+      // The name comes from what's in the file, so one that is there already is this same file.
+      await ask("save_context_document", { businessId, path, title: file.name, note: `Added “${file.name}” to the Brand Kit in Buzz.`, file: await contextFilePayload(ask, { businessId, path, file }) })
+        .catch((error) => { if ((error?.serverCode ?? error?.code) !== "context_document_exists") throw error; });
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Added “${file.name}” in Buzz.`, files: [{ path, kind }] });
+      s.notice = { tone: "done", text: `Added ${file.name}. Agents can use it from now on.` };
+      return /asset-([a-f0-9]{64})/.exec(path)[1];
+    }, () => loadKit(businessId, brand)),
+    /** A person's approval of what they opened. `logoFor` makes one logo the kit's logo on "light" or "dark" backgrounds. */
+    approve: (businessId, brand, found, logoFor = null) => change(businessId, "approve", async (s) => {
+      for (const { entry } of found) stillThere(businessId, brand, entry);
+      const name = found.length === 1 ? brandEntryName(found[0].kind, found[0].entry) : toolsPlural(found.length, "thing", "things");
+      await ask("approve_brand_entries", { ...kitArgs(businessId, brand), ids: found.map(({ entry }) => entry.id), ...(logoFor ? { logoFor } : {}) });
+      s.notice = { tone: "done", text: logoFor ? `${name} is ${logoFor === "light" ? "the main logo" : "the logo for dark backgrounds"} now.` : `Approved ${name}. What's approved wins over everything else.` };
+    }, () => loadKit(businessId, brand)),
     /** Starts reading a website. The kit doesn't change until what it found is added. */
     readWebsite: (businessId, brand, website) => change(businessId, "read", async () => {
       await ask("import_brand_from_website", { ...scope(businessId, brand), website });

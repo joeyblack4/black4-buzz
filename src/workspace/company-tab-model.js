@@ -264,6 +264,7 @@ export function companyNamelessTeams(access, people = []) {
     const person = byUser.get(entry.workosUserId);
     if (!person) continue;
     const selection = companyToolSelection(entry, tools);
+    if (!selection.allowed.length) continue;
     const sig = JSON.stringify([
       [...selection.allowed].sort(),
       [...selection.readOnly].sort(),
@@ -296,7 +297,12 @@ const companyPending = (requests) => (Array.isArray(requests) ? requests : []).f
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
   const { section, view, person, invitation, request, agent, brand, item, group, team } = params;
-  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
+  if (section === "access") {
+    if (!manage) return { section: "roles" };
+    if (group) return { team: group };
+    if (view === "new-group") return { view: "new-team" };
+    return { section, ...(["data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) };
+  }
   if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "details") return { section };

@@ -209,24 +209,58 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
-    /** Creates, updates or removes a team (set_access_group) and refreshes both people and data access. */
-    saveTeam: (businessId, input) => change(businessId, input.remove ? `remove-team:${input.groupId}` : `team:${input.groupId ?? "new"}`, async (s) => {
-      const args = { businessId };
-      if (input.groupId) args.groupId = input.groupId;
-      if (input.remove) {
-        args.remove = true;
-      } else {
-        if (input.name != null) args.name = String(input.name).trim();
-        if (typeof input.all === "boolean") args.all = input.all;
-        for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
-        if (Array.isArray(input.members)) args.members = input.members;
-        if (Array.isArray(input.labels)) args.labels = input.labels;
-        if (input.dataAccess) args.dataAccess = input.dataAccess;
-      }
-      try { await ask("set_access_group", args); }
-      finally { if (input.dataAccess || input.remove) await loadDataAccess(businessId, { force: true }); }
-      s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
-    }),
+    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes both people and data access. */
+    saveTeam: async (businessId, input) => {
+      let created = false;
+      const clearFailed = [];
+      const result = await change(businessId, input.remove ? `remove-team:${input.groupId}` : `team:${input.groupId ?? "new"}`, async (s) => {
+        const args = { businessId };
+        if (input.groupId) args.groupId = input.groupId;
+        if (input.remove) {
+          args.remove = true;
+        } else {
+          if (input.name != null) args.name = String(input.name).trim();
+          if (typeof input.all === "boolean") args.all = input.all;
+          for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
+          if (Array.isArray(input.members)) args.members = input.members;
+          if (Array.isArray(input.labels)) args.labels = input.labels;
+          if (input.dataAccess) args.dataAccess = input.dataAccess;
+        }
+        try {
+          await ask("set_access_group", args);
+          if (!input.remove && !input.groupId) created = true;
+          const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
+          if (toClear.length) {
+            const seen = new Set();
+            const targets = (s.access?.memberships ?? []).filter((m) =>
+              m?.id && m.workosUserId && toClear.includes(m.workosUserId)
+              && !companyIsAgentMembership(m)
+              && m.status !== "inactive" && m.status !== "removal_pending"
+              && !seen.has(m.id) && seen.add(m.id));
+            for (const member of targets) {
+              try {
+                await ask("set_customer_role", {
+                  businessId,
+                  membershipId: member.id,
+                  tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
+                });
+              } catch (error) {
+                clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
+              }
+            }
+          }
+        } finally {
+          if (input.dataAccess || input.remove) await loadDataAccess(businessId, { force: true });
+        }
+        if (clearFailed.length) {
+          const who = clearFailed.map((f) => f.label).join(", ");
+          s.notice = { tone: "problem", text: `Team created, but couldn't clear direct tool grants for ${who}. Clear them from their Tools screen.` };
+        } else {
+          s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
+        }
+      });
+      return clearFailed.length ? { ...result, ok: false, created, clearFailed } : { ...result, created };
+    },
     async remove(businessId, person) {
       const rawTargets = Array.isArray(person.memberships) && person.memberships.length
         ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")

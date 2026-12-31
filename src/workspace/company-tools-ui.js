@@ -19,7 +19,7 @@ function companyToolPicker(React) {
           const opts = allowReports ? rawOpts : rawOpts.filter((o) => o.id !== "reports");
           return h(ui.Row, { key: tool.id, icon: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }), title: tool.label,
             description: (everything ? null : companyThroughGroups(groups, tool)) ?? undefined,
-            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "read" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
+            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "none" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
         })), allowReports ? ui.Line("Reports only means loaded data, never the live tool.") : null));
   };
 }
@@ -73,8 +73,8 @@ function companyPersonAccess(React, store, { staff = false, viewerEmail = null }
         : h(DataPicker, { person, data, tools, dataAccess, value: area, onChange: setData, disabled: busy || paused }),
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || paused || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
-        !paused && !beyond.length && person.userId
-          ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
+        !paused && !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
+          ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, clearDirectMembers: [person.userId], backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
           : null,
         small("Cancel", () => open({ person: person.id }), { variant: "ghost", disabled: busy })));
   };

@@ -6,7 +6,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
-function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChange = (_businessId) => {}, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, stopped = false, attemptSeq = 0;
   const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
@@ -394,6 +394,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
         });
       } finally {
         await loadPeople(businessId, { force: true });
+        try { await onPeopleChange(businessId); } catch {}
       }
       s.notice = { tone: "done", text: `Updated ${group.name}'s access.` };
     }),

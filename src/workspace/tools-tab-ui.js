@@ -375,12 +375,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const teams = toolsTeams(state.people, connection.id);
     const people = toolsPeople(state.people, connection.id);
     const busy = !!state.busy;
-    const teamLevelOptions = [
-      { id: "none", label: "No access" },
-      { id: "reports", label: "Reports only" },
-      { id: "read", label: "Read only" },
-      ...(canWrite ? [{ id: "edit", label: "Read and edit" }] : []),
-    ];
+    const toolEntry = companyTools(state.people)?.find((t) => t.id === connection.id)
+      ?? { id: connection.id, provider: connection.connectorName, label: toolsName(connection.displayName) };
     const subtitle = canWrite
       ? "Each person's agents get the same access they do."
       : "Each person's agents get their access, capped to read only because this connection is read only.";
@@ -393,25 +389,29 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             teams?.length
               ? h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Teams" }),
-                  h(ui.Group, null, ...teams.map((team) => h(ui.Row, {
-                    key: team.groupId,
-                    icon: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: team.name }),
-                    title: team.name,
-                    description: `${toolsPlural(team.memberCount, "person", "people")}${team.all ? " · Automatically included" : ""}`,
-                    trailing: team.all
-                      ? h(ui.Actions, null,
-                          h(ui.Chip, { label: "Every connected tool", tone: "blue" }),
-                          openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null)
-                      : h(ui.Actions, null,
-                          h(ui.Pill, {
-                            label: `Access for ${team.name}`,
-                            value: !canWrite && team.levelId === "edit" ? "read" : team.levelId,
-                            options: teamLevelOptions,
-                            disabled: busy,
-                            onChange: (next) => { void store.setTeamToolAccess(businessId, team.group, connection.id, next); },
-                          }),
-                          openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null),
-                  }))))
+                  h(ui.Group, null, ...teams.map((team) => {
+                    const teamLevelOptions = companyLevelOptions(toolEntry, team.levelId, null).filter((o) => canWrite || o.id !== "edit");
+                    const levelValue = (!canWrite || toolEntry.provider === COMPANY_FINANCE) && team.levelId === "edit" ? "read" : team.levelId;
+                    return h(ui.Row, {
+                      key: team.groupId,
+                      icon: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: team.name }),
+                      title: team.name,
+                      description: `${toolsPlural(team.memberCount, "person", "people")}${team.all ? " · Automatically included" : ""}`,
+                      trailing: team.all
+                        ? h(ui.Actions, null,
+                            h(ui.Chip, { label: "Every connected tool", tone: "blue" }),
+                            openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null)
+                        : h(ui.Actions, null,
+                            h(ui.Pill, {
+                              label: `Access for ${team.name}`,
+                              value: levelValue,
+                              options: teamLevelOptions,
+                              disabled: busy,
+                              onChange: (next) => { void store.setTeamToolAccess(businessId, team.group, connection.id, next); },
+                            }),
+                            openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null),
+                    });
+                  })))
               : null,
             !people?.length
               ? ui.Line("Nobody at the company has a sign-in yet.")

@@ -694,8 +694,9 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
   let unsupportedUntil = 0;
 
   // `optional`: an address an older Black 4 may lack while it has the others, so its 404 says nothing about them.
+  // `answers`: a 404 here can also be the answer, such as a table that's gone. Only a missing address says "not_found".
   // `force`: bypasses any cached ETag and 404 backoff (e.g. explicit user-initiated bootstrap retry).
-  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false, force = false } = {}) => {
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false, answers = false, force = false } = {}) => {
     if (typeof request !== "function" || !session || (!force && now() < unsupportedUntil)) return null;
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
@@ -712,13 +713,16 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
       throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional, force });
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional, answers, force });
     if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
-    if (response.status === 404) { if (!optional) unsupportedUntil = now() + BACKOFF_MS; return null; }
     if (response.status === 304 && cached) return { data: cached.data, notModified: true };
     if (response.status < 200 || response.status >= 300) {
       let parsed;
       try { parsed = JSON.parse(response.body || "{}"); } catch {}
+      if (response.status === 404 && !(answers && (parsed?.code ?? "not_found") !== "not_found")) {
+        if (!optional) unsupportedUntil = now() + BACKOFF_MS;
+        return null;
+      }
       throw Object.assign(new Error(parsed?.error || `Black 4 answered HTTP ${response.status}.`), { code: parsed?.code || `http_${response.status}`, status: response.status });
     }
     if (force) unsupportedUntil = 0;
@@ -741,7 +745,7 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     if (!businessId || !Object.hasOwn(SCREEN_READS, name) || !SCREEN_READS[name](input)) return null;
     const path = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/read/${name}`;
     try {
-      return await get(Object.keys(input).length ? `${path}?input=${encodeURIComponent(JSON.stringify(input))}` : path, { timeoutMs, optional: true });
+      return await get(Object.keys(input).length ? `${path}?input=${encodeURIComponent(JSON.stringify(input))}` : path, { timeoutMs, optional: true, answers: true });
     } catch (error) {
       if (["signin", "signin_idle", "no_black4_access"].includes(error?.code)) return null;
       if (error?.code === "offline") throw Object.assign(new Error("Couldn't reach Black 4. Check your connection and try again."), { code: "offline" });

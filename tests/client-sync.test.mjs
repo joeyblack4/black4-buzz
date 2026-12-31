@@ -255,6 +255,11 @@ test("read: a screen's read is whole and names its business in the address; what
   // Black 4's own refusal reads the same here as over /mcp.
   const fails = (respond) => { answer = respond; return sync.read("inspect_warehouse", { businessId: "b1", operation: "semantics" }).then(() => assert.fail("refused"), (error) => [error.code, error.serverCode, error.status, error.message]); };
   assert.deepEqual(await fails(() => ({ status: 409, headers: {}, body: JSON.stringify({ code: "warehouse_not_provisioned", error: "No warehouse yet." }) })), [undefined, "warehouse_not_provisioned", 409, "No warehouse yet."]);
+  // A table that's gone is an answer, not a missing address: asking /mcp as well would spend a second of a Free business's calls.
+  const gone = { status: 404, headers: {}, body: JSON.stringify({ code: "warehouse_request_refused", error: "That table isn't here any more." }) };
+  assert.deepEqual(await fails(() => gone), [undefined, "warehouse_request_refused", 404, "That table isn't here any more."]);
+  assert.deepEqual((answer = () => ({ status: 200, headers: {}, body: "{}" }), (await sync.get("/api/v1/client/bootstrap"))?.data), {}, "and the other addresses are still asked");
+  for (const body of ["", "<html>", '{"error":"not_found"}']) { answer = () => ({ status: 404, headers: {}, body }); assert.equal(await sync.read("get_my_work", { businessId: "b1" }), null, `no such address: ${body}`); }
   assert.deepEqual(await fails(() => { throw new Error("socket hang up"); }), ["offline", undefined, undefined, "Couldn't reach Black 4. Check your connection and try again."]);
   assert.equal((await fails(() => ({ status: 200, headers: {}, body: "<html>" })))[3], "Black 4 couldn't do this just now. Try again.");
 });

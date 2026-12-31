@@ -11,20 +11,17 @@ const copy = join(mkdtempSync(join(tmpdir(), "company-tools-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}
 export { companyTabStore, companyTabScreens, companyAccessStore, companyAccessScreens, companyTools, toolsTabStore, toolsTabScreens };`);
 const { companyTabStore, companyTabScreens, companyTools, toolsTabStore, toolsTabScreens, companyPlace, companyNamelessTeams, companyAgentTeamPreset, companyToolSelection, companyToolMode, companySetLevel, companyMyLevels,
-  companyLevelOptions, companyThroughGroups, companyPersonData, companyDataAreas, companyStartAreas } = await import(pathToFileURL(copy));
+  companyLevelOptions, companyThroughGroups } = await import(pathToFileURL(copy));
 
 const member = (id, over = {}) => ({ id: `om_${id}`, workosUserId: `user_${id}`, email: `${id}@larkfield.example`, name: null, roleSlug: "business-reviewer", status: "active", lastSignInAt: null, ...over });
 const TOOLS = [{ connectionId: "shop", label: "Shopify", provider: "shopify" }, { connectionId: "ads", label: "Meta Ads", provider: "meta-ads" }, { connectionId: "data-source:financial", label: "Finance uploads", provider: "financial" }];
-const AREAS = [{ id: "shopify.sales", source: "shopify", sourceLabel: "Shopify", label: "Orders" }, { id: "shopify.inventory", source: "shopify", sourceLabel: "Shopify", label: "Products" }, { id: "marketing.meta_ads", source: "marketing", sourceLabel: "Marketing", label: "Meta Ads data" },
-  { id: "marketing.ahrefs", source: "marketing", sourceLabel: "Marketing", label: "Ahrefs data" }, { id: "acumatica.sales", source: "acumatica", sourceLabel: "Acumatica", label: "Quotes" }, { id: "other.unclassified", source: "other", sourceLabel: "Other data", label: "Unsorted" }];
 const access = ({ people = [], groups = [], memberships } = {}) => ({ businessId: "larkfield", binding: { businessId: "larkfield" }, invitations: [],
   memberships: memberships ?? [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { name: "Sam Lee" })], toolAccess: { tools: TOOLS, people, groups, labels: [] } });
-const dataAccess = (over = {}) => ({ businessId: "larkfield", enabled: true, areas: AREAS, policies: [], resources: [], ownAccess: { all: true, areas: [] }, ...over });
 const own = (id, allowed, over = {}) => ({ workosUserId: `user_${id}`, all: false, allowed, ...over });
 
-function screen({ saved = access(), data = dataAccess(), refuse, params = { person: "om_sam", view: "tools" }, options = {} } = {}) {
+function screen({ saved = access(), refuse, params = { person: "om_sam", view: "tools" }, options = {} } = {}) {
   const calls = [];
-  const store = companyTabStore(async (name, args) => { calls.push([name, args]); const answer = { list_customer_access: saved, list_access_requests: { requests: [] }, get_data_access: data, set_customer_role: refuse ?? {}, invite_customer_admin: {} }[name]; if (answer instanceof Error) throw answer; return answer ?? {}; });
+  const store = companyTabStore(async (name, args) => { calls.push([name, args]); const answer = { list_customer_access: saved, list_access_requests: { requests: [] }, set_customer_role: refuse ?? {}, invite_customer_admin: {} }[name]; if (answer instanceof Error) throw answer; return answer ?? {}; });
   return { calls, store, writes: () => calls.filter(([name]) => !/^(list|get)_/.test(name)).map(([, args]) => args),
     ...drawn((react) => companyTabScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield", ...options }).CompanyView, { businessId: "larkfield", params, openExternal() { throw new Error("nothing here opens the web"); } }) };
 }
@@ -50,27 +47,15 @@ test("an Admin is offered only what they hold themselves", () => {
   assert.deepEqual(companyLevelOptions(finance, "none", null).map((o) => o.id), ["none", "read"], "finance uploads are only ever read");
 });
 
-test("what groups add, and where data areas come from, is said as it works", () => {
+test("what teams add is said as it works", () => {
   const groups = [{ groupId: "g", name: "Sales", all: false, allowed: ["shop"], readOnly: ["shop"], members: ["user_sam"] }, { groupId: "h", name: "Ops", all: false, allowed: ["shop"], members: ["user_sam"] }];
   assert.equal(companyThroughGroups(groups, { id: "shop" }), "Read and edit through Sales, Ops");
   assert.equal(companyThroughGroups(groups, { id: "ads" }), null);
-  const policy = (subject, areas) => ({ id: JSON.stringify(subject), subject, selection: { all: false, areas } });
-  const company = policy({ kind: "company" }, ["shopify.sales"]), sales = policy({ kind: "group", groupId: "g" }, ["marketing.meta_ads"]), sam = policy({ kind: "person", workosUserId: "user_sam" }, []);
-  const read = (...policies) => companyPersonData(dataAccess({ policies }), access({ groups }), "user_sam");
-  assert.deepEqual(read(), { own: null, inherited: { all: true, areas: [] }, from: "company" });
-  assert.deepEqual(read(company).inherited.areas, ["shopify.sales"]);
-  assert.deepEqual(read(company, sales), { own: null, inherited: { all: false, areas: ["marketing.meta_ads"] }, from: "groups" }, "a group's setting replaces the company's");
-  assert.deepEqual(read(company, sam).own, { all: false, areas: [] });
-  const tools = companyTools(access());
-  assert.deepEqual(companyDataAreas(AREAS, tools).map((a) => a.id), ["shopify.sales", "shopify.inventory", "marketing.meta_ads", "other.unclassified"], "no areas for tools this company doesn't have");
-  assert.ok(companyDataAreas(AREAS, tools, ["acumatica.sales"]).some((a) => a.id === "acumatica.sales"), "one already given is never hidden");
-  assert.ok(!companyStartAreas({ all: true, areas: [] }, AREAS, { all: true, areas: [] }).includes("other.unclassified"));
-  assert.deepEqual(companyStartAreas({ all: true, areas: [] }, AREAS, { all: false, areas: ["shopify.sales"] }), ["shopify.sales"]);
 });
 
-test("a person's tools change in Buzz, and only their tools are sent", async () => {
+test("a person's tools change in Buzz, and only their tools are sent without reading get_data_access", async () => {
   const view = screen({ saved: access({ people: [own("sam", ["shop", "ads"], { readOnly: ["ads"] })] }), params: { person: "om_sam" } });
-  await view.click("Change tools and data");
+  await view.click("Change tools");
   await assert.rejects(view.click("Save"), /can be pressed/, "nothing to save yet");
   await view.choose("Access to Shopify", "Read only");
   await view.choose("Access to Finance uploads", "Read only");
@@ -78,6 +63,7 @@ test("a person's tools change in Buzz, and only their tools are sent", async () 
   assert.deepEqual(view.writes(), []);
   await view.click("Save");
   assert.deepEqual(view.writes(), [{ businessId: "larkfield", membershipId: "om_sam", tools: { all: false, allowed: ["shop", "data-source:financial"], readOnly: ["shop", "data-source:financial"], warehouseOnly: [] } }]);
+  assert.equal(view.calls.some(([name]) => name === "get_data_access"), false);
   assert.match(await view.text(), /Saved what Sam Lee can use\..*Remove from company/, "and it goes back to the person");
 });
 
@@ -89,34 +75,15 @@ test("every tool to chosen ones takes nothing away, and undoing it leaves nothin
   await assert.rejects(view.click("Save"), /can be pressed/);
 });
 
-test("data areas are sent alone, and going back to the company's is a reset", async () => {
-  const view = screen();
-  await view.pick("Only the areas you pick");
-  await view.click("Let them read Products");
-  await view.click("Let them read Unsorted");
-  await view.click("Save");
-  assert.deepEqual(view.writes(), [{ businessId: "larkfield", membershipId: "om_sam", dataAccess: { all: false, areas: ["shopify.sales", "marketing.meta_ads", "marketing.ahrefs", "acumatica.sales", "other.unclassified"] } }]);
-  const set = screen({ data: dataAccess({ policies: [{ id: "p", subject: { kind: "person", workosUserId: "user_sam" }, selection: { all: false, areas: ["shopify.sales"] } }] }) });
-  await set.pick("Same as the company");
-  await set.click("Save");
-  assert.deepEqual(set.writes()[0].dataAccess, { inherit: true });
-  assert.equal(set.calls.filter(([name]) => name === "get_data_access").length, 2, "read again after it changed");
-});
-
 test("what Platform Control would refuse is said before anything is sent", async () => {
   const limited = [own("pat", ["shop"], { readOnly: ["shop"] })];
   const beyond = await screen({ saved: access({ people: [...limited, own("sam", ["shop", "ads"])] }) }).text();
   assert.match(beyond, /Sam Lee can use tools you can't.*Shopify, Meta Ads/);
   assert.match(await screen({ saved: access({ people: limited }) }).text(), /every connected tool/);
-  const within = screen({ saved: access({ people: [...limited, own("sam", [])] }), data: dataAccess({ ownAccess: { all: false, areas: ["shopify.sales"] } }) });
+  const within = screen({ saved: access({ people: [...limited, own("sam", [])] }) });
   assert.match(await within.text(), /Only someone who has every tool can choose this/);
   await within.choose("Access to Shopify", "Read and edit");
   await assert.rejects(within.click("Save"), /can be pressed/, "more than the Admin has can't be picked");
-  await within.pick("Only the areas you pick");
-  assert.match(await within.text(), /You can't read this yourself/);
-  await within.click("Let them read Products");
-  await within.click("Save");
-  assert.deepEqual(within.writes(), [{ businessId: "larkfield", membershipId: "om_sam", dataAccess: { all: false, areas: ["shopify.sales"] } }]);
 });
 
 test("a refusal stays beside Save with the choice still there", async () => {
@@ -128,14 +95,7 @@ test("a refusal stays beside Save with the choice still there", async () => {
   assert.equal(view.writes().length, 2);
 });
 
-test("paused access changes can't be made, and your own say what you'd lose", async () => {
-  const paused = screen({ saved: access({ people: [own("sam", ["shop"])] }), data: dataAccess({ enabled: false }) });
-  assert.match(await paused.text(), /paused access changes/);
-  await assert.rejects(paused.choose("Access to Shopify", "No access"), /can be changed/);
-  let answer; const late = screen({ saved: access({ people: [own("sam", ["shop"])] }), data: new Promise((done) => { answer = done; }) });
-  await late.choose("Access to Shopify", "No access");
-  answer(dataAccess({ enabled: false }));
-  await assert.rejects(late.click("Save"), /can be pressed/, "a choice made before the pause was known isn't sent");
+test("changing your own tools warns what you'd lose", async () => {
   assert.match(await screen({ params: { person: "user_pat", view: "tools" } }).text(), /only another Admin can give it back/);
 });
 
@@ -150,16 +110,14 @@ test("an invitation can give a tool read only", async () => {
   assert.deepEqual(view.writes()[0].tools, { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: [] });
 });
 
-test("saving a team keeps its levels, preserves async-loaded data areas on unrelated edits, and tracks real dirty state", async () => {
+test("saving a team keeps its levels without calling get_data_access or sending dataAccess, and tracks real dirty state", async () => {
   const calls = [];
-  let resolveData;
   const saved = access({ groups: [{ groupId: "g", name: "Sales", all: false, allowed: ["shop", "ads"], readOnly: ["shop"], members: ["user_sam"] }] });
   const store = companyTabStore(async (name, args) => {
     calls.push([name, args]);
     if (name === "list_customer_access") return saved;
     if (name === "list_access_requests") return { requests: [] };
     if (name === "list_agent_bindings") return { bindings: [] };
-    if (name === "get_data_access") return new Promise((done) => { resolveData = done; });
     return {};
   });
   let commands = null;
@@ -171,48 +129,13 @@ test("saving a team keeps its levels, preserves async-loaded data areas on unrel
   });
   await view.settle();
   assert.equal(commands?.editing, false, "opening an existing team does not mark the form dirty before any edit");
-  resolveData(dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: ["shopify.sales"] } }] }));
-  const loadedText = await view.text();
-  assert.match(loadedText, /Orders/);
-  assert.equal(commands?.editing, false, "async dataAccess load keeps the form clean");
   await view.choose("Access to Meta Ads", "Reports only");
   await view.settle();
   assert.equal(commands?.editing, true, "editing a tool marks the form dirty");
   await view.click("Save team");
   const sent = calls.find(([name]) => name === "set_access_group")?.[1];
   assert.deepEqual([sent.allowed, sent.readOnly, sent.warehouseOnly, "dataAccess" in sent], [["shop", "ads"], ["shop"], ["ads"], false]);
-
-  // Explicitly choosing Company default after dataAccess loads DOES send dataAccess: { inherit: true }.
-  const resetCalls = [];
-  let resolveResetData;
-  const resetStore = companyTabStore(async (name, args) => {
-    resetCalls.push([name, args]);
-    if (name === "list_customer_access") return saved;
-    if (name === "list_access_requests") return { requests: [] };
-    if (name === "list_agent_bindings") return { bindings: [] };
-    if (name === "get_data_access") return new Promise((done) => { resolveResetData = done; });
-    return {};
-  });
-  const resetView = drawn((react) => companyTabScreens(react, resetStore, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
-    businessId: "larkfield",
-    params: { team: "g" },
-    openExternal() {},
-  });
-  await resetView.settle();
-  resolveResetData(dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: ["shopify.sales"] } }] }));
-  await resetView.settle();
-  await resetView.pick("Company default");
-  await resetView.click("Save team");
-  const resetSent = resetCalls.find(([name]) => name === "set_access_group")?.[1];
-  assert.deepEqual(resetSent.dataAccess, { inherit: true });
-
-  // Empty selected areas notice on TeamForm.
-  const emptyView = screen({
-    saved,
-    data: dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: [] } }] }),
-    params: { team: "g" },
-  });
-  assert.match(await emptyView.text(), /Nothing is picked, so this team can't read any data\./);
+  assert.equal(calls.some(([name]) => name === "get_data_access"), false);
 });
 
 test("Company › People skips team-only empty selections, aligns Name this team guard, excludes agent seats, and clears direct grants on convert", async () => {
@@ -257,7 +180,7 @@ test("Company › People skips team-only empty selections, aligns Name this team
   const calls = [];
   const store = companyTabStore(async (name, args) => {
     calls.push([name, args]);
-    return { list_customer_access: saved, list_access_requests: { requests: [] }, get_data_access: dataAccess(), set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
+    return { list_customer_access: saved, list_access_requests: { requests: [] }, set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
   });
   const fromTools = drawn((react) => companyTabScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
     businessId: "larkfield",
@@ -291,7 +214,7 @@ test("Company › People skips team-only empty selections, aligns Name this team
   const uncheckedCalls = [];
   const uncheckedStore = companyTabStore(async (name, args) => {
     uncheckedCalls.push([name, args]);
-    return { list_customer_access: saved, list_access_requests: { requests: [] }, get_data_access: dataAccess(), set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
+    return { list_customer_access: saved, list_access_requests: { requests: [] }, set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
   });
   const uncheckedView = drawn((react) => companyTabScreens(react, uncheckedStore, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
     businessId: "larkfield",

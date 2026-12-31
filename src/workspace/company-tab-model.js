@@ -301,7 +301,7 @@ export function companyPlace(params = {}, manage = false) {
     if (!manage) return { section: "roles" };
     if (group) return { team: group };
     if (view === "new-group") return { view: "new-team" };
-    return { section, ...(["data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) };
+    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
   }
   if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
@@ -389,7 +389,7 @@ export function companyValidPersonAccess(value, businessId, userId) {
   }
   if (!a.data || typeof a.data.known !== "boolean") return false;
   if (a.data.known) {
-    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    const validAreas = a.data.areas === undefined || a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
     if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
   } else if (typeof a.data.why !== "string") {
     return false;

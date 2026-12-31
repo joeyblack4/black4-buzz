@@ -163,9 +163,10 @@ export function connectionNextIntent(view) {
   };
 }
 
-/** Structured IT handoff view-model from `nextAction.handoff`, `resumableSetup.handoff`, or `setupSpec.setupGuide.handoff`. */
+/** Structured IT handoff view-model from `nextAction.handoff` or `resumableSetup.handoff`: what this connection needs now.
+ * `setupSpec.setupGuide.handoff` is general advice that comes with every connection, working or not, so it counts only before anyone has connected it. */
 export function connectionHandoff(view) {
-  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? view?.setupSpec?.setupGuide?.handoff ?? null;
+  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? (view?.standing === "disconnected" ? view.setupSpec?.setupGuide?.handoff : null) ?? null;
   if (!raw || typeof raw !== "object") return null;
   const steps = Array.isArray(raw.adminSteps) ? raw.adminSteps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
   const headline = String(raw.plainHeadline ?? "").trim();

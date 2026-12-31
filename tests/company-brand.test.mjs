@@ -249,6 +249,26 @@ test("approving a logo asks one thing: where it is used", async () => {
   assert.equal(moved.named("approve_brand_entries")[0].logoFor, "dark");
 });
 
+test("a replaced logo opens with nothing chosen, and a guess never takes another logo's place", async () => {
+  const sun = { ...logo, id: "sun", status: "approved", role: "Primary logo", name: "sun.svg" }, stars = { ...sun, id: "stars", role: "Logo for dark backgrounds (reversed)", name: "stars-white.svg" };
+  const moon = { ...sun, id: "moon", role: "Alternate logo for dark backgrounds", name: "moon-white.svg" }, comet = { ...sun, id: "comet", status: "suggested", role: "Logo candidate", name: "comet-white.svg" };
+  const answers = { get_brand_context: kit({ assets: [sun, stars, moon, comet] }) };
+  const chosen = async (screen) => (await screen.settle()).filter((n) => (n.props?.["aria-checked"] ?? n.props?.["aria-pressed"]) === true).length;
+  for (const [item, count] of [["moon", 0], ["stars", 1], ["sun", 1]]) {
+    const screen = draw({ item, staff: true }, answers);
+    await screen.click("Change where it's used");
+    assert.equal(await chosen(screen), count, item);
+    await assert.rejects(screen.click("Save"), /can be pressed/, `${item}: nobody chose anything yet`);
+    assert.deepEqual(screen.named("approve_brand_entries"), []);
+  }
+  const back = draw({ item: "moon", staff: true }, answers);
+  await back.click("Change where it's used"); await back.pick("On dark backgrounds"); await back.click("Save");
+  assert.deepEqual(back.named("approve_brand_entries"), [{ businessId: "larkfield", kitRevision: 4, ids: ["moon"], logoFor: "dark" }], "it takes the place back once a person says so");
+  const fresh = draw({ item: "comet", staff: true }, answers);
+  await fresh.click("Approve"); await fresh.click("Approve");
+  assert.equal(fresh.named("approve_brand_entries")[0].logoFor, undefined, "its name says white, but Stars is the dark logo");
+});
+
 test("a chosen logo is known by what a person chose, a replaced one is not, and each stands on its own background", () => {
   const as = (role, over = {}) => ({ ...logo, status: "approved", role, name: "mark.svg", ...over });
   const said = [["Primary logo", "light"], ["Logo for dark backgrounds (reversed)", "dark"], ["Alternate logo", null], ["Alternate logo for dark backgrounds", null], ["Site icon", null]];

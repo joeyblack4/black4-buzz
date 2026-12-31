@@ -14,6 +14,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const mod = new Function(
   [
     "kit/buzz-ui.js",
+    "src/workspace/screens.js",
     "src/workspace/connections-v1-model.js",
     "src/workspace/context-model.js",
     "src/workspace/context-data.js",
@@ -111,12 +112,15 @@ function recording(overrides = {}) {
   return { calls, store: contextStore(call) };
 }
 
-test("contextSourcePermissions: staff and business admins may link a folder, everyone else only looks", () => {
-  assert.deepEqual(contextSourcePermissions({ kind: "staff" }, "alpine"), admin);
-  assert.deepEqual(contextSourcePermissions({ kind: "customer", businesses: [{ businessId: "alpine", admin: true, permissions: [] }] }, "alpine"), admin);
-  assert.deepEqual(contextSourcePermissions({ kind: "customer", businesses: [{ businessId: "alpine", permissions: ["business:manage"] }] }, "alpine"), admin);
-  assert.deepEqual(contextSourcePermissions({ kind: "customer", businesses: [{ businessId: "alpine", permissions: ["context:edit"] }] }, "alpine"), viewer);
-  assert.deepEqual(contextSourcePermissions({ kind: "customer", businesses: [{ businessId: "alpine", permissions: ["business:view"] }] }, "alpine"), viewer);
+test("contextSourcePermissions: strictly reads server screens for context visibility and business:manage", () => {
+  const withScreens = (kind, views, can) => ({ kind, screens: { alpine: { views, can } } });
+  assert.deepEqual(contextSourcePermissions(withScreens("staff", ["context"], ["business:manage"]), "alpine"), admin);
+  assert.deepEqual(contextSourcePermissions(withScreens("customer", ["context"], ["business:manage"]), "alpine"), admin);
+  assert.deepEqual(contextSourcePermissions(withScreens("customer", ["context"], ["context:edit"]), "alpine"), viewer);
+  assert.deepEqual(contextSourcePermissions(withScreens("customer", ["context"], ["business:view"]), "alpine"), viewer);
+  assert.deepEqual(contextSourcePermissions(withScreens("customer", ["jobs"], ["business:manage"]), "alpine"), { view: false, connect: true });
+  assert.deepEqual(contextSourcePermissions({ kind: "staff" }, "alpine"), { view: false, connect: false });
+  assert.deepEqual(contextSourcePermissions({ kind: "customer", businesses: [{ businessId: "alpine", admin: true, permissions: ["business:manage"] }] }, "alpine"), { view: false, connect: false });
 });
 
 test("6d.1: admin picks only permitted SharePoint folders in Buzz; files stay non-selectable", async () => {

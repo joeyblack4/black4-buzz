@@ -154,9 +154,11 @@ test("a thread in this community opens here, even for a business whose own commu
   assert.equal(went[1].scope.communityOrigin, "wss://brook.example", "other screens still go to the business's own");
 });
 
-test("customers don't have Work yet", () => {
-  assert.equal(workspaceCanSee({ kind: "staff" }, "larkfield", "work"), true);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ businessId: "larkfield", admin: true }] }, "larkfield", "work"), false);
+test("Work visibility comes strictly from server screens (2f)", () => {
+  assert.equal(workspaceCanSee({ kind: "staff", screens: { larkfield: { views: ["work"], can: [] } } }, "larkfield", "work"), true);
+  assert.equal(workspaceCanSee({ kind: "staff" }, "larkfield", "work"), false);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: { larkfield: { views: ["jobs"], can: ["business:manage"] } } }, "larkfield", "work"), false);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: { larkfield: { views: ["work", "jobs"], can: [] } } }, "larkfield", "work"), true);
 });
 
 const tick = async (n = 12) => { for (let i = 0; i < n; i += 1) await new Promise((done) => setImmediate(done)); };
@@ -251,7 +253,10 @@ test("before the server has Work, the panel says so in words", async () => {
 
 test("every row of the menu is a page and a side panel Buzz will open, and Work draws its rows in both", async () => {
   const shared = "wss://black4.communities.buzz.xyz", own = { businessId: "business-black4", status: "active", name: "Internal" };
-  const asked = [], person = { kind: "staff" };
+  const asked = [], person = {
+    kind: "staff",
+    screens: { [own.businessId]: { views: WORKSPACE_ROWS.map(([id]) => id), can: ["work:request", "business:manage"] } },
+  };
   for (const compact of [false, true]) {
     let page, panel, card, scope;
     const screen = drawn((React) => {

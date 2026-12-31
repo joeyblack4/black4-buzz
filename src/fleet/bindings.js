@@ -480,39 +480,28 @@ const BINDING_ROLE_LABELS = Object.freeze({
   "business-viewer": "Viewer",
 });
 
-/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
- * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+/** Derives the viewer role and build-agent permission strictly from `account.screens` for one business.
+ * Fails closed when `account.screens` or `businessId` is absent; never falls back to Admin in another business. */
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
-  if (typeof hasServerScreens === "function" && hasServerScreens(account)) {
-    if (businessId) {
-      return {
-        email: account.email ?? null,
-        name: account.name ?? null,
-        staff,
-        admin: workspaceCan(account, businessId, "users:manage"),
-        canBuild: workspaceCan(account, businessId, "agents:build"),
-      };
-    }
-    const ids = Object.keys(account.screens);
+  if (businessId) {
     return {
       email: account.email ?? null,
       name: account.name ?? null,
       staff,
-      admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
-      canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+      admin: workspaceCan(account, businessId, "users:manage"),
+      canBuild: workspaceCan(account, businessId, "agents:build"),
     };
   }
-  const rows = Array.isArray(account.businesses) ? account.businesses : [];
-  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
-  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
-  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
-  if (businessId) {
-    const active = rows.find((b) => b.businessId === businessId) ?? null;
-    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
-  }
-  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+  const ids = hasServerScreens(account) ? Object.keys(account.screens) : [];
+  return {
+    email: account.email ?? null,
+    name: account.name ?? null,
+    staff,
+    admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
+    canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+  };
 }
 
 /** Delegated assistants waiting on this viewer to accept. */

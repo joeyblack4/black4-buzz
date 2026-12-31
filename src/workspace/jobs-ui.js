@@ -1815,8 +1815,9 @@ function jobsScreens(React, store, helpers = {}) {
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
     // Counts what the tiles count: paused and finished jobs are folded away below.
-    const mineCount = goalJobs.filter((job) => job.mine === true && (workNeedsAttention(job) || !["paused", "done"].includes(job.status))).length;
-    const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
+    const running = goalJobs.filter((job) => workNeedsAttention(job) || !["paused", "done"].includes(job.status)), ofType = (jobs, type) => jobs.filter((job) => type === "all" || (type === "projects") === workIsProject(job));
+    const mineCount = running.filter((job) => job.mine === true).length;
+    const standing = ofType(goalJobs.filter(matchesWhose), filter.type);
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
     const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
@@ -1832,22 +1833,28 @@ function jobsScreens(React, store, helpers = {}) {
       value: filter.type,
       items: [
         { value: "all", label: "All" },
-        { value: "projects", label: "On-demand" },
-        { value: "recurring", label: "Recurring" },
+        // Counted like My jobs, so an empty one says so before it is opened.
+        ...[["projects", "On-demand"], ["recurring", "Recurring"]].map(([value, label]) => ({ value, label: `${label} · ${ofType(running.filter(matchesWhose), value).length}` })),
       ],
       onChange: (type) => selectFilter({ type }),
     });
     const filters = whose ? h(ui.Stack, { gap: 2 }, whose, types) : types;
     const kindWords = filter.type === "projects" ? "on-demand jobs" : filter.type === "recurring" ? "recurring jobs" : "jobs";
-    const noMatch = (query) => h(ui.EmptyState, {
-      glyph: "search",
-      title: query ? "No matching jobs" : onlyMine ? `None of the ${kindWords} are yours` : `No ${kindWords} yet`,
-      description: query ? `Nothing matched "${query}"${onlyMine ? " in your jobs" : ""}.`
-        : onlyMine ? "Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days."
-        : filter.type === "projects" ? "On-demand jobs are work you and your agents move forward until it's done." : "Recurring jobs are work an agent repeats on a schedule.",
-      frame: "none",
-      action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: "all" }) }, "Show all jobs") : undefined,
-    });
+    const noMatch = (query) => {
+      if (query) return h(ui.EmptyState, { glyph: "search", title: "No matching jobs", description: `Nothing matched "${query}"${onlyMine ? " in your jobs" : ""}.`, frame: "none",
+        action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: "all" }) }, "Show all jobs") : undefined });
+      // None of theirs, but others have some: the way to those keeps the type they picked. None at all: back to every type.
+      const others = onlyMine ? ofType(goalJobs, filter.type).length : 0;
+      return h(ui.EmptyState, {
+        glyph: "clock",
+        title: others ? `You have no ${kindWords}` : `No ${kindWords} yet`,
+        description: others ? `Your team has ${others}. Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days.`
+          : filter.type === "projects" ? "On-demand jobs are work you and your agents move forward until it's done." : "Recurring jobs are work an agent repeats on a schedule.",
+        frame: "none",
+        action: others ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ whose: "all" }) }, "Show everyone's")
+          : filter.type !== "all" ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all" }) }, onlyMine ? "Show all my jobs" : "Show all jobs") : undefined,
+      });
+    };
     const listGroups = (groups, row) => h(ui.Stack, { gap: 4 }, ...groups.map((group) => group.folded
       ? h(ui.Disclosure, { key: group.key, title: `${group.label} (${group.jobs.length})`, glyph: "clock", defaultOpen: Boolean(search.trim()) || groups.length === 1 },
           h(ui.ListGroup, null, ...group.jobs.map(row)))

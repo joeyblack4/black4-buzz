@@ -78,16 +78,15 @@ test("bad device storage and changes from a second window", () => {
   assert.equal(notify, null);
 });
 
-test("a saved staff Money Map pin stays out of a granted customer's menu and shortcuts", () => {
+test("a pin saved for the map screen Core had shows nowhere, and the other pins stay", () => {
   const grants = ["money-map:view"];
   const staff = { kind: "staff", businessPermissions: { brook: grants } };
   const customer = { kind: "customer", businesses: [{ businessId: "brook", permissions: grants }] };
   const pins = workspacePins(() => ({ getItem: () => '["money-map","jobs"]' }));
   const rows = [...choices, { id: "money-map", label: "Money Map" }];
   const menu = account => workspaceShortcuts(rows.filter(row => workspaceCanSee(account, "brook", row.id)), pins.snapshot(), pins.save);
-  assert.deepEqual(ids(menu(staff).pinned), ["money-map", "jobs"]);
-  assert.deepEqual(ids(menu(customer).pinned), ["jobs"]);
-  assert.equal(ids(menu(customer).rows).includes("money-map"), false);
-  menu(customer).change("money-map");
-  assert.deepEqual(ids(menu(staff).pinned), ["money-map", "jobs"]);
+  for (const account of [staff, customer]) {
+    assert.deepEqual(ids(menu(account).pinned), ["jobs"]);
+    assert.equal(ids(menu(account).rows).includes("money-map"), false);
+  }
 });

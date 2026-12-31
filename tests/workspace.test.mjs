@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -751,12 +751,6 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   scope.dispose();
 });
 
-test("Money Map offers a customer no way into Tools or Data while they're held", () => {
-  const person = { kind: "customer", businesses: [{ ...a, role: "Admin", admin: true, permissions: ["business:view", "business:manage", "connections:view", "connections:manage"] }] };
-  assert.deepEqual(moneyMapLinks(person, a.businessId), { tools: { view: false, manage: false }, loading: false });
-  assert.equal(moneyMapLinks(staff, a.businessId).tools.view, true);
-});
-
 test("a customer who lands on a screen that isn't out yet is told so and sent to the web, and nothing of it is drawn", async () => {
   const sim = harness(admin);
   let page;
@@ -1058,7 +1052,7 @@ test("clicking Reviews from Settings restores the side panel when Buzz drops it 
   assert.equal(moved.opened.length, 1);
 });
 
-test("Core opens its built-in Money Map only for staff with a named business grant", async t => {
+test("the map screen Core had is gone for everyone: an old link says so, whatever the grant", async t => {
   const sim = harness(admin);
   let card, page, panel;
   const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
@@ -1080,10 +1074,12 @@ test("Core opens its built-in Money Map only for staff with a named business gra
   assert.equal(screen().props.title, "This view is unavailable.");
   const staffAccount = { kind: "staff", businessPermissions: { [a.businessId]: ["money-map:view"] } };
   sim.switchTo(a, staffAccount); await tick();
-  assert.equal(row().props.label, "Money Map");
-  const node = screen();
-  assert.equal(node.type(node.props).children[0].type.name, "MoneyMap");
-  // Reuse a tab and a pasted panel link after signing in as a customer who can edit the optional map.
+  assert.equal(row(), undefined, "Business Map is its own plugin");
+  assert.equal(screen().props.title, "This view is unavailable.");
+  // A server that still lists the screen brings nothing back.
+  sim.switchTo(a, { kind: "staff", screens: { [a.businessId]: { views: ["jobs", "money-map"], can: ["money-map:edit"] } } }); await tick();
+  assert.equal(row(), undefined);
+  assert.equal(screen().props.title, "This view is unavailable.");
   sim.switchTo(a, { kind: "customer", businesses: [{ ...a, admin: true, permissions: ["money-map:view", "money-map:edit"] }] });
   await tick();
   assert.equal(row(), undefined);

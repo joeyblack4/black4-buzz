@@ -5,7 +5,7 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
@@ -187,8 +187,8 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-// Money Map is opt-in for each business, including for administrators and
-// staff. Only the signed-in account supplies grants. Platform Control must
+// Business Map is its own plugin (ai.black4.money-map), and reads and saves through Core's sign-in. It is opt-in
+// for each business, including for administrators and staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
   if (typeof businessId !== "string" || !businessId.trim()) return null;
@@ -218,31 +218,25 @@ export function moneyMapAccess(account, businessId) {
 function requireMoneyMapAccess(account, businessId, name) {
   const access = moneyMapAccess(account, businessId);
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
-    throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
+    throw Object.assign(new Error("You don’t have permission for this Business Map action."), { code: "forbidden" });
   }
 }
 
 /** Navigation policy for a selected business. The API authorizes each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
+  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
+  if (view === "money-map") return false;
   if (hasServerScreens(account)) {
     const entry = screenEntry(account, businessId);
     const views = Array.isArray(entry?.views) ? entry.views : [];
     if (!views.length) return false;
     return view == null ? true : views.includes(view);
   }
-  // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
-  if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
   return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
-}
-
-/** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
-export function moneyMapLinks(account, businessId) {
-  return { tools: workspaceCanSee(account, businessId, "tools") ? toolsPermissions(account, businessId) : { view: false, manage: false },
-    loading: workspaceCanSee(account, businessId, "data") && dataPermissions(account, businessId).loading };
 }
 
 /** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
@@ -932,7 +926,7 @@ export function installWorkspace(ctx, options) {
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : (id !== "money-map" && !UNRELEASED_VIEWS.has(id)));
+      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : !UNRELEASED_VIEWS.has(id));
     };
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
@@ -1027,8 +1021,6 @@ export function installWorkspace(ctx, options) {
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
-        "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
@@ -1175,7 +1167,8 @@ export function installWorkspace(ctx, options) {
   // Every row of the menu opens, plus screens reached elsewhere. Buzz refuses a tab that isn't here.
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide"]);
+  // "money-map" is gone, so its old links still open and say so.
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"

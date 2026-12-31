@@ -217,7 +217,7 @@ export function createBlack4AppProvider({
         const checkVisit = () => {
           if (!visit?.current?.businessId || visit !== getWorkspaceVisit?.() ||
               visit.current.businessId !== safeArgs?.businessId || visit.account !== getState()?.account) {
-            throw Object.assign(new Error("Reopen Money Map in the selected business."), { code: "forbidden" });
+            throw Object.assign(new Error("Reopen Business Map in the selected business."), { code: "forbidden" });
           }
           requireMoneyMapAccess(visit.account, visit.current.businessId, name);
         };
@@ -248,7 +248,7 @@ export function createBlack4AppProvider({
         checkVisit();
         const parsed = unwrapAnswer(result);
         if ((parsed?.businessId ?? parsed?.data?.businessId ?? safeArgs.businessId) !== safeArgs.businessId) {
-          throw Object.assign(new Error("Money Map returned a different business."), { code: "forbidden" });
+          throw Object.assign(new Error("Business Map returned a different business."), { code: "forbidden" });
         }
         if (parsed === undefined) {
           const rawText = (result?.content ?? [])

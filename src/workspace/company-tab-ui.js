@@ -184,8 +184,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
       !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
       person.leaving ? null : h(ui.Group, null,
-        person.moneyMapAccess ? h(ui.Row, { title: "Money Map", description: "Access for this business only.",
-          trailing: h(ui.Native, { label: "Money Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
+        person.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: "Access for this business only.",
+          trailing: h(ui.Native, { label: "Business Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
             options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: person.role === "business-viewer" }],
             onChange: value => { void store.setMoneyMapAccess(businessId, person, value); } }) }) : null,
         h(ui.SwitchRow, {
@@ -360,8 +360,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
         ["off", "view", "edit"].includes(myAccess) ? h(ui.Group, null, h(ui.Row, {
-          title: "Your Money Map access", description: "For your staff account at " + businessName + " only.",
-          trailing: h(ui.Native, { label: "Your Money Map access", value: myAccess, disabled: !!state.busy,
+          title: "Your Business Map access", description: "For your staff account at " + businessName + " only.",
+          trailing: h(ui.Native, { label: "Your Business Map access", value: myAccess, disabled: !!state.busy,
             options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit" }],
             onChange: async level => { if ((await store.setOwnStaffMapAccess(businessId, email, level)).ok) renew?.(); } }),
         })) : null,

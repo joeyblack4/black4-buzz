@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation , myWorkRootOf, myWorkJoin, myWorkUrgent, myWorkOlder } from "../plugins/black4/plugin.js";
+import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkStuck, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation , myWorkRootOf, myWorkJoin, myWorkUrgent, myWorkOlder } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -77,23 +77,46 @@ const job = (id, over = {}) => ({ id, name: `Job ${id}`, kind: "project", status
 const data = { goals: [{ id: "g1", path: "goals/growth.md", title: "Growth", jobs: [job("quiet"), job("fresh", { updatedAt: at }), job("theirs", { mine: false }), job("done", { status: "done" }),
   job("held", { sourceThreadUrl: `buzz://message?channel=sales&id=${hex("a")}` })] }], unlinkedJobs: [job("asked", { latestUpdate: { kind: "question", body: "Which?", createdAt: old } })] };
 
-test("a quiet job of theirs should be moving, unless its thread already has a row or it waits on an answer", () => {
+test("a quiet job of theirs is listed as stalled, unless its thread already has a row or it waits on an answer", () => {
   const groups = myWorkGroups({ rows: [row("p2", { pin: 1, thread: thread(hex("c")) }), row("p1", { pin: 0, thread: thread(hex("d")), jobId: "gone" }), row("w"), row("m", { state: "moving", thread: null })], data, now });
   assert.deepEqual([groups.pinned, groups.waiting, groups.moving].map((list) => list.map((item) => item.id)), [["p1", "p2"], ["w"], ["m", "job:quiet"]]);
   assert.equal(groups.waiting[0].job.id, "held");
   assert.equal(groups.waiting[0].goal.title, "Growth");
 });
 
+test("what isn't waiting is moving only while something happens on it and its job can run", () => {
+  const now = Date.now(), ago = (days) => now - days * 24 * 3600_000, stamp = (days) => new Date(ago(days)).toISOString();
+  const item = (over = {}) => ({ job: null, row: null, goals: [], ...over });
+  assert.equal(myWorkStuck(item(), ago(2.9), now), false);
+  assert.equal(myWorkStuck(item(), ago(3.1), now), true, "nothing new for over 3 days");
+  assert.equal(myWorkStuck(item(), 0, now), false, "no known time is not called stuck");
+  assert.equal(myWorkStuck(item({ job: job("j", { health: "blocked", status: "blocked" }) }), now, now), true, "its job can't run");
+  // The thread's own last message counts, so a job nobody updated isn't stuck while people talk about it.
+  const quiet = item({ job: job("j", { updatedAt: stamp(9), createdAt: stamp(9) }), thread: thread(hex("e")) });
+  assert.equal(myWorkStuck(quiet, myWorkAt(quiet), now), true);
+  assert.equal(myWorkStuck(quiet, myWorkAt(quiet, { at: ago(0.1) }), now), false);
+  const rows = [row("busy", { state: "moving", sources: [], updatedAt: stamp(0.2), thread: thread(hex("d")) }), row("still", { state: "moving", sources: [], updatedAt: stamp(15), thread: thread(hex("e")) }), row("pin", { pin: 0, state: "moving", sources: [], updatedAt: stamp(15), thread: thread(hex("f")) })];
+  const groups = myWorkGroups({ rows, data: null, now }), out = (status) => { const one = myWorkFilter(groups, { status }); return [one.pinned, one.stuck, one.moving].map((list) => list.map(({ id }) => id)); };
+  assert.deepEqual(out("all"), [["pin"], ["still"], ["busy"]]);
+  assert.deepEqual(out("stuck"), [["pin"], ["still"], []], "a pinned one is found under the same filter");
+  assert.deepEqual(out("moving"), [[], [], ["busy"]]);
+  assert.deepEqual(myWorkFilter(groups).counts, { any: 3, all: 3, waiting: 0, stuck: 2, moving: 1, proactive: 0 });
+});
+
 test("goal, job and status narrow the lists together, and the counts follow the goal and job", () => {
   const groups = myWorkGroups({ rows: [row("w"), row("plain", { thread: thread(hex("e")), proactive: true }), row("p", { pin: 0, thread: thread(hex("d")), sources: [] })], data, now });
   const by = (filter) => { const out = myWorkFilter(groups, filter); return [out.pinned, out.waiting, out.moving].map((list) => list.map((item) => item.id)); };
-  assert.deepEqual(by({}), [["p"], ["w", "plain"], ["job:quiet"]]);
+  assert.deepEqual(by({}), [["p"], ["w", "plain"], []], "a quiet job isn't moving");
+  assert.deepEqual(myWorkFilter(groups, {}).stuck.map((item) => item.id), ["job:quiet"]);
   assert.deepEqual(by({ status: "waiting" }), [[], ["w", "plain"], []]);
-  assert.deepEqual(by({ status: "moving" }), [["p"], [], ["job:quiet"]]);
+  assert.deepEqual(by({ status: "moving" }), [["p"], [], []]);
+  assert.deepEqual(by({ status: "stuck" }), [[], [], []]);
+  assert.deepEqual(myWorkFilter(groups, { status: "stuck" }).stuck.map((item) => item.id), ["job:quiet"]);
+  assert.deepEqual(myWorkFilter(groups, { status: "moving" }).stuck, []);
   assert.deepEqual(by({ status: "proactive" }), [[], ["plain"], []]);
-  assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], ["job:quiet"]]);
+  assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], []]);
   assert.deepEqual(by({ goal: "goals/growth.md", job: "held" }), [[], ["w"], []]);
-  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { any: 4, all: 1, waiting: 1, moving: 0, proactive: 0 });
+  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { any: 4, all: 1, waiting: 1, stuck: 0, moving: 0, proactive: 0 });
 });
 
 test("a pinned row moves one step or to where it is dropped", () => {

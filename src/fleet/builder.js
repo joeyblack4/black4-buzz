@@ -333,7 +333,7 @@ function agentBuilderScreens(React, sourceInput) {
     const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Works for Black 4 staff"
       : view.worksFor.kind === "team" ? (view.worksFor.places[0] ? `Works for ${view.worksFor.places[0]}` : "Works for the team")
-      : `Works for ${you ? "you" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
+      : `Works for ${bindingOwnerDisplayName(view.worksFor, you)}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
     return h(Stack, { gap: 4 },
       h(InfoCard, { glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user", tone: view.revoked ? undefined : view.worksFor.kind === "team" ? "green" : view.worksFor.kind === "staff" ? "blue" : "purple",
         title, badge: view.status.id === "working" ? undefined : h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },

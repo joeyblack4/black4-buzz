@@ -91,6 +91,12 @@ function bindingWho(email, { people = [], viewerEmail = null, displayName = null
     works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
 }
 
+/** Single display name for a personal agent's owner, shared by "Works for" on the agent's profile and 1h private hints. */
+function bindingOwnerDisplayName(worksFor, you = Boolean(worksFor?.you)) {
+  if (you) return "you";
+  return worksFor?.person?.name ?? worksFor?.chip ?? null;
+}
+
 /** Who the agent works for, in words: { kind, chip, sentence }. */
 function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
   const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
@@ -515,19 +521,33 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
+  const empty = { supported: false, businessBindingsComplete: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
   const client = bindingsClient(call);
   let bindings = [];
+  let businessBindingsComplete = false;
+  let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
       bindings = await client.listAll(businessId ? { businessId } : {});
+      businessBindingsComplete = true;
     } else {
-      const queries = [client.list({})];
-      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
-      const lists = await Promise.all(queries);
+      const ownPromise = client.list({});
+      let businessPromise = null;
+      if (businessId && viewer.admin) {
+        businessPromise = client.list({ businessId }).then(
+          (rows) => ({ ok: true, rows }),
+          () => ({ ok: false, rows: [] }),
+        );
+      }
+      const ownRows = await ownPromise;
+      const businessResult = businessPromise ? await businessPromise : null;
+      if (businessResult) {
+        businessBindingsComplete = businessResult.ok;
+        businessBindingsFailed = !businessResult.ok;
+      }
       const seen = new Map();
-      for (const rows of lists) {
+      for (const rows of [ownRows, ...(businessResult?.ok ? [businessResult.rows] : [])]) {
         for (const row of rows) {
           if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
         }
@@ -611,6 +631,8 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
+    businessBindingsComplete,
+    businessBindingsFailed,
     bindings,
     people: [...peopleByEmail.values()],
     tools,
@@ -634,4 +656,4 @@ function bindingShouldUpdate(prev, next) {
   return true;
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingOwnerDisplayName, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };

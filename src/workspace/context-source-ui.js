@@ -72,8 +72,10 @@ function contextSourceScreens(React, store) {
     });
     const body = permissions.connect && openExternal
       ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
-      : h(ui.Notice, { title: "Link a folder" },
-          ui.Line(`Linking a folder is for an administrator of ${businessName}. Ask an admin or Black 4 staff.`));
+      : h(ui.EmptyState, {
+          glyph: "link", title: "An administrator links folders", frame: "none",
+          description: `Ask an administrator of ${businessName}, or Black 4 staff.`,
+        });
     return h(ui.Subview, { header }, h(ui.PanelBody, null, body));
   }
 

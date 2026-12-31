@@ -26303,8 +26303,10 @@ function contextSourceScreens(React, store) {
     });
     const body = permissions.connect && openExternal
       ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
-      : h(ui.Notice, { title: "Link a folder" },
-          ui.Line(`Linking a folder is for an administrator of ${businessName}. Ask an admin or Black 4 staff.`));
+      : h(ui.EmptyState, {
+          glyph: "link", title: "An administrator links folders", frame: "none",
+          description: `Ask an administrator of ${businessName}, or Black 4 staff.`,
+        });
     return h(ui.Subview, { header }, h(ui.PanelBody, null, body));
   }
 
@@ -27714,6 +27716,7 @@ function contextScreens(React, store, helpers = {}) {
       setSourceOpen(false);
     };
 
+    const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
       setSourceOpen(true);
     };
@@ -27795,7 +27798,7 @@ function contextScreens(React, store, helpers = {}) {
           key: `source:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) },
+          permissions: sourcePermissions,
           onBack: () => setSourceOpen(false),
           openExternal,
           onCopyLink,
@@ -27830,7 +27833,7 @@ function contextScreens(React, store, helpers = {}) {
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        { label: "Link a folder", onSelect: openSource },
+        ...(sourcePermissions.connect && openExternal ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [

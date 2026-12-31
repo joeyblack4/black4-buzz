@@ -91,7 +91,7 @@ test("an admin links a SharePoint or Google Drive folder on Black 4's own page i
     { businessId: "alpine", businessName: "Alpine Bakery", permissions: viewer, openExternal: () => assert.fail("a viewer opens nothing") },
   );
   const viewerText = await viewed.text();
-  assert.match(viewerText, /Linking a folder is for an administrator of Alpine Bakery/);
+  assert.match(viewerText, /An administrator links folders.*Ask an administrator of Alpine Bakery/s);
   assert.doesNotMatch(viewerText, /Link a (?:SharePoint|Google Drive) folder/);
   assert.doesNotMatch(viewerText, /Connect SharePoint/);
   assert.equal(calls.length, 1, "a viewer's screen asks Black 4 nothing");

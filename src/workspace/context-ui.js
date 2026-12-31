@@ -1401,6 +1401,7 @@ function contextScreens(React, store, helpers = {}) {
       setSourceOpen(false);
     };
 
+    const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
       setSourceOpen(true);
     };
@@ -1482,7 +1483,7 @@ function contextScreens(React, store, helpers = {}) {
           key: `source:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) },
+          permissions: sourcePermissions,
           onBack: () => setSourceOpen(false),
           openExternal,
           onCopyLink,
@@ -1517,7 +1518,7 @@ function contextScreens(React, store, helpers = {}) {
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        { label: "Link a folder", onSelect: openSource },
+        ...(sourcePermissions.connect && openExternal ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [

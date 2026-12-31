@@ -669,14 +669,16 @@ export function installWorkspace(ctx, options) {
       };
       const changes = changeMarks(scopedSync);
       const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
-      // A key goes to the business on screen only, the same as every other change here.
-      const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
+      // A key or Buzz invite goes to the business on screen only, the same as every other change here.
+      const scopedClient = (fn) => typeof fn !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
         here();
-        const answer = await options.toolKey(businessId, ...rest);
+        const answer = await fn(businessId, ...rest);
         here();
         return answer;
       };
+      const toolKey = scopedClient(options.toolKey);
+      const replaceBuzzInvite = scopedClient(options.replaceBuzzInvite);
       const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
       // Tools lists who can use each one, so it reads people again once they change here.
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
@@ -684,7 +686,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), buzz: companyBuzzStore(invoke, { replaceInvite: replaceBuzzInvite }), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -1015,7 +1017,7 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
@@ -1081,7 +1083,8 @@ export function installWorkspace(ctx, options) {
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
           details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }) } }).CompanyView,
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";

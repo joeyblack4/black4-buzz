@@ -5554,9 +5554,11 @@ export const NATIVE_SELECT = false;
 //
 // It must run at a module's top level and inside a plugin's apply(), so it
 // stores no state on React. Cordis exposes optional services via reflect.
+/** @param {BuzzContext} ctx */
 function bindBuzzUi(ctx) {
   const controls = ctx.reflect?.get?.("ui");
-  if (controls && ctx.react) (buzzUi.hosts ??= new WeakMap()).set(ctx.react, controls);
+  const ui = /** @type {any} */ (buzzUi);
+  if (controls && ctx.react) (ui.hosts ??= new WeakMap()).set(ctx.react, controls);
 }
 
 /** Each part takes what Buzz's component takes, in Buzz's names.
@@ -5611,7 +5613,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
-  const buzzControls = buzzUi.hosts?.get(React) ?? {};
+  const uiState = /** @type {any} */ (buzzUi);
+  const buzzControls = uiState.hosts?.get(React) ?? {};
   // The public API filters unknown props. Preserve DOM-only behavior (refs,
   // keyboard shortcuts, focus and event handlers) on the compatibility path.
   const accepts = (props, keys) => Object.keys(props).every(key => props[key] == null || keys.includes(key));
@@ -5619,7 +5622,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const isolated = child => h("span", { onClick: stop, onDoubleClick: stop, onPointerDown: stop, onKeyDown: stop }, child);
   const Fragment = React.Fragment;
   // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
-  const frames = (buzzUi.frames ??= new WeakMap());
+  const frames = (uiState.frames ??= new WeakMap());
   if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
   const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -7088,7 +7091,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** Lines stacked inside a row's label. */
   const Lines = (...lines) => h("span", { className: "grid gap-1" }, ...lines);
   /** A status or alert line, as Builderlab's sign-in writes it. */
-  const Line = (text, { role, id, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
+  const Line = (text, { role = undefined, id = undefined, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
   /** Pre-formatted text (the file viewer's). */
   const Pre = (text) => h("pre", { style: { margin: 0, fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)",
     whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "18rem", overflow: "auto" } }, text);

@@ -41,7 +41,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     return { accessOk, stale: false, access: accessOk ? access.value : null };
   }
 
-  /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
+  /** Which data areas there are and who is limited to some. Read by the screen that changes them, and by a person's page to name the ones they're limited to. */
   async function loadDataAccess(businessId, { force = false } = {}) {
     const s = stateOf(businessId);
     if (s.dataAccess && !force) return;

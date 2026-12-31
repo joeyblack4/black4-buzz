@@ -34132,7 +34132,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     return { accessOk, stale: false, access: accessOk ? access.value : null };
   }
 
-  /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
+  /** Which data areas there are and who is limited to some. Read by the screen that changes them, and by a person's page to name the ones they're limited to. */
   async function loadDataAccess(businessId, { force = false } = {}) {
     const s = stateOf(businessId);
     if (s.dataAccess && !force) return;
@@ -34714,14 +34714,18 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const selectedSignIn = signIns.find((m) => m.userId === inspectUserId) ?? null;
     const editTargetId = selectedSignIn?.id ?? person.id;
     const canEditTools = !person.leaving && selectedSignIn?.status !== "removal_pending";
+    // The answer names data areas by id; their names come from the business's data settings, read only for someone who is limited to some.
+    const areaIds = access?.active && access.data.known && Array.isArray(access.data.areas) ? access.data.areas : [];
     const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
+    const areaTitle = !areaIds.length ? "No data areas" : areaIds.every((id) => areaLabels.has(id)) ? areaIds.map((id) => areaLabels.get(id)).join(", ") : `${areaIds.length} data area${areaIds.length === 1 ? "" : "s"}`;
+    React.useEffect(() => { if (areaIds.length) void store.loadDataAccess(businessId); }, [businessId, areaIds.length > 0]);
 
     if (!inspectUserId || entry?.unsupported) return null;
 
     return h(ui.Stack, { gap: 3 },
       h(ui.SectionTitle, {
         title: person.you ? "What you see in Black 4" : "What they see in Black 4",
-        subtitle: "Every screen, tool and data area from Platform Control, and why.",
+        subtitle: "Every screen, tool and data area, and why.",
       }),
       signIns.length > 1
         ? h(ui.SegmentedField, {
@@ -34776,11 +34780,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                   h(ui.SectionTitle, { title: "Data" }),
                   access.data.known
                     ? h(ui.Group, null, h(ui.Row, {
-                        title: access.data.areas === "all"
-                          ? "All data areas"
-                          : Array.isArray(access.data.areas) && access.data.areas.length
-                            ? access.data.areas.map((id) => areaLabels.get(id) ?? id).join(", ")
-                            : "No data areas",
+                        title: access.data.areas === "all" ? "All data areas" : areaTitle,
                         description: access.data.why,
                         trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
                       }))

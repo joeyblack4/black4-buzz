@@ -304,7 +304,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
-        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving, from Buzz, Reviews and Jobs. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
+        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("stuck", "Stuck"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),

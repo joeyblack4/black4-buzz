@@ -1,8 +1,9 @@
 // Taking approved work off Not finished when nobody wants it any more. The approval and what an agent reported stay on
 // record under Decided; only the work left to do ends, for good. Black 4 decides who may, and refuses one being run now.
 
-/** A change that ran, or may have run, still owes a report on what is live, so it never goes this way. */
-const reviewRemovable = (entry) => !["running", "ran", "uncertain"].includes(entry.attempt);
+/** Only work Black 4 says was never sent (`attempt` null). A change that ran, or may have run, still owes a report on what
+ * is live; an answer that doesn't say counts as that. Black 4 checks again when it is removed. */
+const reviewRemovable = (entry) => entry.attempt === null;
 
 /** `store.withdraw` takes them off; `refresh` then reads what comes next in the list. */
 function reviewRemoval(React, store, { ui, refresh }) {
@@ -30,8 +31,11 @@ function reviewRemoval(React, store, { ui, refresh }) {
       setStep(null);
     };
     const count = chosen.length;
+    // Started is an agent's word: Black 4 has no record of what it did, so the person hears that before removing.
+    const started = chosen.filter((entry) => entry.status === "in_progress").length;
+    const startedSays = !started ? "" : count === 1 ? " An agent had started it, so some of it may already be live." : ` An agent had started ${started} of them, so some of that may already be live.`;
     const bar = !count ? null
-      : step ? h(ui.DecisionBar, { stacked: true, status: ui.Line(busy ? `Removing ${count}…` : `Remove ${count === 1 ? `“${chosen[0].title}”` : `these ${count}`}? No agent will do ${count === 1 ? "it" : "them"}, and you can't undo this. The approval stays on record under Decided.`) },
+      : step ? h(ui.DecisionBar, { stacked: true, status: ui.Line(busy ? `Removing ${count}…` : `Remove ${count === 1 ? `“${chosen[0].title}”` : `these ${count}`}? No agent will do ${count === 1 ? "it" : "them"}, and you can't undo this.${startedSays} The approval stays on record under Decided.`) },
         h(ui.Actions, null,
           h(ui.Button, { key: "remove", variant: "destructive", loading: busy, onClick: () => void send() }, `Remove ${count}`),
           h(ui.Button, { key: "cancel", variant: "outline", disabled: busy, onClick: () => setStep(null) }, "Cancel")))

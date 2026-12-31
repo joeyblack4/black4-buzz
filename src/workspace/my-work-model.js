@@ -204,9 +204,9 @@ function myWorkStalled(jobs, now) {
 /** The threads a job names: where it is being talked about now, and where it started. */
 const myWorkJobThreads = (job) => [job.nextStep?.threadUrl, job.sourceThreadUrl].map(workParseBuzzLink).filter((link) => link?.messageId).map((link) => myWorkKey({ channelId: link.channelId, rootId: link.messageId }));
 
-/** Not waiting on this person and not moving either: a job of theirs that stalled or can't run, or anything with nothing new for days.
+/** Not waiting on this person and not moving either: a job that needs attention, or anything with nothing new for days.
  * `at`: when something last happened on it (myWorkAt). One with no known time isn't called stuck. */
-export const myWorkStuck = (item, at, now = Date.now()) => item.stalled === true || (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
+export const myWorkStuck = (item, at, now = Date.now()) => (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
 
 /** The three lists. A job with a row of its own, or whose thread has one, is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
@@ -238,7 +238,7 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: [...items.filter((item) => item.row.pin === null && !moves(item)), ...loose.map((job) => ofJob(job, { waits: true }))],
-    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job, { stalled: true }))],
+    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job))],
   };
 }
 

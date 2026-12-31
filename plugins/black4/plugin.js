@@ -8973,7 +8973,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
       && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
-      why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
+      // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
+      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
       total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
@@ -10010,7 +10011,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     await Promise.all(Array.from({ length: REVIEW_PARALLEL }, async () => {
       for (let entry = waiting.shift(); entry && at === epoch; entry = waiting.shift()) {
         try {
-          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
+          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, onlyIfNotRun: true, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
           if (data?.withdrawn !== true || data.assetId !== entry.assetId || data.itemKey !== entry.key) throw new Error("Black 4 didn't confirm it. Try again.");
           gone.push(entry);
         } catch (error) { left.push({ entry, why: plain(error?.message ?? error, 200) }); }
@@ -11525,6 +11526,7 @@ function reviewScreens(React, store, bridge) {
     const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
+    const able = removal ? stuck.entries.filter(removal.can) : []; // what couldn't finish and can be removed
     const lane = (label, { entries, total: count }) => (entries.length ? h(Stack, { key: label, gap: 2 },
       h(ListGroup, { label, count }, ...entries.map((entry) => {
         const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
@@ -11536,8 +11538,8 @@ function reviewScreens(React, store, bridge) {
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
     if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
     return h(Stack, { gap: 4 },
-      Note(removal ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
-      removal && stuck.entries.length > 1 && stuck.entries.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(stuck.entries) }, `Select the ${stuck.entries.length} that couldn't finish`)) : null,
+      Note(removal && [...stuck.entries, ...open.entries].some(removal.can) ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
+      able.length > 1 && able.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(able) }, able.length === stuck.entries.length ? `Select the ${able.length} that couldn't finish` : `Select the ${able.length} that never ran`)) : null,
       lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
   }
 
@@ -12643,8 +12645,9 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
 // Taking approved work off Not finished when nobody wants it any more. The approval and what an agent reported stay on
 // record under Decided; only the work left to do ends, for good. Black 4 decides who may, and refuses one being run now.
 
-/** A change that ran, or may have run, still owes a report on what is live, so it never goes this way. */
-const reviewRemovable = (entry) => !["running", "ran", "uncertain"].includes(entry.attempt);
+/** Only work Black 4 says was never sent (`attempt` null). A change that ran, or may have run, still owes a report on what
+ * is live; an answer that doesn't say counts as that. Black 4 checks again when it is removed. */
+const reviewRemovable = (entry) => entry.attempt === null;
 
 /** `store.withdraw` takes them off; `refresh` then reads what comes next in the list. */
 function reviewRemoval(React, store, { ui, refresh }) {
@@ -12672,8 +12675,11 @@ function reviewRemoval(React, store, { ui, refresh }) {
       setStep(null);
     };
     const count = chosen.length;
+    // Started is an agent's word: Black 4 has no record of what it did, so the person hears that before removing.
+    const started = chosen.filter((entry) => entry.status === "in_progress").length;
+    const startedSays = !started ? "" : count === 1 ? " An agent had started it, so some of it may already be live." : ` An agent had started ${started} of them, so some of that may already be live.`;
     const bar = !count ? null
-      : step ? h(ui.DecisionBar, { stacked: true, status: ui.Line(busy ? `Removing ${count}…` : `Remove ${count === 1 ? `“${chosen[0].title}”` : `these ${count}`}? No agent will do ${count === 1 ? "it" : "them"}, and you can't undo this. The approval stays on record under Decided.`) },
+      : step ? h(ui.DecisionBar, { stacked: true, status: ui.Line(busy ? `Removing ${count}…` : `Remove ${count === 1 ? `“${chosen[0].title}”` : `these ${count}`}? No agent will do ${count === 1 ? "it" : "them"}, and you can't undo this.${startedSays} The approval stays on record under Decided.`) },
         h(ui.Actions, null,
           h(ui.Button, { key: "remove", variant: "destructive", loading: busy, onClick: () => void send() }, `Remove ${count}`),
           h(ui.Button, { key: "cancel", variant: "outline", disabled: busy, onClick: () => setStep(null) }, "Cancel")))
@@ -36692,9 +36698,9 @@ function myWorkStalled(jobs, now) {
 /** The threads a job names: where it is being talked about now, and where it started. */
 const myWorkJobThreads = (job) => [job.nextStep?.threadUrl, job.sourceThreadUrl].map(workParseBuzzLink).filter((link) => link?.messageId).map((link) => myWorkKey({ channelId: link.channelId, rootId: link.messageId }));
 
-/** Not waiting on this person and not moving either: a job of theirs that stalled or can't run, or anything with nothing new for days.
+/** Not waiting on this person and not moving either: a job that needs attention, or anything with nothing new for days.
  * `at`: when something last happened on it (myWorkAt). One with no known time isn't called stuck. */
-export const myWorkStuck = (item, at, now = Date.now()) => item.stalled === true || (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
+export const myWorkStuck = (item, at, now = Date.now()) => (!!item.job && workNeedsAttention(item.job)) || (at > 0 && now - at > MY_WORK_QUIET_MS);
 
 /** The three lists. A job with a row of its own, or whose thread has one, is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
@@ -36726,7 +36732,7 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: [...items.filter((item) => item.row.pin === null && !moves(item)), ...loose.map((job) => ofJob(job, { waits: true }))],
-    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job, { stalled: true }))],
+    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job))],
   };
 }
 
@@ -37594,7 +37600,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
-        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving, from Buzz, Reviews and Jobs. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
+        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("stuck", "Stuck"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),

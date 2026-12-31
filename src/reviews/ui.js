@@ -899,6 +899,7 @@ function reviewScreens(React, store, bridge) {
     const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
+    const able = removal ? stuck.entries.filter(removal.can) : []; // what couldn't finish and can be removed
     const lane = (label, { entries, total: count }) => (entries.length ? h(Stack, { key: label, gap: 2 },
       h(ListGroup, { label, count }, ...entries.map((entry) => {
         const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
@@ -910,8 +911,8 @@ function reviewScreens(React, store, bridge) {
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
     if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
     return h(Stack, { gap: 4 },
-      Note(removal ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
-      removal && stuck.entries.length > 1 && stuck.entries.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(stuck.entries) }, `Select the ${stuck.entries.length} that couldn't finish`)) : null,
+      Note(removal && [...stuck.entries, ...open.entries].some(removal.can) ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
+      able.length > 1 && able.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(able) }, able.length === stuck.entries.length ? `Select the ${able.length} that couldn't finish` : `Select the ${able.length} that never ran`)) : null,
       lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
   }
 

@@ -352,7 +352,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
       && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
-      why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
+      // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
+      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
       total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
@@ -1389,7 +1390,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     await Promise.all(Array.from({ length: REVIEW_PARALLEL }, async () => {
       for (let entry = waiting.shift(); entry && at === epoch; entry = waiting.shift()) {
         try {
-          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
+          const { data } = answer(await call("withdraw_review_item", { businessId: entry.businessId, assetId: entry.assetId, version: entry.version, itemKey: entry.key, onlyIfNotRun: true, reason: REVIEW_REMOVE_REASON }, { timeoutMs }));
           if (data?.withdrawn !== true || data.assetId !== entry.assetId || data.itemKey !== entry.key) throw new Error("Black 4 didn't confirm it. Try again.");
           gone.push(entry);
         } catch (error) { left.push({ entry, why: plain(error?.message ?? error, 200) }); }

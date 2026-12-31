@@ -1091,6 +1091,32 @@ test("the map screen Core had is gone for everyone: an old link says so, whateve
   assert.equal(screen().props.title, "This view is unavailable.");
 });
 
+test("Team Agents and How it works open beside chat when Black 4 lists the screens itself", async t => {
+  const sim = harness(admin);
+  let page;
+  const ctx = { ...sim.ctx, pages: { register(p) { if (p.id === "workspace") page = p; } }, effect() {}, panels: { register() {} },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => ({ current: null }), useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null, call: async () => ({ businesses: [a, b] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const screen = (tab) => page.component({ route: { params: { tab, business: a.businessId } }, compact: true });
+  // The exact list Platform Control sends: neither page is on it.
+  const views = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "roadmap", "you"];
+  for (const kind of ["staff", "customer"]) {
+    sim.switchTo(a, { kind, businesses: [a], screens: { [a.businessId]: { views, can: [] } } }); await tick();
+    for (const tab of ["agents", "guide"]) {
+      assert.notEqual(screen(tab).props.title, "This view is unavailable.", `${kind} ${tab}`);
+      assert.equal(screen(tab).props.params.tab, tab);
+    }
+    assert.equal(screen("money-map").props.title, "This view is unavailable.");
+  }
+  // Someone with no screens in this business still gets nothing.
+  sim.switchTo(a, { kind: "customer", businesses: [a], screens: { [a.businessId]: { views: [], can: [] } } }); await tick();
+  for (const tab of ["agents", "guide"]) assert.notEqual(screen(tab)?.props?.params?.tab, tab);
+});
+
 test("workspace links fit Buzz's small preview rail and keep their open and dismiss actions", async () => {
   const sim = harness();
   const previews = [], effects = [];

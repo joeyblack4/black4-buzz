@@ -37,7 +37,7 @@ function companyPersonAccess(React, store, { staff = false, viewerEmail = null }
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: person.you ? "Data you can read" : "Data they can read", subtitle: "Only from the tools above." }),
       h(ui.ChoiceCards, { label: "Data they can read", value: way, disabled, onChange: choose, options: [
-        { id: "inherit", title: data.from === "groups" ? "What their groups get" : "Same as the company", description: accessDataSelectionWords(data.inherited, dataAccess.areas), disabled: !mine.all && way !== "inherit" },
+        { id: "inherit", title: data.from === "groups" ? "What their teams get" : "Same as the company", description: accessDataSelectionWords(data.inherited, dataAccess.areas), disabled: !mine.all && way !== "inherit" },
         { id: "areas", title: "Only the areas you pick", description: "Choose them below." },
         { id: "all", title: "All data", description: mine.all ? "Including data nobody has sorted yet." : "Only someone who can read all data can choose this.", disabled: !mine.all && way !== "all" }] }),
       way !== "areas" ? null : h(ui.Stack, { gap: 3 }, ...accessAreasBySource(shown).map((source) => h(ui.ListGroup, { key: source.source, label: source.label }, ...source.areas.map((area) => {
@@ -73,6 +73,9 @@ function companyPersonAccess(React, store, { staff = false, viewerEmail = null }
         : h(DataPicker, { person, data, tools, dataAccess, value: area, onChange: setData, disabled: busy || paused }),
       h(Problem, { state }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || paused || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+        !paused && !beyond.length && person.userId
+          ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
+          : null,
         small("Cancel", () => open({ person: person.id }), { variant: "ghost", disabled: busy })));
   };
 }

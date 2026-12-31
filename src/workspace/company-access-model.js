@@ -209,11 +209,11 @@ function accessFormatExport(record, format = "json") {
   return { text: JSON.stringify(record, null, 2), mime: "application/json;charset=utf-8", ext: "json", filename: `${slug}-record.json` };
 }
 
-/** Validate a group draft before saving. Returns error string or "". */
+/** Validate a team draft before saving. Returns error string or "". */
 function accessGroupProblem({ name } = {}) {
   const trimmed = String(name ?? "").trim();
-  if (!trimmed) return "Give the group a name, like Sales or Finance.";
-  if (trimmed.length > 80) return "Keep the group name under 80 characters.";
+  if (!trimmed) return "Give the team a name, like Sales or Finance.";
+  if (trimmed.length > 80) return "Keep the team name under 80 characters.";
   return "";
 }
 

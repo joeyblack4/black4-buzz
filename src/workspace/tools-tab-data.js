@@ -372,6 +372,31 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       // Said beside the setting, which can be far below where the screen's own messages are.
       return result.ok && result.value ? { ok: true } : { ok: false, problem };
     },
+    /** Grants or updates one named selected-tool team's access level for a connected tool. */
+    setTeamToolAccess: (businessId, group, connectionId, levelId) => change(businessId, `team-tool:${group.groupId}:${connectionId}`, async (s) => {
+      const next = companySetLevel({
+        all: false,
+        allowed: Array.isArray(group.allowed) ? group.allowed : [],
+        readOnly: Array.isArray(group.readOnly) ? group.readOnly : [],
+        warehouseOnly: Array.isArray(group.warehouseOnly) ? group.warehouseOnly : [],
+      }, connectionId, levelId);
+      try {
+        await ask("set_access_group", {
+          businessId,
+          groupId: group.groupId,
+          name: group.name,
+          all: false,
+          allowed: next.allowed,
+          readOnly: next.readOnly,
+          warehouseOnly: next.warehouseOnly,
+          members: Array.isArray(group.members) ? group.members : [],
+          ...(Array.isArray(group.labels) ? { labels: group.labels } : {}),
+        });
+      } finally {
+        await loadPeople(businessId, { force: true });
+      }
+      s.notice = { tone: "done", text: `Updated ${group.name}'s access.` };
+    }),
     disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }

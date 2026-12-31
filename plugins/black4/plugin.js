@@ -35161,9 +35161,11 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       ask("list_access_requests", { businessId }),
       ask("list_agent_bindings", { businessId }),
     ]);
-    if (read !== s.reading) return;
-    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
-    else {
+    if (read !== s.reading) return { accessOk: false, stale: true, access: null };
+    let accessOk = false;
+    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) {
+      s.access = access.value; s.error = null; accessOk = true;
+    } else {
       const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
       s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
     }
@@ -35172,6 +35174,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
     else s.bindingsError = null;
     emit();
+    return { accessOk, stale: false, access: accessOk ? access.value : null };
   }
 
   /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
@@ -35193,10 +35196,10 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
-    await load(businessId);
+    const refreshed = await load(businessId);
     s.busy = null; emit();
     try { onChange(businessId); } catch {}
-    return outcome;
+    return { ...outcome, refreshed };
   }
 
   return {
@@ -35341,18 +35344,38 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
         }
       });
       if (!result.ok) return result;
-      const revokedIds = new Set(revoked.map((entry) => entry.id));
-      const knownIds = new Set([...(person.memberIds ?? []), ...targets.map((entry) => entry.id)].filter(Boolean));
-      const otherRetained = (s.access?.memberships ?? []).filter((m) =>
-        m?.id && !revokedIds.has(m.id) && !companyIsAgentMembership(m)
+      const freshAccess = result.refreshed?.accessOk ? result.refreshed.access : null;
+      if (!freshAccess) {
+        const failedLabels = [...new Set(failed.map((entry) => entry.email || entry.id).filter(Boolean))];
+        const reasons = [...new Set(failed.map((entry) => entry.text).filter(Boolean))];
+        const suffix = reasons.length ? ` (${reasons.join(" ")})` : "";
+        s.notice = {
+          tone: "problem",
+          text: failedLabels.length
+            ? `${failedLabels.join(", ")} could not be removed${suffix}. Black 4 couldn't refresh the list to confirm whether ${person.name} still has access. Refresh to check.`
+            : `Black 4 sent the removal for ${person.name}, but couldn't refresh the list to confirm whether they still have access. Refresh to check.`,
+        };
+        emit();
+        return { ok: false, unconfirmed: true, ...(failedLabels.length ? { retained: failedLabels } : {}), failed };
+      }
+      const knownIds = new Set([
+        ...(person.memberIds ?? []),
+        ...(Array.isArray(person.memberships) ? person.memberships.map((m) => m?.id) : []),
+        ...targets.map((entry) => entry.id),
+        person.id,
+      ].filter(Boolean));
+      const retained = freshAccess.memberships.filter((m) =>
+        m?.id && !companyIsAgentMembership(m)
         && m.status !== "inactive" && m.status !== "removal_pending"
         && ((person.personId && m.personId === person.personId) || knownIds.has(m.id)));
-      if (failed.length || otherRetained.length) {
+      if (failed.length || retained.length) {
+        const retainedIds = new Set(retained.map((m) => m.id));
+        const actuallyRemoved = revoked.filter((entry) => !retainedIds.has(entry.id));
         const retainedLabels = [...new Set([
           ...failed.map((entry) => entry.email || entry.id),
-          ...otherRetained.map((m) => m.email || m.id),
+          ...retained.map((m) => m.email || m.id),
         ].filter(Boolean))];
-        const removedLabels = [...new Set(revoked.map((entry) => entry.email || entry.id).filter(Boolean))];
+        const removedLabels = [...new Set(actuallyRemoved.map((entry) => entry.email || entry.id).filter(Boolean))];
         const reasons = [...new Set(failed.map((entry) => entry.text).filter(Boolean))];
         const verb = retainedLabels.length === 1 ? "still has access" : "still have access";
         const prefix = removedLabels.length ? `Removed ${removedLabels.join(", ")}, but ` : "";

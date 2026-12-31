@@ -138,7 +138,14 @@ test("an older read never replaces what a later one found", async () => {
 });
 
 test("removing someone names the jobs that keep running", async () => {
-  const { store, named } = rig({ revoke_customer_access: { offboarding: { jobsTheyOwn: [{ jobId: "1", name: "Monday report", shared: false }] } } });
+  let members = access().memberships;
+  const { store, named } = rig({
+    list_customer_access: () => access({ memberships: members }),
+    revoke_customer_access: ({ membershipId }) => {
+      if (membershipId) members = members.filter((m) => m.id !== membershipId);
+      return { offboarding: { jobsTheyOwn: [{ jobId: "1", name: "Monday report", shared: false }] } };
+    },
+  });
   await store.remove("larkfield", { id: "om_sam", name: "Sam Lee" });
   assert.deepEqual(named("revoke_customer_access"), [{ businessId: "larkfield", membershipId: "om_sam" }]);
   assert.match(store.stateOf("larkfield").notice.text, /Monday report/);
@@ -501,4 +508,61 @@ test("removing a person with multiple sign-ins revokes every membership, reports
   assert.equal(retainedRig.store.stateOf("larkfield").notice.tone, "problem");
   assert.match(retainedRig.store.stateOf("larkfield").notice.text, /pat\.alt@larkfield\.example still has access/);
   assert.doesNotMatch(retainedRig.store.stateOf("larkfield").notice.text, /no longer has access/);
+
+  // 5. Both revokes succeed, yet the refreshed list still returns the second ID active -> NEVER excludes acknowledged IDs or claims all access gone.
+  let ackListCalls = 0;
+  const ackRetainedRig = rig({
+    list_customer_access: () => {
+      ackListCalls += 1;
+      return access({
+        memberships: ackListCalls === 1
+          ? twoSignIns()
+          : twoSignIns().filter((m) => m.id !== "om_pat_1"),
+      });
+    },
+    revoke_customer_access: {},
+  });
+  await ackRetainedRig.store.load("larkfield");
+  const ackPat = companyPeople(ackRetainedRig.store.stateOf("larkfield").access, "admin@larkfield.example").people.find((p) => p.personId === "per_pat");
+  const ackResult = await ackRetainedRig.store.remove("larkfield", ackPat);
+  assert.equal(ackResult.ok, false);
+  assert.deepEqual(ackResult.retained, ["pat.alt@larkfield.example"]);
+  assert.equal(ackRetainedRig.store.stateOf("larkfield").notice.tone, "problem");
+  assert.match(ackRetainedRig.store.stateOf("larkfield").notice.text, /Removed pat@larkfield\.example, but pat\.alt@larkfield\.example still has access\./);
+  assert.doesNotMatch(ackRetainedRig.store.stateOf("larkfield").notice.text, /no longer has access/);
+
+  // 6. Both revokes succeed, but the post-revoke refresh fails (or returns invalid data) leaving stale cached data -> reports uncertainty and never claims all access gone.
+  let failRefreshCalls = 0;
+  const failedRefreshRig = rig({
+    list_customer_access: () => {
+      failRefreshCalls += 1;
+      if (failRefreshCalls === 1) return access({ memberships: twoSignIns() });
+      return offline();
+    },
+    revoke_customer_access: {},
+  });
+  await failedRefreshRig.store.load("larkfield");
+  const refreshPat = companyPeople(failedRefreshRig.store.stateOf("larkfield").access, "admin@larkfield.example").people.find((p) => p.personId === "per_pat");
+  const refreshFailResult = await failedRefreshRig.store.remove("larkfield", refreshPat);
+  assert.equal(refreshFailResult.ok, false);
+  assert.equal(refreshFailResult.unconfirmed, true);
+  assert.equal(failedRefreshRig.store.stateOf("larkfield").notice.tone, "problem");
+  assert.match(failedRefreshRig.store.stateOf("larkfield").notice.text, /couldn't refresh the list to confirm whether they still have access/i);
+  assert.doesNotMatch(failedRefreshRig.store.stateOf("larkfield").notice.text, /no longer has access/);
+
+  let invalidRefreshCalls = 0;
+  const invalidRefreshRig = rig({
+    list_customer_access: () => {
+      invalidRefreshCalls += 1;
+      if (invalidRefreshCalls === 1) return access({ memberships: twoSignIns() });
+      return { memberships: null };
+    },
+    revoke_customer_access: {},
+  });
+  await invalidRefreshRig.store.load("larkfield");
+  const invalidPat = companyPeople(invalidRefreshRig.store.stateOf("larkfield").access, "admin@larkfield.example").people.find((p) => p.personId === "per_pat");
+  const invalidResult = await invalidRefreshRig.store.remove("larkfield", invalidPat);
+  assert.equal(invalidResult.ok, false);
+  assert.equal(invalidResult.unconfirmed, true);
+  assert.doesNotMatch(invalidRefreshRig.store.stateOf("larkfield").notice.text, /no longer has access/);
 });

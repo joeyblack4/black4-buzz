@@ -216,7 +216,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
             : `Black 4 sent the removal for ${person.name}, but couldn't refresh the list to confirm whether they still have access. Refresh to check.`,
         };
         emit();
-        return { ok: false, unconfirmed: true, ...(failedLabels.length ? { retained: failedLabels } : {}), failed };
+        return { ok: false, unconfirmed: true, failed };
       }
       const knownIds = new Set([
         ...(person.memberIds ?? []),
@@ -231,18 +231,29 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       if (failed.length || retained.length) {
         const retainedIds = new Set(retained.map((m) => m.id));
         const actuallyRemoved = revoked.filter((entry) => !retainedIds.has(entry.id));
-        const retainedLabels = [...new Set([
-          ...failed.map((entry) => entry.email || entry.id),
-          ...retained.map((m) => m.email || m.id),
-        ].filter(Boolean))];
+        const activeRetainedLabels = [...new Set(retained.map((m) => m.email || m.id).filter(Boolean))];
+        const failedActive = failed.filter((entry) => retainedIds.has(entry.id));
+        const failedInactive = failed.filter((entry) => !retainedIds.has(entry.id));
+        const unconfirmedLabels = [...new Set(failedInactive.map((entry) => entry.email || entry.id).filter(Boolean))];
+        if (!retained.length) {
+          const reasons = [...new Set(failedInactive.map((entry) => entry.text).filter(Boolean))];
+          const suffix = reasons.length ? ` (${reasons.join(" ")})` : "";
+          s.notice = {
+            tone: "problem",
+            text: `Black 4 didn't get a reply confirming removal of ${unconfirmedLabels.join(", ")}${suffix}, though ${person.name} is no longer listed as active. Refresh to verify.`,
+          };
+          emit();
+          return { ok: false, unconfirmed: true, retained: [], failed };
+        }
         const removedLabels = [...new Set(actuallyRemoved.map((entry) => entry.email || entry.id).filter(Boolean))];
-        const reasons = [...new Set(failed.map((entry) => entry.text).filter(Boolean))];
-        const verb = retainedLabels.length === 1 ? "still has access" : "still have access";
+        const reasons = [...new Set(failedActive.map((entry) => entry.text).filter(Boolean))];
+        const verb = activeRetainedLabels.length === 1 ? "still has access" : "still have access";
         const prefix = removedLabels.length ? `Removed ${removedLabels.join(", ")}, but ` : "";
         const suffix = reasons.length ? ` (${reasons.join(" ")})` : ".";
-        s.notice = { tone: "problem", text: `${prefix}${retainedLabels.join(", ")} ${verb}${suffix}` };
+        const unconfirmedNote = unconfirmedLabels.length ? ` Removal reply for ${unconfirmedLabels.join(", ")} was unconfirmed.` : "";
+        s.notice = { tone: "problem", text: `${prefix}${activeRetainedLabels.join(", ")} ${verb}${suffix}${unconfirmedNote}` };
         emit();
-        return { ok: false, retained: retainedLabels, failed };
+        return { ok: false, retained: activeRetainedLabels, ...(unconfirmedLabels.length ? { unconfirmed: true } : {}), failed };
       }
       const owned = [...jobs];
       s.notice = { tone: "done", text: `${person.name} no longer has access.${owned.length ? ` ${owned.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${owned.join(", ")}. Pause any you don't want in Jobs.` : ""}` };

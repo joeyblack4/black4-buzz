@@ -565,4 +565,26 @@ test("removing a person with multiple sign-ins revokes every membership, reports
   assert.equal(invalidResult.ok, false);
   assert.equal(invalidResult.unconfirmed, true);
   assert.doesNotMatch(invalidRefreshRig.store.stateOf("larkfield").notice.text, /no longer has access/);
+
+  // 7. Second removal takes effect server-side, but its reply is lost -> refresh shows both gone;
+  // notice reports the missing reply as unconfirmed and NEVER says "still has access".
+  let lostReplyMembers = twoSignIns();
+  const lostReplyRig = rig({
+    list_customer_access: () => access({ memberships: lostReplyMembers }),
+    revoke_customer_access: ({ membershipId }) => {
+      lostReplyMembers = lostReplyMembers.filter((m) => m.id !== membershipId);
+      if (membershipId === "om_pat_2") return offline();
+      return {};
+    },
+  });
+  await lostReplyRig.store.load("larkfield");
+  const lostReplyPat = companyPeople(lostReplyRig.store.stateOf("larkfield").access, "admin@larkfield.example").people.find((p) => p.personId === "per_pat");
+  const lostReplyResult = await lostReplyRig.store.remove("larkfield", lostReplyPat);
+  assert.equal(lostReplyResult.ok, false);
+  assert.equal(lostReplyResult.unconfirmed, true);
+  assert.deepEqual(lostReplyResult.retained, []);
+  assert.equal(lostReplyRig.store.stateOf("larkfield").notice.tone, "problem");
+  assert.match(lostReplyRig.store.stateOf("larkfield").notice.text, /didn't get a reply confirming removal of pat\.alt@larkfield\.example/i);
+  assert.doesNotMatch(lostReplyRig.store.stateOf("larkfield").notice.text, /still ha(?:s|ve) access/i);
+  assert.doesNotMatch(lostReplyRig.store.stateOf("larkfield").notice.text, /no longer has access/i);
 });

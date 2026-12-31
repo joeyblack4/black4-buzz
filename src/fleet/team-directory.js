@@ -106,16 +106,13 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
   const listeners = new Set();
   let version = 0;
-  let remote = null; // { at, community, available, audienceKnown, businessesKnown, hostAgents, hostsComplete, audience, names, communityBusiness }
+  let remote = null; // { at, community, available, businessesKnown, hostAgents, hostsComplete, audience, names, communityBusiness }
   let reading = null;
   let failedAt = 0;
   let bindingsCache = null; // { at, community, businessId, data }
   let readingBindings = null;
   let bindingsFailed = null; // { at, community, businessId }
   let wantBindings = false;
-  const keyBindings = new Map(); // `${community}|${businessId}|${agentKey}` -> { at, bound, binding }
-  const readingKeyBindings = new Map(); // cacheKey -> Promise
-  const keyBindingsFailed = new Map(); // cacheKey -> ms of failed read
   const owners = new Map(); // agent key -> verified owner key, or null for none
   // agent key -> ms its newest profile was published. A host list read before an agent's profile
   // existed can't say the agent isn't on a host: it was likely just created there.
@@ -173,7 +170,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       const available = Boolean(audience || machines.hostAgents.size);
       remote = {
         at: now(), community: where, available,
-        audienceKnown: Boolean(audience), businessesKnown: Boolean(businesses),
+        businessesKnown: Boolean(businesses),
         ...machines, audience: keys, names, communityBusiness: held,
       };
       if (!available) failedAt = now();
@@ -186,8 +183,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   const fresh = () => {
     const where = fleetHost(community());
     if (reading) return;
-    const remoteComplete = Boolean(remote?.available && remote?.audienceKnown && remote?.businessesKnown);
-    if (remote && remote.community === where && now() - remote.at < (remoteComplete ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (remote && remote.community === where && now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
     if (!remote && failedAt && now() - failedAt < FLEET_TEAM_RETRY_MS) return;
     void readRemote();
   };
@@ -266,8 +262,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   };
   const remoteFresh = (where) => {
     if (!remote || remote.community !== where) return false;
-    const complete = Boolean(remote.available && remote.audienceKnown && remote.businessesKnown);
-    return now() - remote.at < (complete ? maxAgeMs : FLEET_TEAM_RETRY_MS);
+    return now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS);
   };
   const freshBindings = () => {
     const where = fleetHost(community());
@@ -281,42 +276,10 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     void readBindings();
   };
 
-  const readKeyBinding = (where, bizId, viewer, key, cacheKey) => {
-    if (readingKeyBindings.has(cacheKey)) return readingKeyBindings.get(cacheKey);
-    const args = viewer.staff
-      ? { agentKey: key, includeRevoked: true }
-      : { agentKey: key, businessId: bizId, includeRevoked: true };
-    const p = (async () => {
-      const res = await callDecoded(BINDING_OPERATIONS.list, args);
-      if (!Array.isArray(res?.bindings)) {
-        throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
-      }
-      const rows = res.bindings;
-      let binding = null;
-      if (rows.length > 0) {
-        const matched = rows.filter((b) => String(b?.agentKey ?? "").toLowerCase() === key);
-        if (!matched.length) {
-          throw Object.assign(new Error("list_agent_bindings returned mismatched agentKey."), { code: "invalid_response" });
-        }
-        binding = matched.find((b) => !b.revokedAt) ?? matched[0];
-      }
-      keyBindings.set(cacheKey, { at: now(), bound: Boolean(binding), binding });
-      keyBindingsFailed.delete(cacheKey);
-    })().catch(() => {
-      keyBindings.delete(cacheKey);
-      keyBindingsFailed.set(cacheKey, now());
-    }).finally(() => {
-      readingKeyBindings.delete(cacheKey);
-      bump();
-    });
-    readingKeyBindings.set(cacheKey, p);
-    return p;
-  };
-
   return {
     version: () => version,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; keyBindings.clear(); keyBindingsFailed.clear(); return readRemote(); },
+    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; return readRemote(); },
     ownerOf,
     viewer() {
       const person = account();
@@ -335,16 +298,6 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       const where = fleetHost(community());
       return remote?.community === where && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : null;
     },
-    directoryReady() {
-      fresh();
-      const where = fleetHost(community());
-      return Boolean(remoteFresh(where) && remote.available && remote.audienceKnown && remote.businessesKnown && remote.hostsComplete);
-    },
-    newerThanHosts(pubkey) {
-      const where = fleetHost(community());
-      if (!remote || remote.community !== where) return true;
-      return newerThanHosts(String(pubkey ?? "").toLowerCase());
-    },
     bindingsSnapshot() {
       wantBindings = true;
       fresh();
@@ -356,26 +309,6 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       const ttl = bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
       if (now() - bindingsCache.at >= ttl) return null;
       return bindingsCache.data ?? null;
-    },
-    /** Targeted per-key confirmation (with includeRevoked: true) for an agent absent from the bulk list.
-     * Returns `{ bound, binding }` when fresh, or `undefined` while unread/refreshing/expired/failed/unauthorized. */
-    bindingLookup(pubkey) {
-      const key = String(pubkey ?? "").toLowerCase();
-      if (!FLEET_HEX64.test(key)) return undefined;
-      fresh();
-      const where = fleetHost(community());
-      if (!remoteFresh(where) || !remote.businessesKnown) return undefined;
-      const bizId = remote.communityBusiness?.id ?? null;
-      const person = account();
-      const viewer = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
-      if (!viewer || (!viewer.staff && !(viewer.admin && bizId))) return undefined;
-      const cacheKey = `${where}|${bizId ?? ""}|${key}`;
-      const cached = keyBindings.get(cacheKey);
-      if (cached && now() - cached.at < maxAgeMs) return { bound: cached.bound, binding: cached.binding };
-      if (!readingKeyBindings.has(cacheKey) && now() - (keyBindingsFailed.get(cacheKey) ?? -Infinity) >= FLEET_TEAM_RETRY_MS) {
-        void readKeyBinding(where, bizId, viewer, key, cacheKey);
-      }
-      return undefined;
     },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */
     ownerTeam(ownerKey) {
@@ -471,10 +404,7 @@ function fleetTeamSession() {
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
     viewer: (...args) => current?.viewer?.(...args) ?? null,
     communityBusinessId: (...args) => current?.communityBusinessId?.(...args) ?? null,
-    directoryReady: (...args) => current?.directoryReady?.(...args) ?? false,
-    newerThanHosts: (...args) => current?.newerThanHosts?.(...args) ?? true,
     bindingsSnapshot: (...args) => current?.bindingsSnapshot?.(...args) ?? null,
-    bindingLookup: (...args) => current?.bindingLookup?.(...args),
   };
 }
 
@@ -570,8 +500,6 @@ function fleetTeamMarks(ctx, teams) {
     if (!viewer) return null;
     const snap = teams.bindingsSnapshot?.();
     if (!snap || snap.supported !== true) return null;
-    const directoryReady = Boolean(teams.directoryReady?.());
-    const relay = relayOf(session);
     const profiles = session?.profiles?.snapshot?.();
     const profileName = (key) => {
       try {
@@ -584,24 +512,11 @@ function fleetTeamMarks(ctx, teams) {
     const hints = personalAgentMentionHints({
       mentions: mentionKeys,
       bindings: snap.bindings ?? [],
-      bindingsComplete: Boolean(snap.businessBindingsComplete),
-      directoryReady,
-      bindingLookup: (key) => {
-        if (!isAgent(session?.profiles, key)) return undefined;
-        return teams.bindingLookup?.(key);
-      },
       people: snap.people ?? [],
       businesses: (viewer.businesses ?? []).map((b) => ({ id: b.businessId ?? b.id, name: b.name })),
       viewer,
       viewerPubkey,
       communityBusinessId: teams.communityBusinessId?.() ?? null,
-      hostOf: (key) => teams.hostOf?.(key) ?? null,
-      newerThanHosts: (key) => teams.newerThanHosts?.(key) ?? false,
-      ownerOf: (key) => {
-        if (!isAgent(session?.profiles, key)) return null;
-        return teams.ownerOf?.(key, relay);
-      },
-      ownerTeam: (ownerKey) => teams.ownerTeam?.(ownerKey) ?? null,
       profileName,
     });
     if (!hints.length) return null;

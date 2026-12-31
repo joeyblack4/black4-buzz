@@ -3,13 +3,14 @@
 // "Works for" on the agent's profile (src/fleet/builder.js) — no second source.
 // Rules (Q2, Q3):
 //   - Only the message author ever sees the hint (private viewer-local accessory).
+//   - Speak ONLY when the server's own fresh answer holds an active, in-effect binding
+//     for that exact agent key (`!revokedAt && inEffect === true`, and accepted if
+//     delegated), for a person or for Black 4 staff.
+//   - Never draw a conclusion from an absent row or a laptop NIP-OA signature; anything
+//     else shows nothing.
 //   - Black 4 team members may work with Black 4 staff agents (Q2); customers cannot.
-//   - Inside the same company, a coworker's personal agent (cloud or laptop) may name
-//     its owner and suggest an active team agent to ask instead (Q3).
-//   - Outside the company, never reveal the personal owner's name.
-//   - Fail closed: when the business's bindings or directory evidence are incomplete,
-//     or the agent runs on a host without a confirmed binding, show nothing rather
-//     than risk naming a coworker for a team agent.
+//   - Inside the same company, a coworker's personal agent may name its owner and
+//     suggest an active team agent to ask instead (Q3); outsiders never see the name.
 
 function personalHintMentionKeys(message) {
   const keys = [];
@@ -33,7 +34,7 @@ function personalHintMentionKeys(message) {
 function personalHintTeamSuggestion(bindings, { businessIds = [], excludeKeys = new Set(), profileName = (/** @type {string} */ _key) => null } = {}) {
   const bizSet = new Set((businessIds ?? []).filter(Boolean));
   const candidates = (Array.isArray(bindings) ? bindings : []).filter((b) => {
-    if (!b || b.revokedAt || b.inEffect === false || b.worksFor !== "team") return false;
+    if (!b || b.revokedAt || b.inEffect !== true || b.worksFor !== "team") return false;
     const key = String(b.agentKey ?? "").toLowerCase();
     if (!key || excludeKeys.has(key)) return false;
     if (!bizSet.size) return true;
@@ -52,24 +53,17 @@ function personalHintTeamSuggestion(bindings, { businessIds = [], excludeKeys = 
 }
 
 /**
- * Pure 1h evaluator: returns one private hint line per mentioned agent that will not
- * answer this author (or [] when every mentioned agent is allowed or cannot be classified).
+ * Pure 1h evaluator: returns one private hint line per mentioned agent whose fresh
+ * server binding is in effect for another person or for Black 4 staff (or [] otherwise).
  */
 function personalAgentMentionHints({
   mentions = [],
   bindings = [],
-  bindingsComplete = false,
-  directoryReady = false,
-  bindingLookup = (/** @type {string} */ _key) => undefined,
   people = [],
   businesses = [],
   viewer = null,
   viewerPubkey = null,
   communityBusinessId = null,
-  hostOf = (/** @type {string} */ _key) => null,
-  newerThanHosts = (/** @type {string} */ _key) => false,
-  ownerOf = (/** @type {string} */ _key) => undefined,
-  ownerTeam = (/** @type {string} */ _key) => null,
   profileName = (/** @type {string} */ _key) => null,
 } = {}) {
   const meKey = String(viewerPubkey ?? "").toLowerCase();
@@ -104,83 +98,15 @@ function personalAgentMentionHints({
 
   const hints = [];
   for (const key of targets) {
-    let binding = byKey.get(key) ?? null;
-    if (!binding) {
-      // Fail closed for agents absent from the bulk list (which omits revoked rows by
-      // default and is server-capped at 500): require complete bindings, a fresh ready
-      // directory, no cloud/hardware host, AND a targeted per-key lookup (includeRevoked)
-      // confirming whether this exact key is bound or truly unbound.
-      if (!bindingsComplete || !directoryReady) continue;
-      if (hostOf(key) || newerThanHosts(key)) continue;
-      const looked = bindingLookup(key);
-      if (!looked) continue;
-      if (looked.bound) {
-        if (!looked.binding) continue;
-        binding = looked.binding;
-      }
-    }
+    const binding = byKey.get(key) ?? null;
+    if (!binding || binding.revokedAt || binding.inEffect !== true) continue;
+    if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) continue;
+    if (binding.worksFor !== "person" && binding.worksFor !== "staff") continue;
 
-    if (binding) {
-      // Suppress hints (including NIP-OA owner fallback) for team agents, revoked bindings,
-      // and any binding not yet in effect — e.g. a delegated personal assignment awaiting
-      // acceptance (delegated: true, acceptedAt: null, inEffect: false) or a staff binding
-      // recorded before enforcement. Platform Control marks all of these inactive.
-      if (binding.revokedAt || binding.inEffect === false || (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt)) continue;
-      if (binding.worksFor === "team") continue;
-      const agentName = (typeof binding.label === "string" && binding.label.trim()) || profileName(key) || "That agent";
+    const agentName = (typeof binding.label === "string" && binding.label.trim()) || profileName(key) || "That agent";
 
-      if (binding.worksFor === "staff") {
-        // Q2: Black 4 teammates may work with Black 4 agents; customers cannot.
-        if (isStaff) continue;
-        const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: fallbackBizScope, excludeKeys: mentionedSet, profileName });
-        hints.push(teamAgent
-          ? `${agentName} works only for Black 4 staff. Ask ${teamAgent} instead.`
-          : `${agentName} works only for Black 4 staff. Ask a team agent instead.`);
-        continue;
-      }
-
-      if (binding.worksFor === "person") {
-        // Reuse exact "Works for" source from src/fleet/bindings.js / src/fleet/builder.js.
-        const wf = bindingWorksFor(binding, { people, businesses, viewerEmail: viewer.email ?? null });
-        if (wf.you) continue;
-
-        const bindingBizIds = Array.isArray(binding.businessIds) ? binding.businessIds.filter(Boolean) : [];
-        const sharedBizIds = bindingBizIds.filter((id) => viewerBizIds.has(id));
-        const sameOrg = Boolean(binding.organizationId && viewerOrgIds.has(binding.organizationId));
-        const sameCompany = sharedBizIds.length > 0 || sameOrg;
-        const suggestScope = sharedBizIds.length ? sharedBizIds : fallbackBizScope;
-        const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: suggestScope, excludeKeys: mentionedSet, profileName });
-
-        if (sameCompany) {
-          const ownerName = bindingOwnerDisplayName(wf, false);
-          if (ownerName) {
-            hints.push(teamAgent
-              ? `${agentName} works only for ${ownerName}. Ask ${teamAgent} instead.`
-              : `${agentName} works only for ${ownerName}. Ask ${ownerName} directly or use a team agent instead.`);
-          } else {
-            hints.push(teamAgent
-              ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
-              : `${agentName} works only for its owner. Ask a team agent instead.`);
-          }
-        } else {
-          // Q3: People outside the company never see the owner's name.
-          hints.push(teamAgent
-            ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
-            : `${agentName} works only for its owner. Ask a team agent instead.`);
-        }
-      }
-      continue;
-    }
-
-    // Confirmed unbound laptop agent: fall back to verified NIP-OA owner attestation.
-    const ownerKey = ownerOf(key);
-    if (!ownerKey || String(ownerKey).toLowerCase() === meKey) continue;
-    const ownerLower = String(ownerKey).toLowerCase();
-    const ot = ownerTeam(ownerLower);
-    const agentName = profileName(key) || "That agent";
-
-    // Q2: Black 4 teammates may work with Black 4 agents.
-    if (ot?.staff) {
+    if (binding.worksFor === "staff") {
+      // Q2: Black 4 teammates may work with Black 4 agents; customers cannot.
       if (isStaff) continue;
       const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: fallbackBizScope, excludeKeys: mentionedSet, profileName });
       hints.push(teamAgent
@@ -189,12 +115,19 @@ function personalAgentMentionHints({
       continue;
     }
 
-    // Q3: Same company coworker's laptop agent may name its owner; outsiders see no name.
-    const sameCompany = Boolean(ot?.businessId && viewerBizIds.has(ot.businessId));
-    const suggestScope = sameCompany ? [ot.businessId] : fallbackBizScope;
+    // Reuse exact "Works for" source from src/fleet/bindings.js / src/fleet/builder.js.
+    const wf = bindingWorksFor(binding, { people, businesses, viewerEmail: viewer.email ?? null });
+    if (wf.you) continue;
+
+    const bindingBizIds = Array.isArray(binding.businessIds) ? binding.businessIds.filter(Boolean) : [];
+    const sharedBizIds = bindingBizIds.filter((id) => viewerBizIds.has(id));
+    const sameOrg = Boolean(binding.organizationId && viewerOrgIds.has(binding.organizationId));
+    const sameCompany = sharedBizIds.length > 0 || sameOrg;
+    const suggestScope = sharedBizIds.length ? sharedBizIds : fallbackBizScope;
     const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: suggestScope, excludeKeys: mentionedSet, profileName });
+
     if (sameCompany) {
-      const ownerName = profileName(ownerLower);
+      const ownerName = bindingOwnerDisplayName(wf, false);
       if (ownerName) {
         hints.push(teamAgent
           ? `${agentName} works only for ${ownerName}. Ask ${teamAgent} instead.`
@@ -205,6 +138,7 @@ function personalAgentMentionHints({
           : `${agentName} works only for its owner. Ask a team agent instead.`);
       }
     } else {
+      // Q3: People outside the company never see the owner's name.
       hints.push(teamAgent
         ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
         : `${agentName} works only for its owner. Ask a team agent instead.`);

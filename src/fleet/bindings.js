@@ -521,7 +521,7 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, businessBindingsComplete: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
+  const empty = { supported: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
   const listStrict = async (args = {}) => {
     const result = await call(BINDING_OPERATIONS.list, args);
@@ -531,12 +531,10 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     return result.bindings;
   };
   let bindings = [];
-  let businessBindingsComplete = false;
   let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
       bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
-      businessBindingsComplete = true;
     } else {
       const ownPromise = listStrict({});
       let businessPromise = null;
@@ -548,10 +546,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       }
       const ownRows = await ownPromise;
       const businessResult = businessPromise ? await businessPromise : null;
-      if (businessResult) {
-        businessBindingsComplete = businessResult.ok;
-        businessBindingsFailed = !businessResult.ok;
-      }
+      if (businessResult) businessBindingsFailed = !businessResult.ok;
       const seen = new Map();
       for (const rows of [ownRows, ...(businessResult?.ok ? [businessResult.rows] : [])]) {
         for (const row of rows) {
@@ -637,7 +632,6 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
-    businessBindingsComplete,
     businessBindingsFailed,
     bindings,
     people: [...peopleByEmail.values()],

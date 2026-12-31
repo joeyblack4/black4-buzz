@@ -140,7 +140,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     } catch { return false; }
   };
   const canMarkReport = (account, businessId) => (hasServerScreens(account) ? workspaceCan(account, businessId, "work:request") : account?.kind === "staff");
-  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, copyLink, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, copyLink, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, outside: () => inBrowserTab(relayNow()?.origin), Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id), canMarkReport });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -165,10 +165,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   // ---- who is signed in, and Sign out, where Reviews shows ---------------------
   // Signing out lived only in Settings → Black 4 (Joey, 2026-11-28: "extremely hard to sign out of"):
   // every Reviews header carries it. `wide`: the page, with room for the address. `embedded`: a narrow header, where it
-  // waits in More beside Refresh.
+  // waits in More beside Refresh. Outside Buzz the page around these screens has it.
   function accountActions(link, wide, embedded = false) {
     // Connected, or signed in but asked to approve again (idle): either way there is a sign-in to end.
     if (!bridge.signOut || (link.status !== "connected" && link.status !== "idle")) return [];
+    if (inBrowserTab(relayNow()?.origin)) return [];
     const email = link.account?.email ?? "";
     if (embedded) return [h(ui.Menu, { key: "account", variant: "ghost", label: "More",
       items: [{ label: "Refresh", onSelect: refresh }, { label: email ? `Sign out of ${email}` : "Sign out of Black 4", onSelect: () => bridge.signOut() }] })];
@@ -624,6 +625,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
+    // Whose to start on, where the place that opens it says so (the card in an AI app).
+    React.useEffect(() => { if (params?.assignee) setView({ assignee: params.assignee }); }, [params?.assignee]);
     // Opening another community moves the panel's queue with it.
     // Only a community the panel saw change: on mount, the link's business or the page's choice stands.
     const seenHost = React.useRef(current.community?.host);
@@ -775,6 +778,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   /** Beside the conversation on screen, as the job and document cards open. */
   const openBeside = (url, open) => (bridge.openBeside ? bridge.openBeside(url, () => open?.(url)) : open?.(url));
+  /** Opens it beside the chat. Outside Buzz there is no beside, so there is no button for it. */
+  const beside = (url, open) => (inBrowserTab(relayNow()?.origin) ? undefined : () => openBeside(url, open));
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
@@ -783,7 +788,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: false,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
-      openBeside: () => openBeside(url, open),
+      openBeside: beside(url, open),
     });
   }
   /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
@@ -870,7 +875,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.MessageCard, { label: `${all.length} decisions` },
         h(ui.NumberStrip, { label: togo === all.length ? `${all.length} decisions` : `${togo} of ${all.length} left`, items, value: shown.url, onChange: setChosen,
           action: free.length > 1 && !picks.pending && (picks.every.ready || checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: checking, onClick: picks.pickAll }, "Select all") : null,
-          tools: togo > 1 ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: () => openBeside(together, open) })] : null }),
+          tools: togo > 1 && beside(together, open) ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: beside(together, open) })] : null }),
         free.length > 1 && !checking && left.length ? h(ui.MessageNote, null, `${takes ? "Select all leaves out" : "Decide one at a time:"} ${left.join(", ")}.`) : null,
         careful.length ? h(ui.MessageNote, null, `Look at ${careful.length === 1 ? "this" : "these"} before you approve: ${care.join(", ")}.`) : null,
         ...notes,
@@ -881,7 +886,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         picks.bar),
       shown.done ? null : h(InlineReviewCard, { key: shown.url, url: shown.url, grouped: true,
         bar: picks.undoing.has(shown.id) ? "none" : picks.live.size && !shown.receipt ? "picking" : "own", open: () => open?.(shown.url),
-        openFullView: (review, item) => openFullView(shown.url, () => open?.(shown.url), review, item), openBeside: () => openBeside(shown.url, open) }));
+        openFullView: (review, item) => openFullView(shown.url, () => open?.(shown.url), review, item), openBeside: beside(shown.url, open) }));
   }
   /** Reads every review a message links, so its decisions can be drawn as one card. `ready`: they are all in, or it has
    * been long enough that the ones that are shouldn't wait. `failed`: why one couldn't be read. */
@@ -944,7 +949,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: kept.current.reportsCollapsed && isReport(url),
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
-      openBeside: () => openBeside(url, open),
+      openBeside: beside(url, open),
     })));
   }
   /** Buzz-native decision cards for pending `/r/...` review links (unless opted

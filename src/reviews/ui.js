@@ -395,8 +395,9 @@ function reviewScreens(React, store, bridge) {
     }
     if (!store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line("Deciding isn't available on this connection yet."), shelfLine, shelfError) },
-        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
+      const elsewhere = review.decideIn === "reviews" && bridge.outside?.(); // An AI app that can't send decisions: Full view opens it in Black 4.
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line(elsewhere ? "This app can't send your decision. Open Full view to decide it." : "Deciding isn't available on this connection yet."), shelfLine, shelfError) },
+        elsewhere ? null : h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
         shelfButton);
     }
     if (compose) {

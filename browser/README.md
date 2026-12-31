@@ -9,7 +9,9 @@ There is one set of screens: a fix in Core is a fix here.
 | `main.js` | The page: who is signed in, the menu, and Core's screen for the address. |
 | `host.js` | What Core asks Buzz for, answered by a page. No community, chats, agents or panels. |
 | `address.js` | Which screen an address names. The old website's addresses keep working. |
-| `site/` | What is served. `app.js` is built from the three files above, `style.css` is copied from Buzz. |
+| `card.js` | One Review, or the list, inside an AI app (below). |
+| `card-calls.js` | What Core asks for there, and who answers it. |
+| `site/` | What is served. `app.js` and `card.js` are built from the files above, `style.css` is copied from Buzz. |
 
 **Sign-in.** The person signs in on app.black4.ai as on any website, and the
 browser sends its session cookie. This page never sees or holds a token. Black 4
@@ -26,9 +28,24 @@ changes when Core is released and nothing is built or deployed for it. It fetche
 the files `site/index.html` names, so a new file must be named there. The page
 works under any path (`<base>`).
 
+**The Review card in an AI app.** Claude, ChatGPT and others draw a page of ours
+inside the chat (MCP Apps) when an agent opens a Review. `site/card.html` is that
+page: the card Core puts on a message in Buzz for one Review, Core's Reviews panel
+for a list. It has no network of its own. The app hands it the tool's answer and
+sends what the person presses under their own sign-in. An app that takes no calls
+gets the decision sent straight to Black 4 with that decision's single-use token.
+
+- The page has to be one file, so the server puts `style.css`, `core.js` and
+  `card.js` inside it. Nothing can import a script that sits in a page, so it
+  hands over Core's exports, read off the end of the packed file, as
+  `globalThis.black4Core`. `tests/card.test.mjs` holds the packed file to that.
+- Core's regular look for news never calls the app, because an app may ask the
+  person each time. Only a press does.
+- People see it only where the server serves it. That is a setting there.
+
 ```sh
 npm ci --prefix browser
-npm run build --prefix browser   # after changing main.js, host.js or address.js
+npm run build --prefix browser   # after changing any .js file here
 npm test --prefix browser
 node browser/style.mjs <buzz-app checkout> <its version>   # when Buzz's design changed
 ```

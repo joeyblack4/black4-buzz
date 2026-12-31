@@ -6,7 +6,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
-function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChange = (_businessId) => {}, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, stopped = false, attemptSeq = 0;
   const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
@@ -372,6 +372,32 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       // Said beside the setting, which can be far below where the screen's own messages are.
       return result.ok && result.value ? { ok: true } : { ok: false, problem };
     },
+    /** Grants or updates one named selected-tool team's access level for a connected tool. */
+    setTeamToolAccess: (businessId, group, connectionId, levelId) => change(businessId, `team-tool:${group.groupId}:${connectionId}`, async (s) => {
+      const next = companySetLevel({
+        all: false,
+        allowed: Array.isArray(group.allowed) ? group.allowed : [],
+        readOnly: Array.isArray(group.readOnly) ? group.readOnly : [],
+        warehouseOnly: Array.isArray(group.warehouseOnly) ? group.warehouseOnly : [],
+      }, connectionId, levelId);
+      try {
+        await ask("set_access_group", {
+          businessId,
+          groupId: group.groupId,
+          name: group.name,
+          all: false,
+          allowed: next.allowed,
+          readOnly: next.readOnly,
+          warehouseOnly: next.warehouseOnly,
+          members: Array.isArray(group.members) ? group.members : [],
+          ...(Array.isArray(group.labels) ? { labels: group.labels } : {}),
+        });
+      } finally {
+        await loadPeople(businessId, { force: true });
+        try { await onPeopleChange(businessId); } catch {}
+      }
+      s.notice = { tone: "done", text: `Updated ${group.name}'s access.` };
+    }),
     disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }

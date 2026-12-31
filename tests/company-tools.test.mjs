@@ -10,7 +10,7 @@ import { drawn } from "./drawn.mjs";
 const copy = join(mkdtempSync(join(tmpdir(), "company-tools-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}
 export { companyTabStore, companyTabScreens, companyAccessStore, companyAccessScreens, companyTools, toolsTabStore, toolsTabScreens };`);
-const { companyTabStore, companyTabScreens, companyAccessStore, companyAccessScreens, companyTools, toolsTabStore, toolsTabScreens, companyPlace, companyToolSelection, companyToolMode, companySetLevel, companyMyLevels,
+const { companyTabStore, companyTabScreens, companyTools, toolsTabStore, toolsTabScreens, companyPlace, companyNamelessTeams, companyAgentTeamPreset, companyToolSelection, companyToolMode, companySetLevel, companyMyLevels,
   companyLevelOptions, companyThroughGroups, companyPersonData, companyDataAreas, companyStartAreas } = await import(pathToFileURL(copy));
 
 const member = (id, over = {}) => ({ id: `om_${id}`, workosUserId: `user_${id}`, email: `${id}@larkfield.example`, name: null, roleSlug: "business-reviewer", status: "active", lastSignInAt: null, ...over });
@@ -150,15 +150,285 @@ test("an invitation can give a tool read only", async () => {
   assert.deepEqual(view.writes()[0].tools, { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: [] });
 });
 
-test("saving a group keeps its levels, and sends data areas only when they changed", async () => {
-  const calls = [], saved = access({ groups: [{ groupId: "g", name: "Sales", all: false, allowed: ["shop", "ads"], readOnly: ["shop"], members: ["user_sam"] }] });
-  const store = companyAccessStore(async (name, args) => { calls.push([name, args]); return { list_customer_access: saved, get_data_access: dataAccess() }[name] ?? {}; });
-  await store.load("larkfield");
-  const view = drawn((react) => companyAccessScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example" }).View, { businessId: "larkfield", place: { section: "access", group: "g" }, open() {}, onDraft() {} });
+test("saving a team keeps its levels, preserves async-loaded data areas on unrelated edits, and tracks real dirty state", async () => {
+  const calls = [];
+  let resolveData;
+  const saved = access({ groups: [{ groupId: "g", name: "Sales", all: false, allowed: ["shop", "ads"], readOnly: ["shop"], members: ["user_sam"] }] });
+  const store = companyTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "list_customer_access") return saved;
+    if (name === "list_access_requests") return { requests: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    if (name === "get_data_access") return new Promise((done) => { resolveData = done; });
+    return {};
+  });
+  let commands = null;
+  const view = drawn((react) => companyTabScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { team: "g" },
+    registerCommands: (next) => { if (next) commands = next; },
+    openExternal() {},
+  });
+  await view.settle();
+  assert.equal(commands?.editing, false, "opening an existing team does not mark the form dirty before any edit");
+  resolveData(dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: ["shopify.sales"] } }] }));
+  const loadedText = await view.text();
+  assert.match(loadedText, /Orders/);
+  assert.equal(commands?.editing, false, "async dataAccess load keeps the form clean");
   await view.choose("Access to Meta Ads", "Reports only");
-  await view.click("Save group");
-  const sent = calls.find(([name]) => name === "set_access_group")[1];
+  await view.settle();
+  assert.equal(commands?.editing, true, "editing a tool marks the form dirty");
+  await view.click("Save team");
+  const sent = calls.find(([name]) => name === "set_access_group")?.[1];
   assert.deepEqual([sent.allowed, sent.readOnly, sent.warehouseOnly, "dataAccess" in sent], [["shop", "ads"], ["shop"], ["ads"], false]);
+
+  // Explicitly choosing Company default after dataAccess loads DOES send dataAccess: { inherit: true }.
+  const resetCalls = [];
+  let resolveResetData;
+  const resetStore = companyTabStore(async (name, args) => {
+    resetCalls.push([name, args]);
+    if (name === "list_customer_access") return saved;
+    if (name === "list_access_requests") return { requests: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    if (name === "get_data_access") return new Promise((done) => { resolveResetData = done; });
+    return {};
+  });
+  const resetView = drawn((react) => companyTabScreens(react, resetStore, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { team: "g" },
+    openExternal() {},
+  });
+  await resetView.settle();
+  resolveResetData(dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: ["shopify.sales"] } }] }));
+  await resetView.settle();
+  await resetView.pick("Company default");
+  await resetView.click("Save team");
+  const resetSent = resetCalls.find(([name]) => name === "set_access_group")?.[1];
+  assert.deepEqual(resetSent.dataAccess, { inherit: true });
+
+  // Empty selected areas notice on TeamForm.
+  const emptyView = screen({
+    saved,
+    data: dataAccess({ policies: [{ id: "p_g", subject: { kind: "group", groupId: "g" }, selection: { all: false, areas: [] } }] }),
+    params: { team: "g" },
+  });
+  assert.match(await emptyView.text(), /Nothing is picked, so this team can't read any data\./);
+});
+
+test("Company › People skips team-only empty selections, aligns Name this team guard, excludes agent seats, and clears direct grants on convert", async () => {
+  const saved = access({
+    memberships: [
+      member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+      member("sam", { name: "Sam Lee" }),
+      member("alex", { name: "Alex Kim" }),
+      member("bot", { name: "Seat Bot", agent: { agentKey: "a".repeat(64), worksFor: "team", label: "Seat Bot" } }),
+    ],
+    people: [own("sam", ["shop"], { readOnly: ["shop"] }), own("alex", [])],
+    groups: [{ groupId: "g_ops", name: "Ops", all: false, allowed: ["ads"], members: ["user_pat", "user_alex"] }],
+  });
+  const view = screen({ saved, params: {} });
+  const listText = await view.text();
+  assert.match(listText, /Teams/);
+  assert.match(listText, /Ops/);
+  assert.match(listText, /Only Sam Lee/);
+  assert.match(listText, /Name this team/);
+  assert.doesNotMatch(listText, /Only Alex Kim/, "team-only members with empty direct selection are not nameless teams");
+  assert.deepEqual(
+    companyNamelessTeams(saved, [{ userId: "user_sam", name: "Sam Lee" }, { userId: "user_alex", name: "Alex Kim" }]).map((t) => t.label),
+    ["Only Sam Lee"],
+  );
+
+  // Guard alignment: neither team-only Alex (0 direct tools) nor all-tools Pat gets Name this team.
+  assert.doesNotMatch(await screen({ saved, params: { person: "om_alex" } }).text(), /Name this team/);
+  assert.doesNotMatch(await screen({ saved, params: { person: "om_alex", view: "tools" } }).text(), /Name this team/);
+  assert.doesNotMatch(await screen({ saved, params: { person: "om_pat", view: "tools" } }).text(), /Name this team/);
+
+  // Clicking the nameless team opens New team pre-filled with Sam and their selected tools, without agent seats in Members.
+  const namelessRow = (await view.settle()).find((n) => n.type === "button" && JSON.stringify(n.props.children).includes("Only Sam Lee"));
+  assert.ok(namelessRow, "Only Sam Lee row is clickable");
+  namelessRow.props.onClick();
+  const formText = await view.text();
+  assert.match(formText, /Team name/);
+  assert.match(formText, /Tools this team can use/);
+  assert.match(formText, /Sam Lee/);
+  assert.doesNotMatch(formText, /Seat Bot/);
+
+  // Name this team from a person's tools view creates the team AND clears Sam's duplicated direct grant.
+  const calls = [];
+  const store = companyTabStore(async (name, args) => {
+    calls.push([name, args]);
+    return { list_customer_access: saved, list_access_requests: { requests: [] }, get_data_access: dataAccess(), set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
+  });
+  const fromTools = drawn((react) => companyTabScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { person: "om_sam", view: "tools" },
+    openExternal() {},
+  });
+  await fromTools.click("Name this team");
+  const nodes = await fromTools.settle();
+  const input = nodes.find((n) => n.type === "input");
+  assert.ok(input, "Team name input is rendered");
+  input.props.onChange({ target: { value: "Store Readers" } });
+  await fromTools.click("Create team");
+  const sent = calls.find(([name]) => name === "set_access_group")?.[1];
+  assert.deepEqual(sent, {
+    businessId: "larkfield",
+    name: "Store Readers",
+    all: false,
+    allowed: ["shop"],
+    readOnly: ["shop"],
+    warehouseOnly: [],
+    members: ["user_sam"],
+  });
+  const cleared = calls.find(([name]) => name === "set_customer_role")?.[1];
+  assert.deepEqual(cleared, {
+    businessId: "larkfield",
+    membershipId: "om_sam",
+    tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
+  });
+
+  // Unchecking Sam before creating the team leaves Sam's direct grant untouched.
+  const uncheckedCalls = [];
+  const uncheckedStore = companyTabStore(async (name, args) => {
+    uncheckedCalls.push([name, args]);
+    return { list_customer_access: saved, list_access_requests: { requests: [] }, get_data_access: dataAccess(), set_access_group: { group: { groupId: "g_new", name: args.name } }, set_customer_role: {} }[name] ?? {};
+  });
+  const uncheckedView = drawn((react) => companyTabScreens(react, uncheckedStore, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { person: "om_sam", view: "tools" },
+    openExternal() {},
+  });
+  await uncheckedView.click("Name this team");
+  const uNodes = await uncheckedView.settle();
+  uNodes.find((n) => n.type === "input").props.onChange({ target: { value: "Empty Team" } });
+  await uncheckedView.click("Include Sam Lee");
+  await uncheckedView.click("Create team");
+  assert.equal(uncheckedCalls.some(([name]) => name === "set_customer_role"), false, "unselected member keeps their direct grant");
+});
+
+test("Agent detail copies a team preset fail-closed: drops warehouseOnly tools and caps to the Admin's own levels", async () => {
+  const agentKey = "b".repeat(64);
+  const saved = access({
+    memberships: [
+      member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+      member("bot", { name: "Sales Helper", agent: { agentKey, worksFor: "team", label: "Sales Helper" } }),
+    ],
+    groups: [
+      { groupId: "g_sales", name: "Sales", all: false, allowed: ["shop", "ads"], readOnly: ["shop"], warehouseOnly: ["ads"], members: ["user_pat"] },
+      { groupId: "g_ops", name: "Ops", all: false, allowed: ["shop", "ads"], readOnly: [], warehouseOnly: [], members: ["user_pat"] },
+    ],
+  });
+  const calls = [];
+  const store = companyTabStore(async (name, args) => {
+    calls.push([name, args]);
+    return { list_customer_access: saved, list_access_requests: { requests: [] }, list_agent_bindings: { bindings: [] }, set_agent_binding: {} }[name] ?? {};
+  });
+  const view = drawn((react) => companyTabScreens(react, store, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { agent: agentKey },
+    openExternal() {},
+  });
+  await view.choose("Copy a team's tools", "Sales");
+  assert.match(await view.text(), /Reports-only tools aren't copied to agent seats \(Meta Ads skipped\)\./);
+  await view.click("Save tools");
+  const sent = calls.find(([name]) => name === "set_agent_binding")?.[1];
+  assert.deepEqual(sent.tools, { all: false, allowed: ["shop"], readOnly: ["shop"] });
+
+  // A limited Admin cannot copy team tools above their own access onto an agent seat.
+  const limitedSaved = access({
+    memberships: saved.memberships,
+    people: [own("pat", ["shop"], { readOnly: ["shop"] })],
+    groups: [
+      { groupId: "g_ops", name: "Ops", all: false, allowed: ["shop", "ads"], readOnly: [], warehouseOnly: [], members: [] },
+    ],
+  });
+  const limitedCalls = [];
+  const limitedStore = companyTabStore(async (name, args) => {
+    limitedCalls.push([name, args]);
+    return { list_customer_access: limitedSaved, list_access_requests: { requests: [] }, list_agent_bindings: { bindings: [] }, set_agent_binding: {} }[name] ?? {};
+  });
+  const limitedView = drawn((react) => companyTabScreens(react, limitedStore, { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }).CompanyView, {
+    businessId: "larkfield",
+    params: { agent: agentKey },
+    openExternal() {},
+  });
+  await limitedView.choose("Copy a team's tools", "Ops");
+  assert.match(await limitedView.text(), /capped to your own access \(Shopify, Meta Ads\)/);
+  await limitedView.click("Save tools");
+  const limitedSent = limitedCalls.find(([name]) => name === "set_agent_binding")?.[1];
+  assert.deepEqual(limitedSent.tools, { all: false, allowed: ["shop"], readOnly: ["shop"] });
+
+  // Direct check for an all-tools team under a limited Admin (reports-only dropped, read-only capped).
+  const tools = companyTools(limitedSaved);
+  const mine = companyMyLevels(access({ people: [own("pat", ["shop", "ads"], { readOnly: ["shop"], warehouseOnly: ["ads"] })] }), "pat@larkfield.example");
+  const allPreset = companyAgentTeamPreset({ all: true }, tools, mine);
+  assert.deepEqual(allPreset, {
+    tools: { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: [] },
+    skippedReportsOnly: ["Meta Ads"],
+    cappedByMine: ["Shopify", "Finance uploads"],
+  });
+});
+
+test("Tools › Who can use it lists Teams first, refreshes Company via onPeopleChange, and restricts financial tool levels", async () => {
+  const calls = [], opened = [], synced = [];
+  const saved = access({
+    groups: [
+      { groupId: "g_all", name: "Everyone Ops", all: true, allowed: [], members: ["user_pat"] },
+      { groupId: "g_sales", name: "Sales", all: false, allowed: ["ads"], readOnly: [], warehouseOnly: [], members: ["user_sam"] },
+    ],
+  });
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    return {
+      get_business_connections: {
+        connections: [
+          { id: "shop", displayName: "Shopify", connectorName: "shopify", status: "active", access: { reads: true, writes: true } },
+          { id: "data-source:financial", displayName: "Finance uploads", connectorName: "financial", status: "active", access: { reads: true, writes: false } },
+        ],
+      },
+      list_customer_access: saved,
+      set_access_group: { group: { groupId: args.groupId } },
+    }[name] ?? {};
+  }, { onPeopleChange: (id) => { synced.push(id); } });
+  const view = drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, {
+    businessId: "larkfield",
+    params: { tool: "shop" },
+    openTab: (...args) => opened.push(args),
+    openExternal() { throw new Error("opened the web"); },
+  });
+  const text = await view.text();
+  assert.match(text, /Teams.*Everyone Ops.*Every connected tool.*Sales.*People.*Sam Lee/);
+  await view.choose("Access for Sales", "Read only");
+  await view.settle();
+  const sent = calls.find(([name]) => name === "set_access_group")?.[1];
+  assert.deepEqual(sent, {
+    businessId: "larkfield",
+    groupId: "g_sales",
+    name: "Sales",
+    all: false,
+    allowed: ["ads", "shop"],
+    readOnly: ["shop"],
+    warehouseOnly: [],
+    members: ["user_sam"],
+  });
+  assert.deepEqual(synced, ["larkfield"], "inline team edit triggers onPeopleChange so Company cache reloads");
+
+  // Financial connection only offers No access and Read only (no Reports only / Read and edit).
+  const finView = drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, {
+    businessId: "larkfield",
+    params: { tool: "data-source:financial" },
+    openTab: (...args) => opened.push(args),
+    openExternal() { throw new Error("opened the web"); },
+  });
+  const finNodes = await finView.settle();
+  const finBox = finNodes.find((n) => n.props?.role === "combobox" && n.props["aria-label"] === "Access for Sales")?.props;
+  assert.ok(finBox?.["aria-controls"], "financial team access dropdown is rendered");
+  const from = finNodes.findIndex((n) => n.props?.id === finBox["aria-controls"] && n.props.role === "listbox");
+  const finOptions = finNodes.slice(from + 1).filter((n) => n.props?.role === "option").slice(0, 4).map((n) => JSON.stringify(n.props.children));
+  assert.equal(finOptions.some((o) => o.includes("No access")), true);
+  assert.equal(finOptions.some((o) => o.includes("Read only")), true);
+  assert.equal(finOptions.some((o) => o.includes("Reports only")), false);
+  assert.equal(finOptions.some((o) => o.includes("Read and edit")), false);
 });
 
 test("Tools opens the person, not the web", async () => {

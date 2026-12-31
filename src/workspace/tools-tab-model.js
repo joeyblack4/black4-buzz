@@ -778,6 +778,31 @@ export function toolsPeople(access, connectionId) {
   return [...byPerson.values()].sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
 }
 
+/** Which named teams can use one tool, with all-tools teams listed first. */
+export function toolsTeams(access, connectionId) {
+  const saved = access?.toolAccess;
+  if (!saved) return null;
+  const groups = Array.isArray(saved.groups) ? saved.groups : [];
+  const levelIds = ["none", "reports", "read", "edit"];
+  const levelWords = ["No access", "Reports only", "Read only", "Read and edit"];
+  return groups
+    .filter((g) => g?.groupId)
+    .map((g) => {
+      const level = toolsLevel(g, connectionId);
+      return {
+        groupId: g.groupId,
+        name: g.name,
+        all: Boolean(g.all),
+        memberCount: Array.isArray(g.members) ? g.members.length : 0,
+        level,
+        levelId: levelIds[level],
+        words: g.all ? "Every connected tool" : levelWords[level],
+        group: g,
+      };
+    })
+    .sort((a, b) => Number(b.all) - Number(a.all) || b.level - a.level || String(a.name ?? "").localeCompare(String(b.name ?? "")));
+}
+
 /** A failed call as one sentence a person can act on. */
 export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;

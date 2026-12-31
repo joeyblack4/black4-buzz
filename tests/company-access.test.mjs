@@ -182,13 +182,16 @@ test("company access model formats groups, data areas, log rows and validation",
   assert.match(accessFormatExport(sampleRecord, "csv").text, /goal,g1,Grow revenue/);
   assert.deepEqual(companyPlace({ section: "access", view: "export" }, true), { section: "access", view: "export" });
 
-  assert.match(accessGroupProblem({ name: "" }), /Give the group a name/);
+  assert.match(accessGroupProblem({ name: "" }), /Give the team a name/);
   assert.equal(accessGroupProblem({ name: "Sales" }), "");
   assert.match(accessTimezoneProblem("bad zone!"), /IANA timezone/);
   assert.equal(accessTimezoneProblem("America/Los_Angeles"), "");
 
   assert.deepEqual(companyPlace({ section: "access", view: "log" }, true), { section: "access", view: "log" });
   assert.deepEqual(companyPlace({ section: "access", view: "log" }, false), { section: "roles" });
+  assert.deepEqual(companyPlace({ section: "access", group: "g1" }, true), { team: "g1" });
+  assert.deepEqual(companyPlace({ section: "access", view: "new-group" }, true), { view: "new-team" });
+  assert.deepEqual(companyPlace({ section: "access", group: "g1" }, false), { section: "roles" });
 });
 
 test("companyAccessStore loads access, data areas, log and attributes writes via workspaceCall", async () => {
@@ -296,8 +299,8 @@ test("companyAccessScreens renders overview, groups, data access and log views",
   const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
   react.reset();
   const overview = textOf(renderTree(screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-  assert.match(overview, /Access groups/);
-  assert.match(overview, /Sales/);
+  assert.match(overview, /Teams/);
+  assert.match(overview, /Manage 1 team/);
   assert.match(overview, /Data access/);
   assert.match(overview, /Orders & sales/);
   assert.match(overview, /Access log/);
@@ -340,10 +343,9 @@ test("choosing selected areas with nothing picked says that nobody can read any 
     return textOf(renderTree(companyAccessScreens(react, store, { manage: true, canTimezone: true }).View({ businessId: "alpine", place: { section: "access", ...place }, open: () => {}, onDraft: () => {} })));
   };
   const rule = (subject, areas) => [{ id: "p1", subject, selection: { all: false, areas } }];
-  const company = { kind: "company" }, group = { kind: "group", groupId: "g1" };
+  const company = { kind: "company" };
   assert.match(await shows(rule(company, []), { view: "data-default" }), /Nothing is picked, so people without a rule of their own can't read any data\./);
-  assert.match(await shows(rule(group, []), { group: "g1" }), /Nothing is picked, so this group can't read any data\./);
-  for (const [policies, place] of [[rule(company, ["shopify.sales"]), { view: "data-default" }], [[], { view: "data-default" }], [rule(group, ["shopify.sales"]), { group: "g1" }], [[], { group: "g1" }]]) {
+  for (const [policies, place] of [[rule(company, ["shopify.sales"]), { view: "data-default" }], [[], { view: "data-default" }]]) {
     const text = await shows(policies, place);
     assert.match(text, /data areas|default data access/i);
     assert.doesNotMatch(text, /Nothing is picked/);

@@ -172,6 +172,8 @@ test("chat links open a specific business item, with a switch before another bus
     ["?zoom=work&item=goal%3Agoals%2Fsales.md", { tab: "home", goal: "goals/sales.md" }],
     ["?item=job:abc&zoom=jobs", { tab: "jobs", job: "abc" }],
     ["/skills", { tab: "jobs", view: "skills" }],
+    ["/context/brand", { tab: "company", section: "brand" }],
+    ["/context/brand/colors", { tab: "company", section: "brand" }],
   ]) {
     const url = base + suffix;
     assert.equal(cards.filter(c => c.matches(url)).length, 1);
@@ -179,7 +181,7 @@ test("chat links open a specific business item, with a switch before another bus
     assert.ok(panel.matches(url));
     assert.deepEqual(panel.component({ target: url }).props.navigation.target.route.params, { ...expected, business: "alpine" });
   }
-  for (const suffix of ["/context?doc=x&doc=y", "/context?doc=x&mode=new", "/context?doc=", "/context/brand",
+  for (const suffix of ["/context?doc=x&doc=y", "/context?doc=x&mode=new", "/context?doc=", "/context/brand?doc=x",
       "?zoom=jobs&item=goal:x", "?zoom=work&item=goal:", "?zoom=jobs&item=job:x&business=other",
       "/context?doc=%00", "/context?doc=x#save", "/context?doc=%FF", "/skills?evil=1"]) {
     assert.ok(!panel.matches(base + suffix) && !cards.some(c => c.matches(base + suffix)), suffix);

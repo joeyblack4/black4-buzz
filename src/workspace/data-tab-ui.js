@@ -213,7 +213,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
-      : explorer && params.section === "explorer" ? { section: "explorer" }
+      : explorer && params.section === "explorer"
+        ? { section: "explorer", ...(params.table ? { table: params.table } : {}), ...(params.layer ? { layer: params.layer } : {}) }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
@@ -246,7 +247,13 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
-        ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, sources: state.loading?.sources, compact }))
+        ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
+            businessId, copyText, sources: state.loading?.sources, compact,
+            initialTable: place.table ?? null,
+            initialLayer: place.layer ?? null,
+            onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),
+            onTableMissing: () => open({}),
+          }))
         : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),

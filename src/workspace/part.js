@@ -15,6 +15,7 @@ function panelUrlFor({ tab, businessId, params = {} }) {
 
 // Only claim canonical business links and verified legacy bookmarks. Query parameters
 // can identify an item, never supply its title, content, visibility or an editing action.
+/** @returns {Record<string, string> | null} */
 export function workspaceChatTarget(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
@@ -46,20 +47,36 @@ export function workspaceChatTarget(value) {
     const expected = [bizKey, "doc"].sort().join(",");
     return keys === expected && valid(doc) ? { tab: "context", business, doc } : null;
   }
+  const brand = /^\/businesses\/([^/]+)\/context\/brand(?:\/(.+))?$/.exec(path);
+  if (brand) {
+    let business, rest;
+    try {
+      business = decodeURIComponent(brand[1]);
+      rest = brand[2] == null ? "" : decodeURIComponent(brand[2]);
+    } catch { return null; }
+    return !url.search && validBiz(business) && (!rest || valid(rest))
+      ? { tab: "company", business, section: "brand" } : null;
+  }
   const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
     try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
     if (!validBiz(business)) return null;
-    if (!url.search) return { tab: "jobs", business };
+    if (!url.search) return { tab: "jobs", business, view: "list" };
     const item = url.searchParams.get("item");
-    return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
+    return keys === "item" && valid(item) ? { tab: "jobs", business, view: "list" } : null;
   }
   const settings = /^\/businesses\/([^/]+)\/settings$/.exec(path);
   if (settings) {
     let business;
     try { business = decodeURIComponent(settings[1]); } catch { return null; }
-    return !url.search && validBiz(business) ? { tab: "company", business } : null;
+    return !url.search && validBiz(business) ? { tab: "company", business, section: "details" } : null;
+  }
+  const bareBusiness = /^\/businesses\/([^/]+)$/.exec(path);
+  if (bareBusiness && !url.search) {
+    let business;
+    try { business = decodeURIComponent(bareBusiness[1]); } catch { return null; }
+    return validBiz(business) ? { tab: "work", business } : null;
   }
   if (path === "/integrations") {
     const bizKey = url.searchParams.has("businessId") ? "businessId" : url.searchParams.has("business") ? "business" : null;
@@ -74,6 +91,22 @@ export function workspaceChatTarget(value) {
   if (path === "/data" || path === "/data/sources") {
     const business = singleBizQuery();
     return business ? { tab: "data", business } : null;
+  }
+  const dataset = /^\/data\/datasets(?:\/(.+))?$/.exec(path);
+  if (dataset) {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (!dataset[1]) return { tab: "data", business, section: "explorer" };
+    const decoded = [];
+    for (const seg of dataset[1].split("/")) {
+      let part;
+      try { part = decodeURIComponent(seg); } catch { return null; }
+      if (!valid(part) || part.includes("/")) return null;
+      decoded.push(part);
+    }
+    if (decoded.length === 1) return { tab: "data", business, section: "explorer", table: decoded[0] };
+    if (decoded.length === 2) return { tab: "data", business, section: "explorer", layer: decoded[0], table: decoded[1] };
+    return { tab: "data", business, section: "explorer" };
   }
   const bareStandingJob = /^\/standing-work\/([^/]+)$/.exec(path);
   if (bareStandingJob && !url.search) {
@@ -1102,7 +1135,7 @@ export function installWorkspace(ctx, options) {
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
-          details: companyDetailsScreens(React, details, { manage: may.brand }),
+          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand }) } : {}),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
       };
@@ -1177,19 +1210,95 @@ export function installWorkspace(ctx, options) {
     }, [tab]);
     return h("span", { ref: own });
   }
-  function Workspace({ route, navigation, compact = false, linked = false }) {
-    const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
-    const params = asked.tab === "team" ? { ...asked, tab: "tools" }
-      : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
-    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
+  function StandingWorkLookup({ s, params, compact, navigation, openJobIn }) {
     const inCommunity = s.choices.length ? s.choices : (s.current ? [s.current] : []);
     const allOpenable = (Array.isArray(s.all) && s.all.length ? s.all : inCommunity).filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
     const hereOpenable = inCommunity.filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
-    const soleBusiness = needsBusiness && s.account && !s.loading && !s.error && allOpenable.length === 1 ? allOpenable[0] : null;
-    const autoSole = soleBusiness && !s.current && hereOpenable.some(b => b.businessId === soleBusiness.businessId) ? soleBusiness : null;
-    React.useEffect?.(() => {
-      if (autoSole) scope.choose(s, autoSole);
-    }, [s, autoSole]);
+    const host = workspaceHost(s.origin);
+    const mappedHere = host && !inBrowserTab(s.origin)
+      ? hereOpenable.filter(b => workspaceHost(b.buzzCommunity?.communityId ?? b.buzzCommunity?.host) === host)
+      : [];
+    const communityBusiness = mappedHere.length === 1 ? mappedHere[0]
+      : host === "black4.communities.buzz.xyz" ? (hereOpenable.find(b => b.businessId === "business-black4" && b.status === "active") ?? null)
+      : null;
+    const soleBusiness = allOpenable.length === 1 ? allOpenable[0] : null;
+    // Try the business of the community they are in first, then the only one they have. Ask only if neither has this job.
+    const probeCandidates = [];
+    if (communityBusiness) probeCandidates.push(communityBusiness);
+    if (soleBusiness && hereOpenable.some(b => b.businessId === soleBusiness.businessId)
+        && !probeCandidates.some(b => b.businessId === soleBusiness.businessId)) {
+      probeCandidates.push(soleBusiness);
+    }
+    const probeKey = probeCandidates.length
+      ? JSON.stringify([s.origin, s.account?.kind ?? "", s.account?.email ?? "", params.job, ...probeCandidates.map(b => b.businessId)])
+      : "";
+    const [probe, setProbe] = React.useState(null);
+    const probeActive = probe && probe.key === probeKey ? probe : null;
+    React.useEffect(() => {
+      if (!probeKey) return undefined;
+      let alive = true;
+      const run = async () => {
+        for (const candidate of probeCandidates) {
+          if (!alive || !scope.valid(s)) return;
+          try {
+            const answer = contextUnwrap(await call("get_standing_work", { standingWorkId: params.job, businessId: candidate.businessId }));
+            if (!alive || !scope.valid(s)) return;
+            if (answer?.job?.id === params.job) {
+              setProbe({ key: probeKey, status: "found", businessId: candidate.businessId });
+              return;
+            }
+          } catch { /* Not in this business; try the next candidate or ask. */ }
+        }
+        if (alive && scope.valid(s)) setProbe({ key: probeKey, status: "missing", businessId: null });
+      };
+      void run();
+      return () => { alive = false; };
+    }, [probeKey, s.account, s.origin]);
+    const matchedBusiness = probeActive?.status === "found"
+      ? hereOpenable.find(b => b.businessId === probeActive.businessId) ?? null
+      : null;
+    const autoSelect = matchedBusiness && s.current?.businessId !== matchedBusiness.businessId ? matchedBusiness : null;
+    React.useEffect(() => {
+      if (autoSelect) scope.choose(s, autoSelect);
+    }, [s, autoSelect]);
+    if (probeKey && !probeActive) return h(ui.Skeleton, { layout: "item" });
+    if (matchedBusiness) {
+      if (s.current?.businessId === matchedBusiness.businessId) {
+        const resolved = { ...params, business: matchedBusiness.businessId };
+        const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
+        return options.outdated?.()
+          ? h(React.Fragment, null,
+              h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+              content)
+          : content;
+      }
+      return h(ui.Skeleton, { layout: "item" });
+    }
+    if (!hereOpenable.length) {
+      return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+    }
+    const pickerAction = hereOpenable.length === 1
+      ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
+      : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
+          title: "Select business", value: "", placeholder: "Select business",
+          options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+          onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
+    return h(ui.EmptyState, {
+      title: "Choose a business for this job",
+      description: hereOpenable.length === 1
+        ? (probeActive?.status === "missing"
+            ? "This link doesn’t name a business, and " + businessName(hereOpenable[0]) + " doesn’t have this job."
+            : "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community.")
+        : "This link doesn’t name a business. Pick one to open the job there.",
+      frame: "none",
+      action: pickerAction,
+    });
+  }
+  function Workspace({ route, navigation, compact = false, linked = false }) {
+    const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
+    const params = asked.tab === "team" ? { ...asked, tab: "tools" }
+      : asked.tab === "roadmap" ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) } : asked;
+    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
     React.useEffect?.(() => {
@@ -1209,39 +1318,8 @@ export function installWorkspace(ctx, options) {
         void navigate(dest);
       }
     };
-    if (needsBusiness && s.account && !s.loading && !s.error) {
-      if (soleBusiness) {
-        if (s.current?.businessId === soleBusiness.businessId) {
-          const resolved = { ...params, business: soleBusiness.businessId };
-          const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
-          return options.outdated?.()
-            ? h(React.Fragment, null,
-                h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
-                content)
-            : content;
-        }
-        return autoSole
-          ? h(ui.EmptyState, { title: "Open this job in " + businessName(autoSole), frame: "none",
-              action: h(ui.Button, { variant: "prominent", onClick: () => openJobIn(autoSole) }, "Open in " + businessName(autoSole)) })
-          : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
-      }
-      if (!hereOpenable.length) {
-        return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
-      }
-      const pickerAction = hereOpenable.length === 1
-        ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
-        : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
-            title: "Select business", value: "", placeholder: "Select business",
-            options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
-            onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
-      return h(ui.EmptyState, {
-        title: "Choose a business for this job",
-        description: hereOpenable.length === 1
-          ? "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community."
-          : "This link doesn’t name a business. Pick one to open the job there.",
-        frame: "none",
-        action: pickerAction,
-      });
+    if (needsBusiness && s.account && !s.loading && !s.error && !s.missingScreens) {
+      return h(StandingWorkLookup, { s, params, compact, navigation, openJobIn });
     }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
@@ -1345,7 +1423,7 @@ export function installWorkspace(ctx, options) {
       const url = new URL(typeof value === "string" ? value : value?.url);
       if (isNewContext(url.href)) return { tab: "context" };
       if (googleAskOf(url.href)) return { tab: "you" };
-      if (url.origin === BLACK4_PANEL_ORIGIN && /^\/roadmap\/?$/.test(url.pathname)) return { tab: "jobs" };
+      if (url.origin === BLACK4_PANEL_ORIGIN && /^\/roadmap\/?$/.test(url.pathname)) return { tab: "jobs", view: "list" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
@@ -1359,10 +1437,11 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
     const linkLabel = ref => !ref ? "Black 4"
       : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
       : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
+      : ref.tab === "company" ? (ref.section === "brand" ? "Brand" : "Company")
       : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
@@ -1479,7 +1558,8 @@ export function installWorkspace(ctx, options) {
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
-      const subtitle = choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const hereName = ref.business && s.current?.businessId === ref.business && workspaceCanSee(s.account, ref.business, ref.tab) ? businessName(s.current) : null;
+      const subtitle = hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

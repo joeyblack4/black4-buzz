@@ -78,7 +78,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       }
       let changed = !silent;
       try {
-        const data = (await invoke(name, args)) ?? null;
+        const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
@@ -125,7 +125,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
             if (sk.data) sk.loadedAt = ts;
             return state.data;
           }
-          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          const nextGoals = workGoalsWhole(synced.data?.goalsAndJobs ?? null);
           if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
@@ -143,7 +143,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           }
           return state.data;
         }
-        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        const data = workGoalsWhole((await invoke("get_goals_and_jobs", { businessId })) ?? null);
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;

@@ -68,9 +68,18 @@ function workHealth(job) {
   return WORK_HEALTH[job?.health] ?? WORK_HEALTH.never_run;
 }
 
+/** The goals and jobs of a business with every goal's jobs in place. Black 4 may write each job once and let the goals
+ * name it by id, so a job that serves three goals isn't sent three times. An answer with the jobs in place stays as it is. */
+function workGoalsWhole(data) {
+  if (!Array.isArray(data?.jobs)) return data;
+  const { jobs, unlinkedJobIds, ...rest } = data, byId = new Map(jobs.filter((job) => job?.id).map((job) => [job.id, job]));
+  const named = (ids) => (Array.isArray(ids) ? ids : []).map((id) => byId.get(id)).filter(Boolean);
+  return { ...rest, goals: (Array.isArray(rest.goals) ? rest.goals : []).map(({ jobIds, ...goal }) => ({ ...goal, jobs: goal.jobs ?? named(jobIds) })), unlinkedJobs: rest.unlinkedJobs ?? named(unlinkedJobIds) };
+}
+
 /** Every job covering the business once, goal jobs first (a job can serve several goals). */
-function workAllJobs(data) {
-  const seen = new Map();
+function workAllJobs(answer) {
+  const seen = new Map(), data = workGoalsWhole(answer);
   for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
     for (const job of Array.isArray(goal?.jobs) ? goal.jobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
   }

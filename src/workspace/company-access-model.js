@@ -78,6 +78,11 @@ function accessDataSelectionWords(selection, areas) {
   return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
 }
 
+/** What saving "Selected areas only" with nothing picked would do, or null when it isn't so. */
+function accessNothingPicked(mode, picked, who) {
+  return mode === "areas" && !picked.length ? `Nothing is picked, so ${who} can't read any data.` : null;
+}
+
 /** Whether the signed-in admin can grant a given data area based on ownAccess. */
 function accessCanGrantArea(ownAccess, areaId) {
   if (!ownAccess || ownAccess.all) return true;

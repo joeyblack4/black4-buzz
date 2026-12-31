@@ -61,6 +61,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
     const areaGroups = accessAreasBySource(dataAccess?.areas);
+    const nothingPicked = accessNothingPicked(dataMode, pickedAreas, "this group");
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
@@ -136,6 +137,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               : null)
         : null,
 
+      dataAccess?.enabled && nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
       problem ? ui.ErrorLine(problem) : null,
 
       confirmDelete && group
@@ -173,6 +175,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     };
 
     const areaGroups = accessAreasBySource(dataAccess?.areas);
+    const nothingPicked = accessNothingPicked(mode, pickedAreas, "people without a rule of their own");
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
       h(ui.SectionTitle, {
@@ -205,6 +208,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               });
             }))))
         : null,
+      nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
       h(ui.Actions, null,
         small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
         small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));

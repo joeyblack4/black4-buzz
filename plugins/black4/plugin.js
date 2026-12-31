@@ -33196,6 +33196,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false), [copiedHandoff, setCopiedHandoff] = React.useState(false);
     const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
     const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const canRemove = Boolean(permissions.staff && permissions.manage);
+    const hasActions = Boolean(permissions.manage && (snowflake || canRemove));
     const view = check?.connectionView ?? connection.connectionView ?? null;
     const handoff = typeof connectionHandoff === "function" ? connectionHandoff(view) : null;
     const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
@@ -33234,7 +33236,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Settings" }),
           h(ui.Group, null, ...Object.entries(connection.connection).sort(([a], [b]) => dataFieldOrder(a) - dataFieldOrder(b)).map(([key, value]) =>
             h(ui.Row, { key, title: DATA_SNOWFLAKE_FIELDS.find((f) => f.key === key)?.label ?? dataSetName(key), trailing: ui.Value(value) })))),
-      !permissions.manage || editing ? null : leaving
+      !hasActions || editing ? null : leaving && canRemove
         ? h(ui.Notice, { title: `Remove ${label}?` }, h(ui.Stack, { gap: 2 }, ui.Line("Numbers that come from it stop working. Nothing in the warehouse itself changes."),
             h(ui.Actions, null,
               small("Remove", async () => { const gone = await store.removePlace(businessId, connection); if (gone.ok) open({}, { keep: true }); else setLeaving(false); }, { variant: "destructive", disabled: busy, loading: state.busy === `remove:${name}` }),
@@ -33242,7 +33244,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         : h(ui.Actions, null,
             snowflake ? small("Change settings", () => setEditing(true), { disabled: busy }) : null,
             snowflake && ready && !setup ? small("Show setup command", () => store.showSetup(businessId, name), { disabled: busy, loading: state.busy === `setup:${name}` }) : null,
-            small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+            canRemove ? small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy }) : null));
   }
   const dataFieldOrder = (key) => { const at = DATA_SNOWFLAKE_FIELDS.findIndex((f) => f.key === key); return at < 0 ? 99 : at; };
 
@@ -37763,7 +37765,7 @@ const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
 function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, feedsHere = () => true, me = () => null,
-  active = () => null, subscribeActive = () => () => {} } = {}) {
+  active = () => null, subscribeActive = () => () => {}, staff = true, canRequestWork = true } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
@@ -37795,19 +37797,19 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
-        settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
+        canRequestWork && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
             disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
           settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
-        h(ui.Section, { title: "Pinned threads and jobs" },
+        staff ? h(ui.Section, { title: "Pinned threads and jobs" },
           h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
             options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
           ui.Note("The daily run isn't built yet, so no agent acts on this today. Your choice shows on each pinned item."),
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
-              options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null),
-        settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
+              options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null) : null,
+        canRequestWork && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Prioritize Work automatically", description: "Your own Claude judges what matters most for your goals, in their order. It never moves pins, marks anything done or replies.",
             checked: settings.prioritize.on, disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.prioritize(on, stopped, paths)) }),
             settings.prioritize.on ? h(ui.Row, { title: "How often", trailing: h(ui.Popup, { label: "How often to prioritize", value: settings.prioritize.cadence, options: MY_WORK_CADENCES,
@@ -37989,7 +37991,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
-      const chips = [myWorkUrgent(item, now) ? { label: "Urgent", tone: "amber", title: "A Review to decide, or a job that is stuck, late or due soon" } : null, ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
+      const chips = [myWorkUrgent(item, now) ? { label: "Urgent", tone: "amber", title: "A Review to decide, or a job that is stuck, late or due soon" } : null, ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned && staff ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
         row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null,
         ...sourcesOf(item).map((source) => ({ label: source.label, title: "Where this came from" })), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
@@ -38001,7 +38003,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
           : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
-        ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
+        ...(pinned ? [
+          ...(staff ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") }] : []),
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
@@ -38022,7 +38025,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       return h(ui.BoardCard, { key: item.id, title, eyebrow: jobLine ? ui.Caption(jobLine) : undefined, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),
         lead: one ? h(ui.Checkbox, { size: "sm", checked: on, disabled: !on && chosen.length >= MY_WORK_PUSH, label: `Pick ${title}`, onCheckedChange: (next) => tickOne(item.id, next) }) : undefined,
         summary: compact ? undefined : summary, below: below.length ? below : undefined,
-        meta: compact ? [pinned ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
+        meta: compact ? [pinned && staff ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
         trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
           ...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
@@ -39166,6 +39169,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
+          staff: s.staff, canRequestWork: jobAccess.run,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,

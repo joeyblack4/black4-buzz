@@ -39487,7 +39487,8 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
         // An old tab or link can still ask for a screen this person doesn't have yet.
         const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
         return h(ui.EmptyState, unreleased

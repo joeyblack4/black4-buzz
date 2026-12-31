@@ -20,6 +20,10 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       problem ? ui.Line(problem, { danger: true, role: "alert" }) : null);
   }
 
+  /** Why a figure couldn't be read. What the data itself said waits behind a click, for whoever fixes it. */
+  const Unread = ({ held, retry }) => h(ui.Stack, { gap: 2 }, h(ui.Failure, { message: held.problem, retry }),
+    held.said ? h(ui.Disclosure, { title: "What the data said" }, ui.Caption(held.said)) : null);
+
   /** What the number is made of, by whichever of its parts the person picks. */
   function Parts({ businessId, state, metric }) {
     const choices = numbersSplits(metric, state.model.objects), [by, setBy] = React.useState(choices[0]?.id ?? null);
@@ -29,7 +33,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     return h(ui.Stack, { gap: 3 },
       h(ui.Actions, null, ui.Strong("Split by"), choices.length > 1 ? h(ui.Pill, { label: "Split by", value: by, options: choices, onChange: setBy }) : ui.Strong(name.toLowerCase())),
       !held || held.reading ? h(ui.Skeleton, { layout: "list" })
-        : held.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.split(businessId, metric, by, { force: true }) })
+        : held.problem ? h(Unread, { held, retry: () => void store.split(businessId, metric, by, { force: true }) })
         : !held.rows.length ? ui.Caption("Nothing was counted in this period.")
         : h(ui.BarList, { key: `${by} ${state.window}`, label: `${numbersName(metric)} by ${name.toLowerCase()}`, items: held.rows }),
       held?.cut ? ui.Caption("There are more than Black 4 can list here, so some are missing.") : null);
@@ -39,7 +43,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const tile = (state, metric, open) => {
     const held = valueOf(state, metric), standing = numbersStanding(metric), read = held && !held.reading && typeof held.value === "number";
     return h(ui.StatTile, { key: metric.key, label: numbersName(metric), value: read ? numbersShort(held.value, metric) : shown(held, metric), quiet: !read, trend: held?.points,
-      change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
+      note: held?.own, change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
   };
 
   function List({ businessId, state, open, openTab }) {
@@ -91,16 +95,16 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
-    const quiet = [range ? `${range}.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
+    const quiet = [range ? `${range}.` : held?.own ? `${held.own}, whatever period you pick.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
       read && held.again ? "Checking for a newer count." : "",
-      known && held.shaped && !change ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
+      known && held.shaped && !change && !held.own ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
     const say = standing.tone === "good" ? "Someone at your business said this is how you count it." : standing.tone === "bad" ? metric.dispute_note || "Agents that look it up see this." : "Is this how your business counts it?";
     return h(ui.Stack, { gap: 4 },
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
-        held?.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
-        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
+        held?.problem ? h(Unread, { held, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
+        known && !held.own ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
         permissions.records ? h(rows.Things, { state, metric, open }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
@@ -109,7 +113,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
         permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
-        permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
+        permissions.answer && ready && !held?.own ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
         permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
       comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },

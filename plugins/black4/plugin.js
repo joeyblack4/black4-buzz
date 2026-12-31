@@ -19329,9 +19329,18 @@ function workHealth(job) {
   return WORK_HEALTH[job?.health] ?? WORK_HEALTH.never_run;
 }
 
+/** The goals and jobs of a business with every goal's jobs in place. Black 4 may write each job once and let the goals
+ * name it by id, so a job that serves three goals isn't sent three times. An answer with the jobs in place stays as it is. */
+function workGoalsWhole(data) {
+  if (!Array.isArray(data?.jobs)) return data;
+  const { jobs, unlinkedJobIds, ...rest } = data, byId = new Map(jobs.filter((job) => job?.id).map((job) => [job.id, job]));
+  const named = (ids) => (Array.isArray(ids) ? ids : []).map((id) => byId.get(id)).filter(Boolean);
+  return { ...rest, goals: (Array.isArray(rest.goals) ? rest.goals : []).map(({ jobIds, ...goal }) => ({ ...goal, jobs: goal.jobs ?? named(jobIds) })), unlinkedJobs: rest.unlinkedJobs ?? named(unlinkedJobIds) };
+}
+
 /** Every job covering the business once, goal jobs first (a job can serve several goals). */
-function workAllJobs(data) {
-  const seen = new Map();
+function workAllJobs(answer) {
+  const seen = new Map(), data = workGoalsWhole(answer);
   for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
     for (const job of Array.isArray(goal?.jobs) ? goal.jobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
   }
@@ -20330,7 +20339,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       }
       let changed = !silent;
       try {
-        const data = (await invoke(name, args)) ?? null;
+        const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
@@ -20377,7 +20386,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
             if (sk.data) sk.loadedAt = ts;
             return state.data;
           }
-          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          const nextGoals = workGoalsWhole(synced.data?.goalsAndJobs ?? null);
           if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
@@ -20395,7 +20404,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           }
           return state.data;
         }
-        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        const data = workGoalsWhole((await invoke("get_goals_and_jobs", { businessId })) ?? null);
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
@@ -32221,7 +32230,23 @@ export function numbersReads(metrics) {
 export const numbersBusy = (error) => error?.status === 429 || ["rate_limited", "too_many_requests"].includes(error?.serverCode ?? error?.code);
 /** Nothing is wrong with the number itself: Black 4 was busy, out of reach or took too long. */
 export const numbersAway = (error) => numbersBusy(error) || ["offline", "timeout", "retry"].includes(error?.code) || error?.status >= 500 || error?.serverCode === "warehouse_not_connected";
-const numbersProblem = (error) => (numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error));
+/** The data was reached and wouldn't count it: the definition or what's behind it has to change, so asking again doesn't help. */
+const numbersRefused = (error) => (error?.serverCode ?? error?.code) === "warehouse_request_refused";
+/** Why a number has no figure, in a person's words. `said`: what the data itself answered, for whoever fixes it. */
+export function numbersProblem(error, metric) {
+  if (!numbersRefused(error)) return { problem: numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error) };
+  const said = String(error?.message ?? "").replace(/^MDW request failed \(\d+\):\s*/, "").replace(/^validation:\s*/, "").replace(/^Warehouse query failed:\s*/, "").trim().slice(0, 1200);
+  return { problem: metric?.type === "external" ? "The connected warehouse this number comes from didn't let Black 4 read it." : "Black 4 can't count this number until its definition or its data is fixed.", ...(said ? { said } : {}) };
+}
+/** Whether an answer is for the number's own days instead of a period someone picked. */
+export const numbersOwnDays = (answer) => answer?.result?.metric?.queryable === false && !answer.result.window;
+/** Some numbers always cover their own days, whatever period is picked. Says which, in the definition's own words when they aren't known. */
+export function numbersOwnPeriod(window) {
+  const said = String(window ?? "").trim(), days = /^(?:trailing|last)[ _](\d+)[ _]days$/i.exec(said)?.[1], final = /^(\d+) final days/i.exec(said)?.[1];
+  if (days) return `Always the last ${days} days`;
+  if (final) return `Always the last ${final} days that are complete`;
+  return /^(current|now|latest\b.*)$/i.test(said) ? "Always the latest count" : "Always its own period";
+}
 
 /** Whether this is Black 4's last answer, with a newer one being counted. */
 export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
@@ -32230,7 +32255,7 @@ export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer) };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(numbersOwnDays(answer) ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.
@@ -32382,10 +32407,11 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), records: new Map(), run: null, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), own: new Set(), records: new Map(), run: null, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const metricOf = (s, key) => s.model?.metrics.find((metric) => metric.key === key);
   let calling = 0;
   const inLine = [];
   /** Every figure is asked for here, so quick changes of period can't pile up calls. `wanted`: whether anyone still waits for it. */
@@ -32410,7 +32436,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.own.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -32433,6 +32459,21 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     if (s.run?.done !== false && held.some((value) => value.soon != null && !value.reading && now() - value.soon >= NUMBERS_RETRY_MS)) await loadValues(businessId, { failed: "soon" });
   }
 
+  /** What some numbers come to over a period. One written as its own query may answer only for its own days: refused for
+   * this period it's asked for those, and from then on straight away. Only an answer that says it's for its own days
+   * counts: any other number asked without a period answers for 30 days, which nobody picked. */
+  async function figure(s, businessId, keys, window, wanted) {
+    const key = keys[0], picked = () => count({ businessId, name: key, ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, wanted);
+    const own = async () => { const answer = await count({ businessId, name: key }, wanted); if (numbersOwnDays(answer)) { s.own.add(key); return answer; } s.own.delete(key); return null; };
+    if (s.own.has(key)) return (await own()) ?? picked();
+    try { return await picked(); }
+    catch (error) {
+      const answer = numbersRefused(error) && keys.length === 1 && metricOf(s, key)?.type === "sql" ? await own() : null;
+      if (!answer) throw error;
+      return answer;
+    }
+  }
+
   /** Values for one period, a few reads at a time so each number shows as soon as it's known.
    * If a group is refused its numbers are read one by one: one broken definition never hides the rest.
    * Read again, a figure stays on screen until its newer one is known.
@@ -32453,7 +32494,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     emit();
     /** A group's total. True when Black 4 is still counting a newer one. */
     const total = async (keys) => {
-      const answer = await count({ businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, current);
+      const answer = await figure(s, businessId, keys, window, current);
       for (const [key, value] of numbersFrom(keys, answer)) {
         const last = held.get(key), same = last?.shaped && last.from === value.from && last.to === value.to;
         held.set(key, same ? { ...last, soon: undefined, ...value } : value);
@@ -32469,7 +32510,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
         const away = numbersAway(error);
         // Asking for each number alone can't help when it's Black 4 that is busy or out of reach.
         if (keys.length > 1 && !away) queue.push(...keys.map((key) => [key]));
-        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, problem: numbersProblem(error), ...(away ? { soon: now() } : {}) }); }
+        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, ...numbersProblem(error, metricOf(s, key)), ...(away ? { soon: now() } : {}) }); }
       }
     };
     const draw = async (keys) => { if (await shape(businessId, keys, held, current)) old.add(keys); };
@@ -32511,7 +32552,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     for (let turn = 0; turn <= NUMBERS_AGAIN && current(); turn += 1) {
       let answer;
       try { answer = await count({ businessId, name: metric.key, window, grain: "total", by: [by] }, current); }
-      catch (error) { if (!held.rows) done({ problem: numbersProblem(error) }); return; }
+      catch (error) { if (!held.rows) done(numbersProblem(error, metric)); return; }
       const rows = numbersParts(by, answer, metric);
       done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
       if (!rows || !numbersAgain(answer)) return;
@@ -32719,6 +32760,10 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       problem ? ui.Line(problem, { danger: true, role: "alert" }) : null);
   }
 
+  /** Why a figure couldn't be read. What the data itself said waits behind a click, for whoever fixes it. */
+  const Unread = ({ held, retry }) => h(ui.Stack, { gap: 2 }, h(ui.Failure, { message: held.problem, retry }),
+    held.said ? h(ui.Disclosure, { title: "What the data said" }, ui.Caption(held.said)) : null);
+
   /** What the number is made of, by whichever of its parts the person picks. */
   function Parts({ businessId, state, metric }) {
     const choices = numbersSplits(metric, state.model.objects), [by, setBy] = React.useState(choices[0]?.id ?? null);
@@ -32728,7 +32773,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     return h(ui.Stack, { gap: 3 },
       h(ui.Actions, null, ui.Strong("Split by"), choices.length > 1 ? h(ui.Pill, { label: "Split by", value: by, options: choices, onChange: setBy }) : ui.Strong(name.toLowerCase())),
       !held || held.reading ? h(ui.Skeleton, { layout: "list" })
-        : held.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.split(businessId, metric, by, { force: true }) })
+        : held.problem ? h(Unread, { held, retry: () => void store.split(businessId, metric, by, { force: true }) })
         : !held.rows.length ? ui.Caption("Nothing was counted in this period.")
         : h(ui.BarList, { key: `${by} ${state.window}`, label: `${numbersName(metric)} by ${name.toLowerCase()}`, items: held.rows }),
       held?.cut ? ui.Caption("There are more than Black 4 can list here, so some are missing.") : null);
@@ -32738,7 +32783,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const tile = (state, metric, open) => {
     const held = valueOf(state, metric), standing = numbersStanding(metric), read = held && !held.reading && typeof held.value === "number";
     return h(ui.StatTile, { key: metric.key, label: numbersName(metric), value: read ? numbersShort(held.value, metric) : shown(held, metric), quiet: !read, trend: held?.points,
-      change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
+      note: held?.own, change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
   };
 
   function List({ businessId, state, open, openTab }) {
@@ -32790,16 +32835,16 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
-    const quiet = [range ? `${range}.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
+    const quiet = [range ? `${range}.` : held?.own ? `${held.own}, whatever period you pick.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
       read && held.again ? "Checking for a newer count." : "",
-      known && held.shaped && !change ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
+      known && held.shaped && !change && !held.own ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
     const say = standing.tone === "good" ? "Someone at your business said this is how you count it." : standing.tone === "bad" ? metric.dispute_note || "Agents that look it up see this." : "Is this how your business counts it?";
     return h(ui.Stack, { gap: 4 },
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
-        held?.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
-        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
+        held?.problem ? h(Unread, { held, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
+        known && !held.own ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
         permissions.records ? h(rows.Things, { state, metric, open }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
@@ -32808,7 +32853,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
         permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
-        permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
+        permissions.answer && ready && !held?.own ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
         permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
       comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
@@ -33102,7 +33147,7 @@ function explorerStore(call, { now } = {}) {
       if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") {
         patch(businessId, { datasets: [], dataAccess: null, loading: false, error: null });
       } else {
-        patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+        patch(businessId, { loading: false, error: dataProblem(error) });
       }
     }
   }
@@ -33446,6 +33491,8 @@ export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace
 export function dataProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  // The server names a page of the website; in Buzz an agent switches it on.
+  if (code === "warehouse_reads_disabled") return "This business's data isn't switched on in Black 4 yet. Someone at Black 4 can ask their agent to switch it on.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }
 

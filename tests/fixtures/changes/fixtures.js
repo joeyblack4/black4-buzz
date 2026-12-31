@@ -57,6 +57,16 @@ export const historyFixture = [
     field: "Video", before: "Not uploaded", after: "Private video", time: "8:33 AM", askedBy: "June Bell",
     item: "lesson", version: 1, state: "doing", agent: "Scout",
     exception: { item: "lesson", version: 1, reason: "No approval needed for a private upload." } },
+  { id: "discount-2", business: "kite", customer: "Kite Loom", title: "Increase the tote discount", tool: "Shopify",
+    field: "Discount", before: "10%", after: "25%", time: "8:20 AM", askedBy: "Leo Bay",
+    item: "discount", version: 2, state: "waiting", reviewId: "tote-offer", agent: "Wren",
+    decision: { reviewId: "tote-offer", title: "Change the tote discount", item: "discount", version: 2,
+      answer: "no", person: "Mina Reed", time: "8:20 AM" } },
+  { id: "delivery-3", business: "copper", customer: "Copper Hollow", title: "Update the delivery notice", tool: "WordPress",
+    field: "Delivery time", before: "5 days", after: "2 days", time: "8:10 AM", askedBy: "Noel Pike",
+    item: "delivery", version: 3, state: "waiting", reviewId: "delivery-notice", agent: "Scout",
+    decision: { reviewId: "delivery-notice", title: "Revise the delivery estimate", item: "delivery", version: 3,
+      answer: "change this", person: "June Bell", time: "8:10 AM" } },
 ];
 
 // Only a local conversation the viewer can open supplies a quote.

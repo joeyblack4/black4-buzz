@@ -3,7 +3,7 @@ export function matchingChanges(changes, { customer, query }) {
   return changes.filter(row => {
     if (customer && customer !== row.customerId) return false;
     const text = [row.title, row.customer, row.tool, row.status.label, row.requester, row.agent,
-      row.job?.name, row.run, row.review?.title, row.approval, row.change.label, row.revision].join(" ").toLowerCase();
+      row.job?.name, row.run, row.review?.title, row.review?.person, row.approval, row.change.label, row.revision].join(" ").toLowerCase();
     return words.every(word => text.includes(word));
   });
 }
@@ -27,7 +27,7 @@ export function changeScreen(React, ui, changes) {
         }
       } }), h(ui.Glyph, { name: "arrowRight", size: 14 })), note, onOpen: () => setPage(destination) };
     }
-    const compare = after => h(ui.Section, { title: row.revision },
+    const compare = after => h(ui.Section, { title: row.revision || "Change" },
       h(ui.ChangeTable, { now: "Before", after, rows: [row.change] }));
     const returnButton = h(ui.Actions, null, h(ui.BackButton, { label: "Change", autoFocus: true,
       onClick: () => { focus.current = page; setPage(null); } }));
@@ -41,12 +41,12 @@ export function changeScreen(React, ui, changes) {
       ] }), ui.Line(row.outcome));
     if (page === "review") return h(ui.PanelBody, { narrow: true, key: page }, returnButton,
       h(ui.StatusHeader, { title: review.title, detail: [row.customer, "Review", row.tool].join(" · "),
-        status: h(ui.SignalPill, { tone: "good" }, "Approved") }),
+        status: h(ui.SignalPill, { tone: review.tone }, review.label) }),
       h(ui.FactList, { label: "Review details", items: [
-        { label: "Approved by", value: review.approver, note: review.time + " · " + row.revision },
+        { label: review.role, value: review.person, note: [review.time, row.revision].filter(Boolean).join(" · ") },
         { label: "Asked by", value: row.requester },
         job && { label: "Job", value: job.name, note: row.run },
-      ] }), compare("Approved"), ui.Line(row.outcome));
+      ] }), compare(review.approved ? "Approved" : "Proposed"), ui.Line(row.outcome));
     return h(ui.PanelBody, { narrow: true, key: "change" },
       back && h(ui.Actions, null, h(ui.BackButton, { label: "Changes", autoFocus: !focus.current, onClick: back })),
       h(ui.StatusHeader, { title: row.title, detail: [row.customer, row.tool, row.time].join(" · "),
@@ -54,7 +54,7 @@ export function changeScreen(React, ui, changes) {
       ui.Line(row.outcome),
       h(ui.FactList, { label: "Change history", items: [
         { label: "Asked by", value: row.requester, quote: row.quote },
-        review ? link("Approved by", row.approval, "review", "Review · " + review.time + " · " + row.revision)
+        review ? link(review.role, review.person, "review", ["Review", review.time, row.revision].filter(Boolean).join(" · "))
           : { label: "Approval", value: row.approval },
         job ? link("Job", job.name, "job", row.run) : { label: "Job", value: "No linked job" },
         { label: "Agent", value: row.agent },

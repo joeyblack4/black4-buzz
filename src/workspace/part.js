@@ -5,7 +5,7 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
 /** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
 const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
@@ -186,8 +186,8 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-// Money Map is opt-in for each business, including for administrators and
-// staff. Only the signed-in account supplies grants. Platform Control must
+// Business Map is its own plugin (ai.black4.money-map), and reads and saves through Core's sign-in. It is opt-in
+// for each business, including for administrators and staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
   const entry = screenEntry(account, businessId);
@@ -201,14 +201,8 @@ export function moneyMapAccess(account, businessId) {
 function requireMoneyMapAccess(account, businessId, name) {
   const access = moneyMapAccess(account, businessId);
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
-    throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
+    throw Object.assign(new Error("You don’t have permission for this Business Map action."), { code: "forbidden" });
   }
-}
-
-/** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
-export function moneyMapLinks(account, businessId) {
-  return { tools: workspaceCanSee(account, businessId, "tools") ? toolsPermissions(account, businessId) : { view: false, manage: false },
-    loading: workspaceCanSee(account, businessId, "data") && dataPermissions(account, businessId).loading };
 }
 
 /** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
@@ -1017,8 +1011,6 @@ export function installWorkspace(ctx, options) {
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
-        "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
@@ -1167,7 +1159,8 @@ export function installWorkspace(ctx, options) {
   // Every row of the menu opens, plus screens reached elsewhere. Buzz refuses a tab that isn't here.
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide"]);
+  // "money-map" is gone, so its old links still open and say so.
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"

@@ -11,7 +11,7 @@ const account = (can, { id = businessId, views = ["reviews"], kind = "customer" 
   screens: { [id]: { views, can } },
 });
 
-test("customer grants enable the optional Money Map plugin only", () => {
+test("customer grants enable the Business Map plugin only", () => {
   for (const person of [
     null,
     { kind: "staff" },
@@ -43,8 +43,8 @@ test("staff need a named business grant in screens and customers cannot inherit 
   assert.equal(moneyMapAccess(staff(grants), businessId), "view");
   assert.equal(moneyMapAccess(staff(grants), "other"), "edit");
   assert.equal(moneyMapAccess(staff(grants), ["brook"]), null);
-  assert.equal(workspaceCanSee(staff(grants), businessId, "money-map"), true);
   delete grants.brook;
+  assert.equal(moneyMapAccess(staff(grants), businessId), null);
   assert.equal(workspaceCanSee(staff(grants), businessId, "money-map"), false);
 });
 

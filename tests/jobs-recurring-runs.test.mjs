@@ -423,7 +423,7 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
       assert.ok(backBtn, "a labelled way back in compact mode");
       backBtn.props.onClick();
       tree = draw();
-      assert.match(words(tree), /All On-demand Recurring.*Checkout polish.*Daily SEO watch/);
+      assert.match(words(tree), /All On-demand · 1 Recurring · 1.*Checkout polish.*Daily SEO watch/);
     }
   }
 });
@@ -498,7 +498,7 @@ test("JobsView: list visit stays unselected on expand with Choose a job while ex
   // 1) Compact list visit + filters -> Expand stays unselected with "Choose a job" and keeps filters
   const compactList = mount({ businessId: biz, params: { view: "list" }, compact: true });
   let tree = compactList.draw();
-  compactList.buttons(tree).find((b) => compactList.words(b) === "Recurring").props.onClick();
+  compactList.buttons(tree).find((b) => compactList.words(b).startsWith("Recurring")).props.onClick();
   tree = compactList.draw();
   const expandedListParams = compactList.getParams();
   assert.deepEqual(expandedListParams, { view: "list", type: "recurring" });
@@ -515,7 +515,7 @@ test("JobsView: list visit stays unselected on expand with Choose a job while ex
   // 2) Explicit selection in compact mode carries BOTH the job and active filters across Expand
   const compactPick = mount({ businessId: biz, params: { view: "list" }, compact: true });
   tree = compactPick.draw();
-  compactPick.buttons(tree).find((b) => compactPick.words(b) === "Recurring").props.onClick();
+  compactPick.buttons(tree).find((b) => compactPick.words(b).startsWith("Recurring")).props.onClick();
   tree = compactPick.draw();
   compactPick.buttons(tree).find((b) => compactPick.words(b).includes("Weekly SEO sweep")).props.onClick();
   tree = compactPick.draw();

@@ -138,6 +138,12 @@ function reviewsPart(ctx, bridge, services = {}) {
     void bridge.queue.refresh();
   })];
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
+  const useRemoval = reviewRemoval(React, store, { ui, refresh });
+  /** Not finished as a surface shows it, with the boxes and bar to take work off it. */
+  const useFollowUps = (work, queue, businessId, assignee, onRemoved) => {
+    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee });
+    return { total, removal: useRemoval([...stuck.entries, ...open.entries], { onRemoved }) };
+  };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
@@ -475,6 +481,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const toggleList = () => { setOpened(false); setFocus(!focused); };
     surface = { kind: "page", hasEntry: !!current.entry, toggleList, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
+    // Work taken off Not finished closes if it was the one open.
+    const { total: following, removal } = useFollowUps(work, queue, current.filter, current.assignee, (gone) => {
+      if (gone.some((one) => one.assetId === current.entry?.assetId && one.key === current.entry.itemKey)) { setOpened(false); setEntry(null); }
+    });
     const order = work.order;
     const here = reviewStep(order, current.entry);
     // A new goal, job or label: its first decision opens, and picks from the old one drop.
@@ -492,7 +502,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     const onFilter = locked ? null : (filter) => { picks.clear(); setView({ filter, entry: null }); };
     // Picks belong to the decisions on screen: they don't follow you to the other list.
-    const onLane = (next) => { picks.clear(); setLane(next); };
+    const onLane = (next) => { picks.clear(); removal.clear(); setLane(next); };
     const onFilters = (next) => setView({ past: next });
     const openPast = (entry) => openEntry({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key });
     let list;
@@ -506,10 +516,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact, removal });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
-    const following = reviewFollowUps(work.queue ?? queue, { businessId: current.filter, goal: work.goal, assignee: current.assignee }).total;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
         h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting, past: !!current.filter }),
@@ -534,7 +543,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
-    const listFooter = picks.pending ? null : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
+    const listFooter = picks.pending ? null : lane === "follow" ? removal.bar : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
       : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
@@ -606,8 +615,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
     React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
+    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee);
     // What is picked belongs to the list on screen.
-    const relist = (change) => (value) => { picks.clear(); change(value); };
+    const relist = (change) => (value) => { picks.clear(); removal.clear(); change(value); };
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
@@ -628,13 +638,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact });
+      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
-      const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
-        actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
+        actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : lane === "follow" ? removal.bar : null },
         h(ui.PanelBody, { place: visit?.place }, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,

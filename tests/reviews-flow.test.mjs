@@ -1255,6 +1255,57 @@ test("both lists: every row leads with a tile, and the long text stays for the o
   assert.doesNotMatch(follow, /Sweep 0|call to action|409/);
 });
 
+test("old approved work can be taken off Not finished: ticked, asked once, then gone from the list and its count", async (t) => {
+  const removed = new Set(), refuse = new Set(["rv_follow2"]), asked = [];
+  const old = followUps(3).map((entry) => ({ ...entry, version: 2, attempt: null }));
+  // Reported as not finished, though its change ran, may have run, or the server doesn't say.
+  const sent = ["ran", "uncertain", undefined].map((attempt, n) => ({ ...followUps(1)[0], assetId: `rv_sent${n}`, decisionId: `dec_x${n}`, title: `Sent change ${n + 1}`, version: 1, attempt }));
+  const quiet = ["ran", "uncertain", null].map((attempt, n) => ({ ...followUps(1)[0], assetId: `rv_quiet${n}`, decisionId: `dec_q${n}`, title: `Quiet change ${n + 1}`, version: 1, status: attempt ? "pending" : "in_progress", attempt }));
+  const here = (entries) => entries.filter((entry) => !removed.has(entry.assetId));
+  const a = await app(t, { stateful: true,
+    queue: (queue) => ({ ...queue, total: 0, listed: 0, reviews: [], blocked: [...here(old), ...sent], blockedTotal: here(old).length + 40, stalled: here(quiet), stalledTotal: here(quiet).length }),
+    tool: (message) => {
+      if (message.params?.name !== "withdraw_review_item") return undefined;
+      const args = message.params.arguments; asked.push(args);
+      if (refuse.has(args.assetId)) return { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "review_execution_running", message: "A provider attempt is running." } }) }] } };
+      removed.add(args.assetId);
+      return { result: { content: [{ type: "text", text: JSON.stringify({ data: { assetId: args.assetId, version: args.version, itemKey: args.itemKey, withdrawn: true } }) }] } };
+    } });
+  await settle(); a.page(); await settle();
+  lane(a, a.page(), "Not finished").props.onClick();
+  const boxes = (view) => a.all(view, (node) => /^Select (Approved|Quiet|Sent) change/.test(node.props?.["aria-label"] ?? node.props?.label ?? "")).map((node) => node.props["aria-label"] ?? node.props.label);
+  let view = a.page();
+  assert.deepEqual([...new Set(boxes(view))], ["Select Approved change 1", "Select Approved change 2", "Select Approved change 3", "Select Quiet change 3"], "a change that ran still owes its report");
+  assert.match(a.label(view), /Sent change 1.*?Ran · Waiting on Menu agent.*Sent change 2.*?May have run · Waiting on Menu agent/);
+  a.button(view, "Select the 3 that never ran").props.onClick();
+  view = a.page();
+  assert.match(a.label(view), /3 selected/);
+  a.button(view, "Remove 3").props.onClick();
+  view = a.page();
+  assert.match(a.label(view), /Remove these 3\? No agent will do them, and you can't undo this\. The approval stays on record under Decided\./);
+  assert.equal(asked.length, 0, "asked first");
+  a.button(view, "Remove 3").props.onClick();
+  await settle(); await settle();
+  assert.deepEqual(asked.map(({ reason, onlyIfNotRun, ...args }) => args).sort((x, y) => (x.assetId < y.assetId ? -1 : 1)), old.map(({ businessId, assetId, key, version }) => ({ businessId, assetId, version, itemKey: key })));
+  assert.ok(asked.every((args) => args.onlyIfNotRun === true), "Black 4 checks again that it never ran");
+  view = a.page();
+  assert.doesNotMatch(a.label(view), /Approved change [12]/);
+  assert.match(a.label(view), /Approved change 3/, "the one Black 4 refused stays, and says why");
+  assert.match(a.label(view), /1 couldn't be removed\. A provider attempt is running\./);
+  assert.deepEqual(lanes(a, view), ["To decide · 0", "Not finished · 44"]);
+  assert.equal(decided(a).length, 0);
+  // An agent said it started this one, so some of it may be live: said before it goes, counted beside what never began.
+  const tick = () => a.find(a.page(), (node) => node.props?.role === "checkbox" && node.props["aria-label"] === "Select Quiet change 3").props.onClick({ stopPropagation() {} });
+  tick();
+  a.button(a.page(), "Remove 2").props.onClick();
+  assert.match(a.label(a.page()), /Remove these 2\? .*An agent had started 1 of them, so some of that may already be live\./);
+  a.button(a.page(), "Cancel").props.onClick();
+  a.button(a.page(), "Clear").props.onClick();
+  tick();
+  a.button(a.page(), "Remove 1").props.onClick();
+  assert.match(a.label(a.page()), /Remove “Quiet change 3”\? .*An agent had started it, so some of it may already be live\./);
+});
+
 test("only finished work: All caught up, and no Follow-up tab", async (t) => {
   const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 0, listed: 0, reviews: [] }) });
   await settle();

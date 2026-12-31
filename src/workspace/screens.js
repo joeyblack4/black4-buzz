@@ -45,6 +45,8 @@ export function screenUnionViews(account) {
 /** Navigation policy for a selected business, strictly from `account.screens[businessId].views`.
  * Fails closed when `account.screens` or `businessId` is absent. The API authorizes every call independently. */
 export function workspaceCanSee(account, businessId, view) {
+  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
+  if (view === "money-map") return false;
   const entry = screenEntry(account, businessId);
   const views = Array.isArray(entry?.views) ? entry.views : [];
   if (!views.length) return false;

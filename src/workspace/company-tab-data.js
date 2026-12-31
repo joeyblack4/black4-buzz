@@ -7,7 +7,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -29,6 +29,10 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
       s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
     }
+    // Drop cached per-person explanations on every reload so edits never leave stale "why" rows behind.
+    s.personAccess.clear();
+    for (const [uid, seq] of s.personAccessSeq.entries()) s.personAccessSeq.set(uid, seq + 1);
+    s.personAccessEpoch += 1;
     if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
     else s.requestsError = "Black 4 couldn't check who asked to join.";
     if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
@@ -48,6 +52,38 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     emit();
   }
 
+  /** What one person sees in Black 4 and why (`get_person_access`). Stale/mismatched answers are dropped; errors clear prior data. */
+  async function loadPersonAccess(businessId, userId, { force = false } = {}) {
+    if (!businessId || !userId) return;
+    const s = stateOf(businessId);
+    const prev = s.personAccess.get(userId);
+    if (!force && (prev?.loading || prev?.data || prev?.unsupported)) return;
+    const seq = (s.personAccessSeq.get(userId) ?? 0) + 1;
+    s.personAccessSeq.set(userId, seq);
+    s.personAccess.set(userId, { data: null, loading: true, error: null, unsupported: false });
+    emit();
+    try {
+      const value = await ask("get_person_access", { businessId, person: userId });
+      if (s.personAccessSeq.get(userId) !== seq) return;
+      if (companyValidPersonAccess(value, businessId, userId)) {
+        s.personAccess.set(userId, { data: value, loading: false, error: null, unsupported: false });
+      } else if (!value || (typeof value === "object" && Object.keys(value).length === 0)) {
+        s.personAccess.set(userId, { data: null, loading: false, error: null, unsupported: true });
+      } else {
+        s.personAccess.set(userId, { data: null, loading: false, error: "Black 4 returned an unexpected access answer. Try again.", unsupported: false });
+      }
+    } catch (error) {
+      if (s.personAccessSeq.get(userId) !== seq) return;
+      const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+      const msg = String(error?.message ?? "");
+      const unsupported = code === "unknown_tool" || code === "tool_not_found" || code === "method_not_found" || /unknown tool/i.test(msg);
+      s.personAccess.set(userId, unsupported
+        ? { data: null, loading: false, error: null, unsupported: true }
+        : { data: null, loading: false, error: companyProblem(error), unsupported: false });
+    }
+    if (s.personAccessSeq.get(userId) === seq) emit();
+  }
+
   /** One change at a time. However it ends, the list is read again, so the screen shows what is true. */
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
@@ -63,7 +99,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   }
 
   return {
-    stateOf, load, loadDataAccess,
+    stateOf, load, loadDataAccess, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },

@@ -59,7 +59,8 @@ test("a release follows what production serves: new downloads for a plugin, the 
 test("both release workflows ask what to publish, and staging moves for a browser-only change", () => {
   const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
   for (const name of ["promote-stable.yml", "hotfix-stable.yml"]) {
-    assert.match(workflow(name), /bash scripts\/what-to-publish\.sh "\$TARGET_SHA"/, name);
+    // On a line of its own, so a failed lookup stops the run. Inside a test it reads as "nothing to publish".
+    assert.match(workflow(name), /^ *publish=\$\(bash scripts\/what-to-publish\.sh "\$TARGET_SHA"\)$/m, name);
   }
   assert.match(workflow("promote-stable.yml"), /diff --quiet origin\/staging "\$TARGET_SHA" -- plugins\/black4 plugins\/subscriptions browser\/site;/);
 });

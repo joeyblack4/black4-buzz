@@ -96,7 +96,8 @@ jobs:
           fi
           echo "publish=true" >> "$GITHUB_OUTPUT"
           # The pack step below keeps each published bundle that didn't change.
-          if [ -n "$(bash scripts/what-to-publish.sh "$TARGET_SHA")" ]; then
+          publish=$(bash scripts/what-to-publish.sh "$TARGET_SHA")
+          if [ -n "$publish" ]; then
             echo "stock=true" >> "$GITHUB_OUTPUT"
             if ! gh release view "$LANE-$TARGET_SHA" >/dev/null 2>&1; then
               if [ "$LANE" = feature ] && [ "$ACTION" = production ]; then

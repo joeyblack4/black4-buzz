@@ -6,10 +6,12 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { addressOf } from "./address.js";
+import style from "./card.css";
 import { cardCalls, dataOf } from "./card-calls.js";
 import { startCore } from "./host.js";
 
 const h = React.createElement, APP = "https://app.black4.ai", ANSWER_MS = 15_000, CALL_MS = 60_000;
+document.head.append(Object.assign(document.createElement("style"), { textContent: style }));
 const root = createRoot(document.getElementById("root")), app = window.parent;
 const note = (title, text) => root.render(h("main", { className: "note", role: "status" }, h("h1", null, title), text ? h("p", null, text) : null));
 
@@ -95,8 +97,8 @@ async function start() {
   const result = await first;
   if (result.isError || !dataOf(result)) return note(result.isError ? "Black 4 could not answer" : "Nothing to show here", result.structuredContent?.error?.message ?? "Open it in Black 4 instead.");
 
-  // Core's exports: next to it on this page, or a file of its own while the page is tried out.
-  const core = globalThis.black4Core ?? await import(new URL("core.js", import.meta.url).href);
+  // This release's Core, served next to this file.
+  const core = await import(new URL("core.js", import.meta.url).href).catch(() => { throw new Error("Black 4 didn't answer."); });
   const calls = cardCalls(result, {
     call: can.serverTools ? (name, args) => asks("tools/call", { name, arguments: args }, CALL_MS) : undefined,
     note: can.updateModelContext ? text => void asks("ui/update-model-context", { content: [{ type: "text", text }] }).catch(() => {}) : undefined,

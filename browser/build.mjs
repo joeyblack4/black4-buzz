@@ -9,7 +9,7 @@ const here = new URL(".", import.meta.url);
 for (const [source, name] of [["main.js", "app.js"], ["card.js", "card.js"]]) {
   const { outputFiles: [{ text }] } = await build({
     absWorkingDir: fileURLToPath(here), entryPoints: [source], bundle: true, write: false, minify: true, format: "esm", target: "es2022",
-    legalComments: "inline", define: { "process.env.NODE_ENV": '"production"' },
+    legalComments: "inline", loader: { ".css": "text" }, define: { "process.env.NODE_ENV": '"production"' },
   });
   const built = new URL(`site/${name}`, here);
   if (!process.argv.includes("--check")) writeFileSync(built, text);

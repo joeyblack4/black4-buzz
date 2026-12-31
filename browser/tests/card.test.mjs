@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { transform } from "esbuild";
 import * as core from "../../plugins/black4/plugin.js";
 import { cardCalls, dataOf } from "../card-calls.js";
 import { startCore } from "../host.js";
@@ -121,13 +120,16 @@ test("Core gives this page its own card for a message and its own panel for a li
   assert.equal(typeof panels.get("reviews").component, "function");
 });
 
-test("what the card uses of Core can be read off the packed file, which is how the server puts both on one page", async () => {
-  const { code } = await transform(readFileSync(new URL("../../plugins/black4/plugin.js", import.meta.url), "utf8"), { minify: true, format: "esm", keepNames: true });
-  const [, names] = /export\s*\{([^{}]*)\};?\s*$/.exec(code) ?? assert.fail("Core's exports are no longer at the end of the file");
-  const known = new Set(names.split(",").map(name => name.trim().split(/\s+as\s+/).at(-1)));
+test("the card uses only what Core exports", () => {
   const used = [...["card.js", "host.js"].flatMap(name => [...readFileSync(new URL(`../${name}`, import.meta.url), "utf8").matchAll(/\bcore\.([A-Za-z_0-9]+)/g)].map(match => match[1]))].filter(name => name !== "js");
   assert.ok(used.length > 5);
-  assert.deepEqual(used.filter(name => !known.has(name)), []);
+  assert.deepEqual(used.filter(name => !(name in core)), []);
+});
+
+test("the page an app keeps for weeks holds nothing but the two files it fetches, by the names the server gives an address", () => {
+  const page = readFileSync(new URL("../site/card.html", import.meta.url), "utf8");
+  assert.deepEqual([...page.matchAll(/(?:href|src)="[^"]*"/g)].map(([file]) => file), ['href="style.css"', 'src="card.js"']);
+  assert.doesNotMatch(page, /<style|<script(?! type="module" src="card\.js"><\/script>)/);
 });
 
 test("Core talks to these calls as it does to Black 4", async () => {

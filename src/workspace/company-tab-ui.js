@@ -150,61 +150,240 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       changed ? h(ui.Actions, null, small("Save job title", () => { void store.setJobTitle(businessId, person, title); }, { disabled: busy, loading: state.busy === `title:${person.id}` }), small("Undo", () => setTitle(person.jobTitle ?? ""), { variant: "ghost", disabled: busy })) : null);
   }
 
-  function Person({ businessId, state, person, open, onDraft }) {
-    const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
-    const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
-    const tools = companyMemberTools(state.access, person.userId);
+  function PersonAccessSummary({ businessId, state, person, inspectUserId, setInspectUserId, signIns, open }) {
+    const entry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
+    const busy = !!state.busy;
+    const data = entry?.data && companyValidPersonAccess(entry.data, businessId, inspectUserId) ? entry.data : null;
+    const access = data?.access ?? null;
+    const selectedSignIn = signIns.find((m) => m.userId === inspectUserId) ?? null;
+    const editTargetId = selectedSignIn?.id ?? person.id;
+    const canEditTools = !person.leaving && selectedSignIn?.status !== "removal_pending";
+    // The answer names data areas by id; their names come from the business's data settings, read only for someone who is limited to some.
+    const areaIds = access?.active && access.data.known && Array.isArray(access.data.areas) ? access.data.areas : [];
+    const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
+    const areaTitle = !areaIds.length ? "No data areas" : areaIds.every((id) => areaLabels.has(id)) ? areaIds.map((id) => areaLabels.get(id)).join(", ") : `${areaIds.length} data area${areaIds.length === 1 ? "" : "s"}`;
+    React.useEffect(() => { if (areaIds.length) void store.loadDataAccess(businessId); }, [businessId, areaIds.length > 0]);
+
+    if (!inspectUserId || entry?.unsupported) return null;
+
+    return h(ui.Stack, { gap: 3 },
+      h(ui.SectionTitle, {
+        title: person.you ? "What you see in Black 4" : "What they see in Black 4",
+        subtitle: "Every screen, tool and data area, and why.",
+      }),
+      signIns.length > 1
+        ? h(ui.SegmentedField, {
+            label: "Sign-in",
+            value: inspectUserId,
+            items: signIns.map((m) => ({ value: m.userId, label: m.email || m.userId })),
+            onChange: setInspectUserId,
+          })
+        : null,
+      entry?.error
+        ? h(ui.Failure, { message: entry.error, retry: () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }) })
+        : !access
+          ? h(ui.Skeleton, { layout: "list" })
+          : !access.active
+            ? h(ui.Stack, { gap: 2 },
+                h(ui.Group, null, h(ui.Row, {
+                  title: "No active access",
+                  description: access.why,
+                  trailing: h(ui.Chip, { label: "Inactive" }),
+                })),
+                h(ui.Actions, null,
+                  small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) })))
+            : h(ui.Stack, { gap: 3 },
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Screens" }),
+                  h(ui.Group, null, ...access.screens.map((screen) => h(ui.Row, {
+                    key: screen.id,
+                    title: companyScreenLabel(screen.id),
+                    description: screen.why,
+                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
+                  })))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+                  access.tools.known
+                    ? (access.tools.list.length
+                        ? h(ui.Group, null, ...access.tools.list.map((tool) => {
+                            const chip = companyToolLevelChip(tool.level);
+                            return h(ui.Row, {
+                              key: tool.connectionId,
+                              title: toolsName(tool.label),
+                              description: tool.why,
+                              trailing: h(ui.Chip, { label: chip.label, tone: chip.tone }),
+                            });
+                          }))
+                        : ui.Line("No tools are connected yet."))
+                    : h(ui.Group, null, h(ui.Row, {
+                        title: "Tool access",
+                        description: access.tools.why,
+                        trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                      }))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Data" }),
+                  access.data.known
+                    ? h(ui.Group, null, h(ui.Row, {
+                        title: access.data.areas === "all" ? "All data areas" : areaTitle,
+                        description: access.data.why,
+                        trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
+                      }))
+                    : h(ui.Group, null, h(ui.Row, {
+                        title: "Data areas",
+                        description: access.data.why,
+                        trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                      }))),
+                h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Agents & Business Map" }),
+                  h(ui.Group, null,
+                    h(ui.Row, {
+                      title: "Cloud agents",
+                      description: access.agents.why,
+                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "green" : undefined }),
+                    }),
+                    access.businessMap.known
+                      ? h(ui.Row, {
+                          title: "Business Map",
+                          description: access.businessMap.why,
+                          trailing: h(ui.Chip, {
+                            label: access.businessMap.level === "edit" ? "Edit" : access.businessMap.level === "view" ? "View" : "Off",
+                            tone: access.businessMap.level === "edit" ? "green" : access.businessMap.level === "view" ? "blue" : undefined,
+                          }),
+                        })
+                      : h(ui.Row, {
+                          title: "Business Map",
+                          description: access.businessMap.why,
+                          trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
+                        }))),
+                h(ui.Actions, null,
+                  canEditTools ? small("Change tools and data", () => open({ person: editTargetId, view: "tools" })) : null,
+                  small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
+  }
+
+  function Person({ businessId, state, person, initialSignIn = null, open, onDraft }) {
+    const [rolePick, setRolePick] = React.useState(null), [removePick, setRemovePick] = React.useState(null);
+    const busy = !!state.busy;
     const signInEmails = Array.isArray(person.emails) && person.emails.length ? person.emails : [person.email].filter(Boolean);
     const activeSignIns = Array.isArray(person.memberships) && person.memberships.length
       ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
       : [];
+    const activeRemoveIds = activeSignIns.map((m) => m.id);
+    const inspectableSignIns = (Array.isArray(person.memberships) ? person.memberships : [])
+      .filter((m) => m?.userId)
+      .filter((m, idx, arr) => arr.findIndex((other) => other.userId === m.userId) === idx);
+    const defaultInspectUserId = (initialSignIn && inspectableSignIns.some((m) => m.userId === initialSignIn) ? initialSignIn : null)
+      || person.userId || inspectableSignIns[0]?.userId || null;
+    const [selectedUserId, setSelectedUserId] = React.useState(defaultInspectUserId);
+    const inspectUserId = inspectableSignIns.some((m) => m.userId === selectedUserId) ? selectedUserId : defaultInspectUserId;
+    const inspected = companyPersonForSignIn(person, inspectUserId);
+    const epoch = state.personAccessEpoch;
+    const activeRolePick = rolePick
+      && rolePick.epoch === epoch
+      && rolePick.membershipId === inspected.id
+      && rolePick.userId === inspectUserId
+      && rolePick.role !== inspected.role
+      ? rolePick
+      : null;
+    const next = activeRolePick ? companyRole(activeRolePick.role) : null;
+    const removing = Boolean(
+      removePick
+      && removePick.epoch === epoch
+      && removePick.memberIds.length === activeRemoveIds.length
+      && removePick.memberIds.every((id, idx) => id === activeRemoveIds[idx]),
+    );
+    const tools = companyMemberTools(state.access, inspected.userId);
+    const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
+    const showLegacyTools = !inspected.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
+    React.useEffect(() => {
+      setRolePick(null);
+      setRemovePick(null);
+    }, [businessId, epoch]);
+    React.useEffect(() => {
+      if (inspectUserId) void store.loadPersonAccess(businessId, inspectUserId, { force: true });
+    }, [businessId, inspectUserId, epoch]);
     const removeTargetText = activeSignIns.length > 1
       ? `${activeSignIns.map((m) => m.email || m.id).join(" and ")} (${activeSignIns.length} sign-ins)`
       : (person.name === person.email ? "They" : person.email);
+    const confirmRole = async () => {
+      if (!activeRolePick || store.stateOf(businessId).personAccessEpoch !== activeRolePick.epoch || activeRolePick.membershipId !== inspected.id) {
+        setRolePick(null);
+        return;
+      }
+      if ((await store.setRole(businessId, inspected, next.id)).ok) setRolePick(null);
+    };
     const remove = async () => {
+      if (!removePick || store.stateOf(businessId).personAccessEpoch !== removePick.epoch) {
+        setRemovePick(null);
+        return;
+      }
       const result = await store.remove(businessId, person);
       if (result.ok || result.unconfirmed || (Array.isArray(result.retained) && result.retained.length)) {
         open({}, { keepNotice: true });
       }
     };
-    const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
+    const clearPrompts = () => { store.dismiss(businessId); setRolePick(null); setRemovePick(null); };
+    const armRole = (nextRole) => {
+      store.dismiss(businessId);
+      setRemovePick(null);
+      setRolePick(nextRole ? { role: nextRole, membershipId: inspected.id, userId: inspectUserId, epoch } : null);
+    };
+    const armRemove = () => {
+      store.dismiss(businessId);
+      setRolePick(null);
+      setRemovePick({ memberIds: activeRemoveIds, epoch });
+    };
+    const switchSignIn = (nextUserId) => {
+      if (nextUserId === inspectUserId) return;
+      clearPrompts();
+      setSelectedUserId(nextUserId);
+    };
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: face(person.name),
         title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
-        status: roleChip(person.role, person.roleName),
-        detail: [signInEmails.length > 1 ? signInEmails.join(", ") : (person.name === person.email ? null : person.email), person.jobTitle, person.seen].filter(Boolean).join(" · "),
+        status: roleChip(inspected.role, inspected.roleName),
+        detail: [signInEmails.length > 1 ? signInEmails.join(", ") : (person.name === person.email ? null : person.email), inspected.jobTitle, person.seen].filter(Boolean).join(" · "),
       }),
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
-        !person.editable || person.onlyAdmin
-          ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
-          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: role ?? person.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
-              onChange: (id) => fresh(id, false) }),
-        next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
-          yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
-      !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
-      person.leaving ? null : h(ui.Group, null,
-        person.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: "Access for this business only.",
-          trailing: h(ui.Native, { label: "Business Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
-            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: person.role === "business-viewer" }],
-            onChange: value => { void store.setMoneyMapAccess(businessId, person, value); } }) }) : null,
+      h(PersonAccessSummary, {
+        businessId,
+        state,
+        person,
+        inspectUserId,
+        setInspectUserId: switchSignIn,
+        signIns: inspectableSignIns,
+        open,
+      }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: inspectableSignIns.length > 1 ? `For ${inspected.email}.` : undefined }),
+        !inspected.editable || inspected.onlyAdmin
+          ? ui.Paragraph(`${inspected.roleName}. ${companyRole(inspected.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : inspected.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
+          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: activeRolePick?.role ?? inspected.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
+              onChange: (id) => armRole(id) }),
+        next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [inspectableSignIns.length > 1 ? `Sign-in: ${inspected.email}.` : null, `They're ${companyRole(inspected.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
+          yes: `Make ${next.a}`, state, loading: state.busy === `role:${inspected.id}`, onYes: confirmRole, onNo: clearPrompts }) : null),
+      !inspected.editable ? null : h(JobTitle, { key: `${inspected.id}:${inspected.jobTitle ?? ""}`, businessId, state, person: inspected, onDraft }),
+      inspected.leaving ? null : h(ui.Group, null,
+        inspected.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: inspectableSignIns.length > 1 ? `Access for ${inspected.email} at this business only.` : "Access for this business only.",
+          trailing: h(ui.Native, { label: "Business Map access", value: inspected.moneyMapAccess, disabled: busy || !inspected.editable || !!next,
+            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: inspected.role === "business-viewer" }],
+            onChange: value => { void store.setMoneyMapAccess(businessId, inspected, value); } }) }) : null,
         h(ui.SwitchRow, {
           label: "Can build cloud agents",
-          description: person.role === "business-admin"
+          description: inspected.role === "business-admin"
             ? "Admins can always set up cloud agents. Anyone can make a local agent on their own computer."
             : "Lets them create their own cloud agent in Buzz. Anyone can make a local agent on their own computer.",
-          checked: person.role === "business-admin" || !!person.buildAgents,
-          disabled: busy || !person.editable || person.role === "business-admin",
-          onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
+          checked: inspected.role === "business-admin" || !!inspected.buildAgents,
+          disabled: busy || !inspected.editable || inspected.role === "business-admin",
+          onCheckedChange: (checked) => { void store.setBuildAgents(businessId, inspected, checked); },
         })),
-      person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+      !showLegacyTools ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
-        h(ui.Actions, null, small("Change tools and data", () => open({ person: person.id, view: "tools" })))),
+        h(ui.Actions, null, small("Change tools and data", () => open({ person: inspected.id, view: "tools" })))),
+      next || removing ? null : h(Problem, { state }),
       !person.editable || person.onlyAdmin ? null : removing
         ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${removeTargetText} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
-            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
-        : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
+            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: clearPrompts })
+        : h(ui.Actions, null, small("Remove from company", armRemove, { variant: "ghost", disabled: busy })));
   }
 
   function Invitation({ businessId, state, invitation, open }) {
@@ -312,7 +491,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       const person = list.people.find((p) =>
         p.id === place.person || p.userId === place.person || p.personId === place.person
         || p.memberIds?.includes(place.person) || p.userIds?.includes(place.person));
-      return person ? h(place.view === "tools" && !person.leaving ? PersonAccess : Person, { key: person.id, ...shared, person, onDraft }) : gone("This person isn't in the company any more");
+      if (!person) return gone("This person isn't in the company any more");
+      const target = companyPersonForSignIn(person, place.person);
+      if (place.view === "tools" && !target.leaving) return h(PersonAccess, { key: target.id, ...shared, person: target, onDraft });
+      return h(Person, { key: person.id, ...shared, person, initialSignIn: target.userId, onDraft });
     }
     if (place.invitation) {
       const invitation = list.invited.find((i) => i.id === place.invitation);

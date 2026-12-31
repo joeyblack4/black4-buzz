@@ -65,7 +65,17 @@ export function companyPeople(access, viewerEmail = null) {
     const prev = byPerson.get(key);
     const ids = prev ? [...new Set([...prev.memberIds, m.id])] : [m.id];
     const userIds = prev ? [...new Set([...prev.userIds, ...(m.workosUserId ? [m.workosUserId] : [])])] : (m.workosUserId ? [m.workosUserId] : []);
-    const signIn = { id: m.id, userId: m.workosUserId ?? null, email: m.email ?? null, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), status: m.status };
+    const signIn = {
+      id: m.id,
+      userId: m.workosUserId ?? null,
+      email: m.email ?? null,
+      role: m.roleSlug,
+      roleName: companyRoleName(m.roleSlug),
+      status: m.status,
+      jobTitle: m.jobTitle?.trim() || null,
+      ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
+      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+    };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
     const latestSignIn = [prev?.lastSignInAt, m.lastSignInAt].filter(Boolean).sort().at(-1) ?? null;
@@ -93,17 +103,22 @@ export function companyPeople(access, viewerEmail = null) {
   }
   const members = [...byPerson.values()];
   const admins = members.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
+  const activeAdminMemberships = rawMembers.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
   const people = members.map((m) => {
     const you = Boolean(m.you);
     const leaving = m.status === "removal_pending";
     const emails = [...new Set([m.email, ...(m.memberships ?? []).map((entry) => entry.email)].map((value) => String(value ?? "").trim()).filter(Boolean))];
+    const memberships = (m.memberships ?? []).map((entry) => ({
+      ...entry,
+      onlyAdmin: activeAdminMemberships.length === 1 && activeAdminMemberships[0].id === entry.id,
+    }));
     return {
       id: m.id,
       ...(m.personId ? { personId: m.personId } : {}),
       userId: m.workosUserId,
       memberIds: m.memberIds,
       userIds: m.userIds,
-      memberships: m.memberships,
+      memberships,
       email: m.email,
       emails,
       name: m.name?.trim() || m.email,
@@ -240,4 +255,89 @@ export function companyProblem(error) {
   if (code === "customer_admin_required") return "Your role doesn't include managing people. Ask an admin at your company.";
   if (code === "customer_invitation_outcome_unknown") return "Black 4 is still confirming an earlier invitation to this address. It won't be sent twice.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+const COMPANY_SCREEN_LABELS = Object.freeze({
+  work: "Work",
+  context: "Context",
+  home: "Goals",
+  jobs: "Jobs",
+  reviews: "Reviews",
+  reports: "Reports",
+  tools: "Tools",
+  data: "Data",
+  company: "Company",
+  team: "Team",
+  roadmap: "Roadmap",
+  you: "You",
+});
+
+/** Human label for a screen id returned by `get_person_access`. */
+export function companyScreenLabel(id) {
+  return COMPANY_SCREEN_LABELS[id] ?? String(id ?? "");
+}
+
+/** Label and chip tone for a tool access level returned by `get_person_access`. */
+export function companyToolLevelChip(level) {
+  if (level === "work") return { label: "Read and edit", tone: "green" };
+  if (level === "look") return { label: "Read only", tone: "blue" };
+  if (level === "numbers") return { label: "Reports only", tone: undefined };
+  return { label: "No access", tone: undefined };
+}
+
+/** Returns `person` bound to the specific membership matching `target` (membership id or userId), when present. */
+function companyPersonForSignIn(person, target) {
+  if (!person || !target || !Array.isArray(person.memberships) || person.memberships.length < 2) return person;
+  const match = person.memberships.find((m) => m && (m.id === target || m.userId === target));
+  if (!match) return person;
+  const { moneyMapAccess: _drop, ...base } = person;
+  const leaving = match.status === "removal_pending";
+  return {
+    ...base,
+    id: match.id,
+    userId: match.userId ?? person.userId,
+    email: match.email ?? person.email,
+    role: match.role ?? person.role,
+    roleName: match.roleName ?? person.roleName,
+    jobTitle: match.jobTitle !== undefined ? match.jobTitle : person.jobTitle,
+    ...(match.moneyMapAccess ? { moneyMapAccess: match.moneyMapAccess } : {}),
+    buildAgents: typeof match.buildAgents === "boolean" ? match.buildAgents : person.buildAgents,
+    leaving,
+    editable: match.status === "active" && !person.you,
+    onlyAdmin: typeof match.onlyAdmin === "boolean" ? match.onlyAdmin : person.onlyAdmin,
+  };
+}
+
+/** True only when `value` is a complete `get_person_access` answer for `(businessId, userId)`. */
+export function companyValidPersonAccess(value, businessId, userId) {
+  if (!value || typeof value !== "object") return false;
+  if (value.businessId !== businessId) return false;
+  if (!value.person || value.person.id !== userId) return false;
+  const a = value.access;
+  if (!a || typeof a !== "object" || typeof a.active !== "boolean") return false;
+  if (!a.active) return typeof a.why === "string";
+  if (!Array.isArray(a.screens)) return false;
+  if (!a.screens.every((s) => s && typeof s.id === "string" && typeof s.shown === "boolean" && typeof s.why === "string")) return false;
+  if (!a.tools || typeof a.tools.known !== "boolean") return false;
+  if (a.tools.known) {
+    if (!Array.isArray(a.tools.list)) return false;
+    if (!a.tools.list.every((t) => t && typeof t.connectionId === "string" && typeof t.label === "string" && typeof t.level === "string" && typeof t.why === "string")) return false;
+  } else if (typeof a.tools.why !== "string") {
+    return false;
+  }
+  if (!a.data || typeof a.data.known !== "boolean") return false;
+  if (a.data.known) {
+    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
+  } else if (typeof a.data.why !== "string") {
+    return false;
+  }
+  if (!a.agents || typeof a.agents.build !== "boolean" || typeof a.agents.why !== "string") return false;
+  if (!a.businessMap || typeof a.businessMap.known !== "boolean") return false;
+  if (a.businessMap.known) {
+    if (!["off", "view", "edit"].includes(a.businessMap.level) || typeof a.businessMap.why !== "string") return false;
+  } else if (typeof a.businessMap.why !== "string") {
+    return false;
+  }
+  return true;
 }

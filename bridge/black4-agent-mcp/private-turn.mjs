@@ -7,6 +7,7 @@
 // for a trigger. A turn reference contains no message, signature or key material.
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -374,7 +375,14 @@ async function run() {
   await Promise.all([pipe(process.stdin, child.stdin, state.request), pipe(child.stdout, process.stdout, state.response)]);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) run().catch(() => {
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  const self = fileURLToPath(import.meta.url);
+  if (process.argv[1] === self) return true;
+  try { return realpathSync(process.argv[1]) === realpathSync(self); } catch { return false; }
+}
+
+if (isEntrypoint()) run().catch(() => {
   console.error("Private turn adapter stopped. No requester proof available.");
   process.exit(1);
 });

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -607,4 +610,25 @@ test("codex-acp launch-prefix mode accepts turn-1 standing sections only, reject
   await send({ method: "finish" });
   assert.equal((await fetch(result.url)).status, 404);
   child.stdin.end();
+
+  // Launching private-turn.mjs via a symlinked directory path (e.g. macOS /var -> /private/var) still runs as entrypoint.
+  const symDir = mkdtempSync(join(tmpdir(), "private-turn-sym-"));
+  t.after(() => rmSync(symDir, { recursive: true, force: true }));
+  const linkBase = join(symDir, "bridge");
+  symlinkSync(dirname(adapter), linkBase);
+  const symAdapter = join(linkBase, "private-turn.mjs");
+  const symChild = spawn(process.execPath, [symAdapter, process.execPath, "-e", fake], { env: {
+    BLACK4_PRIVATE_TURN_POLICY: JSON.stringify(codexPolicy),
+    BUZZ_ACP_LAUNCH_PREFIX: JSON.stringify([process.execPath, symAdapter]),
+    BUZZ_ACP_MCP_COMMAND: "/mcp/black4",
+  } });
+  t.after(() => symChild.kill());
+  const symLines = createInterface({ input: symChild.stdout })[Symbol.asyncIterator]();
+  symChild.stdin.write(JSON.stringify({ id: 1, method: "session/new", params: {
+    mcpServers: [{ name: "black4", command: "/mcp/black4", args: [], env: [] }],
+  } }) + "\n");
+  const symReply = JSON.parse((await symLines.next()).value);
+  assert.equal(symReply.result.mode, "asker");
+  assert.equal(symReply.result.prefixLeaked, false);
+  symChild.stdin.end();
 });

@@ -2200,6 +2200,7 @@ export function apply(ctx) {
       } : undefined,
       community: () => scope.origin,
       session: () => scope.session,
+      account: () => scope.account,
     }));
   };
   listeners.add(syncTeams);
@@ -15638,6 +15639,12 @@ function bindingWho(email, { people = [], viewerEmail = null, displayName = null
     works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
 }
 
+/** Single display name for a personal agent's owner, shared by "Works for" on the agent's profile and 1h private hints. */
+function bindingOwnerDisplayName(worksFor, you = Boolean(worksFor?.you)) {
+  if (you) return "you";
+  return worksFor?.person?.name ?? worksFor?.chip ?? null;
+}
+
 /** Who the agent works for, in words: { kind, chip, sentence }. */
 function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
   const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
@@ -16062,19 +16069,34 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
+  const empty = { supported: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
-  const client = bindingsClient(call);
+  const listStrict = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    if (!Array.isArray(result?.bindings)) {
+      throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+    }
+    return result.bindings;
+  };
   let bindings = [];
+  let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
-      bindings = await client.listAll(businessId ? { businessId } : {});
+      bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
     } else {
-      const queries = [client.list({})];
-      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
-      const lists = await Promise.all(queries);
+      const ownPromise = listStrict({});
+      let businessPromise = null;
+      if (businessId && viewer.admin) {
+        businessPromise = listStrict({ businessId }).then(
+          (rows) => ({ ok: true, rows }),
+          () => ({ ok: false, rows: [] }),
+        );
+      }
+      const ownRows = await ownPromise;
+      const businessResult = businessPromise ? await businessPromise : null;
+      if (businessResult) businessBindingsFailed = !businessResult.ok;
       const seen = new Map();
-      for (const rows of lists) {
+      for (const rows of [ownRows, ...(businessResult?.ok ? [businessResult.rows] : [])]) {
         for (const row of rows) {
           if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
         }
@@ -16158,6 +16180,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
+    businessBindingsFailed,
     bindings,
     people: [...peopleByEmail.values()],
     tools,
@@ -16181,7 +16204,7 @@ function bindingShouldUpdate(prev, next) {
   return true;
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingOwnerDisplayName, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
 
 // ---- Who an agent works for: the screens -------------------------------------
 // Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
@@ -16518,7 +16541,7 @@ function agentBuilderScreens(React, sourceInput) {
     const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Works for Black 4 staff"
       : view.worksFor.kind === "team" ? (view.worksFor.places[0] ? `Works for ${view.worksFor.places[0]}` : "Works for the team")
-      : `Works for ${you ? "you" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
+      : `Works for ${bindingOwnerDisplayName(view.worksFor, you)}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
     return h(Stack, { gap: 4 },
       h(InfoCard, { glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user", tone: view.revoked ? undefined : view.worksFor.kind === "team" ? "green" : view.worksFor.kind === "staff" ? "blue" : "purple",
         title, badge: view.status.id === "working" ? undefined : h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },
@@ -16538,6 +16561,158 @@ function agentBuilderScreens(React, sourceInput) {
 }
 
 export { agentBuilderScreens };
+
+// ---- 1h: Private hint when mentioning someone else's personal or staff agent ----
+// Uses the same live bindings + bindingWorksFor/bindingOwnerDisplayName source as
+// "Works for" on the agent's profile (src/fleet/builder.js) — no second source.
+// Rules (Q2, Q3):
+//   - Only the message author ever sees the hint (private viewer-local accessory).
+//   - Speak ONLY when the server's own fresh answer holds an active, in-effect binding
+//     for that exact agent key (`!revokedAt && inEffect === true`, and accepted if
+//     delegated), for a person or for Black 4 staff.
+//   - Never draw a conclusion from an absent row or a laptop NIP-OA signature; anything
+//     else shows nothing.
+//   - Black 4 team members may work with Black 4 staff agents (Q2); customers cannot.
+//   - Inside the same company, a coworker's personal agent may name its owner and
+//     suggest an active team agent to ask instead (Q3); outsiders never see the name.
+
+function personalHintMentionKeys(message) {
+  const keys = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const key = String(raw ?? "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(key) || seen.has(key)) return;
+    seen.add(key);
+    keys.push(key);
+  };
+  for (const m of Array.isArray(message?.mentions) ? message.mentions : []) {
+    if (typeof m === "string") add(m);
+    else if (m && typeof m === "object") add(m.pubkey ?? m.id ?? m.key);
+  }
+  for (const ref of Array.isArray(message?.mentionReferences) ? message.mentionReferences : []) {
+    add(ref?.pubkey ?? ref?.id ?? ref?.key);
+  }
+  return keys;
+}
+
+function personalHintTeamSuggestion(bindings, { businessIds = [], excludeKeys = new Set(), profileName = (/** @type {string} */ _key) => null } = {}) {
+  const bizSet = new Set((businessIds ?? []).filter(Boolean));
+  const candidates = (Array.isArray(bindings) ? bindings : []).filter((b) => {
+    if (!b || b.revokedAt || b.inEffect !== true || b.worksFor !== "team") return false;
+    const key = String(b.agentKey ?? "").toLowerCase();
+    if (!key || excludeKeys.has(key)) return false;
+    if (!bizSet.size) return true;
+    return Array.isArray(b.businessIds) && b.businessIds.some((id) => bizSet.has(id));
+  });
+  if (!candidates.length) return null;
+  const named = candidates
+    .map((b) => {
+      const key = String(b.agentKey ?? "").toLowerCase();
+      const label = (typeof b.label === "string" && b.label.trim()) || profileName(key) || null;
+      return label ? { key, label } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return named[0]?.label ?? null;
+}
+
+/**
+ * Pure 1h evaluator: returns one private hint line per mentioned agent whose fresh
+ * server binding is in effect for another person or for Black 4 staff (or [] otherwise).
+ */
+function personalAgentMentionHints({
+  mentions = [],
+  bindings = [],
+  people = [],
+  businesses = [],
+  viewer = null,
+  viewerPubkey = null,
+  communityBusinessId = null,
+  profileName = (/** @type {string} */ _key) => null,
+} = {}) {
+  const meKey = String(viewerPubkey ?? "").toLowerCase();
+  if (!meKey || !viewer) return [];
+  const targets = mentions
+    .map((k) => String(k ?? "").toLowerCase())
+    .filter((k) => /^[0-9a-f]{64}$/.test(k) && k !== meKey);
+  if (!targets.length) return [];
+
+  const mentionedSet = new Set(targets);
+  const byKey = new Map();
+  for (const b of Array.isArray(bindings) ? bindings : []) {
+    const key = String(b?.agentKey ?? "").toLowerCase();
+    if (!key) continue;
+    const prior = byKey.get(key);
+    if (!prior || (prior.revokedAt && !b.revokedAt)) byKey.set(key, b);
+  }
+
+  const isStaff = Boolean(viewer.staff);
+  const viewerBizIds = new Set(
+    (Array.isArray(viewer.businesses) ? viewer.businesses : [])
+      .map((b) => (typeof b === "string" ? b : b?.businessId ?? b?.id))
+      .filter(Boolean),
+  );
+  const viewerOrgIds = new Set([
+    ...(viewer.organizationId ? [viewer.organizationId] : []),
+    ...(Array.isArray(viewer.businesses) ? viewer.businesses.map((b) => b?.organizationId).filter(Boolean) : []),
+  ]);
+  const fallbackBizScope = communityBusinessId && (isStaff || viewerBizIds.has(communityBusinessId))
+    ? [communityBusinessId]
+    : [...viewerBizIds];
+
+  const hints = [];
+  for (const key of targets) {
+    const binding = byKey.get(key) ?? null;
+    if (!binding || binding.revokedAt || binding.inEffect !== true) continue;
+    if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) continue;
+    if (binding.worksFor !== "person" && binding.worksFor !== "staff") continue;
+
+    const agentName = (typeof binding.label === "string" && binding.label.trim()) || profileName(key) || "That agent";
+
+    if (binding.worksFor === "staff") {
+      // Q2: Black 4 teammates may work with Black 4 agents; customers cannot.
+      if (isStaff) continue;
+      const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: fallbackBizScope, excludeKeys: mentionedSet, profileName });
+      hints.push(teamAgent
+        ? `${agentName} works only for Black 4 staff. Ask ${teamAgent} instead.`
+        : `${agentName} works only for Black 4 staff. Ask a team agent instead.`);
+      continue;
+    }
+
+    // Reuse exact "Works for" source from src/fleet/bindings.js / src/fleet/builder.js.
+    const wf = bindingWorksFor(binding, { people, businesses, viewerEmail: viewer.email ?? null });
+    if (wf.you) continue;
+
+    const bindingBizIds = Array.isArray(binding.businessIds) ? binding.businessIds.filter(Boolean) : [];
+    const sharedBizIds = bindingBizIds.filter((id) => viewerBizIds.has(id));
+    const sameOrg = Boolean(binding.organizationId && viewerOrgIds.has(binding.organizationId));
+    const sameCompany = sharedBizIds.length > 0 || sameOrg;
+    const suggestScope = sharedBizIds.length ? sharedBizIds : fallbackBizScope;
+    const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: suggestScope, excludeKeys: mentionedSet, profileName });
+
+    if (sameCompany) {
+      const ownerName = bindingOwnerDisplayName(wf, false);
+      if (ownerName) {
+        hints.push(teamAgent
+          ? `${agentName} works only for ${ownerName}. Ask ${teamAgent} instead.`
+          : `${agentName} works only for ${ownerName}. Ask ${ownerName} directly or use a team agent instead.`);
+      } else {
+        hints.push(teamAgent
+          ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
+          : `${agentName} works only for its owner. Ask a team agent instead.`);
+      }
+    } else {
+      // Q3: People outside the company never see the owner's name.
+      hints.push(teamAgent
+        ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
+        : `${agentName} works only for its owner. Ask a team agent instead.`);
+    }
+  }
+
+  return hints;
+}
+
+export { personalHintMentionKeys, personalHintTeamSuggestion, personalAgentMentionHints };
 
 // ---- Personal cloud assistants: assign & accept (stock Buzz DM + Bestie) ----
 // Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
@@ -17249,12 +17424,17 @@ async function fleetAgentOwner(event) {
  * origin and `session()` its relay session (to read an agent's profile for its owner attestation).
  */
 function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = () => null, session = () => null,
+  account = () => null,
   now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
   const listeners = new Set();
   let version = 0;
-  let remote = null; // { at, community, available, hostAgents, hostsComplete, audience, names, communityBusiness }
+  let remote = null; // { at, community, available, businessesKnown, hostAgents, hostsComplete, audience, names, communityBusiness }
   let reading = null;
   let failedAt = 0;
+  let bindingsCache = null; // { at, community, businessId, data }
+  let readingBindings = null;
+  let bindingsFailed = null; // { at, community, businessId }
+  let wantBindings = false;
   const owners = new Map(); // agent key -> verified owner key, or null for none
   // agent key -> ms its newest profile was published. A host list read before an agent's profile
   // existed can't say the agent isn't on a host: it was likely just created there.
@@ -17265,7 +17445,8 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   const ownerFailed = new Map(); // agent key -> ms of a read that failed
   const bump = () => { version += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
   const hostList = () => { try { const list = hosts(); return Array.isArray(list) ? list : []; } catch { return []; } };
-  const answer = async (name, args) => { try { return fleetAnswer(await call(name, args)); } catch { return null; } };
+  const callDecoded = async (name, args) => fleetAnswer(await call(name, args));
+  const answer = async (name, args) => { try { return await callDecoded(name, args); } catch { return null; } };
 
   const readHosts = async () => {
     const list = hostList();
@@ -17309,9 +17490,14 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       // Staff see only staff keys unless they name a business: name the one that holds this community.
       if (held && audience && !(audience.keys ?? []).some((entry) => entry?.businessId === held.id)) take(await answer("get_buzz_audience", { businessId: held.id }));
       const available = Boolean(audience || machines.hostAgents.size);
-      remote = { at: now(), community: where, available, ...machines, audience: keys, names, communityBusiness: held };
+      remote = {
+        at: now(), community: where, available,
+        businessesKnown: Boolean(businesses),
+        ...machines, audience: keys, names, communityBusiness: held,
+      };
       if (!available) failedAt = now();
       reading = null;
+      if (wantBindings) freshBindings();
       bump();
     })().catch(() => { reading = null; failedAt = now(); });
     return reading;
@@ -17319,7 +17505,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   const fresh = () => {
     const where = fleetHost(community());
     if (reading) return;
-    if (remote && remote.community === where && now() - remote.at < (remote.available ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (remote && remote.community === where && now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
     if (!remote && failedAt && now() - failedAt < FLEET_TEAM_RETRY_MS) return;
     void readRemote();
   };
@@ -17367,11 +17553,85 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     return true;
   };
 
+  const readBindings = () => {
+    if (readingBindings) return readingBindings;
+    const where = fleetHost(community());
+    // Wait until list_businesses has resolved this community's business before asking for
+    // business-scoped bindings, so cold starts never cache a business-less list.
+    if (!remote || remote.community !== where || !remote.businessesKnown) return null;
+    const bizId = remote.communityBusiness?.id ?? null;
+    const person = account();
+    const viewer = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
+    if (!viewer || typeof loadLiveBindings !== "function") return null;
+    readingBindings = (async () => {
+      const data = await loadLiveBindings(callDecoded, /** @type {any} */ ({ viewer, businessId: bizId }));
+      const currentWhere = fleetHost(community());
+      const currentBiz = remote?.community === currentWhere && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : undefined;
+      if (currentWhere === where && currentBiz === bizId) {
+        bindingsCache = { at: now(), community: where, businessId: bizId, data };
+        if (!data?.supported || data?.businessBindingsFailed) bindingsFailed = { at: now(), community: where, businessId: bizId };
+        else bindingsFailed = null;
+      }
+      readingBindings = null;
+      bump();
+    })().catch(() => {
+      readingBindings = null;
+      if (bindingsCache && bindingsCache.community === where && bindingsCache.businessId === bizId) bindingsCache = null;
+      bindingsFailed = { at: now(), community: where, businessId: bizId };
+      bump();
+    });
+    return readingBindings;
+  };
+  const remoteFresh = (where) => {
+    if (!remote || remote.community !== where) return false;
+    return now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS);
+  };
+  const freshBindings = () => {
+    const where = fleetHost(community());
+    if (readingBindings) return;
+    if (!remote || remote.community !== where || !remote.businessesKnown) return;
+    const bizId = remote.communityBusiness?.id ?? null;
+    const validCache = Boolean(bindingsCache && bindingsCache.community === where && bindingsCache.businessId === bizId);
+    const ttl = validCache && bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
+    if (validCache && now() - bindingsCache.at < ttl) return;
+    if (bindingsFailed && bindingsFailed.community === where && bindingsFailed.businessId === bizId && now() - bindingsFailed.at < FLEET_TEAM_RETRY_MS) return;
+    void readBindings();
+  };
+
   return {
     version: () => version,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    refresh() { remote = null; failedAt = 0; return readRemote(); },
+    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; return readRemote(); },
     ownerOf,
+    viewer() {
+      const person = account();
+      const where = fleetHost(community());
+      const bizId = remote?.community === where && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : null;
+      const base = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
+      if (!base) return null;
+      return {
+        ...base,
+        organizationId: person?.organizationId ?? null,
+        businesses: Array.isArray(person?.businesses) ? person.businesses : [],
+      };
+    },
+    communityBusinessId() {
+      fresh();
+      const where = fleetHost(community());
+      return remote?.community === where && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : null;
+    },
+    bindingsSnapshot() {
+      wantBindings = true;
+      fresh();
+      freshBindings();
+      const where = fleetHost(community());
+      if (!remoteFresh(where) || !remote.businessesKnown) return null;
+      const bizId = remote.communityBusiness?.id ?? null;
+      if (!bindingsCache || bindingsCache.community !== where || bindingsCache.businessId !== bizId) return null;
+      const ttl = bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
+      if (now() - bindingsCache.at >= ttl) return null;
+      return bindingsCache.data ?? null;
+    },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */
     ownerTeam(ownerKey) {
       fresh();
@@ -17464,6 +17724,9 @@ function fleetTeamSession() {
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
     hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
+    viewer: (...args) => current?.viewer?.(...args) ?? null,
+    communityBusinessId: (...args) => current?.communityBusinessId?.(...args) ?? null,
+    bindingsSnapshot: (...args) => current?.bindingsSnapshot?.(...args) ?? null,
   };
 }
 
@@ -17549,6 +17812,58 @@ function fleetTeamMarks(ctx, teams) {
         h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));
     },
   });
+
+  /** 1h: Private one-line hint under the author's own message when they @mention
+   * someone else's personal agent (Q3) or a Black 4 staff agent as a customer (Q2).
+   * Zero-hook fast path for messages authored by anyone else or with no @mentions. */
+  function PersonalAgentHintBody({ mentionKeys, viewerPubkey, session }) {
+    useTeams();
+    const viewer = teams.viewer?.();
+    if (!viewer) return null;
+    const snap = teams.bindingsSnapshot?.();
+    if (!snap || snap.supported !== true) return null;
+    const profiles = session?.profiles?.snapshot?.();
+    const profileName = (key) => {
+      try {
+        const p = profiles?.get?.(key);
+        return (typeof p?.name === "string" && p.name.trim()) ? p.name.trim() : null;
+      } catch {
+        return null;
+      }
+    };
+    const hints = personalAgentMentionHints({
+      mentions: mentionKeys,
+      bindings: snap.bindings ?? [],
+      people: snap.people ?? [],
+      businesses: (viewer.businesses ?? []).map((b) => ({ id: b.businessId ?? b.id, name: b.name })),
+      viewer,
+      viewerPubkey,
+      communityBusinessId: teams.communityBusinessId?.() ?? null,
+      profileName,
+    });
+    if (!hints.length) return null;
+    return h(ui.Stack, { gap: 1 }, ...hints.map((line, i) => h(ui.QuietLine, { key: `hint-${i}`, glyph: "lock" }, line)));
+  }
+
+  function PersonalAgentHint({ message, session }) {
+    if (!message || message.agentEnvelope === true) return null;
+    const mentionKeys = personalHintMentionKeys(message);
+    if (!mentionKeys.length) return null;
+    let viewerPubkey = null;
+    try { viewerPubkey = ctx.relay?.snapshot?.()?.viewer ?? null; } catch {}
+    if (!viewerPubkey || String(message.authorId ?? "").toLowerCase() !== String(viewerPubkey).toLowerCase()) return null;
+    return h(PersonalAgentHintBody, { mentionKeys, viewerPubkey, session });
+  }
+
+  if (typeof conversation.registerAccessory === "function") {
+    conversation.registerAccessory({
+      id: "black4-personal-agent-hint",
+      title: "Personal agent hint",
+      order: -5,
+      placement: "message",
+      component: PersonalAgentHint,
+    });
+  }
 }
 
 const FLEET_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";

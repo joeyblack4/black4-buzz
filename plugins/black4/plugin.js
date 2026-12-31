@@ -5595,9 +5595,11 @@ export const NATIVE_SELECT = false;
 //
 // It must run at a module's top level and inside a plugin's apply(), so it
 // stores no state on React. Cordis exposes optional services via reflect.
+/** @param {BuzzContext} ctx */
 function bindBuzzUi(ctx) {
   const controls = ctx.reflect?.get?.("ui");
-  if (controls && ctx.react) (buzzUi.hosts ??= new WeakMap()).set(ctx.react, controls);
+  const ui = /** @type {any} */ (buzzUi);
+  if (controls && ctx.react) (ui.hosts ??= new WeakMap()).set(ctx.react, controls);
 }
 
 /** Each part takes what Buzz's component takes, in Buzz's names.
@@ -5652,7 +5654,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
-  const buzzControls = buzzUi.hosts?.get(React) ?? {};
+  const uiState = /** @type {any} */ (buzzUi);
+  const buzzControls = uiState.hosts?.get(React) ?? {};
   // The public API filters unknown props. Preserve DOM-only behavior (refs,
   // keyboard shortcuts, focus and event handlers) on the compatibility path.
   const accepts = (props, keys) => Object.keys(props).every(key => props[key] == null || keys.includes(key));
@@ -5660,7 +5663,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const isolated = child => h("span", { onClick: stop, onDoubleClick: stop, onPointerDown: stop, onKeyDown: stop }, child);
   const Fragment = React.Fragment;
   // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
-  const frames = (buzzUi.frames ??= new WeakMap());
+  const frames = (uiState.frames ??= new WeakMap());
   if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
   const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -7129,7 +7132,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** Lines stacked inside a row's label. */
   const Lines = (...lines) => h("span", { className: "grid gap-1" }, ...lines);
   /** A status or alert line, as Builderlab's sign-in writes it. */
-  const Line = (text, { role, id, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
+  const Line = (text, { role = undefined, id = undefined, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
   /** Pre-formatted text (the file viewer's). */
   const Pre = (text) => h("pre", { style: { margin: 0, fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)",
     whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "18rem", overflow: "auto" } }, text);
@@ -19470,12 +19473,29 @@ function workWebUrl(businessId, { area, jobId, goalId, skills = false } = {}) {
   return base;
 }
 
-/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs area / Skills page. */
+/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs / Skills / Activity pages. */
 function workMatchUrl(url) {
   let parsed;
   try { parsed = new URL(String(url ?? "")); } catch { return null; }
   if (parsed.origin !== WORK_ORIGIN) return null;
   const path = parsed.pathname.replace(/\/+$/, "");
+  const queryBiz = () => {
+    const raw = (parsed.searchParams.get("businessId") ?? parsed.searchParams.get("business") ?? "").trim();
+    return raw && !raw.includes("/") ? raw : null;
+  };
+  const standing = /^\/standing-work(?:\/([^/]+))?$/.exec(path);
+  if (standing) {
+    const businessId = queryBiz();
+    if (!businessId) return null;
+    if (!standing[1]) return { tab: "jobs", businessId, params: { view: "list" } };
+    let job;
+    try { job = decodeURIComponent(standing[1]); } catch { return null; }
+    return job ? { tab: "jobs", businessId, params: { job } } : null;
+  }
+  if (path === "/agent-activity") {
+    const businessId = queryBiz();
+    return businessId ? { tab: "jobs", businessId, params: { view: "activity" } } : null;
+  }
   const business = /^\/businesses\/([^/]+)(\/skills|\/roadmap)?$/.exec(path);
   if (!business) return null;
   let businessId;
@@ -19484,7 +19504,7 @@ function workMatchUrl(url) {
   if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
-  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };
   if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
   return null;
 }
@@ -24633,6 +24653,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "activity") {
+      title = "Activity";
+      subtitle = "Recent agent work for this business";
     }
     const project = job && workIsProject(job);
     const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
@@ -24727,12 +24750,12 @@ function contextUrlParse(target) {
   if (url.origin !== CONTEXT_ORIGIN) return null;
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/context") {
-    const businessId = url.searchParams.get("business")?.trim() || null;
+    const businessId = (url.searchParams.get("business") ?? url.searchParams.get("businessId"))?.trim() || null;
     const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
     const mode = url.searchParams.get("mode")?.trim() || null;
     return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
   }
-  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  const match = pathname.match(/^\/businesses\/([^/]+)\/(?:context|brain)$/);
   if (!match) return null;
   let businessId;
   try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }
@@ -29413,6 +29436,165 @@ const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram
 /** What an account is, since a page and an Instagram account often share a name. */
 export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
+export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
+/** Honest per-row explanation for a social/ads action policy so "Allowed" never contradicts the live Review gate. */
+export function toolsSocialActionHint(row) {
+  if (!row) return undefined;
+  if (row.locked) return row.locked;
+  if (toolsSocialActionRequiresReview(row.action)) {
+    if (row.mode === "disabled") return "Blocked — even an approved Review cannot run this.";
+    if (row.mode === "approval_required") return "Always asks in Reviews first.";
+    return "Policy allows this action; live changes still ask in Reviews first.";
+  }
+  return row.mode === "disabled" ? "Blocked." : "Look action — runs without a Review.";
+}
+/** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
+export function toolsConnectNotice(signIn, connection) {
+  const label = signIn?.label || toolsName(connection?.displayName);
+  const connectionId = connection?.id;
+  const missingScope = connection?.scopeStatus?.status === "missing_scope"
+    || connection?.connectionView?.standingReason === "missing_scope";
+  if (missingScope) {
+    return {
+      tone: "problem",
+      text: `${label} is connected, but some permissions weren't granted. Reconnect it if agents need them.`,
+      connectionId,
+      choose: false,
+      missingScope: true,
+    };
+  }
+  const choose = Boolean(!signIn?.connectionId && toolsSettingsKind(connection) === "social" && connection?.access?.writes === true);
+  return {
+    tone: "done",
+    text: `${label} is connected.`,
+    ...(choose ? { detail: "Choose which accounts agents can use and which actions are on. Publishing or changing anything live still asks in Reviews first." } : {}),
+    connectionId,
+    choose,
+  };
+}
+const TOOL_CARD_BUCKET_META = Object.freeze([
+  { kind: "look", title: "Look", subtitle: "Read or measure. No yes needed." },
+  { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
+  { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
+]);
+/** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
+export function toolsCatalogCard(record, catalog = null) {
+  if (record?.toolCard && typeof record.toolCard === "object") return record.toolCard;
+  if (!record || !Array.isArray(catalog) || !catalog.length) return null;
+  const name = String(record.connectorName ?? record.name ?? "").trim().toLowerCase();
+  const catalogId = String(record.catalogId ?? "").trim();
+  const match = catalog.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (name && String(entry.name ?? "").trim().toLowerCase() === name) return true;
+    return Boolean(catalogId && String(entry.catalogId ?? "").trim() === catalogId);
+  });
+  return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
+}
+/** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
+export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+  const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
+  const what = String(raw.what ?? "").trim();
+  const unproven = raw.unproven === true;
+  const grouped = { look: [], draft: [], publish: [] };
+  let hasMoney = false;
+  let hasBlockedDrafts = false;
+  for (const item of raw.actions) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id ?? "").trim();
+    const name = String(item.name ?? id).trim();
+    if (!name) continue;
+    const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
+    const money = item.money === true;
+    const blocked = item.blocked === true;
+    if (money) hasMoney = true;
+    if (kind === "draft" && blocked) hasBlockedDrafts = true;
+    grouped[kind].push({ id: id || name, name, kind, money, blocked });
+  }
+  const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
+  if (!counts.total && !what) return null;
+  const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
+  const effectiveFor = (kind, items) => {
+    if (!access) return null;
+    const paused = access.reads === false && access.writes === false;
+    if (kind === "look") return access.reads === false ? { label: "Paused", tone: "off" } : { label: "Allowed", tone: "good" };
+    if (canWrite === false) return { label: "Read-only tool", tone: "off" };
+    if (paused) return { label: "Paused", tone: "off" };
+    if (access.writes !== true) return { label: "Read only", tone: "off" };
+    if (kind === "draft") {
+      if (access.draftsWithoutReview === false) return { label: "Ask first", tone: "attention" };
+      if (items.length && items.every((item) => item.blocked)) return { label: "Ask first today", tone: "attention" };
+      return { label: "Allowed", tone: "good" };
+    }
+    return { label: "Ask first", tone: "attention" };
+  };
+  const buckets = TOOL_CARD_BUCKET_META
+    .filter(({ kind }) => grouped[kind].length > 0)
+    .map((meta) => ({
+      ...meta,
+      items: grouped[meta.kind],
+      effective: effectiveFor(meta.kind, grouped[meta.kind]),
+    }));
+  const summaryParts = readOnly
+    ? ["Look only"]
+    : [
+        counts.look ? `Look (${counts.look})` : null,
+        counts.draft ? `Draft (${counts.draft})` : null,
+        counts.publish ? `Publish (${counts.publish})` : null,
+      ].filter(Boolean);
+  return {
+    what,
+    unproven,
+    readOnly,
+    hasMoney,
+    hasBlockedDrafts,
+    counts,
+    buckets,
+    summaryLine: summaryParts.join(" · "),
+  };
+}
+/** Plain-English explanation shown on a read-only connection so people with Edit access know why agents still cannot write. */
+export function toolsReadOnlyExplanation(connection, catalog = null) {
+  if (!connection || toolsCanWrite(connection, catalog)) return null;
+  const label = toolsName(connection.displayName);
+  return `${label} only connects read only in Black 4. Even people with Edit access can only look things up here — agents cannot make changes.`;
+}
+/** Distinguishes connected, verified, and permitted states for one tool connection. */
+export function toolsConnectionFacts(connection, { catalog = null, canWrite = toolsCanWrite(connection, catalog), standing = connectionStanding(connection) } = {}) {
+  if (!connection) return null;
+  const accountLabel = String(connection.connectedAccountLabel ?? "").trim() || null;
+  const owner = connection.connectionView?.accountOwner === "black4"
+    ? "Black 4's sign-in"
+    : connection.connectionView?.accountOwner === "customer"
+      ? "Your company's sign-in"
+      : null;
+  const connected = connection.status === "disconnected"
+    ? "Disconnected"
+    : [accountLabel || "Signed in", owner].filter(Boolean).join(" · ");
+  const verifiedAt = connection.connectionView?.checkedAt ?? connection.lastVerifiedAt ?? null;
+  const verified = connection.authFailure
+    ? "Last sign-in failed"
+    : standing.reason === "verification_failed"
+      ? "Last check did not pass"
+      : !verifiedAt || standing.reason === "unverified"
+        ? "Not verified yet"
+        : `Verified ${reviewsTabFormatAge(verifiedAt)}`;
+  const missingScope = connection.scopeStatus?.status === "missing_scope" || standing.reason === "missing_scope";
+  const permittedParts = [
+    toolsAccessWords(connection.access),
+    !canWrite ? "Read-only tool" : null,
+    missingScope ? "Some permissions missing" : null,
+  ].filter(Boolean);
+  return {
+    connected,
+    verified,
+    permitted: permittedParts.join(" · "),
+    isVerified: Boolean(verifiedAt && !connection.authFailure && standing.reason !== "verification_failed" && standing.reason !== "unverified"),
+    missingScope,
+  };
+}
 /** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
 export function toolsModeCounts(actions) {
   return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
@@ -29700,11 +29882,12 @@ export function toolsIsManagedInternal(connection) {
 }
 
 /** False for connectors that only support read access (never offer Read and edit / writes:true). */
-export function toolsCanWrite(connection) {
+export function toolsCanWrite(connection, catalog = null) {
   if (toolsIsManagedInternal(connection)) return false;
   const name = String(connection?.connectorName ?? "").trim().toLowerCase();
   if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
   if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  if (toolsCardSummary(connection, { catalog })?.readOnly === true) return false;
   return true;
 }
 
@@ -29943,6 +30126,7 @@ export function toolsAddable(catalog, connections = []) {
     .map((c) => ({
       ...c,
       label: toolsName(c.displayName),
+      what: c.what ?? c.toolCard?.what ?? undefined,
       group: TOOLS_CATEGORIES[c.category] ?? "More",
       way: toolsConnectWay(c),
       another: active.has(c.catalogId),
@@ -30004,7 +30188,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
 function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
-  let revision = 0, stopped = false;
+  let revision = 0, stopped = false, attemptSeq = 0;
   const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
@@ -30052,7 +30236,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const load = (businessId, { manage = false, force = false } = {}) => {
     const s = stateOf(businessId), left = pending.get(businessId);
-    if (manage && left && !s.signIn) { s.signIn = { ...left, checking: false, problem: null }; pending.set(businessId, s.signIn); follow(businessId, s.signIn, 0); }
+    if (manage && left && !s.signIn) {
+      // Cancel any superseded store's timer before resuming the same attempt here.
+      left.cancel?.();
+      s.signIn = { ...left, businessId, checking: false, problem: null };
+      pending.set(businessId, s.signIn);
+      follow(businessId, s.signIn, 0);
+    }
     return Promise.all([loadConnections(businessId, { force }), manage ? loadGoogle(businessId, { force }) : null]);
   };
 
@@ -30123,8 +30313,14 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     finally { s.busy = null; emit(); }
   };
 
+  const ownsAttempt = (s, businessId, signIn) => Boolean(
+    signIn
+    && s.signIn === signIn
+    && signIn.businessId === businessId
+    && (!pending.has(businessId) || pending.get(businessId) === signIn),
+  );
   const endSignIn = (s, signIn, notice = null) => {
-    if (s.signIn !== signIn) return;
+    if (!ownsAttempt(s, signIn?.businessId, signIn)) return;
     signIn.cancel?.(); s.signIn = null;
     if (pending.get(signIn.businessId) === signIn) pending.delete(signIn.businessId);
     if (notice) s.notice = notice;
@@ -30135,28 +30331,30 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
    * answer the person sees what happened, because asking again could repeat a change already made. */
   async function check(businessId, signIn = stateOf(businessId).signIn) {
     const s = stateOf(businessId);
-    if (stopped || !signIn || s.signIn !== signIn || signIn.checking) return;
+    if (stopped || !ownsAttempt(s, businessId, signIn) || signIn.checking) return;
     if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
     signIn.checking = true; emit();
     try {
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
+      const returnedBiz = typeof data?.connection?.businessId === "string" ? data.connection.businessId.trim() : "";
+      if (returnedBiz && returnedBiz !== businessId) {
+        throw new Error("Black 4 couldn't match this sign-in to the business you started it for. Try again.");
+      }
       if (signIn.googleTool) {
         await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
-        if (s.signIn !== signIn) return;
+        if (!ownsAttempt(s, businessId, signIn)) return;
         // A person can finish on Google with an account that doesn't open this tool, or leave its box unticked.
         const works = !!s.googleError || toolsGoogleCards(s.google).some((card) => card.tool === signIn.googleTool && card.status === "active");
         return endSignIn(s, signIn, works ? { tone: "done", text: `Signed in to ${signIn.label}.` }
           : { tone: "problem", text: `That Google account doesn't open ${signIn.label}, or its box wasn't ticked. Sign in again with the account that opens it, and tick every box.` });
       }
-      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
-        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
-        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
+      endSignIn(s, signIn, toolsConnectNotice(signIn, data?.connection));
       s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
       const code = error?.serverCode ?? error?.code;
       if (code === "connect_session_pending") return follow(businessId, signIn);
       if (code === "provider_signin_unavailable") return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
@@ -30166,11 +30364,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   }
   const begin = (businessId, signIn) => {
     const s = stateOf(businessId);
-    s.signIn?.cancel?.(); s.signIn = signIn;
-    signIn.businessId = businessId; pending.set(businessId, signIn);
-    follow(businessId, signIn);
+    s.signIn?.cancel?.();
+    const attempt = { ...signIn, businessId, attemptId: `${businessId}:${++attemptSeq}` };
+    s.signIn = attempt;
+    pending.set(businessId, attempt);
+    follow(businessId, attempt);
     emit();
-    return signIn.link;
+    return attempt.link;
   };
   const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
@@ -30384,10 +30584,10 @@ function toolsSettingsParts(React, ui, store) {
     const flip = (row) => row.active && !social.canTurnBackOn ? setLeaving(row) : send({ accounts: [account(row, !row.active)] }, "accounts");
     return h(React.Fragment, null,
       h(ui.Stack, { gap: 3 },
-        heading("What they can do by themselves", "Ask first means someone approves the exact change in Reviews."),
-        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "What agents can do by themselves", items: counts }) : null,
+        heading("Allowed actions on this account", "Publishing or changing anything live still asks in Reviews first. Choose Never to block an action completely."),
+        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "Allowed actions on this account", items: counts }) : null,
         access?.writes ? null : ui.Caption(access?.reads ? "Agents can only look things up right now. Choose Read and edit above for the rest to apply." : "This tool is paused, so none of this applies until you turn it back on above."),
-        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: row.locked ?? undefined,
+        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: toolsSocialActionHint(row),
           trailing: h(ui.Popup, { label: toolsActionName(row), value: row.mode, disabled: frozen || !!row.locked,
             options: TOOLS_MODES.map(({ id, label }) => ({ id, label })), onChange: (mode) => send({ actions: [{ action: row.action, mode }] }, row.action) }) }))),
         problemAt((part) => part !== "accounts")),
@@ -30529,6 +30729,34 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
   }
+  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool. */
+  function ToolCardPanel({ record, catalog = null, access = null, canWrite = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog, access, canWrite });
+    if (!card) return null;
+    const actionDescription = (item) => [
+      item.money ? "Spends credits or money" : null,
+      item.blocked ? "Still asks for a Review today" : null,
+    ].filter(Boolean).join(" · ") || undefined;
+    const wordPill = (bucket) => bucket.effective
+      ? h(ui.SignalPill, { tone: bucket.effective.tone }, bucket.effective.label)
+      : h(ui.SignalPill, { tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention" }, bucket.title);
+    return h(ui.Disclosure, {
+      title: "Look, Draft, and Publish",
+      summary: card.summaryLine || undefined,
+      defaultOpen,
+    }, h(ui.Stack, { gap: 3 },
+      card.what ? ui.Paragraph(card.what) : null,
+      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet, so every change asks in Reviews first.") : null,
+      card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
+      ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
+        h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
+        h(ui.Group, null, ...bucket.items.map((item) => h(ui.Row, {
+          key: item.id,
+          title: item.name,
+          description: actionDescription(item),
+          trailing: wordPill(bucket),
+        })))))));
+  }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
   function EffectsPanel({ effects }) {
     if (!effects?.buckets?.length) return null;
@@ -30620,7 +30848,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(React.Fragment, null,
       state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
-        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: "Agents can already post and make changes with it. Choose what needs a yes first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
+        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: notice.detail || "Choose which accounts agents can use and which actions are on. Publishing or changing anything live still asks in Reviews first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
         : ui.Line(notice.text, { role: "status" }));
   }
 
@@ -30775,7 +31003,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
+          description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : picked.toolCard?.what ?? caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
           h(ui.Row, {
             title: "For this business",
             description: scopeHint,
@@ -30783,6 +31011,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }),
           !folders && (capabilityLine || caps.publishBoundary) ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
           guide?.whoCanCreate && !folders ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
+        !folders && picked.toolCard ? h(ToolCardPanel, { record: picked }) : null,
         folders ? null : h(React.Fragment, null,
           h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
           h(ExplanationNote, { explanation: caps.spendExplanation, title: "Why spend is shown this way" }),
@@ -30814,18 +31043,23 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
   }
 
-  function People({ businessId, state, connection, openTab }) {
+  function People({ businessId, state, connection, openTab, canWrite = true }) {
     React.useEffect(() => { if (permissions.people) void store.loadPeople(businessId); }, [businessId]);
     if (!permissions.people) return null;
     const people = toolsPeople(state.people, connection.id);
+    const subtitle = canWrite
+      ? "Each person's agents get the same access they do."
+      : "Each person's agents get their access, capped to read only because this connection is read only.";
     return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: "Who can use it", subtitle: "Each person's agents get the same access they do." }),
+      h(ui.SectionTitle, { title: "Who can use it", subtitle }),
       state.peopleError ? h(ui.Failure, { message: state.peopleError, retry: () => store.loadPeople(businessId, { force: true }) })
         : !state.people ? h(ui.Skeleton, { layout: "list" })
         : !people && state.people.memberships?.length ? ui.Line("Black 4 couldn't read who can use it just now.")
         : !people?.length ? ui.Line("Nobody at the company has a sign-in yet.")
         : h(ui.ListGroup, null, ...people.map((person) => h(ui.SelectRow, { key: person.id, title: person.name,
-            subtitle: person.name === person.email ? undefined : person.email, meta: person.words, onOpen: () => openTab?.("company", { businessId, params: { person: person.id, view: "tools" } }) }))),
+            subtitle: person.name === person.email ? undefined : person.email,
+            meta: !canWrite && person.level === 3 ? "Edit role (read only here)" : person.words,
+            onOpen: () => openTab?.("company", { businessId, params: { person: person.id, view: "tools" } }) }))),
       people?.length ? ui.Line("Open someone to change what they can use.") : null);
   }
 
@@ -30886,7 +31120,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
     const managedInternal = toolsIsManagedInternal(connection);
     const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
-    const canWrite = toolsCanWrite(connection);
+    const canWrite = toolsCanWrite(connection, state.catalog);
+    const readOnlyNote = toolsReadOnlyExplanation(connection, state.catalog);
+    const facts = toolsConnectionFacts(connection, { catalog: state.catalog, canWrite, standing });
+    const hasToolCard = Boolean(toolsCardSummary(connection, { catalog: state.catalog }));
     const cleanupPending = toolsIsCleanupPending(connection);
     const disconnectedPause = toolsIsDisconnectedPause(connection);
     const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
@@ -30962,7 +31199,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             })) : null,
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
-      effects && !folders ? h(EffectsPanel, { effects }) : null,
+      !folders && status !== "off" && !cleanupPending && !managedInternal && facts ? h(ui.Group, null,
+        h(ui.Row, { title: "Connected", description: facts.connected }),
+        h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
+        h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite, defaultOpen: false }) : null,
+      effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
@@ -30973,6 +31215,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: accessOptions.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = accessOptions.find((choice) => choice.id === id); if (!next) return; void store.setAccess(businessId, connection, { reads: next.reads, writes: canWrite ? next.writes : false }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`),
+        readOnlyNote && !folders ? ui.Caption(readOnlyNote) : null,
         canWrite && draftCap ? h(ui.Group, null,
           h(ui.SwitchRow, {
             label: "Create drafts without review",
@@ -31039,7 +31282,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
       folders || status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab, canWrite }),
       !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
@@ -31058,9 +31301,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal }) {
     const ads = card.tool === "ads", tone = card.status === "active" ? "good" : card.status === "attention" ? "attention" : "off";
     const connection = state.connections?.find((c) => c.id === card.connectionId) ?? null;
+    React.useEffect(() => { if (permissions.manage && !state.catalog && !state.catalogError) void store.loadCatalog(businessId); }, [businessId, permissions.manage, state.catalog, state.catalogError]);
+    const googleCard = toolsCatalogCard(connection, state.catalog);
     // While its sign-in is open, the card above is what to do next.
     const action = state.signIn?.googleTool === card.tool ? undefined : ads
-      ? card.status === "active" ? undefined : small("See how to link it", () => openExternal(toolsWebUrl(businessId, card.provider)), { variant: "prominent" })
+      ? card.status === "active" ? undefined : small("Check again", () => store.load(businessId, { manage: permissions.manage, force: true }), { variant: "prominent", disabled: !!state.busy || state.loading, loading: state.loading })
       : small(card.own ? "Sign in again" : card.status === "active" ? "Sign in instead" : "Sign in", () => connectGoogle(card),
           { variant: card.status === "active" ? "outline" : "prominent", disabled: !!state.busy, loading: state.busy === `google:${card.tool}` });
     return h(ui.Stack, { gap: 4 },
@@ -31074,6 +31319,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       card.chosen.length ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents use", subtitle: card.what }),
         h(ui.Group, null, ...card.chosen.map((item) => h(ui.Row, { key: item.id, title: item.name })))) : ui.Paragraph(card.what),
+      ads && card.status !== "active" ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "How to link Google Ads" }),
+        ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
+        ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
+        ui.Paragraph("3. Return here and press Check again.")) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite: toolsCanWrite(connection, state.catalog) }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,
@@ -31086,6 +31337,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
+    const seenBusinessRef = React.useRef(businessId);
+    React.useEffect(() => {
+      if (seenBusinessRef.current === businessId) return;
+      seenBusinessRef.current = businessId;
+      setPlace(start());
+    }, [businessId]);
     // A tool can stop working while this is open, so it keeps looking.
     useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
     React.useEffect(() => {
@@ -38018,36 +38275,92 @@ function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
 
-// Only claim canonical business links. Query parameters can identify an item,
-// never supply its title, content, visibility or an editing action.
+// Only claim canonical business links and verified legacy bookmarks. Query parameters
+// can identify an item, never supply its title, content, visibility or an editing action.
 export function workspaceChatTarget(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.origin !== BLACK4_PANEL_ORIGIN || url.username || url.password || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, "") || "/";
   const keys = [...url.searchParams.keys()].sort().join(",");
   const valid = ref => !!ref && ref.trim() === ref && ref.length <= 1024 && !/[\\\x00-\x1f\x7f\uFFFD]/.test(ref);
+  const validBiz = ref => valid(ref) && !ref.includes("/");
+  const singleBizQuery = () => {
+    if (keys !== "businessId" && keys !== "business") return null;
+    const business = url.searchParams.get(keys);
+    return validBiz(business) ? business : null;
+  };
   const context = contextUrlParse(url.href);
-  if (context && /^\/businesses\/[^/]+\/context$/.test(url.pathname)) {
+  if (context && /^\/businesses\/[^/]+\/(?:context|brain)$/.test(path)) {
     const business = context.businessId;
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "context", business };
     const doc = url.searchParams.get("doc");
     return keys === "doc" && valid(doc) ? { tab: "context", business, doc } : null;
   }
-  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap\/?$/.exec(url.pathname);
+  if (context && path === "/context") {
+    const bizKey = url.searchParams.has("business") ? "business" : url.searchParams.has("businessId") ? "businessId" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "context", business };
+    const doc = url.searchParams.get("doc");
+    const expected = [bizKey, "doc"].sort().join(",");
+    return keys === expected && valid(doc) ? { tab: "context", business, doc } : null;
+  }
+  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
     try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "jobs", business };
     const item = url.searchParams.get("item");
     return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
   }
-  if (url.searchParams.size !== 2) return null;
+  const settings = /^\/businesses\/([^/]+)\/settings$/.exec(path);
+  if (settings) {
+    let business;
+    try { business = decodeURIComponent(settings[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "company", business } : null;
+  }
+  if (path === "/integrations") {
+    const bizKey = url.searchParams.has("businessId") ? "businessId" : url.searchParams.has("business") ? "business" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "tools", business };
+    const tool = url.searchParams.get("connection");
+    const expected = [bizKey, "connection"].sort().join(",");
+    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+  }
+  if (path === "/data" || path === "/data/sources") {
+    const business = singleBizQuery();
+    return business ? { tab: "data", business } : null;
+  }
+  const bareStandingJob = /^\/standing-work\/([^/]+)$/.exec(path);
+  if (bareStandingJob && !url.search) {
+    let job;
+    try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
+    return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
+  }
   const work = workMatchUrl(url.href);
-  if (keys !== "item,zoom" || !valid(work?.businessId) || work.businessId.includes("/")) return null;
-  if (!valid(work.params.job ?? work.params.goal)) return null;
-  return { tab: work.tab, business: work.businessId, ...work.params };
+  if (!work || !validBiz(work.businessId)) return null;
+  if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (work.params.job && !valid(work.params.job)) return null;
+    return { tab: work.tab, business, ...work.params };
+  }
+  if (/^\/businesses\/[^/]+\/skills$/.test(path)) {
+    return !url.search ? { tab: "jobs", business: work.businessId, view: "skills" } : null;
+  }
+  if (keys === "zoom" && !work.params.job && !work.params.goal) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  if (keys === "item,zoom" && valid(work.params.job ?? work.params.goal)) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  return null;
 }
 
 // Resolve thread destinations only from the signed-in business directory.
@@ -38285,7 +38598,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     const staff = person?.kind === "staff";
     const missingScreens = Boolean(person) && !hasServerScreens(person);
     const member = hasServerScreens(person) && Object.keys(person.screens).some(biz => workspaceCanSee(person, biz));
-    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [] };
+    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [], all: [] };
     emit();
     if (!member) {
       if (force && missingScreens) {
@@ -38309,10 +38622,11 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      const all = rows.filter(b => b?.businessId && b.status !== "retired" && workspaceCanSee(person, b.businessId));
       if (opening && opening.origin !== selected) settle(false);
       const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
       if (made) selection.current = made;
-      state = { ...state, ...selection, loading: false };
+      state = { ...state, ...selection, all, loading: false };
       emit();
       if (made) settle(true); else later();
     }).catch(() => {
@@ -38779,9 +39093,12 @@ export function installWorkspace(ctx, options) {
         // An intentional picker change leaves the linked item for the new
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
-        if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
-          void launch(next, linked.tab, visit);
+        if (visit?.kind === "conversation" && linked && next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+          if (!linked.business && linked.job) {
+            void beside(visit, { ...linked, business: id });
+          } else if (linked.business === s.current?.businessId) {
+            void launch(next, linked.tab, visit);
+          }
         }
       } });
   }
@@ -39100,6 +39417,62 @@ export function installWorkspace(ctx, options) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = asked.tab === "team" ? { ...asked, tab: "tools" }
       : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
+    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
+    const inCommunity = s.choices.length ? s.choices : (s.current ? [s.current] : []);
+    const allOpenable = (Array.isArray(s.all) && s.all.length ? s.all : inCommunity).filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const hereOpenable = inCommunity.filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const soleBusiness = needsBusiness && s.account && !s.loading && !s.error && allOpenable.length === 1 ? allOpenable[0] : null;
+    const autoSole = soleBusiness && !s.current && hereOpenable.some(b => b.businessId === soleBusiness.businessId) ? soleBusiness : null;
+    React.useEffect?.(() => {
+      if (autoSole) scope.choose(s, autoSole);
+    }, [s, autoSole]);
+    const openJobIn = choice => {
+      if (!choice || !scope.valid(s) || editing(s)) return;
+      const nextParams = { ...params, business: choice.businessId };
+      if (s.current?.businessId !== choice.businessId) scope.choose(s, choice);
+      const dest = target(params.tab, nextParams);
+      if (compact) {
+        void Promise.resolve(beside(nav?.snapshot?.()?.entry?.target, nextParams)).then(ok => {
+          if (!ok && scope.valid(scope.snapshot())) void navigate(dest);
+        });
+      } else {
+        void navigate(dest);
+      }
+    };
+    if (needsBusiness && s.account && !s.loading && !s.error) {
+      if (soleBusiness) {
+        if (s.current?.businessId === soleBusiness.businessId) {
+          const resolved = { ...params, business: soleBusiness.businessId };
+          const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
+          return options.outdated?.()
+            ? h(React.Fragment, null,
+                h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+                content)
+            : content;
+        }
+        return autoSole
+          ? h(ui.EmptyState, { title: "Open this job in " + businessName(autoSole), frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => openJobIn(autoSole) }, "Open in " + businessName(autoSole)) })
+          : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      if (!hereOpenable.length) {
+        return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      const pickerAction = hereOpenable.length === 1
+        ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
+        : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
+            title: "Select business", value: "", placeholder: "Select business",
+            options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+            onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
+      return h(ui.EmptyState, {
+        title: "Choose a business for this job",
+        description: hereOpenable.length === 1
+          ? "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community."
+          : "This link doesn’t name a business. Pick one to open the job there.",
+        frame: "none",
+        action: pickerAction,
+      });
+    }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
@@ -39210,11 +39583,15 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { context: "Context", home: "Goal", jobs: "Job" };
+    const labels = { context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
+      : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
+      : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
     ctx.conversation.registerLink?.({ ...reference,
-      component: ({ url }) => h(ui.LinkChip, { label: labels[workspaceChatTarget(url)?.tab] ?? "Black 4" }) });
+      component: ({ url }) => h(ui.LinkChip, { label: linkLabel(workspaceChatTarget(url)) }) });
     const openCard = (url, open) => {
       // The host's default opener reuses the thread's own tab in Activity.
       // Use it only when there is no conversation to put beside the card.
@@ -39277,7 +39654,7 @@ export function installWorkspace(ctx, options) {
         } else void load();
         return () => { active = false; observer?.disconnect(); };
       }, [s, choice, url, viewer, title]);
-      return h("span", { ref: marker }, title || labels[ref.tab]);
+      return h("span", { ref: marker }, title || linkLabel(ref));
     }
     // Buzz clips link previews to a fixed rail. Its SmallCard reserves one
     // line each for title and caption, even while a document is loading.
@@ -39317,14 +39694,16 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
+      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
-      const choice = s.choices.find(b => b.businessId === ref.business);
+      const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
+      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
-      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
-      const subtitle = choice?.name || (s.missingScreens ? "Screens unavailable" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
+      const subtitle = choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

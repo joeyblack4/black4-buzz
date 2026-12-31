@@ -20,10 +20,10 @@ function toolsSettingsParts(React, ui, store) {
     const flip = (row) => row.active && !social.canTurnBackOn ? setLeaving(row) : send({ accounts: [account(row, !row.active)] }, "accounts");
     return h(React.Fragment, null,
       h(ui.Stack, { gap: 3 },
-        heading("What they can do by themselves", "Ask first means someone approves the exact change in Reviews."),
-        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "What agents can do by themselves", items: counts }) : null,
+        heading("Allowed actions on this account", "Publishing or changing anything live still asks in Reviews first. Choose Never to block an action completely."),
+        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "Allowed actions on this account", items: counts }) : null,
         access?.writes ? null : ui.Caption(access?.reads ? "Agents can only look things up right now. Choose Read and edit above for the rest to apply." : "This tool is paused, so none of this applies until you turn it back on above."),
-        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: row.locked ?? undefined,
+        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: toolsSocialActionHint(row),
           trailing: h(ui.Popup, { label: toolsActionName(row), value: row.mode, disabled: frozen || !!row.locked,
             options: TOOLS_MODES.map(({ id, label }) => ({ id, label })), onChange: (mode) => send({ actions: [{ action: row.action, mode }] }, row.action) }) }))),
         problemAt((part) => part !== "accounts")),

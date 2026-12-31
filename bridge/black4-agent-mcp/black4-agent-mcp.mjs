@@ -134,7 +134,7 @@ export function signedUrl(url) {
 }
 
 /** A fresh signed event and its Authorization header for one POST. */
-export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now(), queryNonce }) {
+export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now(), queryNonce = undefined }) {
   const pubkey = Buffer.from(schnorr.getPublicKey(secret)).toString("hex");
   const event = {
     pubkey,
@@ -200,7 +200,7 @@ export function agentLabel(name) {
   return label || null;
 }
 
-export function createConnector({ env = process.env, write, fetchFn = fetch, log = () => {}, now = Date.now } = {}) {
+export function createConnector({ env = process.env, write = undefined, fetchFn = fetch, log = (_msg) => {}, now = Date.now } = {}) {
   const base = env.BLACK4_MCP_URL || DEFAULT_URL;
   // Every tool, as every other agent sees the Black 4 MCP (Joey, 2026-11-16: no
   // different behavior for Buzz agents). BLACK4_MCP_TOOLS still narrows the list.
@@ -380,7 +380,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
    * Idempotent protocol reads retry up to twice on transient 502/503/504 or
    * socket reset so API revision cutovers do not derail active agent turns.
    * A 404 on a stateful session silently re-opens the session and retries once. */
-  async function post(message, { passThrough = true, reopened = false, originalAsker } = {}) {
+  async function post(message, { passThrough = true, reopened = false, originalAsker = undefined } = {}) {
     if (setupProblem) return { kind: "setup" };
     if (message?.method === "initialize" && !reopened && message.params && typeof message.params === "object") {
       initParams = message.params;

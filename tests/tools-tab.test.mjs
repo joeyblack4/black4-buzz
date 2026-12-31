@@ -5,12 +5,13 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, workspaceCall } from "../plugins/black4/plugin.js";
+import { drawn } from "./drawn.mjs";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, toolsSocialActionRequiresReview, toolsSocialActionHint, toolsConnectNotice, toolsCatalogCard, toolsCardSummary, toolsReadOnlyExplanation, toolsConnectionFacts, toolsCanWrite, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { toolsTabStore };`);
-const { toolsTabStore } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { toolsTabStore, toolsTabScreens };`);
+const { toolsTabStore, toolsTabScreens } = await import(pathToFileURL(copy));
 
 const conn = (id, over = {}) => ({ id, catalogId: `catalog-${id}`, connectorName: id, displayName: id, status: "active", connectedAccountLabel: "Larkfield",
   access: { reads: true, writes: true, updatedAt: "2026-12-01T00:00:00Z" }, lastVerifiedAt: null, authFailure: null, ...over });
@@ -401,4 +402,234 @@ test("draft-capable tools default to draftsWithoutReview on, save toggle flips, 
   await store.inspectDrafts("larkfield", "hs-1");
   assert.deepEqual(named("inspect_connection_drafts"), [{ businessId: "larkfield", connectionId: "hs-1", live: true }]);
   assert.equal(store.stateOf("larkfield").drafts.get("hs-1")?.value?.verifiedDraftActions?.length, 1);
+});
+
+// ---- 3e: Canonical Look / Draft / Publish cards, honest social/read-only UX & out-of-order sign-ins ----
+
+test("3e: toolsCardSummary normalizes Look / Draft / Publish, fails closed on unknown kinds, and reflects effective access", () => {
+  assert.equal(toolsCardSummary(conn("legacy")), null, "older servers without toolCard degrade cleanly");
+  const card = {
+    what: "Create and publish campaigns.",
+    actions: [
+      { id: "read", name: "Read metrics", kind: "look" },
+      { id: "draft-1", name: "Create paused draft", kind: "draft", money: true, blocked: true },
+      { id: "pub-1", name: "Publish live", kind: "publish" },
+      { id: "weird", name: "Future action", kind: "unexpected_kind" },
+    ],
+  };
+  const summary = toolsCardSummary({ toolCard: card }, { access: { reads: true, writes: true }, canWrite: true });
+  assert.equal(summary.what, "Create and publish campaigns.");
+  assert.deepEqual(summary.counts, { look: 1, draft: 1, publish: 2, total: 4 });
+  assert.equal(summary.hasMoney, true);
+  assert.equal(summary.hasBlockedDrafts, true);
+  assert.equal(summary.readOnly, false);
+  assert.equal(summary.buckets[0].effective.label, "Allowed");
+  assert.equal(summary.buckets[1].effective.label, "Ask first today", "all-blocked drafts do not claim direct run today");
+  assert.equal(summary.buckets[2].effective.label, "Ask first");
+
+  const paused = toolsCardSummary({ toolCard: card }, { access: { reads: false, writes: false }, canWrite: true });
+  assert.deepEqual(paused.buckets.map((b) => b.effective.label), ["Paused", "Paused", "Paused"]);
+
+  const lookOnly = conn("meadow-ro", {
+    connectorName: "meadow-ro",
+    displayName: "Meadow Analytics",
+    toolCard: { what: "Read-only reporting.", actions: [{ id: "r1", name: "Read reports", kind: "look" }] },
+  });
+  assert.equal(toolsCardSummary(lookOnly).readOnly, true);
+  assert.equal(toolsCardSummary(lookOnly).summaryLine, "Look only");
+  assert.equal(toolsCanWrite(lookOnly), false, "verified Look-only tool cards are read only");
+  assert.match(toolsReadOnlyExplanation(lookOnly), /Edit access can only look things up/);
+});
+
+test("3e: YouTube/social connect notice and Allowed hints agree with the live Review gate and surface missing scopes", async () => {
+  const youtubeCard = {
+    what: "YouTube channel and videos",
+    actions: [
+      { id: "read", name: "Inspect and measure organic", kind: "look" },
+      { id: "publish", name: "Publish", kind: "publish" },
+    ],
+  };
+  const ytNotice = toolsConnectNotice(
+    { label: "YouTube" },
+    conn("yt-1", { connectorName: "youtube", displayName: "YouTube", toolCard: youtubeCard, access: { reads: true, writes: true } }),
+  );
+  assert.equal(ytNotice.tone, "done");
+  assert.equal(ytNotice.choose, true);
+  assert.match(ytNotice.detail, /still asks in Reviews first/i);
+  assert.doesNotMatch(ytNotice.detail, /already post/i);
+
+  const missingScope = toolsConnectNotice(
+    { label: "YouTube" },
+    conn("yt-2", { connectorName: "youtube", scopeStatus: { status: "missing_scope" }, access: { reads: true, writes: true } }),
+  );
+  assert.equal(missingScope.tone, "problem");
+  assert.equal(missingScope.missingScope, true);
+  assert.equal(missingScope.choose, false);
+  assert.match(missingScope.text, /some permissions weren't granted/i);
+
+  assert.equal(toolsSocialActionRequiresReview("read"), false);
+  assert.equal(toolsSocialActionRequiresReview("ads_read"), false);
+  assert.equal(toolsSocialActionRequiresReview("publish"), true);
+  assert.match(toolsSocialActionHint({ action: "publish", mode: "automatic", locked: null }), /live changes still ask in Reviews first/i);
+  assert.match(toolsSocialActionHint({ action: "publish", mode: "disabled", locked: null }), /even an approved Review cannot run/i);
+  assert.match(toolsSocialActionHint({ action: "read", mode: "automatic", locked: null }), /Look action/i);
+});
+
+test("3e: out-of-order sign-ins across Business A and Business B stay bound strictly to their original attempt", async () => {
+  const resolvers = new Map();
+  let startCount = 0;
+  const { store, run } = rig({
+    start_connection: (args) => ({
+      connectLink: `https://connect.example/${args.businessId}/${++startCount}`,
+      externalConnectionId: `ext-${args.businessId}-${startCount}`,
+      expiresAt: new Date(Date.now() + 6e5).toISOString(),
+    }),
+    finalize_connection: (args) => new Promise((resolve, reject) => {
+      resolvers.set(args.externalConnectionId, { resolve, reject });
+    }),
+    get_business_connections: (args) => ({
+      connections: [conn(`conn-${args.businessId}`, { businessId: args.businessId, displayName: `HubSpot ${args.businessId}` })],
+    }),
+  });
+
+  // Start in Business A, switch to Business B, start in Business B.
+  await store.connect("biz-a", { catalogId: "catalog-hubspot", label: "HubSpot A" });
+  await store.connect("biz-b", { catalogId: "catalog-hubspot", label: "HubSpot B" });
+  const extA1 = store.stateOf("biz-a").signIn.externalConnectionId;
+  const extB1 = store.stateOf("biz-b").signIn.externalConnectionId;
+
+  // Trigger polling on both; return B before A (out of order).
+  await run();
+  assert.ok(resolvers.has(extA1) && resolvers.has(extB1));
+  resolvers.get(extB1).resolve({ connection: conn("conn-b", { businessId: "biz-b", connectorName: "hubspot", displayName: "HubSpot B" }) });
+  await new Promise((done) => setImmediate(done));
+  await new Promise((done) => setImmediate(done));
+
+  assert.equal(store.stateOf("biz-b").signIn, null, "B finished cleanly");
+  assert.equal(store.stateOf("biz-b").notice.text, "HubSpot B is connected.");
+  assert.ok(store.stateOf("biz-a").signIn, "A is still waiting and untouched by B");
+  assert.equal(store.stateOf("biz-a").notice, null);
+
+  // Cancel A's first attempt and start a second attempt in A; let A's first attempt return late.
+  store.cancelSignIn("biz-a");
+  await store.connect("biz-a", { catalogId: "catalog-hubspot", label: "HubSpot A2" });
+  const extA2 = store.stateOf("biz-a").signIn.externalConnectionId;
+  resolvers.get(extA1).resolve({ connection: conn("stale-a", { businessId: "biz-a", connectorName: "hubspot" }) });
+  await new Promise((done) => setImmediate(done));
+  await new Promise((done) => setImmediate(done));
+
+  assert.equal(store.stateOf("biz-a").signIn?.externalConnectionId, extA2, "stale attempt 1 is discarded");
+  assert.equal(store.stateOf("biz-a").notice, null);
+
+  // A mismatched businessId from the server is refused and never marks the wrong business connected.
+  await run();
+  resolvers.get(extA2).resolve({ connection: conn("wrong-biz", { businessId: "biz-b", connectorName: "hubspot" }) });
+  await new Promise((done) => setImmediate(done));
+  await new Promise((done) => setImmediate(done));
+  assert.ok(store.stateOf("biz-a").signIn, "mismatched response does not close attempt as connected");
+  assert.match(store.stateOf("biz-a").signIn.problem, /couldn't match this sign-in/i);
+});
+
+test("3e: toolsConnectionFacts distinguishes connected, verified, and permitted", () => {
+  const unverified = toolsConnectionFacts(conn("yt", {
+    connectorName: "youtube",
+    connectedAccountLabel: "Meadowlark Channel",
+    lastVerifiedAt: null,
+    access: { reads: true, writes: true, updatedAt: "2026-12-31T00:00:00Z" },
+    connectionView: { version: 1, standing: "unknown", standingReason: "unverified", accountOwner: "customer", checkedAt: null },
+  }));
+  assert.equal(unverified.isVerified, false);
+  assert.match(unverified.connected, /Meadowlark Channel.*Your company's sign-in/);
+  assert.equal(unverified.verified, "Not verified yet");
+  assert.equal(unverified.permitted, "Read and edit");
+
+  const verifiedReadOnly = toolsConnectionFacts(conn("ah", {
+    connectorName: "ahrefs",
+    displayName: "Ahrefs",
+    connectedAccountLabel: "meadowlark.example",
+    lastVerifiedAt: new Date(Date.now() - 60_000).toISOString(),
+    access: { reads: true, writes: false, updatedAt: "2026-12-31T00:00:00Z" },
+    connectionView: { version: 1, standing: "ready", standingReason: "ok", accountOwner: "black4", checkedAt: new Date(Date.now() - 60_000).toISOString() },
+  }));
+  assert.equal(verifiedReadOnly.isVerified, true);
+  assert.match(verifiedReadOnly.connected, /Black 4's sign-in/);
+  assert.match(verifiedReadOnly.verified, /^Verified /);
+  assert.match(verifiedReadOnly.permitted, /Read only.*Read-only tool/);
+});
+
+test("3e: Tools UI renders canonical Look/Draft/Publish card from list_integration_catalog when connections omit toolCard", async () => {
+  // Connections intentionally omit toolCard (lean get_business_connections payload); cards live on list_integration_catalog.
+  const yt = conn("yt-1", {
+    connectorName: "youtube",
+    displayName: "YouTube",
+    connectedAccountLabel: "Meadowlark Channel",
+  });
+  const meadowRo = conn("mro-1", {
+    connectorName: "meadow-ro",
+    displayName: "Meadow Analytics",
+    connectedAccountLabel: "meadowlark.example",
+    access: { reads: true, writes: false, updatedAt: "2026-12-31T00:00:00Z" },
+  });
+  const catalog = [
+    {
+      catalogId: "catalog-youtube",
+      name: "youtube",
+      displayName: "YouTube",
+      toolCard: {
+        what: "YouTube channel and videos",
+        actions: [
+          { id: "read", name: "Inspect and measure organic", kind: "look" },
+          { id: "publish", name: "Publish", kind: "publish" },
+        ],
+      },
+    },
+    {
+      catalogId: "catalog-meadow-ro",
+      name: "meadow-ro",
+      displayName: "Meadow Analytics",
+      toolCard: { what: "Read-only analytics", actions: [{ id: "meadow-ro:read", name: "Read metrics", kind: "look" }] },
+    },
+  ];
+  assert.equal(toolsCatalogCard(yt, catalog)?.what, "YouTube channel and videos");
+  assert.equal(toolsCanWrite(meadowRo, catalog), false, "look-only catalog card makes connection read-only");
+  assert.match(toolsReadOnlyExplanation(meadowRo, catalog), /Even people with Edit access can only look things up here/);
+
+  const { store } = rig({
+    get_business_connections: { connections: [yt, meadowRo] },
+    list_integration_catalog: { connectors: catalog },
+    list_customer_access: {
+      memberships: [{ workosUserId: "u1", email: "pat@meadowlark.example", name: "Pat", status: "active" }],
+      toolAccess: { people: [{ workosUserId: "u1", all: true, allowed: [] }], groups: [] },
+    },
+    get_tool_settings: meta(),
+    check_ad_access: google({}, { state: "not_connected", route: "none", selected: [] }),
+  });
+  await store.load("meadowlark", { manage: true });
+  await store.loadCatalog("meadowlark");
+  await store.loadPeople("meadowlark");
+
+  // Inject honest post-connect YouTube notice and render YouTube detail.
+  store.stateOf("meadowlark").notice = toolsConnectNotice({ label: "YouTube" }, yt);
+  const ytRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { tool: "yt-1" }, compact: true, openExternal: () => {} });
+  const ytText = await ytRender.text();
+  assert.match(ytText, /Look, Draft, and Publish/);
+  assert.match(ytText, /still asks in Reviews first/i);
+  assert.doesNotMatch(ytText, /Agents can already post/i);
+  assert.match(ytText, /Connected/);
+  assert.match(ytText, /Verified/);
+  assert.match(ytText, /Permitted/);
+
+  // Render read-only Meadow Analytics detail (not in hardcoded read-only list; driven purely by catalog card).
+  store.stateOf("meadowlark").notice = null;
+  const roRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { tool: "mro-1" }, compact: true, openExternal: () => {} });
+  const roText = await roRender.text();
+  assert.match(roText, /Look, Draft, and Publish/);
+  assert.match(roText, /Even people with Edit access can only look things up here/);
+  assert.match(roText, /Edit role \(read only here\)/);
+
+  // Render unlinked Google Ads detail: inline instructions + Check again right in Buzz.
+  const adsRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { google: "google-ads" }, compact: true, openExternal: () => {} });
+  const adsText = await adsRender.text();
+  assert.match(adsText, /How to link Google Ads/);
+  assert.match(adsText, /Check again/);
 });

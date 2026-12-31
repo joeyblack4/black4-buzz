@@ -112,7 +112,10 @@ export function resign(key, header, upstreamUrl, localUrl) {
 /** The claims of a compact JWS, unverified (the community verifies it). */
 function claims(jws) {
   const [header, payload] = String(jws).split(".");
-  return { header: JSON.parse(Buffer.from(header, "base64url")), payload: JSON.parse(Buffer.from(payload, "base64url")) };
+  return {
+    header: JSON.parse(Buffer.from(header, "base64url").toString("utf8")),
+    payload: JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+  };
 }
 
 /** Assertions for one agent on one community, minted from its grant. */
@@ -337,7 +340,7 @@ export function openUpstream({ host, port = 443, relay, key, authTag, assertion,
 }
 
 /** The gate for one agent. Returns the listening server. */
-export function gate({ community, key, authTag, assertion, log = () => {}, connectUpstream = openUpstream, fetchImpl = fetch }) {
+export function gate({ community, key, authTag, assertion, log = (_msg) => {}, connectUpstream = openUpstream, fetchImpl = fetch }) {
   const upstream = new URL(community.replace(/^wss?:/, "https:"));
   const host = upstream.hostname;
   const port = Number(upstream.port) || 443;
@@ -358,6 +361,7 @@ export function gate({ community, key, authTag, assertion, log = () => {}, conne
         if (size > MAX_BODY) { res.writeHead(413).end(); return; }
         chunks.push(chunk);
       }
+      /** @type {Record<string, any>} */
       const headers = {};
       for (const [name, value] of Object.entries(req.headers)) {
         if (["host", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "nostr-federated-identity"].includes(name)) continue;
@@ -370,6 +374,7 @@ export function gate({ community, key, authTag, assertion, log = () => {}, conne
       headers["nostr-federated-identity"] = `Bearer ${await assertion()}`;
       const body = chunks.length && !["GET", "HEAD"].includes(req.method) ? Buffer.concat(chunks) : undefined;
       const response = await fetchImpl(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(120_000) });
+      /** @type {Record<string, string>} */
       const out = {};
       response.headers.forEach((value, name) => {
         if (["content-encoding", "content-length", "transfer-encoding", "connection"].includes(name)) return;
@@ -460,7 +465,8 @@ function main() {
   const current = assertions({ key, relay, grantFile: path.join(dir, "fi-grant.json") });
   const server = gate({ community, key, authTag: settings.auth, assertion: current, log });
   server.listen(0, "127.0.0.1", () => {
-    const { port } = server.address();
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
     const file = path.join(dir, "fi-gate.json");
     fs.writeFileSync(file + ".tmp", JSON.stringify({ port, pid: process.pid }), { mode: 0o600 });
     fs.renameSync(file + ".tmp", file);

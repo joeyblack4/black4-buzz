@@ -75,12 +75,12 @@ function contextUrlParse(target) {
   if (url.origin !== CONTEXT_ORIGIN) return null;
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/context") {
-    const businessId = url.searchParams.get("business")?.trim() || null;
+    const businessId = (url.searchParams.get("business") ?? url.searchParams.get("businessId"))?.trim() || null;
     const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
     const mode = url.searchParams.get("mode")?.trim() || null;
     return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
   }
-  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  const match = pathname.match(/^\/businesses\/([^/]+)\/(?:context|brain)$/);
   if (!match) return null;
   let businessId;
   try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }

@@ -60,6 +60,7 @@ function recording(overrides = {}) {
         if (args.read === "browse") {
           return {
             step: "folder",
+            drive: "browseDrive" in overrides ? overrides.browseDrive : { id: "lib-1", name: "Documents" },
             read: {
               links: [...state.spLinks],
               url: args.siteUrl,
@@ -218,6 +219,154 @@ test("a saved SharePoint setup waiting on IT still shows who can help and contin
   assert.deepEqual(copied, ["Please approve Black 4 on the Operations SharePoint site."]);
   await screen.click("Continue");
   assert.deepEqual(opened, ["https://app.black4.ai/businesses/alpine/context?inbox=sharepoint"]);
+});
+
+test("6d.1: SharePoint grant refusal never reports Linked, and multi-library site hides Link this folder for the site", async () => {
+  const site = "https://alpine.sharepoint.com/sites/Operations";
+  // 1. Grant refusal on link
+  const grantStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_context_sharepoint") return {};
+      if (args.read === "links") return { step: "folder", read: { links: [] } };
+      if (args.read === "sites") return { step: "folder", read: { links: [], sites: [{ name: "Operations", url: site }] } };
+      if (args.read === "browse") {
+        return {
+          step: "folder",
+          drive: { id: "lib", name: "Documents" },
+          read: { links: [], url: `${site}/Documents`, items: [{ name: "Policies", folder: true, url: `${site}/Documents/Policies` }] },
+        };
+      }
+      if (args.read === "link") {
+        return {
+          step: "grant",
+          consentUrl: "https://login.microsoftonline.com/common/adminconsent",
+          read: { links: [], url: site, via: "app" },
+          next: "Microsoft has not let Black 4 into this site yet (403). The folder was not linked.",
+        };
+      }
+      return {};
+    },
+  ));
+  const grantScreen = drawn(
+    (react) => contextSourceScreens(react, grantStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await grantScreen.text();
+  await grantScreen.click("Pick a folder");
+  await grantScreen.click("Open");
+  await grantScreen.click("Link folder");
+  const grantText = await grantScreen.text();
+  assert.doesNotMatch(grantText, /Linked Policies/);
+  assert.match(grantText, /The folder was not linked\./);
+  assert.match(grantText, /Microsoft approval needed/);
+
+  // 2. Multi-library site (drive: null) must not offer "Link this folder" for the site itself
+  const multiStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_context_sharepoint") return {};
+      if (args.read === "links") return { step: "folder", read: { links: [] } };
+      if (args.read === "sites") return { step: "folder", read: { links: [], sites: [{ name: "Operations", url: site }] } };
+      if (args.read === "browse") {
+        if (args.siteUrl === site) {
+          return {
+            step: "folder",
+            drive: null,
+            read: { links: [], url: site, items: [{ name: "Docs", folder: true, url: `${site}/Docs` }, { name: "Other", folder: true, url: `${site}/Other` }] },
+          };
+        }
+        return {
+          step: "folder",
+          drive: { id: "lib-docs", name: "Docs" },
+          read: { links: [], url: `${site}/Docs`, parent: site, items: [{ name: "Policies", folder: true, url: `${site}/Docs/Policies` }] },
+        };
+      }
+      return {};
+    },
+  ));
+  const multiScreen = drawn(
+    (react) => contextSourceScreens(react, multiStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await multiScreen.text();
+  await multiScreen.click("Pick a folder");
+  await multiScreen.click("Open");
+  const siteLibsText = await multiScreen.text();
+  assert.match(siteLibsText, /Choose a library in Operations/);
+  assert.doesNotMatch(siteLibsText, /Link this folder/);
+  // Opening a library enables "Link this folder"
+  await multiScreen.click("Open");
+  const insideLibText = await multiScreen.text();
+  assert.match(insideLibText, /Link this folder/);
+});
+
+test("6d.1: Drive offers Get address when enabled without address, and surfaces listing errors with retry", async () => {
+  // 1. Enabled business without an address -> offers Get address, never says "not enabled"
+  const addrCalls = [];
+  let addrCreated = null;
+  const noAddrStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_google_drive") return {};
+      addrCalls.push(args.action);
+      if (args.action === "status") return { businessId: "alpine", available: true, address: addrCreated, folders: [], teams: [], next: "Get this business's address first." };
+      if (args.action === "address") {
+        addrCreated = "drive-alpine@black4.ai";
+        return { businessId: "alpine", available: true, address: addrCreated, folders: [], teams: [], next: "In Google Drive, share the folder with this address as Viewer." };
+      }
+      if (args.action === "shared") return { businessId: "alpine", available: true, address: addrCreated, folders: [], teams: [], shared: [] };
+      return {};
+    },
+  ));
+  const noAddrScreen = drawn(
+    (react) => contextSourceScreens(react, noAddrStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await noAddrScreen.text();
+  await noAddrScreen.click("Pick a Drive folder");
+  const noAddrText = await noAddrScreen.text();
+  assert.doesNotMatch(noAddrText, /not enabled/i);
+  assert.match(noAddrText, /Get address/);
+  assert.deepEqual(addrCalls, ["status"], "does not call shared before an address exists");
+  await noAddrScreen.click("Get address");
+  const afterAddrText = await noAddrScreen.text();
+  assert.match(afterAddrText, /drive-alpine@black4\.ai/);
+  assert.equal(addrCalls.includes("address"), true);
+
+  // 2. Drive shared listing error -> surfaced with Try again, never swallowed as empty list
+  let failOnce = true;
+  const errStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_google_drive") return {};
+      if (args.action === "status") return { businessId: "alpine", available: true, address: "drive-alpine@black4.ai", folders: [], teams: [] };
+      if (args.action === "shared") {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("Google couldn't answer just now. Try again.");
+        }
+        return { businessId: "alpine", available: true, address: "drive-alpine@black4.ai", folders: [], teams: [], shared: [{ name: "Ops Folder", url: "https://drive.google.com/drive/folders/ops1" }] };
+      }
+      return {};
+    },
+  ));
+  const errScreen = drawn(
+    (react) => contextSourceScreens(react, errStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await errScreen.text();
+  await errScreen.click("Pick a Drive folder");
+  const errText = await errScreen.text();
+  assert.match(errText, /Google couldn't answer just now/);
+  assert.doesNotMatch(errText, /No shared Drive folders yet/);
+  await errScreen.click("Retry");
+  const retryText = await errScreen.text();
+  assert.match(retryText, /Ops Folder/);
 });
 
 test("the Context tab never again sends sync_context_source, or connect_context_sharepoint without read", () => {

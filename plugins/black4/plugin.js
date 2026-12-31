@@ -25859,12 +25859,13 @@ function contextSourceScreens(React, store) {
 
     // SharePoint browse state (populated strictly from server responses)
     const [spSites, setSpSites] = React.useState([]);
-    const [spBrowse, setSpBrowse] = React.useState(null); // { url, parent, items }
+    const [spBrowse, setSpBrowse] = React.useState(null); // { url, parent, drive, items }
     const [spGrantUrl, setSpGrantUrl] = React.useState(null);
 
     // Google Drive browse state (populated strictly from server responses)
     const [driveStatus, setDriveStatus] = React.useState(null);
     const [driveShared, setDriveShared] = React.useState([]);
+    const [driveSharedError, setDriveSharedError] = React.useState("");
     const [drivePlace, setDrivePlace] = React.useState(null); // { url, name, path, items }
 
     const loadSpLinks = async () => {
@@ -25886,6 +25887,7 @@ function contextSourceScreens(React, store) {
       setSpGrantUrl(null);
       setDriveStatus(null);
       setDriveShared([]);
+      setDriveSharedError("");
       setDrivePlace(null);
       setError("");
       setNotice("");
@@ -25936,6 +25938,7 @@ function contextSourceScreens(React, store) {
         setSpBrowse({
           url: res?.read?.url || siteUrl,
           parent: res?.read?.parent || null,
+          drive: res?.drive ?? null,
           items: Array.isArray(res?.read?.items) ? res.read.items : [],
         });
       } catch (err) {
@@ -25945,14 +25948,30 @@ function contextSourceScreens(React, store) {
       }
     };
 
+    const normalizeLinkUrl = (u) => String(u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+
     const linkSharePointFolder = async (folderUrl) => {
       if (!folderUrl || busyUrl) return;
       setBusyUrl(folderUrl);
       setError("");
       setNotice("");
       try {
-        await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
-        await loadSpLinks();
+        const res = await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
+        if (Array.isArray(res?.read?.links)) setSpLinks(res.read.links);
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not linked.");
+          return;
+        }
+        const refreshed = await loadSpLinks();
+        const linksAfter = Array.isArray(refreshed?.read?.links)
+          ? refreshed.read.links
+          : Array.isArray(res?.read?.links) ? res.read.links : [];
+        const target = normalizeLinkUrl(folderUrl);
+        if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
+          setError(res?.next || `Could not confirm ${contextFolderName(folderUrl)} was linked. Try again.`);
+          return;
+        }
         setNotice(`Linked ${contextFolderName(folderUrl)}.`);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Could not link SharePoint folder."));
@@ -25981,19 +26000,45 @@ function contextSourceScreens(React, store) {
       setPicker("google-drive");
       setDrivePlace(null);
       setError("");
+      setDriveSharedError("");
       setNotice("");
       setLoading(true);
       try {
-        const [statusRes, sharedRes] = await Promise.all([
-          store.connectGoogleDrive(businessId, { action: "status" }),
-          store.connectGoogleDrive(businessId, { action: "shared" }).catch(() => null),
-        ]);
+        const statusRes = await store.connectGoogleDrive(businessId, { action: "status" });
         setDriveStatus(statusRes ?? null);
-        setDriveShared(Array.isArray(sharedRes?.shared) ? sharedRes.shared : Array.isArray(statusRes?.shared) ? statusRes.shared : []);
+        if (!statusRes?.address) {
+          setDriveShared([]);
+          return;
+        }
+        try {
+          const sharedRes = await store.connectGoogleDrive(businessId, { action: "shared" });
+          if (sharedRes) setDriveStatus((prev) => ({ ...(prev ?? {}), ...sharedRes }));
+          setDriveShared(Array.isArray(sharedRes?.shared) ? sharedRes.shared : Array.isArray(statusRes?.shared) ? statusRes.shared : []);
+        } catch (sharedErr) {
+          setDriveShared([]);
+          setDriveSharedError(String(sharedErr?.message ?? sharedErr ?? "Could not load shared Google Drive folders."));
+        }
       } catch (err) {
         setError(String(err?.message ?? err ?? "Could not load Google Drive folders."));
       } finally {
         setLoading(false);
+      }
+    };
+
+    const getDriveAddress = async () => {
+      if (busyUrl) return;
+      setBusyUrl("__drive_address__");
+      setError("");
+      setDriveSharedError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "address" });
+        if (res) setDriveStatus(res);
+        setNotice(res?.next || "Business Drive address is ready. Share a folder with it as Viewer, then refresh here.");
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not create a Google Drive address."));
+      } finally {
+        setBusyUrl(null);
       }
     };
 
@@ -26047,16 +26092,17 @@ function contextSourceScreens(React, store) {
     const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
 
     if (picker === "sharepoint") {
-      const linkedSet = new Set(spLinks.map((u) => String(u).toLowerCase()));
+      const linkedSet = new Set(spLinks.map((u) => normalizeLinkUrl(u)));
       const items = spBrowse?.items ?? [];
       const folders = items.filter((item) => item?.folder === true);
       const files = items.filter((item) => item?.folder !== true);
+      const inLibrary = Boolean(spBrowse?.drive);
       return h(ui.Stack, { gap: 3 },
         h(ui.Actions, null,
           small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
           spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
             : spBrowse ? small("All sites", () => { setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
-          spBrowse?.url && !linkedSet.has(spBrowse.url.toLowerCase())
+          spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
             ? small("Link this folder", () => void linkSharePointFolder(spBrowse.url), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
             : null,
           openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
@@ -26091,15 +26137,17 @@ function contextSourceScreens(React, store) {
           : null,
         !loading && spBrowse
           ? h(ui.Stack, { gap: 3 },
-              ui.Caption(`Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be linked.`),
+              ui.Caption(inLibrary
+                ? `Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be linked.`
+                : `Choose a library in ${contextFolderName(spBrowse.url)} to browse its folders.`),
               folders.length
                 ? h(ui.Group, null, ...folders.map((item) => {
                     const url = contextFolderItemUrl(spBrowse.url, item);
-                    const isLinked = url ? linkedSet.has(url.toLowerCase()) : false;
+                    const isLinked = url ? linkedSet.has(normalizeLinkUrl(url)) : false;
                     return h(ui.Row, {
                       key: url || item.name,
                       title: item.name,
-                      description: isLinked ? "Already linked" : "Permitted folder",
+                      description: isLinked ? "Already linked" : inLibrary ? "Permitted folder" : "Document library",
                       trailing: url ? h(ui.Actions, null,
                         small("Open", () => void browseSharePoint(url), { disabled: Boolean(busyUrl) }),
                         isLinked
@@ -26107,7 +26155,12 @@ function contextSourceScreens(React, store) {
                           : small("Link folder", () => void linkSharePointFolder(url), { variant: "prominent", loading: busyUrl === url, disabled: Boolean(busyUrl) })) : null,
                     });
                   }))
-                : h(ui.EmptyState, { glyph: "link", title: "No subfolders here", description: "You can link this folder above, or go up one level.", frame: "none" }),
+                : h(ui.EmptyState, {
+                    glyph: "link",
+                    title: inLibrary ? "No subfolders here" : "No libraries here",
+                    description: inLibrary ? "You can link this folder above, or go up one level." : "Go back to all sites to pick another SharePoint site.",
+                    frame: "none",
+                  }),
               files.length
                 ? h(ui.Stack, { gap: 1 },
                     ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
@@ -26137,7 +26190,7 @@ function contextSourceScreens(React, store) {
             : null,
           openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
         notice ? h(ui.Notice, { title: notice }) : null,
-        error ? ui.ErrorLine(error) : null,
+        error ? h(ui.Failure, { message: error, retry: () => void openDrivePicker() }) : null,
         driveStatus?.address
           ? h(ui.Group, null, h(ui.Row, {
               title: "Share folders with this address",
@@ -26146,9 +26199,11 @@ function contextSourceScreens(React, store) {
             }))
           : null,
         loading ? ui.Status("Loading shared Google Drive folders") : null,
-        !loading && !drivePlace
+        !loading && !error && !drivePlace
           ? h(ui.Stack, { gap: 3 },
-              driveShared.length
+              driveSharedError
+                ? h(ui.Failure, { message: driveSharedError, retry: () => void openDrivePicker() })
+                : driveShared.length
                 ? h(ui.Group, null, ...driveShared.map((folder) => {
                     const isLinked = linkedSet.has(String(folder.url ?? "").toLowerCase());
                     return h(ui.Row, {
@@ -26162,14 +26217,28 @@ function contextSourceScreens(React, store) {
                           : small("Link folder", () => void linkDriveFolder(folder.url, folder.name), { variant: "prominent", loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })),
                     });
                   }))
-                : h(ui.EmptyState, {
-                    glyph: "link",
-                    title: "No shared Drive folders yet",
-                    description: driveStatus?.address
-                      ? `Share a Google Drive folder with ${driveStatus.address}, then refresh to pick it here.`
-                      : "Google Drive folder sharing is not enabled for this business yet.",
-                    frame: "none",
-                  }),
+                : driveStatus?.address
+                  ? h(ui.EmptyState, {
+                      glyph: "link",
+                      title: "No shared Drive folders yet",
+                      description: driveStatus.next || `Share a Google Drive folder with ${driveStatus.address}, then refresh to pick it here.`,
+                      action: small("Refresh", () => void openDrivePicker()),
+                      frame: "none",
+                    })
+                  : driveStatus?.available
+                    ? h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Get this business’s Drive address",
+                        description: driveStatus.next || "Create a dedicated sharing address for this business, then share Google Drive folders with it as Viewer.",
+                        action: small("Get address", () => void getDriveAddress(), { variant: "prominent", loading: busyUrl === "__drive_address__", disabled: Boolean(busyUrl) }),
+                        frame: "none",
+                      })
+                    : h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Google Drive folders unavailable",
+                        description: "Google Drive folder sharing is not enabled for this business yet.",
+                        frame: "none",
+                      }),
               linkedFolders.length
                 ? h(ui.Stack, { gap: 1 },
                     ui.Caption("Linked Drive folders"),
@@ -26211,14 +26280,17 @@ function contextSourceScreens(React, store) {
           : null);
     }
 
+    const hasDrivePicker = typeof store.connectGoogleDrive === "function";
     const driveRow = h(ui.Row, {
       title: "Pick a Google Drive folder",
       description: "Read only. Choose from folders shared with your business's Black 4 address.",
       trailing: h(ui.Actions, null,
-        typeof store.connectGoogleDrive === "function"
+        hasDrivePicker
           ? small("Pick a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
           : null,
-        openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
+        openExternal
+          ? small(hasDrivePicker ? "Open in browser" : "Link a Drive folder", () => openWeb("google-drive"), { variant: hasDrivePicker ? "ghost" : "outline" })
+          : null),
     });
 
     const sharePointRow = h(ui.Row, {
@@ -39103,7 +39175,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint",
+  "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",

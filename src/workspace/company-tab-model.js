@@ -74,7 +74,7 @@ export function companyPeople(access, viewerEmail = null) {
       status: m.status,
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
     };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
@@ -126,7 +126,7 @@ export function companyPeople(access, viewerEmail = null) {
       roleName: companyRoleName(m.roleSlug),
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
       you,
       leaving,
       onlyAdmin: admins.length === 1 && admins[0].id === m.id,

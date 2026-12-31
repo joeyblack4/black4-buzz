@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
-  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy , reviewChecks } = await freshPlugin();
+  reviewGoalChoices, reviewGoalNow, reviewMatchesSearch, reviewShown, reviewFollowUps, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy , reviewChecks } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
 const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "text", text: JSON.stringify({ data }) }], ...(meta ? { _meta: { "ai.black4/review-card": meta } } : {}) });
@@ -932,4 +932,46 @@ test("a decision being sent from here is left alone when the queue stops listing
   store.noteQueue(without("hero"));
   await settle();
   assert.equal(opens(calls), 1, "its receipt speaks for it, Undo included");
+});
+
+test("waiting list search matches title, business, job, destination, assignee, goal, or follow-up note", () => {
+  const queue = {
+    kind: "black4_review_queue", total: 3, listed: 3,
+    reviews: [
+      {
+        businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", title: "Spring menu",
+        job: { jobId: "j_menu", jobName: "Seasonal menu refresh" },
+        producer: { agent: "MenuBot", requestedBy: "Pat Doe" },
+        goals: [{ path: "goals/sourdough.md", title: "Grow sourdough sales" }],
+        items: [
+          { key: "hero", version: 1, title: "Update homepage banner", brief: "Swap rye for sourdough", assigneeName: "Sam Roe", targets: [{ key: "shopify", name: "Shopify" }], age: "2h" },
+          { key: "price", version: 1, title: "Raise croissant price", brief: "New pastry margin", age: "2h" },
+        ],
+      },
+      {
+        businessId: "business-tide", businessName: "Tide Surf", assetId: "rv_surf", title: "Summer ads",
+        items: [{ key: "ad", version: 3, title: "Pause search ad", targets: [{ key: "google_ads", name: "Google Ads" }], age: "1d" }],
+      },
+    ],
+    blocked: [{ decisionId: "d1", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "email", title: "Send spring newsletter", waitingOn: "Mail helper", age: "3d" }],
+    blockedTotal: 12,
+    stalled: [{ decisionId: "d2", businessId: "business-tide", businessName: "Tide Surf", assetId: "rv_surf", key: "bid", title: "Adjust ad budget", waitingOn: "Ads helper", age: "4d" }],
+    stalledTotal: 5,
+  };
+  assert.equal(reviewMatchesSearch(null, "menu"), false);
+  assert.equal(reviewMatchesSearch(null, "   "), true);
+  assert.deepEqual(reviewShown(queue, { search: "" }).map((entry) => entry.key), ["hero", "price", "ad"]);
+  assert.deepEqual(reviewShown(queue, { search: "shopify" }).map((entry) => entry.key), ["hero"]);
+  assert.deepEqual(reviewShown(queue, { search: "SEASONAL MENU" }).map((entry) => entry.key), ["hero", "price"]);
+  assert.deepEqual(reviewShown(queue, { search: "sam roe" }).map((entry) => entry.key), ["hero"]);
+  assert.deepEqual(reviewShown(queue, { search: "sourdough" }).map((entry) => entry.key), ["hero", "price"]);
+  assert.deepEqual(reviewShown(queue, { search: "tide surf" }).map((entry) => entry.key), ["ad"]);
+  assert.deepEqual(reviewShown(queue, { search: "menubot" }).map((entry) => entry.key), ["hero", "price"]);
+  assert.deepEqual(reviewShown(queue, { search: "no-match-xyz" }), []);
+  // Follow-ups filter by search and count only what matched (not the unfiltered server totals).
+  const follow = reviewFollowUps(queue, { search: "mail helper" });
+  assert.deepEqual([follow.stuck.total, follow.open.total, follow.total], [1, 0, 1]);
+  assert.equal(follow.stuck.entries[0].title, "Send spring newsletter");
+  const allFollow = reviewFollowUps(queue, { search: "   " });
+  assert.deepEqual([allFollow.stuck.total, allFollow.open.total, allFollow.total], [12, 5, 17]);
 });

@@ -13,7 +13,9 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null,
     // What came of each question answered here, by its id, and the question about reading that is out.
-    answers: {}, reading: null };
+    answers: {}, reading: null,
+    // Last AI app connection check for a business (`{ businessId, loading, result, error }`).
+    connectionCheck: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -94,8 +96,40 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     } finally { signIn.checking = false; emit(); }
   }
 
+  let checkSeq = 0;
+  /** Checks whether an external AI app read this business's context in the last 30 minutes. */
+  async function checkConnection(businessId) {
+    if (!businessId) return null;
+    const seq = ++checkSeq;
+    const prev = state.connectionCheck?.businessId === businessId ? state.connectionCheck.result : null;
+    state.connectionCheck = { businessId, loading: true, result: prev, error: null };
+    emit();
+    try {
+      const data = await ask("get_agent_connection_status", { businessId });
+      if (seq !== checkSeq) return null;
+      if (!data || typeof data.connected !== "boolean") throw new Error("Black 4 couldn't check your AI app connection.");
+      const result = {
+        businessId: typeof data.businessId === "string" && data.businessId ? data.businessId : businessId,
+        email: typeof data.email === "string" ? data.email : "",
+        connected: data.connected === true,
+        hasUsedAgent: data.hasUsedAgent === true,
+        contextReadAt: typeof data.contextReadAt === "string" ? data.contextReadAt : null,
+        harness: typeof data.harness === "string" && data.harness.trim() ? data.harness.trim() : null,
+        checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : null,
+      };
+      state.connectionCheck = { businessId, loading: false, result, error: null };
+      emit();
+      return result;
+    } catch (error) {
+      if (seq !== checkSeq) return null;
+      state.connectionCheck = { businessId, loading: false, result: null, error: youProblem(error) };
+      emit();
+      return null;
+    }
+  }
+
   return {
-    state, load, lookFor, check,
+    state, load, lookFor, check, checkConnection,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */

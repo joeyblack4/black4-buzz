@@ -501,3 +501,159 @@ test("6d: Context actions Refresh guards unsaved edits when a newer revision exi
   await clickMenuItem("Refresh");
   assert.match(await screen.text(), /Server rev 2 text\./);
 });
+
+test("6d: late-arriving Refresh revision preserves local draft and original expectedRevision until save or cancel", async () => {
+  const baseDoc = {
+    id: "doc-1",
+    businessId: "meadow",
+    path: "context/old.md",
+    title: "Old policy",
+    body: "Version one.",
+    revision: 1,
+    audience: "customer",
+    contextMetadata: { group: "Operations & rules" },
+    updatedAt: "2026-12-30T06:00:00Z",
+  };
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let reads = 0;
+  const writes = [];
+  const store = contextStore(async (name, args) => {
+    if (name === "list_businesses") return { businesses: [{ businessId: "meadow", name: "Meadow" }] };
+    if (name === "get_business_context") return { businessId: "meadow", documents: [baseDoc] };
+    if (name === "get_context_document") {
+      reads += 1;
+      return reads === 1 ? baseDoc : gate.then(() => ({ ...baseDoc, body: "Newer elsewhere", revision: 3 }));
+    }
+    if (name === "get_context_history") return { revisions: [] };
+    if (name === "save_context_document") {
+      writes.push(args);
+      return { ...baseDoc, ...args, revision: 1 + (args.expectedRevision || 0) };
+    }
+    return {};
+  });
+  await store.loadBusinesses();
+  await store.loadBusiness("meadow");
+
+  let registered = null;
+  const withReducer = (r) => ({
+    ...r,
+    useReducer: (fn, init) => {
+      const [v, set] = r.useState(init);
+      return [v, (a) => set((prev) => fn(prev, a))];
+    },
+  });
+  const screen = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false, initialPath: "context/old.md", registerCommands: (cmds) => { registered = cmds; } },
+  );
+  await screen.text();
+  await screen.click("Edit document");
+  await screen.settle();
+
+  // Start Refresh before typing, then type while the slow read is still in flight.
+  await screen.click("Context actions");
+  const menuItems = await screen.settle();
+  const refreshItem = menuItems.find((n) => n.props?.role === "menuitem" && JSON.stringify(n).includes("Refresh"));
+  assert.ok(refreshItem, "Refresh menu item exists");
+  await refreshItem.props.onClick({ stopPropagation() {} });
+
+  await screen.type("Document content", "Draft entered during slow read");
+  await screen.settle();
+  assert.equal(reads, 2);
+  assert.equal(registered.editing, true);
+
+  // Release the slow read carrying revision 3.
+  release();
+  await gate;
+  const nodesAfterLateRead = await screen.settle();
+  assert.equal(writes.length, 0);
+  assert.equal(registered.editing, true);
+  assert.ok(
+    nodesAfterLateRead.find((n) => n.type === "textarea" && n.props?.value === "Draft entered during slow read"),
+    "late server response must not replace local draft text",
+  );
+
+  // Save must still carry the original expectedRevision (1), not 3.
+  await screen.click("Save changes");
+  await screen.settle();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].expectedRevision, 1);
+  assert.equal(writes[0].body, "Draft entered during slow read");
+});
+
+test("6d: canceling after a late-arriving Refresh shows the newer revision and re-editing starts from it", async () => {
+  const baseDoc = {
+    id: "doc-1",
+    businessId: "meadow",
+    path: "context/old.md",
+    title: "Old policy",
+    body: "Version one.",
+    revision: 1,
+    audience: "customer",
+    contextMetadata: { group: "Operations & rules" },
+    updatedAt: "2026-12-30T06:00:00Z",
+  };
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let reads = 0;
+  const writes = [];
+  const store = contextStore(async (name, args) => {
+    if (name === "list_businesses") return { businesses: [{ businessId: "meadow", name: "Meadow" }] };
+    if (name === "get_business_context") return { businessId: "meadow", documents: [baseDoc] };
+    if (name === "get_context_document") {
+      reads += 1;
+      return reads === 1 ? baseDoc : gate.then(() => ({ ...baseDoc, body: "Newer elsewhere", revision: 3 }));
+    }
+    if (name === "get_context_history") return { revisions: [] };
+    if (name === "save_context_document") {
+      writes.push(args);
+      return { ...baseDoc, ...args, revision: 1 + (args.expectedRevision || 0) };
+    }
+    return {};
+  });
+  await store.loadBusinesses();
+  await store.loadBusiness("meadow");
+
+  const withReducer = (r) => ({
+    ...r,
+    useReducer: (fn, init) => {
+      const [v, set] = r.useState(init);
+      return [v, (a) => set((prev) => fn(prev, a))];
+    },
+  });
+  const screen = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false, initialPath: "context/old.md" },
+  );
+  await screen.text();
+  await screen.click("Edit document");
+  await screen.settle();
+
+  await screen.click("Context actions");
+  const menuItems = await screen.settle();
+  const refreshItem = menuItems.find((n) => n.props?.role === "menuitem" && JSON.stringify(n).includes("Refresh"));
+  await refreshItem.props.onClick({ stopPropagation() {} });
+  await screen.type("Document content", "Abandoned draft");
+  release();
+  await gate;
+  await screen.settle();
+
+  // Cancel exits edit mode and displays the newer server revision (rev 3).
+  await screen.click("Cancel");
+  assert.match(await screen.text(), /Newer elsewhere/);
+
+  // A fresh editor mount after Cancel starts from rev 3 so saving carries expectedRevision: 3.
+  const reopened = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false, initialPath: "context/old.md" },
+  );
+  await reopened.text();
+  await reopened.click("Edit document");
+  await reopened.type("Document content", "Based on rev 3");
+  await reopened.click("Save changes");
+  await reopened.settle();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].expectedRevision, 3);
+  assert.equal(writes[0].body, "Based on rev 3");
+});

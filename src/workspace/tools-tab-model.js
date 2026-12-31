@@ -61,6 +61,152 @@ const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram
 /** What an account is, since a page and an Instagram account often share a name. */
 export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
+export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
+/** Honest per-row explanation for a social/ads action policy so "Allowed" never contradicts the live Review gate. */
+export function toolsSocialActionHint(row) {
+  if (!row) return undefined;
+  if (row.locked) return row.locked;
+  if (toolsSocialActionRequiresReview(row.action)) {
+    if (row.mode === "disabled") return "Blocked — even an approved Review cannot run this.";
+    if (row.mode === "approval_required") return "Always asks in Reviews first.";
+    return "Policy allows this action; live changes still ask in Reviews first.";
+  }
+  return row.mode === "disabled" ? "Blocked." : "Look action — runs without a Review.";
+}
+/** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
+export function toolsConnectNotice(signIn, connection) {
+  const label = signIn?.label || toolsName(connection?.displayName);
+  const connectionId = connection?.id;
+  const missingScope = connection?.scopeStatus?.status === "missing_scope"
+    || connection?.connectionView?.standingReason === "missing_scope";
+  if (missingScope) {
+    return {
+      tone: "problem",
+      text: `${label} is connected, but some permissions weren't granted. Reconnect it if agents need them.`,
+      connectionId,
+      choose: false,
+      missingScope: true,
+    };
+  }
+  const choose = Boolean(!signIn?.connectionId && toolsSettingsKind(connection) === "social" && connection?.access?.writes === true);
+  return {
+    tone: "done",
+    text: `${label} is connected.`,
+    ...(choose ? { detail: "Choose which accounts agents can use and which actions are on. Publishing or changing anything live still asks in Reviews first." } : {}),
+    connectionId,
+    choose,
+  };
+}
+const TOOL_CARD_BUCKET_META = Object.freeze([
+  { kind: "look", title: "Look", subtitle: "Read or measure. No yes needed." },
+  { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
+  { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
+]);
+/** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
+export function toolsCardSummary(record, { access = null, canWrite = null } = {}) {
+  const raw = record?.toolCard ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
+  const what = String(raw.what ?? "").trim();
+  const unproven = raw.unproven === true;
+  const grouped = { look: [], draft: [], publish: [] };
+  let hasMoney = false;
+  let hasBlockedDrafts = false;
+  for (const item of raw.actions) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id ?? "").trim();
+    const name = String(item.name ?? id).trim();
+    if (!name) continue;
+    const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
+    const money = item.money === true;
+    const blocked = item.blocked === true;
+    if (money) hasMoney = true;
+    if (kind === "draft" && blocked) hasBlockedDrafts = true;
+    grouped[kind].push({ id: id || name, name, kind, money, blocked });
+  }
+  const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
+  if (!counts.total && !what) return null;
+  const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
+  const effectiveFor = (kind, items) => {
+    if (!access) return null;
+    const paused = access.reads === false && access.writes === false;
+    if (kind === "look") return access.reads === false ? { label: "Paused", tone: "off" } : { label: "Allowed", tone: "good" };
+    if (canWrite === false) return { label: "Read-only tool", tone: "off" };
+    if (paused) return { label: "Paused", tone: "off" };
+    if (access.writes !== true) return { label: "Read only", tone: "off" };
+    if (kind === "draft") {
+      if (access.draftsWithoutReview === false) return { label: "Ask first", tone: "attention" };
+      if (items.length && items.every((item) => item.blocked)) return { label: "Ask first today", tone: "attention" };
+      return { label: "Allowed", tone: "good" };
+    }
+    return { label: "Ask first", tone: "attention" };
+  };
+  const buckets = TOOL_CARD_BUCKET_META
+    .filter(({ kind }) => grouped[kind].length > 0)
+    .map((meta) => ({
+      ...meta,
+      items: grouped[meta.kind],
+      effective: effectiveFor(meta.kind, grouped[meta.kind]),
+    }));
+  const summaryParts = readOnly
+    ? ["Look only"]
+    : [
+        counts.look ? `Look (${counts.look})` : null,
+        counts.draft ? `Draft (${counts.draft})` : null,
+        counts.publish ? `Publish (${counts.publish})` : null,
+      ].filter(Boolean);
+  return {
+    what,
+    unproven,
+    readOnly,
+    hasMoney,
+    hasBlockedDrafts,
+    counts,
+    buckets,
+    summaryLine: summaryParts.join(" · "),
+  };
+}
+/** Plain-English explanation shown on a read-only connection so people with Edit access know why agents still cannot write. */
+export function toolsReadOnlyExplanation(connection) {
+  if (!connection || toolsCanWrite(connection)) return null;
+  const label = toolsName(connection.displayName);
+  return `${label} only connects read only in Black 4. Even people with Edit access can only look things up here — agents cannot make changes.`;
+}
+/** Distinguishes connected, verified, and permitted states for one tool connection. */
+export function toolsConnectionFacts(connection, { canWrite = toolsCanWrite(connection), standing = connectionStanding(connection) } = {}) {
+  if (!connection) return null;
+  const accountLabel = String(connection.connectedAccountLabel ?? "").trim() || null;
+  const owner = connection.connectionView?.accountOwner === "black4"
+    ? "Black 4's sign-in"
+    : connection.connectionView?.accountOwner === "customer"
+      ? "Your company's sign-in"
+      : null;
+  const connected = connection.status === "disconnected"
+    ? "Disconnected"
+    : [accountLabel || "Signed in", owner].filter(Boolean).join(" · ");
+  const verifiedAt = connection.connectionView?.checkedAt ?? connection.lastVerifiedAt ?? null;
+  const verified = connection.authFailure
+    ? "Last sign-in failed"
+    : standing.reason === "verification_failed"
+      ? "Last check did not pass"
+      : !verifiedAt || standing.reason === "unverified"
+        ? "Not verified yet"
+        : `Verified ${reviewsTabFormatAge(verifiedAt)}`;
+  const missingScope = connection.scopeStatus?.status === "missing_scope" || standing.reason === "missing_scope";
+  const permittedParts = [
+    toolsAccessWords(connection.access),
+    !canWrite ? "Read-only tool" : null,
+    missingScope ? "Some permissions missing" : null,
+  ].filter(Boolean);
+  return {
+    connected,
+    verified,
+    permitted: permittedParts.join(" · "),
+    isVerified: Boolean(verifiedAt && !connection.authFailure && standing.reason !== "verification_failed" && standing.reason !== "unverified"),
+    missingScope,
+  };
+}
 /** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
 export function toolsModeCounts(actions) {
   return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
@@ -360,6 +506,7 @@ export function toolsCanWrite(connection) {
   const name = String(connection?.connectorName ?? "").trim().toLowerCase();
   if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
   if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  if (toolsCardSummary(connection)?.readOnly === true) return false;
   return true;
 }
 
@@ -598,6 +745,7 @@ export function toolsAddable(catalog, connections = []) {
     .map((c) => ({
       ...c,
       label: toolsName(c.displayName),
+      what: c.what ?? c.toolCard?.what ?? undefined,
       group: TOOLS_CATEGORIES[c.category] ?? "More",
       way: toolsConnectWay(c),
       another: active.has(c.catalogId),

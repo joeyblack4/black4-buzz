@@ -7,7 +7,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
 function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
-  let revision = 0, stopped = false;
+  let revision = 0, stopped = false, attemptSeq = 0;
   const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
@@ -55,7 +55,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const load = (businessId, { manage = false, force = false } = {}) => {
     const s = stateOf(businessId), left = pending.get(businessId);
-    if (manage && left && !s.signIn) { s.signIn = { ...left, checking: false, problem: null }; pending.set(businessId, s.signIn); follow(businessId, s.signIn, 0); }
+    if (manage && left && !s.signIn) {
+      // Cancel any superseded store's timer before resuming the same attempt here.
+      left.cancel?.();
+      s.signIn = { ...left, businessId, checking: false, problem: null };
+      pending.set(businessId, s.signIn);
+      follow(businessId, s.signIn, 0);
+    }
     return Promise.all([loadConnections(businessId, { force }), manage ? loadGoogle(businessId, { force }) : null]);
   };
 
@@ -126,8 +132,14 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     finally { s.busy = null; emit(); }
   };
 
+  const ownsAttempt = (s, businessId, signIn) => Boolean(
+    signIn
+    && s.signIn === signIn
+    && signIn.businessId === businessId
+    && (!pending.has(businessId) || pending.get(businessId) === signIn),
+  );
   const endSignIn = (s, signIn, notice = null) => {
-    if (s.signIn !== signIn) return;
+    if (!ownsAttempt(s, signIn?.businessId, signIn)) return;
     signIn.cancel?.(); s.signIn = null;
     if (pending.get(signIn.businessId) === signIn) pending.delete(signIn.businessId);
     if (notice) s.notice = notice;
@@ -138,28 +150,30 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
    * answer the person sees what happened, because asking again could repeat a change already made. */
   async function check(businessId, signIn = stateOf(businessId).signIn) {
     const s = stateOf(businessId);
-    if (stopped || !signIn || s.signIn !== signIn || signIn.checking) return;
+    if (stopped || !ownsAttempt(s, businessId, signIn) || signIn.checking) return;
     if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
     signIn.checking = true; emit();
     try {
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
+      const returnedBiz = typeof data?.connection?.businessId === "string" ? data.connection.businessId.trim() : "";
+      if (returnedBiz && returnedBiz !== businessId) {
+        throw new Error("Black 4 couldn't match this sign-in to the business you started it for. Try again.");
+      }
       if (signIn.googleTool) {
         await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
-        if (s.signIn !== signIn) return;
+        if (!ownsAttempt(s, businessId, signIn)) return;
         // A person can finish on Google with an account that doesn't open this tool, or leave its box unticked.
         const works = !!s.googleError || toolsGoogleCards(s.google).some((card) => card.tool === signIn.googleTool && card.status === "active");
         return endSignIn(s, signIn, works ? { tone: "done", text: `Signed in to ${signIn.label}.` }
           : { tone: "problem", text: `That Google account doesn't open ${signIn.label}, or its box wasn't ticked. Sign in again with the account that opens it, and tick every box.` });
       }
-      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
-        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
-        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
+      endSignIn(s, signIn, toolsConnectNotice(signIn, data?.connection));
       s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
       const code = error?.serverCode ?? error?.code;
       if (code === "connect_session_pending") return follow(businessId, signIn);
       if (code === "provider_signin_unavailable") return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
@@ -169,11 +183,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   }
   const begin = (businessId, signIn) => {
     const s = stateOf(businessId);
-    s.signIn?.cancel?.(); s.signIn = signIn;
-    signIn.businessId = businessId; pending.set(businessId, signIn);
-    follow(businessId, signIn);
+    s.signIn?.cancel?.();
+    const attempt = { ...signIn, businessId, attemptId: `${businessId}:${++attemptSeq}` };
+    s.signIn = attempt;
+    pending.set(businessId, attempt);
+    follow(businessId, attempt);
     emit();
-    return signIn.link;
+    return attempt.link;
   };
   const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };

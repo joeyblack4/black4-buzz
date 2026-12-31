@@ -78,6 +78,7 @@ function contextPhotosScreens(React, store) {
 
   function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
     const [query, setQuery] = React.useState("");
+    const [submittedQuery, setSubmittedQuery] = React.useState("");
     const [kind, setKind] = React.useState("image");
     const [results, setResults] = React.useState(null);
     const [loading, setLoading] = React.useState(true);
@@ -93,18 +94,20 @@ function contextPhotosScreens(React, store) {
     const detailSeq = React.useRef(0);
     const prevBusinessRef = React.useRef(businessId);
 
-    const runSearch = async (nextQuery = query, nextKind = kind, { offset = 0, append = false } = {}) => {
+    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false } = {}) => {
       const seq = ++searchSeq.current;
+      const effectiveQuery = String(nextQuery ?? "");
       if (append) {
         setLoadingMore(true);
       } else {
+        setSubmittedQuery(effectiveQuery);
         setLoading(true);
         setLoadingMore(false);
       }
       setError("");
       try {
         const res = await store.searchAssets(businessId, {
-          ...(String(nextQuery ?? "").trim() ? { query: String(nextQuery).trim() } : {}),
+          ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
@@ -169,8 +172,9 @@ function contextPhotosScreens(React, store) {
       detailSeq.current += 1;
       const businessChanged = prevBusinessRef.current !== businessId;
       prevBusinessRef.current = businessId;
-      const activeQuery = businessChanged ? "" : query;
+      const activeQuery = businessChanged ? "" : submittedQuery;
       if (businessChanged && query) setQuery("");
+      if (businessChanged && submittedQuery) setSubmittedQuery("");
       setResults(null);
       setError("");
       setSelectedId(null);
@@ -191,9 +195,14 @@ function contextPhotosScreens(React, store) {
       const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
       const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
       const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
-      const openUrl = detail?.kind === "video"
-        ? (playbackUrl || originalUrl || previewUrl)
+      const isVideo = detail?.kind === "video";
+      const videoUrl = playbackUrl || originalUrl;
+      const openUrl = isVideo
+        ? (videoUrl || previewUrl)
         : (originalUrl || playbackUrl || previewUrl);
+      const previewOnly = Boolean(openUrl && (isVideo ? !videoUrl : !(originalUrl || playbackUrl)));
+      const headerOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open original");
+      const imageOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open full photo");
       const dims = contextPhotoDimensions(detail ?? selectedSummary);
       const duration = contextPhotoDuration(detail ?? selectedSummary);
       const sizeText = detail?.sizeBytes ? contextFormatBytes(detail.sizeBytes) : null;
@@ -215,7 +224,7 @@ function contextPhotosScreens(React, store) {
         title,
         navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
         actions: openExternal && openUrl
-          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, detail?.kind === "video" ? "Open video" : "Open original"))
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, headerOpenLabel))
           : undefined,
       });
 
@@ -238,7 +247,7 @@ function contextPhotosScreens(React, store) {
                       src: previewUrl,
                       alt: title,
                       onOpen: openExternal && openUrl ? () => openExternal(openUrl) : undefined,
-                      openLabel: detail.kind === "video" ? "Open video" : "Open full photo",
+                      openLabel: imageOpenLabel,
                     })
                   : h(ui.Notice, { title: "Preview unavailable" },
                       ui.Line("Black 4 did not return a secure preview image for this asset.")),
@@ -301,25 +310,25 @@ function contextPhotosScreens(React, store) {
       title: "Photos",
       meta: businessName ? ui.Caption(businessName) : undefined,
       navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : undefined,
-      actions: h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(query, kind) }, "Refresh")),
+      actions: h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(submittedQuery, kind) }, "Refresh")),
     });
 
     const listBody = loading
       ? h(ui.Skeleton, { layout: "list" })
       : error
-        ? h(ui.Failure, { message: error, retry: () => void runSearch(query, kind) })
+        ? h(ui.Failure, { message: error, retry: () => void runSearch(submittedQuery, kind) })
         : !assets.length
           ? h(ui.EmptyState, {
               glyph: "bulb",
-              title: query.trim() ? "No matching photos" : "No photos yet",
-              description: query.trim()
+              title: submittedQuery.trim() ? "No matching photos" : "No photos yet",
+              description: submittedQuery.trim()
                 ? "Try another search term or switch to All media."
                 : "Photos imported from your store, social accounts, or folders will appear here.",
               frame: "none",
             })
           : h(ui.Stack, { gap: 3 },
               results?.closest ? ui.Caption("No exact match for every word — showing closest matches first.") : null,
-              h(ui.ListGroup, { label: query.trim() ? "Matches" : "Library", count: total },
+              h(ui.ListGroup, { label: submittedQuery.trim() ? "Matches" : "Library", count: total },
                 ...assets.map((asset) => {
                   const dims = contextPhotoDimensions(asset);
                   const duration = contextPhotoDuration(asset);
@@ -349,7 +358,7 @@ function contextPhotosScreens(React, store) {
                       variant: "outline",
                       loading: loadingMore,
                       disabled: loading || loadingMore,
-                      onClick: () => void runSearch(query, kind, { offset: assets.length, append: true }),
+                      onClick: () => void runSearch(submittedQuery, kind, { offset: assets.length, append: true }),
                     }, `Load more (${assets.length} of ${total})`))
                 : null);
 
@@ -365,8 +374,8 @@ function contextPhotosScreens(React, store) {
             }),
             h(ui.Actions, null,
               h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
-              query.trim()
-                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); void runSearch("", kind); } }, "Clear")
+              query.trim() || submittedQuery.trim()
+                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
                 : null)),
           h(ui.Tabs, {
             variant: "segmented",

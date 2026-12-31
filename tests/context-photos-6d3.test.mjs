@@ -395,3 +395,153 @@ test("6d.3: opening Photos while editing a Context draft warns instead of discar
   assert.match(warned, /Save or cancel your draft before opening Photos\./);
   assert.doesNotMatch(warned, /Evening storefront hero/);
 });
+
+test("6d.3: typing a query without submitting keeps Load more paging the submitted query", async () => {
+  const calls = [];
+  const page1Assets = Array.from({ length: 40 }, (_, i) => ({
+    ...sampleSummary,
+    assetId: `ast_${String(i + 1).padStart(2, "0")}`,
+    title: `Photo ${i + 1}`,
+  }));
+  const page2Assets = [{ ...sampleSummary, assetId: "ast_41", title: "Photo 41" }];
+  const winterAssets = [{ ...sampleSummary, assetId: "ast_winter_01", title: "Winter banner" }];
+  const store = contextStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "search_assets") {
+      if (args.query === "winter") {
+        return { businessId: args.businessId, assets: winterAssets, total: 1, closest: false };
+      }
+      if (args.offset === 40) {
+        return { businessId: args.businessId, assets: page2Assets, total: 41, closest: false };
+      }
+      return { businessId: args.businessId, assets: page1Assets, total: 41, closest: false };
+    }
+    return {};
+  });
+
+  const view = drawn((React) => contextPhotosScreens(React, store).ContextPhotosView, {
+    businessId: "meadowlark",
+    businessName: "Meadowlark",
+    onBack: () => {},
+    openExternal: () => {},
+  });
+
+  assert.match(await view.text(), /Load more \(40 of 41\)/);
+
+  // Type "winter" into the search box without submitting.
+  const nodes = await view.settle();
+  const searchInput = nodes.find((n) => n.type === "input" && n.props?.placeholder?.includes("Search by caption"));
+  assert.ok(searchInput, "photo search input rendered");
+  searchInput.props.onChange({ target: { value: "winter" } });
+  await view.settle();
+
+  // Pressing Load more must page the submitted (empty) query at offset 40, not send "winter" at offset 40.
+  await view.click("Load more (40 of 41)");
+  const afterMore = await view.text();
+  assert.match(afterMore, /Photo 41/);
+  assert.doesNotMatch(afterMore, /Winter banner/);
+  assert.deepEqual(calls[1], ["search_assets", { businessId: "meadowlark", kind: "image", limit: 40, offset: 40 }]);
+
+  // Submitting the search form starts "winter" cleanly at offset 0.
+  const formNodes = await view.settle();
+  const form = formNodes.find((n) => n.type === "form" && typeof n.props?.onSubmit === "function");
+  assert.ok(form, "search form rendered");
+  form.props.onSubmit({ preventDefault() {} });
+  const afterSubmit = await view.text();
+  assert.match(afterSubmit, /Winter banner/);
+  assert.doesNotMatch(afterSubmit, /Photo 41/);
+  assert.deepEqual(calls[2], ["search_assets", { businessId: "meadowlark", query: "winter", kind: "image", limit: 40 }]);
+});
+
+test("6d.3: thumbnail-only reel uses Open preview for header and image while videos with playback stay Open video", async () => {
+  const opened = [];
+  const reelSummary = {
+    ...sampleSummary,
+    assetId: "ast_reel",
+    kind: "video",
+    durationSeconds: 18,
+    title: "Instagram reel preview",
+  };
+  const store = contextStore(async (name, args) => {
+    if (name === "search_assets") {
+      return { businessId: args.businessId, assets: [reelSummary], total: 1, closest: false };
+    }
+    if (name === "get_asset") {
+      return {
+        businessId: args.businessId,
+        asset: {
+          ...sampleDetail,
+          assetId: "ast_reel",
+          title: "Instagram reel preview",
+          kind: "video",
+          durationSeconds: 18,
+          contentType: "image/jpeg",
+          downloads: {
+            preview: "https://storage.black4.example/signed/reel-preview.jpg",
+            expiresAt: "2026-12-31T12:00:00Z",
+          },
+        },
+      };
+    }
+    return {};
+  });
+
+  const view = drawn((React) => contextPhotosScreens(React, store).ContextPhotosView, {
+    businessId: "meadowlark",
+    businessName: "Meadowlark",
+    onBack: () => {},
+    openExternal: (url) => opened.push(url),
+  });
+
+  const listNodes = await view.settle();
+  const rowBtn = listNodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row");
+  assert.ok(rowBtn, "reel row rendered");
+  rowBtn.props.onClick();
+
+  const detailText = await view.text();
+  assert.match(detailText, /Open preview/);
+  assert.doesNotMatch(detailText, /Open video/);
+
+  const detailNodes = await view.settle();
+  const headerBtn = detailNodes.find((n) => n.type === "button" && JSON.stringify(n.props?.children ?? "").includes("Open preview"));
+  const imageBtn = detailNodes.find((n) => n.type === "button" && n.props?.title === "Open preview");
+  assert.ok(headerBtn, "header button uses Open preview");
+  assert.ok(imageBtn, "CanvasImage button uses Open preview");
+  assert.equal(imageBtn.props["aria-label"], "Open preview: Instagram reel preview");
+  headerBtn.props.onClick();
+  imageBtn.props.onClick();
+  assert.deepEqual(opened, [
+    "https://storage.black4.example/signed/reel-preview.jpg",
+    "https://storage.black4.example/signed/reel-preview.jpg",
+  ]);
+});
+
+test("6d.3: contextStore rejects search_assets and get_asset responses missing businessId or assetId", async () => {
+  const missingBizSearch = contextStore(async () => ({ assets: [sampleSummary], total: 1 }));
+  await assert.rejects(() => missingBizSearch.searchAssets("meadowlark", {}), /different business/i);
+
+  const missingAssetIdSearch = contextStore(async () => ({
+    businessId: "meadowlark",
+    assets: [{ ...sampleSummary, assetId: "" }],
+    total: 1,
+  }));
+  await assert.rejects(() => missingAssetIdSearch.searchAssets("meadowlark", {}), /without an id/i);
+
+  const missingBizGet = contextStore(async () => ({ asset: sampleDetail }));
+  await assert.rejects(() => missingBizGet.getAsset("meadowlark", "ast_01"), /different business/i);
+
+  const missingAssetGet = contextStore(async () => ({ businessId: "meadowlark", asset: null }));
+  await assert.rejects(() => missingAssetGet.getAsset("meadowlark", "ast_01"), /different photo/i);
+
+  const missingAssetIdGet = contextStore(async () => ({
+    businessId: "meadowlark",
+    asset: { ...sampleDetail, assetId: undefined },
+  }));
+  await assert.rejects(() => missingAssetIdGet.getAsset("meadowlark", "ast_01"), /different photo/i);
+
+  const wrongAssetIdGet = contextStore(async () => ({
+    businessId: "meadowlark",
+    asset: { ...sampleDetail, assetId: "ast_99" },
+  }));
+  await assert.rejects(() => wrongAssetIdGet.getAsset("meadowlark", "ast_01"), /different photo/i);
+});

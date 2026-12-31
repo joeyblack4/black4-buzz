@@ -341,13 +341,17 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
     };
     const data = await invoke("search_assets", args);
-    if (data?.businessId && data.businessId !== businessId) {
+    if (data?.businessId !== businessId) {
       throw new Error("Black 4 returned photos for a different business.");
+    }
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    if (assets.some((item) => typeof item?.assetId !== "string" || !item.assetId.trim())) {
+      throw new Error("Black 4 returned a photo without an id.");
     }
     return {
       businessId,
-      assets: Array.isArray(data?.assets) ? data.assets : [],
-      total: Number(data?.total ?? (Array.isArray(data?.assets) ? data.assets.length : 0)),
+      assets,
+      total: Number(data?.total ?? assets.length),
       closest: data?.closest === true,
     };
   }
@@ -356,11 +360,11 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   async function getAsset(businessId, assetId, { image = false } = {}) {
     if (!businessId || !assetId) return null;
     const data = await invoke("get_asset", { businessId, assetId, image: Boolean(image) });
-    if (data?.businessId && data.businessId !== businessId) {
+    if (data?.businessId !== businessId) {
       throw new Error("Black 4 returned a photo for a different business.");
     }
     const asset = data?.asset ?? null;
-    if (asset?.assetId && asset.assetId !== assetId) {
+    if (!asset || asset.assetId !== assetId) {
       throw new Error("Black 4 returned a different photo than requested.");
     }
     return asset;

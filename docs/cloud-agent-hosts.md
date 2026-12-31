@@ -115,9 +115,10 @@ Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.
 ## Host-verified asker proof for shared and staff agents (2h)
 
 For verified shared business-seat, team-bound, and staff agents running Claude
-(`claude-agent-acp`, Host 1) or Codex (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`,
-Host 2) without a `$ROOT/private-turns/<agent>.json` personal-tool policy,
-`agentctl` automatically runs `private-turn.mjs` in `"asker"` mode:
+(`claude-agent-acp`, Host 1), Codex (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`,
+Host 2), or Antigravity (`agy acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 3)
+without a `$ROOT/private-turns/<agent>.json` personal-tool policy, `agentctl`
+automatically runs `private-turn.mjs` in `"asker"` mode:
 
 - At start, `agentctl` verifies via `whoami.signedAgent` that the agent is a
   shared seat (`seat: true`), team binding (`binding.worksFor === "team"`), or

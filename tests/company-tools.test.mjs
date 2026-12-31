@@ -191,7 +191,9 @@ test("Company › People skips team-only empty selections, aligns Name this team
   const nodes = await fromTools.settle();
   const input = nodes.find((n) => n.type === "input");
   assert.ok(input, "Team name input is rendered");
-  input.props.onChange({ target: { value: "Store Readers" } });
+  assert.equal(input.props["aria-label"], "Team name", "Team name input exposes an accessible name");
+  assert.ok(input.props.id && nodes.some((n) => n.type === "label" && n.props.htmlFor === input.props.id), "Team name label is linked via htmlFor");
+  await fromTools.type("Team name", "Store Readers");
   await fromTools.click("Create team");
   const sent = calls.find(([name]) => name === "set_access_group")?.[1];
   assert.deepEqual(sent, {
@@ -222,8 +224,7 @@ test("Company › People skips team-only empty selections, aligns Name this team
     openExternal() {},
   });
   await uncheckedView.click("Name this team");
-  const uNodes = await uncheckedView.settle();
-  uNodes.find((n) => n.type === "input").props.onChange({ target: { value: "Empty Team" } });
+  await uncheckedView.type("Team name", "Empty Team");
   await uncheckedView.click("Include Sam Lee");
   await uncheckedView.click("Create team");
   assert.equal(uncheckedCalls.some(([name]) => name === "set_customer_role"), false, "unselected member keeps their direct grant");
@@ -352,6 +353,47 @@ test("Tools › Who can use it lists Teams first, refreshes Company via onPeople
   assert.equal(finOptions.some((o) => o.includes("Read only")), true);
   assert.equal(finOptions.some((o) => o.includes("Reports only")), false);
   assert.equal(finOptions.some((o) => o.includes("Read and edit")), false);
+});
+
+test("Company › People empty Teams copy omits data areas, New team labels its name field, and Agent tool badges sit below the title", async () => {
+  const agentKey = "c".repeat(64);
+  const saved = access({
+    memberships: [
+      member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+      member("bot", { name: "Helper", agent: { agentKey, worksFor: "team", label: "Helper" } }),
+    ],
+    groups: [],
+    people: [],
+  });
+  const view = screen({ saved, params: {} });
+  const text = await view.text();
+  assert.match(text, /Share tools and job labels across people\./);
+  assert.doesNotMatch(text, /data areas/i, "empty Teams subtitle no longer mentions data areas");
+
+  // Helper's long tool badge renders in SelectRow's chip strip below the title row, not inline beside the title.
+  const nodes = await view.settle();
+  const helperButton = nodes.find((n) => n.type === "button" && JSON.stringify(n.props.children).includes("Helper"));
+  assert.ok(helperButton, "Helper agent row is rendered");
+  const findFirst = (node, pred) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) { for (const c of node) { const hit = findFirst(c, pred); if (hit) return hit; } return null; }
+    if (pred(node)) return node;
+    return findFirst(node.props?.children, pred);
+  };
+  const titleLine = findFirst(helperButton, (n) => n.type === "span" && n.props?.style?.justifyContent === "space-between");
+  assert.ok(titleLine, "SelectRow title line exists");
+  assert.match(JSON.stringify(titleLine), /Helper/);
+  assert.doesNotMatch(JSON.stringify(titleLine), /Every connected tool, now and later/, "long agent tool chip does not share the title line");
+  const chipStrip = findFirst(helperButton, (n) => n.type === "span" && typeof n.props?.className === "string" && n.props.className.includes("flex-wrap"));
+  assert.ok(chipStrip, "SelectRow chip strip exists below the subtitle");
+  assert.match(JSON.stringify(chipStrip), /Every connected tool, now and later/);
+
+  // New team name input has both a linked <label htmlFor> and aria-label.
+  await view.click("New team");
+  const formNodes = await view.settle();
+  const nameInput = formNodes.find((n) => n.type === "input" && n.props["aria-label"] === "Team name");
+  assert.ok(nameInput?.props.id, "New team name input has id and aria-label");
+  assert.ok(formNodes.some((n) => n.type === "label" && n.props.htmlFor === nameInput.props.id), "New team has a <label htmlFor> for Team name");
 });
 
 test("Tools opens the person, not the web", async () => {

@@ -264,6 +264,75 @@ test("companyAccessScreens renders overview, teams link and log views without da
   assert.match(logText, /Pat/);
 });
 
+test("companyAccessScreens counts unnamed teams so Access agrees with People and labels date/timezone inputs", async () => {
+  const makeOverview = async (toolAccess) => {
+    const store = companyAccessStore(async (name) => {
+      if (name === "list_customer_access") {
+        return {
+          businessId: "alpine",
+          memberships: [
+            { id: "om_pat", workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active", roleSlug: "business-admin" },
+            { id: "om_sam", workosUserId: "u2", name: "Sam", email: "sam@alpine.test", status: "active", roleSlug: "business-teammate" },
+          ],
+          invitations: [],
+          toolAccess,
+        };
+      }
+      return {};
+    });
+    await store.load("alpine");
+    const react = makeReact();
+    const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
+    react.reset();
+    return { screen, react };
+  };
+
+  // Unnamed team only: never claims Teams 0 / None yet while People shows a team without a name.
+  const onlyUnnamed = await makeOverview({
+    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
+    groups: [],
+    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+  });
+  const unnamedText = textOf(renderTree(onlyUnnamed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
+  assert.match(unnamedText, /Teams/);
+  assert.match(unnamedText, /\b1\b/);
+  assert.match(unnamedText, /1 without a name/);
+  assert.match(unnamedText, /Manage 1 team/);
+  assert.doesNotMatch(unnamedText, /None yet|Set up teams/);
+
+  // Mix of named + unnamed teams shows the combined total and breakdown.
+  const mixed = await makeOverview({
+    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
+    groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }],
+    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+  });
+  const mixedText = textOf(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
+  assert.match(mixedText, /\b2\b/);
+  assert.match(mixedText, /1 named · 1 unnamed/);
+  assert.match(mixedText, /Manage 2 teams/);
+
+  // Export and timezone inputs expose accessible labels linked to their row titles.
+  const collect = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) { node.forEach((n) => collect(n, out)); return out; }
+    out.push(node);
+    if (node.props?.children) collect(node.props.children, out);
+    if (Array.isArray(node.children)) node.children.forEach((n) => collect(n, out));
+    return out;
+  };
+  mixed.react.reset();
+  const exportNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "export" }, open: () => {}, onDraft: () => {} })));
+  const fromInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "From date");
+  const toInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "To date");
+  assert.ok(fromInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === fromInput.props.id), "From date input is labeled");
+  assert.ok(toInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === toInput.props.id), "To date input is labeled");
+
+  mixed.react.reset();
+  const tzNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} })));
+  const tzInput = tzNodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
+  assert.ok(tzInput?.props.id && tzNodes.some((n) => n.type === "label" && n.props.htmlFor === tzInput.props.id), "IANA timezone name input is labeled");
+});
+
 test("companyAccessStore loadLog ignores stale out-of-order person filter responses", async () => {
   const resolvers = new Map();
   const store = companyAccessStore((name, args) => {

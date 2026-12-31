@@ -82,7 +82,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         items: [
           { tone: "attention", label: "Asked to join", count: pendingRequests.length },
           { tone: "good", label: "People", count: list.people.length },
-          { tone: "ready", label: "Teams", count: teams.length },
+          { tone: "ready", label: "Teams", count: totalTeams },
           { tone: "moving", label: "Invited", count: list.invited.length },
           { tone: "ready", label: "Agents", count: agents.length },
         ],
@@ -112,7 +112,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                     onOpen: () => open({ view: "new-team", prefill: { members: nt.members, tools: nt.selection, clearDirectMembers: nt.members } }),
                   })))
               : h(ui.Stack, { gap: 1 },
-                  h(ui.SectionTitle, { title: "Teams", subtitle: "Share tools, job labels and data areas across people." }),
+                  h(ui.SectionTitle, { title: "Teams", subtitle: "Share tools and job labels across people." }),
                   ui.Line("No named teams yet.")),
             !wanted ? h(ui.Actions, null, small("New team", () => open({ view: "new-team" }))) : null)
         : null,
@@ -128,7 +128,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
         avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
         title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-        meta: h(ui.Chip, { label: companyToolWords(a.tools, tools), tone: a.tools?.all ? "blue" : undefined }),
+        chips: [{ label: companyToolWords(a.tools, tools), tone: a.tools?.all ? "blue" : undefined }],
         onOpen: () => open({ agent: a.agentKey }) }))) : null,
       wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
@@ -136,6 +136,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   }
 
   function TeamForm({ businessId, state, team, prefill = null, open, onDraft }) {
+    const nameId = React.useId();
     const isNew = !team;
     const tools = companyTools(state.access) ?? [];
     const members = accessMembers(state.access);
@@ -200,7 +201,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         h(ui.Row, {
           title: "Team name",
           description: "For example Sales, Marketing, or Operations.",
-          trailing: h(ui.Input, { value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
+          controlId: nameId,
+          trailing: h(ui.Input, { id: nameId, "aria-label": "Team name", value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
         })),
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Members", subtitle: "People in this team inherit its tool access. Agent seats set their own scope." }),

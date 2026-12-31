@@ -85,6 +85,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function ExportView({ businessId, state, copyText, openExternal }) {
+    const fromId = React.useId();
+    const toId = React.useId();
     const [from, setFrom] = React.useState("");
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
@@ -110,12 +112,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, {
           title: "From date",
           description: "Optional start date (YYYY-MM-DD) for runs and Reviews.",
-          trailing: h(ui.Input, { value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
+          controlId: fromId,
+          trailing: h(ui.Input, { id: fromId, "aria-label": "From date", value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
         }),
         h(ui.Row, {
           title: "To date",
           description: "Optional end date (YYYY-MM-DD).",
-          trailing: h(ui.Input, { value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
+          controlId: toId,
+          trailing: h(ui.Input, { id: toId, "aria-label": "To date", value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
         })),
       h(ui.SegmentedField, {
         label: "Format",
@@ -146,6 +150,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function TimezoneView({ businessId, state, open }) {
+    const zoneId = React.useId();
     const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
     const busy = state.busy === "timezone";
     const problem = accessTimezoneProblem(zone);
@@ -177,7 +182,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, {
           title: "IANA timezone name",
           description: "Exact zone such as America/Los_Angeles or Europe/London.",
-          trailing: h(ui.Input, { value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+          controlId: zoneId,
+          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
@@ -187,6 +193,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function Overview({ businessId, state, open }) {
     const groups = accessGroupsList(state.access);
+    const nameless = companyNamelessTeams(state.access, companyPeople(state.access)?.people ?? []);
+    const totalTeams = groups.length + nameless.length;
+    const teamNote = !totalTeams
+      ? "None yet"
+      : groups.length && nameless.length
+        ? `${groups.length} named · ${nameless.length} unnamed`
+        : nameless.length
+          ? `${nameless.length} without a name`
+          : "Managed on People";
+    const teamStatus = groups.length
+      ? { tone: "good", label: "Configured" }
+      : nameless.length
+        ? { tone: "attention", label: "Needs naming" }
+        : { tone: "off", label: "No teams" };
 
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
@@ -196,9 +216,9 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.StatTile, {
           key: "groups",
           label: "Teams",
-          value: String(groups.length),
-          note: groups.length ? "Managed on People" : "None yet",
-          status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No teams" },
+          value: String(totalTeams),
+          note: teamNote,
+          status: teamStatus,
           onOpen: () => open({}),
         })),
 
@@ -208,7 +228,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.ListGroup, null,
           h(ui.SelectRow, {
             avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
-            title: groups.length ? `Manage ${toolsPlural(groups.length, "team", "teams")}` : "Set up teams",
+            title: totalTeams ? `Manage ${toolsPlural(totalTeams, "team", "teams")}` : "Set up teams",
             subtitle: "Create teams, pick their tools, and add people on the People tab.",
             onOpen: () => open({}),
           }))),

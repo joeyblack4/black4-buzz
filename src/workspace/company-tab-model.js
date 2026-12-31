@@ -65,10 +65,12 @@ export function companyPeople(access, viewerEmail = null) {
     const prev = byPerson.get(key);
     const ids = prev ? [...new Set([...prev.memberIds, m.id])] : [m.id];
     const userIds = prev ? [...new Set([...prev.userIds, ...(m.workosUserId ? [m.workosUserId] : [])])] : (m.workosUserId ? [m.workosUserId] : []);
+    const signIn = { id: m.id, userId: m.workosUserId ?? null, email: m.email ?? null, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), status: m.status };
+    const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
     const latestSignIn = [prev?.lastSignInAt, m.lastSignInAt].filter(Boolean).sort().at(-1) ?? null;
     if (!prev) {
-      byPerson.set(key, { ...m, memberIds: ids, userIds, you: isYou, lastSignInAt: latestSignIn });
+      byPerson.set(key, { ...m, memberIds: ids, userIds, memberships: [signIn], you: isYou, lastSignInAt: latestSignIn });
       continue;
     }
     const better = statusRank(m.status) > statusRank(prev.status)
@@ -84,6 +86,7 @@ export function companyPeople(access, viewerEmail = null) {
       moneyMapAccess: chosen.moneyMapAccess ?? other.moneyMapAccess,
       memberIds: ids,
       userIds,
+      memberships: better ? [signIn, ...prevMemberships] : [...prevMemberships, signIn],
       you: isYou,
       lastSignInAt: latestSignIn,
     });
@@ -93,13 +96,16 @@ export function companyPeople(access, viewerEmail = null) {
   const people = members.map((m) => {
     const you = Boolean(m.you);
     const leaving = m.status === "removal_pending";
+    const emails = [...new Set([m.email, ...(m.memberships ?? []).map((entry) => entry.email)].map((value) => String(value ?? "").trim()).filter(Boolean))];
     return {
       id: m.id,
       ...(m.personId ? { personId: m.personId } : {}),
       userId: m.workosUserId,
       memberIds: m.memberIds,
       userIds: m.userIds,
+      memberships: m.memberships,
       email: m.email,
+      emails,
       name: m.name?.trim() || m.email,
       role: m.roleSlug,
       roleName: companyRoleName(m.roleSlug),
@@ -206,7 +212,10 @@ function companyMemberTools(access, userId) {
 /** Why an invitation can't go to these addresses as typed, or null. `answering`: the address that asked to join. */
 export function companyInviteProblem(list, { valid, invalid }, answering = null) {
   if (invalid.length) return `Check ${invalid.join(", ")}. Each needs to be a full email address.`;
-  const here = valid.filter((email) => list?.people.some((p) => companyEmail(p.email) === email));
+  const here = valid.filter((email) => list?.people.some((p) => {
+    const addresses = Array.isArray(p.emails) && p.emails.length ? p.emails : [p.email];
+    return addresses.some((address) => companyEmail(address) === email);
+  }));
   if (here.length) return `${here.join(", ")} ${here.length === 1 ? "is" : "are"} already in the company.`;
   const waiting = valid.filter((email) => email !== companyEmail(answering) && list?.invited.some((i) => companyEmail(i.email) === email && COMPANY_OPEN_INVITATION.has(i.status)));
   if (waiting.length) return `${waiting.join(", ")} ${waiting.length === 1 ? "has" : "have"} already been invited. You can send an invitation again from the list.`;

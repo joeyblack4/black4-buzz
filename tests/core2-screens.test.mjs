@@ -33,8 +33,8 @@ writeFileSync(
 );
 const internal = await import(pathToFileURL(copy));
 
-test("CORE_CONTRACT is 2 and normalizeScreens distinguishes missing vs empty server screens", () => {
-  assert.equal(CORE_CONTRACT, 2);
+test("CORE_CONTRACT is 3 and normalizeScreens distinguishes missing vs empty server screens", () => {
+  assert.equal(CORE_CONTRACT, 3);
   assert.equal(normalizeScreens(undefined), null);
   assert.equal(normalizeScreens(null), null);
   assert.equal(normalizeScreens([]), null);

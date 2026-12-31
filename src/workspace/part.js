@@ -1234,7 +1234,8 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
         // An old tab or link can still ask for a screen this person doesn't have yet.
         const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
         return h(ui.EmptyState, unreleased
@@ -1523,7 +1524,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

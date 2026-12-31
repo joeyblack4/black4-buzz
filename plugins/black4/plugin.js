@@ -26572,19 +26572,20 @@ function contextScreens(React, store, helpers = {}) {
     leaveWarning = null,
     onDismissLeaveWarning = null,
   }) {
-    const isCreate = !existingDoc;
+    const [baseDoc] = React.useState(existingDoc);
+    const isCreate = !baseDoc;
     const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
     const [group, setGroup] = React.useState(
-      initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
+      initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
     );
     const [pickedGroup, setPickedGroup] = React.useState(Boolean(initial.group));
-    const [path, setPath] = React.useState(initial.path ?? existingDoc?.path ?? "");
-    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || existingDoc?.path));
-    const [title, setTitle] = React.useState(initial.title ?? existingDoc?.title ?? "");
-    const [body, setBody] = React.useState(initial.body ?? existingDoc?.body ?? "");
+    const [path, setPath] = React.useState(initial.path ?? baseDoc?.path ?? "");
+    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || baseDoc?.path));
+    const [title, setTitle] = React.useState(initial.title ?? baseDoc?.title ?? "");
+    const [body, setBody] = React.useState(initial.body ?? baseDoc?.body ?? "");
     const [note, setNote] = React.useState(initial.note ?? "");
     const [audience, setAudience] = React.useState(
-      initial.audience ?? (contextIsInternal(existingDoc) ? "internal" : "customer"),
+      initial.audience ?? (contextIsInternal(baseDoc) ? "internal" : "customer"),
     );
     const [summary, setSummary] = React.useState("");
     const [pickedFile, setPickedFile] = React.useState(null); // { name, contentType, sizeBytes, sizeLabel, bytes }
@@ -26596,12 +26597,12 @@ function contextScreens(React, store, helpers = {}) {
     const [conflict, setConflict] = React.useState(false);
     const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
-    const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
+    const initialGroup = initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
       || group !== initialGroup
-      || title !== (initial.title ?? existingDoc?.title ?? "")
-      || body !== (initial.body ?? existingDoc?.body ?? "")
-      || path !== (initial.path ?? existingDoc?.path ?? "")
+      || title !== (initial.title ?? baseDoc?.title ?? "")
+      || body !== (initial.body ?? baseDoc?.body ?? "")
+      || path !== (initial.path ?? baseDoc?.path ?? "")
       || note !== (initial.note ?? ""));
 
     const derivedPath = isCreate && !pathEdited
@@ -26618,15 +26619,15 @@ function contextScreens(React, store, helpers = {}) {
     // or when the user explicitly chose the Meetings section. An untouched auto-derived
     // draft switching Customer -> Staff only -> Customer must switch back freely.
     const pathLockedInternal = Boolean(
-      (existingDoc && (isRestrictedPath(existingDoc.path || "") || contextDocGroup(existingDoc) === "Meetings"))
+      (baseDoc && (isRestrictedPath(baseDoc.path || "") || contextDocGroup(baseDoc) === "Meetings"))
       || (pathEdited && isRestrictedPath(path.trim()))
       || (isCreate && group === "Meetings"),
     );
     const effectiveAudience = pathLockedInternal ? "internal" : audience;
 
-    const metadata = contextWithGroup(existingDoc?.contextMetadata, group);
+    const metadata = contextWithGroup(baseDoc?.contextMetadata, group);
     const destination = [helpers.businessName, group, helpers.staff ? (effectiveAudience === "internal" ? "Staff only" : "Shared with business") : null].filter(Boolean).join(" · ");
-    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file || pickedFile);
+    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || baseDoc?.file || pickedFile);
     const ready = valid && !!effectivePath && (!isCreate || !!title.trim() || pathEdited);
     const changeBody = next => { setBody(next); setError(""); };
     const handleFilePick = async (rawFile) => {
@@ -26706,7 +26707,7 @@ function contextScreens(React, store, helpers = {}) {
         }
         return;
       }
-      if (!body.trim() && !existingDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
+      if (!body.trim() && !baseDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
       const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : pickedFile ? `Attached ${pickedFile.name} in Buzz` : `Updated ${effectivePath} in Buzz`);
       setSaving(true);
       setError("");
@@ -26714,12 +26715,12 @@ function contextScreens(React, store, helpers = {}) {
       try {
         let saved;
         if (!isCreate && pickedFile) {
-          const bodyChanged = body !== (existingDoc?.body ?? "");
+          const bodyChanged = body !== (baseDoc?.body ?? "");
           saved = await store.uploadDocument({
             businessId,
-            path: existingDoc.path,
-            expectedRevision: existingDoc.revision,
-            ...(effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            path: baseDoc.path,
+            expectedRevision: baseDoc.revision,
+            ...(effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
             ...(title.trim() ? { title: title.trim() } : {}),
             ...(bodyChanged ? { body } : {}),
             ...(helpers.staff ? { audience: effectiveAudience } : {}),
@@ -26731,14 +26732,14 @@ function contextScreens(React, store, helpers = {}) {
         } else {
           const payload = {
             businessId,
-            path: existingDoc ? existingDoc.path : effectivePath,
+            path: baseDoc ? baseDoc.path : effectivePath,
             body,
             note: trimmedNote,
             ...(title.trim() ? { title: title.trim() } : {}),
             ...(helpers.staff ? { audience: effectiveAudience } : {}),
             ...(group && (isCreate || group !== initialGroup) ? { contextMetadata: metadata } : {}),
-            ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
-            ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            ...(baseDoc ? { expectedRevision: baseDoc.revision } : {}),
+            ...(baseDoc && effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
           };
           saved = await store.saveDocument(payload);
         }
@@ -26888,9 +26889,9 @@ function contextScreens(React, store, helpers = {}) {
                   onChange: changeBody,
                 })),
         !isCreate
-          ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
+          ? h(ui.Disclosure, { title: baseDoc?.file ? `Replace attached file (${baseDoc.file.name})` : "Attach original file", defaultOpen: false },
               h(ui.FileDropZone, {
-                label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
+                label: baseDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
                 description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
                 file: pickedFile,
                 disabled: saving,
@@ -27027,7 +27028,7 @@ function contextScreens(React, store, helpers = {}) {
 
     if (editing && doc) {
       return h(ContextDocEditor, {
-        key: `edit:${businessId}:${doc.path}:${doc.revision}`,
+        key: `edit:${businessId}:${doc.path}`,
         businessId,
         existingDoc: doc,
         onUnsaved,
@@ -28004,11 +28005,13 @@ function contextScreens(React, store, helpers = {}) {
     };
 
     const refreshAll = () => {
-      if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
-      if (businessId) {
-        void store.loadBusiness(businessId, { force: true }).catch(() => {});
-        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
-      }
+      guardUnsaved("refreshing Context", () => {
+        if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
+        if (businessId) {
+          void store.loadBusiness(businessId, { force: true }).catch(() => {});
+          if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+        }
+      });
     };
 
     React.useEffect(() => {
@@ -31445,6 +31448,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
+  /** Folders are picked, linked and unlinked on one screen, in Context. */
+  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -31710,7 +31715,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -31751,7 +31756,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -31906,8 +31911,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }) : null,
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
-        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
-        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -32089,7 +32094,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
+      if (folders) return chooseFolders(openTab, businessId);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
@@ -40677,7 +40682,8 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
         // An old tab or link can still ask for a screen this person doesn't have yet.
         const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
         return h(ui.EmptyState, unreleased
@@ -40966,7 +40972,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

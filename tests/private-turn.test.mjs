@@ -521,3 +521,90 @@ test("asker-mode broker and connector prove sequential senders, revoke on overla
   state.response({ id: 11, result: { stopReason: "end_turn" } });
   state.response({ id: 12, result: { stopReason: "end_turn" } });
 });
+
+test("codex-acp launch-prefix mode accepts turn-1 standing sections only, rejects turn-2 or out-of-order standing blocks, and strips BUZZ_ACP_LAUNCH_PREFIX", { timeout: 10000 }, async t => {
+  const teammate = signer(secret());
+  const codexPolicy = { mode: "asker", agent, allowed: [person.pubkey, teammate.pubkey], dmAllowed: [person.pubkey], allowStandingPrefix: true };
+  const claudePolicy = { mode: "asker", agent, allowed: [person.pubkey, teammate.pubkey], dmAllowed: [person.pubkey] };
+  const route = "general (#" + channel + ")";
+  const msg1 = person.sign(9, [["h", channel], ["p", agent]], "@River first codex turn", now);
+  const msg2 = teammate.sign(9, [["h", channel], ["p", agent]], "@River second codex turn", now);
+  const mkChanBlocks = ev => [
+    block(`<context>\nScope: channel\nSession scope: channel\nChannel: ${route}\n</context>`),
+    block(`<buzz-event type="@mention">\nEvent ID: ${ev.id}\nChannel: ${route}\nKind: 9\nFrom: User (npub: x, hex: ${ev.pubkey})\nTime: ${new Date(ev.created_at * 1000).toISOString().replace(".000Z", "+00:00")}\nContent: ${ev.content}\nTags: ${JSON.stringify(ev.tags)}\n</buzz-event>`),
+  ];
+  const standing = [
+    block("<base>\nYou are an agent.\n</base>"),
+    block("<agent-instructions>\nBe helpful.\n</agent-instructions>"),
+    block("<team-instructions>\nTeam rules.\n</team-instructions>"),
+    block("<core-memory>\nRemember.\n</core-memory>"),
+    block("<huddle-instructions>\nHuddle.\n</huddle-instructions>"),
+    block("<channel-canvas>\nCanvas.\n</channel-canvas>"),
+  ];
+
+  // Turn 1 with full ordered standing prefix passes for codex, fails for claude and for turn 2+.
+  assert.deepEqual(trigger([...standing, ...mkChanBlocks(msg1)], codexPolicy, { firstTurn: true }),
+    { id: msg1.id, channel, root: msg1.id, author: person.pubkey, dm: false, mentioned: true });
+  assert.equal(trigger([...standing, ...mkChanBlocks(msg1)], codexPolicy, { firstTurn: false }), null);
+  assert.equal(trigger([...standing, ...mkChanBlocks(msg1)], claudePolicy, { firstTurn: true }), null);
+  // Out-of-order, duplicate, or unknown leading blocks fail closed.
+  assert.equal(trigger([standing[1], standing[0], ...mkChanBlocks(msg1)], codexPolicy, { firstTurn: true }), null);
+  assert.equal(trigger([standing[0], standing[0], ...mkChanBlocks(msg1)], codexPolicy, { firstTurn: true }), null);
+  assert.equal(trigger([block("<evil>\nhi\n</evil>"), ...mkChanBlocks(msg1)], codexPolicy, { firstTurn: true }), null);
+
+  // End-to-end stdio launch via BUZZ_ACP_LAUNCH_PREFIX argv mode (no BLACK4_PRIVATE_ADAPTER).
+  const adapter = fileURLToPath(new URL("../bridge/black4-agent-mcp/private-turn.mjs", import.meta.url));
+  const fake = `
+    let promptId;
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "session/new") {
+        const envMap = Object.fromEntries(params.mcpServers[0].env.map(e => [e.name, e.value]));
+        console.log(JSON.stringify({ id, result: { sessionId: "codex-1", url: envMap.BUZZ_ASKER_TURN_URL, mode: envMap.BUZZ_ASKER_MODE, prefixLeaked: "BUZZ_ACP_LAUNCH_PREFIX" in process.env } }));
+      } else if (method === "session/prompt") {
+        promptId = id;
+        console.log(JSON.stringify({ method: "session/update", params: { sessionId: "codex-1" } }));
+      } else if (method === "finish") {
+        console.log(JSON.stringify({ id: promptId, result: { stopReason: "end_turn" } }));
+      } else console.log(line);
+    });
+  `;
+  const child = spawn(process.execPath, [adapter, process.execPath, "-e", fake], { env: {
+    BLACK4_PRIVATE_TURN_POLICY: JSON.stringify(codexPolicy),
+    BUZZ_ACP_LAUNCH_PREFIX: JSON.stringify([process.execPath, adapter]),
+    BUZZ_ACP_MCP_COMMAND: "/mcp/black4",
+  } });
+  t.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = async message => {
+    child.stdin.write(JSON.stringify(message) + "\n");
+    return JSON.parse((await lines.next()).value);
+  };
+  const { result } = await send({ id: 1, method: "session/new", params: {
+    mcpServers: [{ name: "black4", command: "/mcp/black4", args: [], env: [] }],
+  } });
+  assert.equal(result.mode, "asker");
+  assert.equal(result.prefixLeaked, false);
+
+  // Turn 1 with standing prefix proves msg1 and revokes on completion.
+  await send({ id: 2, method: "session/prompt", params: { sessionId: "codex-1", prompt: [standing[0], standing[1], ...mkChanBlocks(msg1)] } });
+  const ref1 = await (await fetch(result.url)).json();
+  assert.equal(ref1.id, msg1.id);
+  assert.equal(ref1.author, person.pubkey);
+  await send({ method: "finish" });
+  assert.equal((await fetch(result.url)).status, 404);
+
+  // Turn 2 with a smuggled standing prefix gets NO proof.
+  await send({ id: 3, method: "session/prompt", params: { sessionId: "codex-1", prompt: [standing[0], ...mkChanBlocks(msg2)] } });
+  assert.equal((await fetch(result.url)).status, 404);
+  await send({ method: "finish" });
+
+  // Normal Turn 3 (no standing prefix) proves msg2 cleanly.
+  await send({ id: 4, method: "session/prompt", params: { sessionId: "codex-1", prompt: mkChanBlocks(msg2) } });
+  const ref3 = await (await fetch(result.url)).json();
+  assert.equal(ref3.id, msg2.id);
+  assert.equal(ref3.author, teammate.pubkey);
+  await send({ method: "finish" });
+  assert.equal((await fetch(result.url)).status, 404);
+  child.stdin.end();
+});

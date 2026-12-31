@@ -3487,23 +3487,31 @@ def _shared_asker_identity_ok(data):
 
 
 def asker_turn_env(d, s, gate, env, whoami_data=None):
-    """Host-controlled asker proof (2h, Host 1: Claude ACP) for verified shared
-    team/business-seat and staff agents. Proves who asked on live channel,
-    thread, and DM turns so Platform Control narrows to agent ∩ asker.
-    Fails closed (leaves BUZZ_ASKER_STRIP_MODEL_META=1, zero widening) when
-    identity is unconfirmed, delegated personal, or unsupported."""
-    if env.get("BLACK4_PRIVATE_TURN_POLICY"): return False
-    if (s.get("harness") != "claude" or respond_to(s) not in AUDIENCE_MODES or
+    """Host-controlled asker proof (2h) for verified shared team/business-seat
+    and staff agents. Enabled one host at a time:
+      - Host 1: Claude ACP (`claude-agent-acp` wrapper)
+      - Host 2: Codex ACP (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`)
+    Proves who asked on live channel, thread, and DM turns so Platform Control
+    narrows to agent ∩ asker. Fails closed (leaves BUZZ_ASKER_STRIP_MODEL_META=1,
+    zero widening) when identity is unconfirmed, delegated personal, or unsupported."""
+    if env.get("BLACK4_PRIVATE_TURN_POLICY"): return None
+    harness = s.get("harness")
+    if (harness not in ("claude", "codex") or respond_to(s) not in AUDIENCE_MODES or
             gate["respondTo"] != "allowlist" or not gate["keys"] or
             not all(re.fullmatch("[0-9a-f]{64}", k) for k in gate["keys"]) or
-            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return False
-    wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
-    if not os.access(wrapper, os.X_OK): return False
+            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return None
+    if harness == "claude":
+        wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+        if not os.access(wrapper, os.X_OK): return None
+    else:
+        node_bin = BIN / "node"
+        script = VENDOR / "black4-agent-mcp" / "private-turn.mjs"
+        if not os.access(node_bin, os.X_OK) or not script.is_file(): return None
     if whoami_data is None:
         status, result = ask_black4(d, s, "whoami")
-        if status != "ok": return False
+        if status != "ok": return None
         whoami_data = _whoami_data(result)
-    if not _shared_asker_identity_ok(whoami_data): return False
+    if not _shared_asker_identity_ok(whoami_data): return None
     dm_mode = dm_respond_to(s)
     if dm_mode == "nobody":
         dm_allowed = []
@@ -3513,18 +3521,27 @@ def asker_turn_env(d, s, gate, env, whoami_data=None):
         auth = s.get("auth")
         owner = auth[1] if isinstance(auth, list) and len(auth) > 1 and isinstance(auth[1], str) else ""
         dm_allowed = [owner] if re.fullmatch("[0-9a-f]{64}", owner) else []
-    env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
-    env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
-    env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps({
+    policy = {
         "mode": "asker",
         "agent": d.name,
         "allowed": sorted(gate["keys"]),
         "dmAllowed": dm_allowed,
-    })
+    }
+    if harness == "claude":
+        env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
+        env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
+        env.pop("BUZZ_ACP_LAUNCH_PREFIX", None)
+        proof_label = "claude-acp"
+    else:
+        policy["allowStandingPrefix"] = True
+        env["BUZZ_ACP_LAUNCH_PREFIX"] = json.dumps([str(node_bin), str(script)])
+        env.pop("BLACK4_PRIVATE_ADAPTER", None)
+        proof_label = "codex-acp"
+    env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps(policy)
     env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
     for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL", "BUZZ_ASKER_MODE"):
         env.pop(name, None)
-    return True
+    return proof_label
 
 
 def audience_launch(s, state=None):
@@ -5018,7 +5035,9 @@ def _start(d):
         audience = refresh_audience(d, restart=False)
     gate = audience_launch(s, audience)
     private_mode = private_turn_env(d, s, gate, env)
-    asker_mode = False if private_mode else asker_turn_env(d, s, gate, env, whoami_cache.get("data"))
+    asker_mode = None if private_mode else asker_turn_env(d, s, gate, env, whoami_cache.get("data"))
+    if not asker_mode:
+        env.pop("BUZZ_ACP_LAUNCH_PREFIX", None)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
     dm_mode = dm_respond_to(s)
@@ -5034,7 +5053,7 @@ def _start(d):
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
                                                  "legacyHeartbeat": uses_legacy_heartbeat(s),
                                                  "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
-                                                 **({"askerProof": "private-turn" if private_mode else "claude-acp"} if (private_mode or asker_mode) else {}),
+                                                 **({"askerProof": "private-turn" if private_mode else asker_mode} if (private_mode or asker_mode) else {}),
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into

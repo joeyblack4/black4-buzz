@@ -4144,37 +4144,59 @@ class Audience(Base):
             self.assertFalse(ok)
             self.assertEqual(env, base)
 
-        # Fail closed for non-Claude harnesses, owner-only audience, or existing private-turn policy.
+        # Fail closed for unsupported harnesses, owner-only audience, or existing private-turn policy.
         seat_whoami = {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "seat@example.com", "seat": True}}
-        self.assertFalse(run(settings=dict(s, harness="codex"), whoami=seat_whoami)[0])
-        self.assertFalse(run(settings=dict(s, respondTo="owner-only"), whoami=seat_whoami)[0])
-        self.assertFalse(run(audience={"respondTo": "owner-only", "keys": []}, whoami=seat_whoami)[0])
-        self.assertFalse(run(whoami=seat_whoami, seed_env={**base, "BLACK4_PRIVATE_TURN_POLICY": "{}"})[0])
+        self.assertIsNone(run(settings=dict(s, harness="grok"), whoami=seat_whoami)[0])
+        self.assertIsNone(run(settings=dict(s, respondTo="owner-only"), whoami=seat_whoami)[0])
+        self.assertIsNone(run(audience={"respondTo": "owner-only", "keys": []}, whoami=seat_whoami)[0])
+        self.assertIsNone(run(whoami=seat_whoami, seed_env={**base, "BLACK4_PRIVATE_TURN_POLICY": "{}"})[0])
 
-        # Activates cleanly for seated business agent, team-bound agent, and staff agent.
+        # Host 1 (Claude ACP): activates cleanly for seated business agent, team-bound agent, and staff agent.
         for label, settings, whoami in [
             ("seat", s, seat_whoami),
             ("team", s, {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "team@example.com", "binding": {"worksFor": "team", "delegated": False, "accepted": True, "businessIds": ["biz_a"]}}}),
             ("staff", dict(s, respondTo="staff"), {"kind": "staff", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "staff@example.com"}}),
         ]:
             ok, env = run(settings=settings, whoami=whoami)
-            self.assertTrue(ok, label)
+            self.assertEqual(ok, "claude-acp", label)
             self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], str(wrapper))
             self.assertEqual(env["BLACK4_PRIVATE_ADAPTER"], str(self.a.BIN / "claude-agent-acp"))
+            self.assertNotIn("BUZZ_ACP_LAUNCH_PREFIX", env)
             self.assertEqual(env["BUZZ_ASKER_STRIP_MODEL_META"], "1")
             policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
             self.assertEqual(policy["mode"], "asker")
             self.assertEqual(policy["agent"], d.name)
             self.assertEqual(policy["allowed"], sorted(gate["keys"]))
             self.assertEqual(policy["dmAllowed"], [CUSTOMER_A])
+            self.assertNotIn("allowStandingPrefix", policy)
             self.assertNotIn("BUZZ_ACP_SESSION_POLICY", env)
+
+        # Host 2 (Codex ACP): uses BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance; fails closed without runtime files or for delegated personal.
+        codex_base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "codex-acp"}
+        codex_s = dict(s, harness="codex")
+        self.assertIsNone(run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)[0])
+        node_bin = self.a.BIN / "node"
+        script = self.a.VENDOR / "black4-agent-mcp" / "private-turn.mjs"
+        write_exe(node_bin, "#!/bin/sh\nexit 0\n")
+        script.write_text("// stub\n")
+        self.assertIsNone(run(settings=codex_s, whoami={"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}}, seed_env=codex_base)[0])
+        ok, env = run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)
+        self.assertEqual(ok, "codex-acp")
+        self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "codex-acp")
+        self.assertNotIn("BLACK4_PRIVATE_ADAPTER", env)
+        self.assertEqual(json.loads(env["BUZZ_ACP_LAUNCH_PREFIX"]), [str(node_bin), str(script)])
+        codex_policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
+        self.assertEqual(codex_policy["mode"], "asker")
+        self.assertTrue(codex_policy["allowStandingPrefix"])
+        self.assertEqual(codex_policy["allowed"], sorted(gate["keys"]))
+        self.assertEqual(codex_policy["dmAllowed"], [CUSTOMER_A])
 
         # dmRespondTo controls dmAllowed explicitly.
         ok, env = run(settings=dict(s, dmRespondTo="allowlist"), whoami=seat_whoami)
-        self.assertTrue(ok)
+        self.assertEqual(ok, "claude-acp")
         self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], sorted(gate["keys"]))
         ok, env = run(settings=dict(s, dmRespondTo="nobody"), whoami=seat_whoami)
-        self.assertTrue(ok)
+        self.assertEqual(ok, "claude-acp")
         self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], [])
 
     def test_business_agent_answers_staff_and_its_own_business_only(self):

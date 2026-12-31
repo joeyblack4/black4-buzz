@@ -428,3 +428,202 @@ test("1h fail-closed: failed business bindings (MCP isError) and non-Admin viewe
     [DANA_AGENT, FRONT_DESK],
   );
 });
+
+test("1h fail-closed: unaccepted delegated, inactive, and revoked bindings suppress the key entirely (including owner fallback)", () => {
+  const PENDING_DESK = KEY("f");
+  const INACTIVE_STAFF = KEY("0");
+  const ownerMap = new Map([
+    [PENDING_DESK, LAPTOP_COWORKER_OWNER],
+    [REVOKED_TEAM_AGENT, LAPTOP_COWORKER_OWNER],
+    [INACTIVE_STAFF, LAPTOP_STAFF_OWNER],
+  ]);
+  const teamMap = new Map([
+    [LAPTOP_COWORKER_OWNER, { staff: false, businessId: "biz-larkfield" }],
+    [LAPTOP_STAFF_OWNER, { staff: true }],
+  ]);
+  const names = new Map([
+    [PENDING_DESK, "Desk"],
+    [REVOKED_TEAM_AGENT, "Old Desk"],
+    [INACTIVE_STAFF, "Recorded Staff"],
+    [LAPTOP_COWORKER_OWNER, "Dana Patel"],
+  ]);
+
+  const shared = {
+    bindingsComplete: true,
+    directoryReady: true,
+    people: PEOPLE,
+    businesses: BUSINESSES,
+    viewer: MAYA_VIEWER,
+    viewerPubkey: VIEWER_KEY,
+    communityBusinessId: "biz-larkfield",
+    ownerOf: (k) => ownerMap.get(k),
+    ownerTeam: (k) => teamMap.get(k) ?? null,
+    profileName: (k) => names.get(k) ?? null,
+  };
+
+  // Unaccepted delegated assignment (Platform Control: delegated: true, acceptedAt: null, inEffect: false).
+  assert.deepEqual(
+    personalAgentMentionHints({
+      ...shared,
+      mentions: [PENDING_DESK],
+      bindings: [
+        ...BINDINGS,
+        { agentKey: PENDING_DESK, worksFor: "person", label: "Desk", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", delegated: true, acceptedAt: null, inEffect: false, revokedAt: null },
+      ],
+    }),
+    [],
+    "unaccepted delegated binding never names Dana or falls back to NIP-OA owner",
+  );
+
+  // Even if inEffect is omitted, delegated: true + acceptedAt: null is still suppressed.
+  assert.deepEqual(
+    personalAgentMentionHints({
+      ...shared,
+      mentions: [PENDING_DESK],
+      bindings: [
+        ...BINDINGS,
+        { agentKey: PENDING_DESK, worksFor: "person", label: "Desk", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", delegated: true, acceptedAt: null, revokedAt: null },
+      ],
+    }),
+    [],
+  );
+
+  // Once Dana accepts (acceptedAt set, inEffect: true), the personal hint applies.
+  assert.deepEqual(
+    personalAgentMentionHints({
+      ...shared,
+      mentions: [PENDING_DESK],
+      bindings: [
+        ...BINDINGS,
+        { agentKey: PENDING_DESK, worksFor: "person", label: "Desk", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", delegated: true, acceptedAt: "2026-12-31T00:00:00Z", inEffect: true, revokedAt: null },
+      ],
+    }),
+    ["Desk works only for Dana Patel. Ask Front Desk instead."],
+  );
+
+  // Recorded-but-not-in-effect staff binding and revoked bindings also suppress owner fallback.
+  assert.deepEqual(
+    personalAgentMentionHints({
+      ...shared,
+      mentions: [INACTIVE_STAFF, REVOKED_TEAM_AGENT],
+      bindings: [
+        ...BINDINGS,
+        { agentKey: INACTIVE_STAFF, worksFor: "staff", label: "Recorded Staff", principal: { email: "alex@black4.example" }, businessIds: [], organizationId: "org_black4", inEffect: false, revokedAt: null },
+      ],
+    }),
+    [],
+  );
+});
+
+test("1h fail-closed: expired evidence (>300s) hides hints during refresh and after binding failures until fresh answers succeed", async () => {
+  const maya = keypair();
+  const dana = keypair();
+  const desk = keypair();
+  const danaPersonal = keypair();
+
+  let clock = 1_800_000_000_000;
+  let bindingsMode = "ok"; // "ok" | "deferred-fail" | "fail"
+  const pendingBindFails = [];
+  let bindingCalls = 0;
+
+  const adminAccount = {
+    kind: "customer",
+    email: "maya@larkfield.example",
+    name: "Maya Brooks",
+    organizationId: "org_larkfield",
+    businesses: [{ businessId: "biz-larkfield", name: "Larkfield", organizationId: "org_larkfield" }],
+    screens: { "biz-larkfield": { views: ["work", "company"], can: ["users:manage"] } },
+  };
+  const profilesMap = new Map([
+    [dana.pubkey, { name: "Dana Patel", isAgent: false }],
+    [desk.pubkey, { name: "Desk", isAgent: true }],
+    [danaPersonal.pubkey, { name: "Dana's assistant", isAgent: true }],
+  ]);
+  const relay = { readRemote: async () => [attested(danaPersonal, dana)] };
+  const session = { readRemote: relay.readRemote, profiles: { snapshot: () => profilesMap } };
+
+  const dir = fleetTeamDirectory({
+    call: async (name, args) => {
+      if (name === "list_businesses") return mcpOk({ businesses: [{ businessId: "biz-larkfield", name: "Larkfield", buzzCommunity: { communityId: "wss://larkfield.example.org" } }] });
+      if (name === "get_buzz_audience") return mcpOk({ keys: [{ pubkey: dana.pubkey, kind: "customer", businessId: "biz-larkfield" }] });
+      if (name === "list_agent_bindings") {
+        bindingCalls += 1;
+        if (bindingsMode === "deferred-fail") {
+          return await new Promise((resolve) => {
+            pendingBindFails.push(() => resolve(mcpErr("internal_error", "offline")));
+          });
+        }
+        if (bindingsMode === "fail") return mcpErr("internal_error", "offline");
+        if (args?.businessId === "biz-larkfield") {
+          return mcpOk({
+            bindings: [
+              { agentKey: desk.pubkey, worksFor: "team", label: "Desk", businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
+              { agentKey: danaPersonal.pubkey, worksFor: "person", label: "Dana's assistant", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
+            ],
+          });
+        }
+        return mcpOk({ bindings: [] });
+      }
+      if (name === "list_customer_access") {
+        return mcpOk({
+          memberships: [
+            { email: "dana@larkfield.example", name: "Dana Patel", roleSlug: "business-teammate", status: "active" },
+            { email: "maya@larkfield.example", name: "Maya Brooks", roleSlug: "business-admin", status: "active" },
+          ],
+          toolAccess: { tools: [] },
+        });
+      }
+      if (name === "discover_business_tools") return mcpOk({ tools: [] });
+      throw new Error(`unexpected tool: ${name}`);
+    },
+    hosts: () => [],
+    community: () => "wss://larkfield.example.org",
+    session: () => relay,
+    account: () => adminAccount,
+    now: () => clock,
+    later: (fn) => setTimeout(fn, 0),
+  });
+
+  const teams = fleetTeamSession();
+  teams.use(dir);
+  const { renderHint } = makeAccessoryHarness(teams, maya.pubkey);
+
+  // Warm the personal hint.
+  renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session);
+  await flush();
+  await flush();
+  assert.deepEqual(
+    renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session),
+    ["Dana's assistant works only for Dana Patel. Ask Desk instead."],
+  );
+
+  // Advance clock 301s and make both binding calls stall then fail.
+  clock += 301_000;
+  bindingsMode = "deferred-fail";
+  // Immediately hidden during refresh (even before remote or bindings settle).
+  assert.equal(renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session), null, "hides expired hint immediately when refresh starts");
+  assert.equal(teams.bindingsSnapshot(), null, "bindingsSnapshot never serves expired evidence during refresh");
+  await flush();
+  // Still hidden once remote finishes refreshing while both binding calls are still in flight.
+  assert.equal(pendingBindFails.length, 2, "both own and business binding refresh calls are in flight");
+  assert.equal(renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session), null, "keeps hint hidden while binding refresh is in flight");
+
+  // Both binding calls fail -> hint stays hidden.
+  bindingsMode = "fail";
+  while (pendingBindFails.length) pendingBindFails.shift()();
+  await flush();
+  assert.equal(teams.bindingsSnapshot(), null, "failed refresh clears expired bindings snapshot");
+  assert.equal(renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session), null, "keeps hint hidden after both binding calls fail");
+
+  // Advance past the 60s retry window and restore live answers -> hint returns.
+  clock += 61_000;
+  bindingsMode = "ok";
+  const callsBeforeRetry = bindingCalls;
+  assert.equal(renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session), null, "stays hidden until retry succeeds");
+  await flush();
+  assert.ok(bindingCalls > callsBeforeRetry, "retries after 60s backoff");
+  assert.deepEqual(
+    renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session),
+    ["Dana's assistant works only for Dana Patel. Ask Desk instead."],
+  );
+});

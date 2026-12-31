@@ -82,7 +82,9 @@ function personalAgentMentionHints({
   const byKey = new Map();
   for (const b of Array.isArray(bindings) ? bindings : []) {
     const key = String(b?.agentKey ?? "").toLowerCase();
-    if (key && !b.revokedAt && !byKey.has(key)) byKey.set(key, b);
+    if (!key) continue;
+    const prior = byKey.get(key);
+    if (!prior || (prior.revokedAt && !b.revokedAt)) byKey.set(key, b);
   }
 
   const isStaff = Boolean(viewer.staff);
@@ -103,6 +105,11 @@ function personalAgentMentionHints({
   for (const key of targets) {
     const binding = byKey.get(key) ?? null;
     if (binding) {
+      // Suppress hints (including NIP-OA owner fallback) for team agents, revoked bindings,
+      // and any binding not yet in effect — e.g. a delegated personal assignment awaiting
+      // acceptance (delegated: true, acceptedAt: null, inEffect: false) or a staff binding
+      // recorded before enforcement. Platform Control marks all of these inactive.
+      if (binding.revokedAt || binding.inEffect === false || (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt)) continue;
       if (binding.worksFor === "team") continue;
       const agentName = (typeof binding.label === "string" && binding.label.trim()) || profileName(key) || "That agent";
 

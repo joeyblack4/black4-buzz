@@ -253,8 +253,18 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       }
       readingBindings = null;
       bump();
-    })().catch(() => { readingBindings = null; bindingsFailed = { at: now(), community: where, businessId: bizId }; bump(); });
+    })().catch(() => {
+      readingBindings = null;
+      if (bindingsCache && bindingsCache.community === where && bindingsCache.businessId === bizId) bindingsCache = null;
+      bindingsFailed = { at: now(), community: where, businessId: bizId };
+      bump();
+    });
     return readingBindings;
+  };
+  const remoteFresh = (where) => {
+    if (!remote || remote.community !== where) return false;
+    const complete = Boolean(remote.available && remote.audienceKnown && remote.businessesKnown);
+    return now() - remote.at < (complete ? maxAgeMs : FLEET_TEAM_RETRY_MS);
   };
   const freshBindings = () => {
     const where = fleetHost(community());
@@ -293,7 +303,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     directoryReady() {
       fresh();
       const where = fleetHost(community());
-      return Boolean(remote && remote.community === where && remote.available && remote.audienceKnown && remote.businessesKnown && remote.hostsComplete);
+      return Boolean(remoteFresh(where) && remote.available && remote.audienceKnown && remote.businessesKnown && remote.hostsComplete);
     },
     newerThanHosts(pubkey) {
       const where = fleetHost(community());
@@ -305,9 +315,11 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       fresh();
       freshBindings();
       const where = fleetHost(community());
-      if (!remote || remote.community !== where || !remote.businessesKnown) return null;
+      if (!remoteFresh(where) || !remote.businessesKnown) return null;
       const bizId = remote.communityBusiness?.id ?? null;
       if (!bindingsCache || bindingsCache.community !== where || bindingsCache.businessId !== bizId) return null;
+      const ttl = bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
+      if (now() - bindingsCache.at >= ttl) return null;
       return bindingsCache.data ?? null;
     },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */

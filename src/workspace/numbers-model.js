@@ -52,7 +52,21 @@ export function numbersReads(metrics) {
 export const numbersBusy = (error) => error?.status === 429 || ["rate_limited", "too_many_requests"].includes(error?.serverCode ?? error?.code);
 /** Nothing is wrong with the number itself: Black 4 was busy, out of reach or took too long. */
 export const numbersAway = (error) => numbersBusy(error) || ["offline", "timeout", "retry"].includes(error?.code) || error?.status >= 500 || error?.serverCode === "warehouse_not_connected";
-const numbersProblem = (error) => (numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error));
+/** The data was reached and wouldn't count it: the definition or what's behind it has to change, so asking again doesn't help. */
+const numbersRefused = (error) => (error?.serverCode ?? error?.code) === "warehouse_request_refused";
+/** Why a number has no figure, in a person's words. `said`: what the data itself answered, for whoever fixes it. */
+export function numbersProblem(error, metric) {
+  if (!numbersRefused(error)) return { problem: numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error) };
+  const said = String(error?.message ?? "").replace(/^MDW request failed \(\d+\):\s*/, "").replace(/^validation:\s*/, "").replace(/^Warehouse query failed:\s*/, "").trim().slice(0, 1200);
+  return { problem: metric?.type === "external" ? "The connected warehouse this number comes from didn't let Black 4 read it." : "Black 4 can't count this number until its definition or its data is fixed.", ...(said ? { said } : {}) };
+}
+/** Some numbers always cover their own days, whatever period is picked. Says which, in the definition's own words when they aren't known. */
+export function numbersOwnPeriod(window) {
+  const said = String(window ?? "").trim(), days = /^(?:trailing|last)[ _](\d+)[ _]days$/i.exec(said)?.[1], final = /^(\d+) final days/i.exec(said)?.[1];
+  if (days) return `Always the last ${days} days`;
+  if (final) return `Always the last ${final} days that are complete`;
+  return /^(current|now|latest\b.*)$/i.test(said) ? "Always the latest count" : "Always its own period";
+}
 
 /** Whether this is Black 4's last answer, with a newer one being counted. */
 export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
@@ -61,7 +75,7 @@ export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer) };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(result.metric?.queryable === false ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.

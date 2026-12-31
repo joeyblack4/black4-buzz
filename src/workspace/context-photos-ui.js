@@ -1,0 +1,387 @@
+// ---- Black 4 Context: Photos library inside Buzz (6d.3) --------------------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function contextSafePhotoUrl(raw) {
+  try {
+    const parsed = new URL(String(raw ?? "").trim());
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function contextPhotoErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
+function contextPhotoErrorText(error) {
+  const code = contextPhotoErrorCode(error);
+  if (error?.status === 403 || code === "forbidden" || code === "customer_permission_required") {
+    return "You don't have permission to view photos for this business.";
+  }
+  return contextErrorText(error);
+}
+
+function contextPhotoSourceLabel(source) {
+  const key = String(source ?? "").trim().toLowerCase();
+  if (key === "shopify") return "Shopify";
+  if (key === "instagram") return "Instagram";
+  if (key === "sharepoint") return "SharePoint";
+  if (key === "gmail") return "Email";
+  if (key === "agent") return "Agent";
+  return key || "Library";
+}
+
+function contextPhotoUseLabel(use) {
+  const key = String(use ?? "").trim().toLowerCase();
+  if (key === "paid_ads") return "Paid ads";
+  if (key === "proposal") return "Proposal";
+  if (key === "website") return "Website";
+  if (key === "social") return "Social";
+  if (key === "print") return "Print";
+  return key;
+}
+
+function contextPhotoStatusMeta(status) {
+  if (status === "keep") return { tone: "good", label: "Keep" };
+  if (status === "archive") return { tone: "off", label: "Archived" };
+  return { tone: "moving", label: "Candidate" };
+}
+
+function contextPhotoTitle(asset) {
+  const title = String(asset?.title ?? "").trim();
+  if (title) return title;
+  const caption = String(asset?.caption ?? "").trim();
+  if (caption) return caption.length > 72 ? `${caption.slice(0, 71)}…` : caption;
+  return String(asset?.assetId ?? "Photo");
+}
+
+function contextPhotoDimensions(asset) {
+  const w = Number(asset?.width ?? 0);
+  const h = Number(asset?.height ?? 0);
+  return w > 0 && h > 0 ? `${w} × ${h}` : null;
+}
+
+function contextPhotoDuration(asset) {
+  const sec = Number(asset?.durationSeconds);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const rounded = Math.round(sec);
+  const mins = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function contextPhotosScreens(React, store) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+
+  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
+    const [query, setQuery] = React.useState("");
+    const [kind, setKind] = React.useState("image");
+    const [results, setResults] = React.useState(null);
+    const [loading, setLoading] = React.useState(true);
+    const [loadingMore, setLoadingMore] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [selectedId, setSelectedId] = React.useState(null);
+    const [detail, setDetail] = React.useState(null);
+    const [detailLoading, setDetailLoading] = React.useState(false);
+    const [detailError, setDetailError] = React.useState("");
+    const [detailErrorCode, setDetailErrorCode] = React.useState(null);
+
+    const searchSeq = React.useRef(0);
+    const detailSeq = React.useRef(0);
+    const prevBusinessRef = React.useRef(businessId);
+
+    const runSearch = async (nextQuery = query, nextKind = kind, { offset = 0, append = false } = {}) => {
+      const seq = ++searchSeq.current;
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+        setLoadingMore(false);
+      }
+      setError("");
+      try {
+        const res = await store.searchAssets(businessId, {
+          ...(String(nextQuery ?? "").trim() ? { query: String(nextQuery).trim() } : {}),
+          ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          limit: 40,
+          ...(offset > 0 ? { offset } : {}),
+        });
+        if (searchSeq.current !== seq) return;
+        if (append) {
+          setResults((prev) => {
+            const existing = Array.isArray(prev?.assets) ? prev.assets : [];
+            const seen = new Set(existing.map((item) => item.assetId));
+            const added = (Array.isArray(res?.assets) ? res.assets : []).filter((item) => !seen.has(item.assetId));
+            return {
+              ...res,
+              assets: [...existing, ...added],
+              total: Number(res?.total ?? (existing.length + added.length)),
+            };
+          });
+        } else {
+          setResults(res);
+        }
+      } catch (err) {
+        if (searchSeq.current !== seq) return;
+        if (!append) setResults(null);
+        setError(contextPhotoErrorText(err));
+      } finally {
+        if (searchSeq.current === seq) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    };
+
+    const openPhoto = async (assetId) => {
+      if (!assetId) return;
+      const seq = ++detailSeq.current;
+      setSelectedId(assetId);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(true);
+      try {
+        const asset = await store.getAsset(businessId, assetId, { image: false });
+        if (detailSeq.current !== seq) return;
+        if (!asset) {
+          setDetailErrorCode("asset_not_found");
+          return;
+        }
+        setDetail(asset);
+      } catch (err) {
+        if (detailSeq.current !== seq) return;
+        setDetail(null);
+        const code = contextPhotoErrorCode(err);
+        setDetailErrorCode(code);
+        setDetailError(code === "asset_not_found" ? "" : contextPhotoErrorText(err));
+      } finally {
+        if (detailSeq.current === seq) setDetailLoading(false);
+      }
+    };
+
+    // Reset all state on business change so photos and search terms never leak across businesses.
+    React.useEffect(() => {
+      searchSeq.current += 1;
+      detailSeq.current += 1;
+      const businessChanged = prevBusinessRef.current !== businessId;
+      prevBusinessRef.current = businessId;
+      const activeQuery = businessChanged ? "" : query;
+      if (businessChanged && query) setQuery("");
+      setResults(null);
+      setError("");
+      setSelectedId(null);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(false);
+      void runSearch(activeQuery, kind);
+    }, [businessId, kind]);
+
+    const selectedSummary = selectedId && Array.isArray(results?.assets)
+      ? results.assets.find((item) => item.assetId === selectedId) ?? null
+      : null;
+
+    if (selectedId) {
+      const shown = detail ?? selectedSummary;
+      const title = contextPhotoTitle(shown);
+      const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
+      const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
+      const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
+      const openUrl = detail?.kind === "video"
+        ? (playbackUrl || originalUrl || previewUrl)
+        : (originalUrl || playbackUrl || previewUrl);
+      const dims = contextPhotoDimensions(detail ?? selectedSummary);
+      const duration = contextPhotoDuration(detail ?? selectedSummary);
+      const sizeText = detail?.sizeBytes ? contextFormatBytes(detail.sizeBytes) : null;
+      const statusMeta = shown?.status ? contextPhotoStatusMeta(shown.status) : null;
+      const clearedUses = Array.isArray(detail?.clearedUses) ? detail.clearedUses : [];
+      const tags = Array.isArray(detail?.tags) ? detail.tags : [];
+      const occurrences = Array.isArray(detail?.occurrences) ? detail.occurrences : [];
+
+      const closeDetail = () => {
+        detailSeq.current += 1;
+        setSelectedId(null);
+        setDetail(null);
+        setDetailError("");
+        setDetailErrorCode(null);
+        setDetailLoading(false);
+      };
+
+      const header = h(ui.PanelHeader, {
+        title,
+        navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
+        actions: openExternal && openUrl
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, detail?.kind === "video" ? "Open video" : "Open original"))
+          : undefined,
+      });
+
+      const body = detailLoading
+        ? h(ui.Skeleton, { layout: "detail" })
+        : detailErrorCode === "asset_not_found"
+          ? h(ui.EmptyState, {
+              title: "This photo isn't here",
+              description: "It may have been removed, or it belongs to another business.",
+              frame: "none",
+              action: h(ui.Button, { size: "sm", variant: "outline", onClick: closeDetail }, "Back to Photos"),
+            })
+        : detailError
+          ? h(ui.Failure, { message: detailError, retry: () => void openPhoto(selectedId) })
+          : !detail
+            ? h(ui.EmptyState, { title: "This photo isn't here", description: "Choose another photo from the library.", frame: "none" })
+            : h(ui.Stack, { gap: 4 },
+                previewUrl
+                  ? h(ui.CanvasImage, {
+                      src: previewUrl,
+                      alt: title,
+                      onOpen: openExternal && openUrl ? () => openExternal(openUrl) : undefined,
+                      openLabel: detail.kind === "video" ? "Open video" : "Open full photo",
+                    })
+                  : h(ui.Notice, { title: "Preview unavailable" },
+                      ui.Line("Black 4 did not return a secure preview image for this asset.")),
+                detail.caption ? ui.Paragraph(detail.caption) : null,
+                h(ui.Group, null,
+                  statusMeta ? h(ui.Row, {
+                    title: "Status",
+                    description: detail.statusReason || undefined,
+                    trailing: h(ui.SignalPill, { tone: statusMeta.tone }, statusMeta.label),
+                  }) : null,
+                  dims || duration || sizeText ? h(ui.Row, {
+                    title: detail.kind === "video" ? "Video details" : "Photo details",
+                    description: [dims, duration, sizeText, detail.contentType || null].filter(Boolean).join(" · "),
+                  }) : null,
+                  detail.score != null ? h(ui.Row, {
+                    title: "Quality score",
+                    trailing: ui.Caption(`${detail.score}/100`),
+                  }) : null,
+                  detail.updatedAt ? h(ui.Row, {
+                    title: "Updated",
+                    description: [detail.updatedBy || null, contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
+                  }) : null),
+                clearedUses.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Cleared for" }),
+                      h(ui.ChipRow, null, ...clearedUses.map((use) => h(ui.Chip, { key: use, label: contextPhotoUseLabel(use), tone: "good" }))))
+                  : null,
+                tags.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Tags" }),
+                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, { key: `${tag.key}:${tag.value}:${idx}`, label: `${tag.key}: ${tag.value}` }))))
+                  : null,
+                occurrences.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Where it appears" }),
+                      h(ui.Group, null, ...occurrences.map((occ, idx) => {
+                        const occUrl = contextSafePhotoUrl(occ.url);
+                        return h(ui.Row, {
+                          key: `${occ.source}:${occ.locator}:${idx}`,
+                          title: occ.title || contextPhotoSourceLabel(occ.source),
+                          description: [contextPhotoSourceLabel(occ.source), occ.locator].filter(Boolean).join(" · "),
+                          trailing: openExternal && occUrl
+                            ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(occUrl) }, "Open source")
+                            : undefined,
+                        });
+                      })))
+                  : null);
+
+      return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, body));
+    }
+
+    const assets = Array.isArray(results?.assets) ? results.assets : [];
+    const total = Number(results?.total ?? assets.length);
+    const submitSearch = (event) => {
+      event?.preventDefault?.();
+      void runSearch(query, kind);
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: "Photos",
+      meta: businessName ? ui.Caption(businessName) : undefined,
+      navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : undefined,
+      actions: h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(query, kind) }, "Refresh")),
+    });
+
+    const listBody = loading
+      ? h(ui.Skeleton, { layout: "list" })
+      : error
+        ? h(ui.Failure, { message: error, retry: () => void runSearch(query, kind) })
+        : !assets.length
+          ? h(ui.EmptyState, {
+              glyph: "bulb",
+              title: query.trim() ? "No matching photos" : "No photos yet",
+              description: query.trim()
+                ? "Try another search term or switch to All media."
+                : "Photos imported from your store, social accounts, or folders will appear here.",
+              frame: "none",
+            })
+          : h(ui.Stack, { gap: 3 },
+              results?.closest ? ui.Caption("No exact match for every word — showing closest matches first.") : null,
+              h(ui.ListGroup, { label: query.trim() ? "Matches" : "Library", count: total },
+                ...assets.map((asset) => {
+                  const dims = contextPhotoDimensions(asset);
+                  const duration = contextPhotoDuration(asset);
+                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).join(", ") : "";
+                  const tagText = Array.isArray(asset.tags) ? asset.tags.slice(0, 3).join(" · ") : "";
+                  const subtitle = [dims, duration, sources, tagText].filter(Boolean).join(" · ") || undefined;
+                  const status = asset.status === "keep" || asset.status === "archive"
+                    ? contextPhotoStatusMeta(asset.status)
+                    : undefined;
+                  const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
+                    ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
+                    : undefined;
+                  return h(ui.SelectRow, {
+                    key: asset.assetId,
+                    title: contextPhotoTitle(asset),
+                    subtitle,
+                    meta: asset.score != null ? `${asset.score}/100` : undefined,
+                    status,
+                    chips,
+                    onOpen: () => void openPhoto(asset.assetId),
+                  });
+                })),
+              assets.length < total
+                ? h(ui.Actions, null,
+                    h(ui.Button, {
+                      size: "sm",
+                      variant: "outline",
+                      loading: loadingMore,
+                      disabled: loading || loadingMore,
+                      onClick: () => void runSearch(query, kind, { offset: assets.length, append: true }),
+                    }, `Load more (${assets.length} of ${total})`))
+                : null);
+
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
+            h(ui.SearchField, {
+              label: "Search photos",
+              placeholder: "Search by caption, product, or scene…",
+              value: query,
+              onChange: setQuery,
+            }),
+            h(ui.Actions, null,
+              h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
+              query.trim()
+                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); void runSearch("", kind); } }, "Clear")
+                : null)),
+          h(ui.Tabs, {
+            variant: "segmented",
+            label: "Media kind",
+            fullWidth: true,
+            value: kind,
+            items: [
+              { value: "image", label: "Photos" },
+              { value: "video", label: "Videos" },
+              { value: "all", label: "All" },
+            ],
+            onChange: setKind,
+          }),
+          listBody)));
+  }
+
+  return { ContextPhotosView };
+}

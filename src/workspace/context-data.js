@@ -326,6 +326,46 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
+  /** Search the active business's photo/media library via search_assets (enforces business:view on server). */
+  async function searchAssets(businessId, input = {}) {
+    if (!businessId) return { businessId: "", assets: [], total: 0, closest: false };
+    const args = {
+      businessId,
+      ...(input.query ? { query: String(input.query) } : {}),
+      ...(input.kind ? { kind: String(input.kind) } : {}),
+      ...(input.status ? { status: String(input.status) } : {}),
+      ...(input.source ? { source: String(input.source) } : {}),
+      ...(input.orientation ? { orientation: String(input.orientation) } : {}),
+      ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
+      ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
+    };
+    const data = await invoke("search_assets", args);
+    if (data?.businessId && data.businessId !== businessId) {
+      throw new Error("Black 4 returned photos for a different business.");
+    }
+    return {
+      businessId,
+      assets: Array.isArray(data?.assets) ? data.assets : [],
+      total: Number(data?.total ?? (Array.isArray(data?.assets) ? data.assets.length : 0)),
+      closest: data?.closest === true,
+    };
+  }
+
+  /** Load one photo/media asset with signed preview/original URLs via get_asset. */
+  async function getAsset(businessId, assetId, { image = false } = {}) {
+    if (!businessId || !assetId) return null;
+    const data = await invoke("get_asset", { businessId, assetId, image: Boolean(image) });
+    if (data?.businessId && data.businessId !== businessId) {
+      throw new Error("Black 4 returned a photo for a different business.");
+    }
+    const asset = data?.asset ?? null;
+    if (asset?.assetId && asset.assetId !== assetId) {
+      throw new Error("Black 4 returned a different photo than requested.");
+    }
+    return asset;
+  }
+
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
     if (!businessId || (!documentId && !path)) return null;
     const key = `${businessId}|${documentId || String(path).toLowerCase()}`;
@@ -509,6 +549,8 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadBundle,
     connectSharePoint,
     connectGoogleDrive,
+    searchAssets,
+    getAsset,
     recall,
     saveDocument,
     uploadDocument,

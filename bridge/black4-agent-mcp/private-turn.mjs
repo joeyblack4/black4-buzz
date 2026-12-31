@@ -22,6 +22,36 @@ const only = (event, key, value) => {
   return matches.length === 1 && matches[0][1] === value;
 };
 const MAX_SEEN_IDS = 2000;
+// Standing context sections emitted in fixed order on turn 1 only by pinned
+// buzz-acp 0.5.30 for legacy-protocol harnesses (e.g. codex-acp) that do not
+// receive systemPrompt on session/new.
+const STANDING_TAGS = [
+  "base",
+  "agent-instructions",
+  "team-instructions",
+  "core-memory",
+  "huddle-instructions",
+  "channel-canvas",
+];
+
+function stripStandingPrefix(texts) {
+  let i = 0, tagCursor = 0;
+  while (i < texts.length && tagCursor < STANDING_TAGS.length) {
+    const text = texts[i];
+    let matched = -1;
+    for (let t = tagCursor; t < STANDING_TAGS.length; t++) {
+      const tag = STANDING_TAGS[t];
+      if (text.startsWith("<" + tag + ">") && text.endsWith("</" + tag + ">")) {
+        matched = t;
+        break;
+      }
+    }
+    if (matched < 0) break;
+    tagCursor = matched + 1;
+    i++;
+  }
+  return texts.slice(i);
+}
 
 function validEventShape(e) {
   return Boolean(e && Array.isArray(e.tags) &&
@@ -73,11 +103,15 @@ function parseMention(blocks) {
   } catch { return null; }
 }
 
-function parseAskerPrompt(blocks) {
-  if (!Array.isArray(blocks) || blocks.length < 2 || blocks.length > 3 ||
+function parseAskerPrompt(blocks, { allowStandingPrefix = false } = {}) {
+  if (!Array.isArray(blocks) || !blocks.length ||
       !blocks.every(b => b?.type === "text" && typeof b.text === "string")) return null;
-  const texts = blocks.map(b => b.text), context = texts[0], event = texts.at(-1);
-  // Prior history is in its own block and is never read or searched.
+  const rawTexts = blocks.map(b => b.text);
+  // Standing sections (turn 1 of legacy-protocol harnesses only) and prior
+  // history are in their own blocks and are never read or searched.
+  const texts = allowStandingPrefix ? stripStandingPrefix(rawTexts) : rawTexts;
+  if (texts.length < 2 || texts.length > 3) return null;
+  const context = texts[0], event = texts.at(-1);
   const history = texts.length === 3 ? texts[1] : null;
   if (event.length > 65536 || !context.endsWith("\n</context>")) return null;
   const route = /^<context>\nScope: (channel|thread|dm)\nSession scope: (channel|thread|dm conversation)\nChannel: ([^\n]+)\n/.exec(context);
@@ -126,8 +160,10 @@ function matchesPolicy(event, policy) {
     (policy.channel === "person-created" || event.channel === policy.channel);
 }
 
-export function trigger(blocks, policy) {
-  const event = policy.mode === "asker" ? parseAskerPrompt(blocks) : parseMention(blocks);
+export function trigger(blocks, policy, options = {}) {
+  const event = policy.mode === "asker"
+    ? parseAskerPrompt(blocks, { allowStandingPrefix: Boolean(policy.allowStandingPrefix && options?.firstTurn) })
+    : parseMention(blocks);
   if (!event || !matchesPolicy(event, policy)) return null;
   if (policy.mode === "asker") {
     const { id, channel, root, author, scope, mentioned } = event;
@@ -250,7 +286,11 @@ export function broker(policy, origin, command) {
           close(prompts.get(id));
           return close(session);
         }
-        const event = isAsker ? parseAskerPrompt(params.prompt) : parseMention(params.prompt);
+        const firstTurn = session.turns === 0;
+        session.turns++;
+        const event = isAsker
+          ? parseAskerPrompt(params.prompt, { allowStandingPrefix: Boolean(policy.allowStandingPrefix && firstTurn) })
+          : parseMention(params.prompt);
         if (!isAsker && event && (!matchesPolicy(event, policy) ||
             (session.root && (session.root !== event.root || session.channel !== event.channel)))) {
           return close(session);
@@ -281,7 +321,7 @@ export function broker(policy, origin, command) {
         const sid = result?.sessionId;
         if (!error && typeof sid === "string" && sid) {
           close(sessions.get(sid));
-          sessions.set(sid, { ...pending.get(id), sid, running: 0, seen: new Set() });
+          sessions.set(sid, { ...pending.get(id), sid, running: 0, turns: 0, seen: new Set() });
         }
         pending.delete(id);
       }
@@ -296,8 +336,11 @@ export function broker(policy, origin, command) {
 }
 
 async function run() {
-  const { BLACK4_PRIVATE_TURN_POLICY: config, BLACK4_PRIVATE_ADAPTER: adapter, ...env } = process.env;
+  const { BLACK4_PRIVATE_TURN_POLICY: config, BLACK4_PRIVATE_ADAPTER: adapter, BUZZ_ACP_LAUNCH_PREFIX: _prefix, ...env } = process.env;
   const policy = JSON.parse(config);
+  const command = adapter || process.argv[2];
+  const args = adapter ? process.argv.slice(2) : process.argv.slice(3);
+  if (!command) throw new Error("missing adapter command");
   let state;
   const server = createServer((req, res) => {
     const ref = req.method === "GET" && state?.lookup(req.url.slice(1));
@@ -306,7 +349,7 @@ async function run() {
   });
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   state = broker(policy, "http://127.0.0.1:" + server.address().port, env.BUZZ_ACP_MCP_COMMAND);
-  const child = spawn(adapter, process.argv.slice(2), { env, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "inherit"] });
   const stop = () => {
     state.clear();
     server.close();

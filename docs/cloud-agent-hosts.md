@@ -115,8 +115,9 @@ Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.
 ## Host-verified asker proof for shared and staff agents (2h)
 
 For verified shared business-seat, team-bound, and staff agents running Claude
-(`claude-agent-acp`) without a `$ROOT/private-turns/<agent>.json` personal-tool
-policy, `agentctl` automatically runs `private-turn.mjs` in `"asker"` mode:
+(`claude-agent-acp`, Host 1) or Codex (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`,
+Host 2) without a `$ROOT/private-turns/<agent>.json` personal-tool policy,
+`agentctl` automatically runs `private-turn.mjs` in `"asker"` mode:
 
 - At start, `agentctl` verifies via `whoami.signedAgent` that the agent is a
   shared seat (`seat: true`), team binding (`binding.worksFor === "team"`), or
@@ -124,6 +125,12 @@ policy, `agentctl` automatically runs `private-turn.mjs` in `"asker"` mode:
   (`delegatedPersonal: true` or `binding.delegated: true`). If `whoami` cannot
   confirm this, the host fails closed with `BUZZ_ASKER_STRIP_MODEL_META=1` so
   nothing gets wider than today.
+- For `codex-acp` (and other legacy-protocol adapters that receive standing
+  context inline instead of `session/new` `systemPrompt`), `private-turn.mjs`
+  accepts pinned `buzz-acp 0.5.30` ordered standing sections (`<base>`,
+  `<agent-instructions>`, `<team-instructions>`, `<core-memory>`,
+  `<huddle-instructions>`, `<channel-canvas>`) on turn 1 of a session only,
+  and never searches them for triggers.
 - On each single non-overlapping channel `@mention`, thread reply `@mention`,
   or allowed DM turn from a sender in the agent's Platform Control audience,
   `black4-agent-mcp` fetches the signed kind-9 event from `BUZZ_RELAY_URL` with

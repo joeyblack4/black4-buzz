@@ -38052,7 +38052,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
   function LogoChoice({ businessId, brand, state, entry, kit, onDone, onCancel }) {
     const logos = (kit.assets ?? []).filter((asset) => asset.id !== entry.id), holds = (slot) => logos.find((asset) => brandLogoFor(asset) === slot);
     const approved = entry.status === "approved", now = brandLogoFor(entry);
-    const [slot, setSlot] = React.useState(now ?? (brandOnDark(entry) ? "dark" : !holds("light") ? "light" : approved ? null : "other"));
+    // An approved logo starts on what a person chose, or on nothing. A guess is only for a new one, and never takes another logo's place.
+    const guess = brandOnDark(entry) ? "dark" : "light";
+    const [slot, setSlot] = React.useState(approved ? now : holds(guess) ? "other" : guess);
     const replaces = (which) => (holds(which) ? `Takes the place of ${brandAssetName(holds(which))}, which stays in the kit.` : undefined);
     return h(ui.Stack, { gap: 4 },
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where is this logo used?" }), h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [

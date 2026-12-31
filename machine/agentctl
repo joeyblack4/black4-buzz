@@ -3442,19 +3442,19 @@ def private_turn_env(d, s, gate, env):
     """Machine-only opt-in. Do not add an audience member or change who can DM.
     A stale mapping after a move between businesses/communities must do nothing."""
     policy_file = ROOT / "private-turns" / (d.name + ".json")
-    if not policy_file.is_file(): return
+    if not policy_file.is_file(): return False
     try: policy = json.loads(policy_file.read_text())
-    except (OSError, ValueError): return
-    if not isinstance(policy, dict) or set(policy) != {"businessId", "community", "person", "channel", "relay"}: return
-    if not all(isinstance(v, str) and v for v in policy.values()): return
+    except (OSError, ValueError): return False
+    if not isinstance(policy, dict) or set(policy) != {"businessId", "community", "person", "channel", "relay"}: return False
+    if not all(isinstance(v, str) and v for v in policy.values()): return False
     if (s.get("harness") != "claude" or respond_to(s) != "business" or
             policy["businessId"] != s.get("businessId") or policy["community"] != s.get("community") or
             gate["respondTo"] != "allowlist" or policy["person"] not in gate["keys"] or
             not all(re.fullmatch("[0-9a-f]{64}", policy[k]) for k in ("person", "relay")) or
             not re.fullmatch("person-created|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", policy["channel"]) or
-            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return
+            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return False
     wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
-    if not os.access(wrapper, os.X_OK): return
+    if not os.access(wrapper, os.X_OK): return False
     env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
     env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
     env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps({"agent": d.name, **{k: policy[k] for k in ("person", "channel", "relay")}})
@@ -3463,8 +3463,68 @@ def private_turn_env(d, s, gate, env):
     env["BUZZ_ACP_SESSION_POLICY"] = "thread"
     env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"] = "queue"
     env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
-    for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL"):
+    for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL", "BUZZ_ASKER_MODE"):
         env.pop(name, None)
+    return True
+
+
+def _shared_asker_identity_ok(data):
+    """True only when Platform Control confirms this signed agent is a shared
+    business seat, team binding, or staff agent — never a delegated personal
+    agent (whose personal tools require strict 2-member private-turn proof)."""
+    if not isinstance(data, dict): return False
+    signed = data.get("signedAgent")
+    if not isinstance(signed, dict): return False
+    if signed.get("delegatedPersonal") is True: return False
+    binding = signed.get("binding")
+    if isinstance(binding, dict):
+        if binding.get("delegated") is True or binding.get("worksFor") == "person":
+            return False
+    if data.get("kind") == "staff": return True
+    if signed.get("seat") is True: return True
+    if isinstance(binding, dict) and binding.get("worksFor") == "team": return True
+    return False
+
+
+def asker_turn_env(d, s, gate, env, whoami_data=None):
+    """Host-controlled asker proof (2h, Host 1: Claude ACP) for verified shared
+    team/business-seat and staff agents. Proves who asked on live channel,
+    thread, and DM turns so Platform Control narrows to agent ∩ asker.
+    Fails closed (leaves BUZZ_ASKER_STRIP_MODEL_META=1, zero widening) when
+    identity is unconfirmed, delegated personal, or unsupported."""
+    if env.get("BLACK4_PRIVATE_TURN_POLICY"): return False
+    if (s.get("harness") != "claude" or respond_to(s) not in AUDIENCE_MODES or
+            gate["respondTo"] != "allowlist" or not gate["keys"] or
+            not all(re.fullmatch("[0-9a-f]{64}", k) for k in gate["keys"]) or
+            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return False
+    wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+    if not os.access(wrapper, os.X_OK): return False
+    if whoami_data is None:
+        status, result = ask_black4(d, s, "whoami")
+        if status != "ok": return False
+        whoami_data = _whoami_data(result)
+    if not _shared_asker_identity_ok(whoami_data): return False
+    dm_mode = dm_respond_to(s)
+    if dm_mode == "nobody":
+        dm_allowed = []
+    elif dm_mode == "allowlist":
+        dm_allowed = sorted(gate["keys"])
+    else:
+        auth = s.get("auth")
+        owner = auth[1] if isinstance(auth, list) and len(auth) > 1 and isinstance(auth[1], str) else ""
+        dm_allowed = [owner] if re.fullmatch("[0-9a-f]{64}", owner) else []
+    env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
+    env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
+    env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps({
+        "mode": "asker",
+        "agent": d.name,
+        "allowed": sorted(gate["keys"]),
+        "dmAllowed": dm_allowed,
+    })
+    env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
+    for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL", "BUZZ_ASKER_MODE"):
+        env.pop(name, None)
+    return True
 
 
 def audience_launch(s, state=None):
@@ -4920,12 +4980,13 @@ def _start(d):
         })
     env.update(control_env(s))  # buzz-acp's own levers, as this agent set them
     if args: env["BUZZ_ACP_AGENT_ARGS"] = args
+    whoami_cache = {}
     if access_of(s) == "platform":
         # The customer-facing profile: see "the customer-facing profile".
         if not platform_runner(): fail("A customer-facing agent runs only on this machine's customer-facing runner.")
         if harness != "claude" or pays != "subscription" or respond_to(s) != "business":
             fail("A customer-facing agent runs Claude Code on its creator's subscription and answers one business.")
-        problem = seated_problem(d, s)
+        problem = seated_problem(d, s, whoami_cache)
         if problem: fail(problem)
         env[KEYS["claude"]["home_env"]] = str(platform_home(d))
         env["BUZZ_ACP_PERMISSION_MODE"] = "default"
@@ -4934,7 +4995,7 @@ def _start(d):
     # Without an executable Black 4 connector the agent has zero Black 4 MCP access,
     # so the customer-VM principal check applies whenever BLACK4_MCP is present.
     if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK):
-        problem = customer_vm_principal_problem(d, s)
+        problem = customer_vm_principal_problem(d, s, whoami_cache)
         if problem: fail(problem)
     # buzz-acp declares one MCP server per session and hands it the agent's key
     # (nsec) and BUZZ_AUTH_TAG. Buzz's own tools are the agent's shell and the
@@ -4956,7 +5017,8 @@ def _start(d):
     if respond_to(s) in AUDIENCE_MODES and time.time() - (audience.get("tried") or 0) >= AUDIENCE_FRESH:
         audience = refresh_audience(d, restart=False)
     gate = audience_launch(s, audience)
-    private_turn_env(d, s, gate, env)
+    private_mode = private_turn_env(d, s, gate, env)
+    asker_mode = False if private_mode else asker_turn_env(d, s, gate, env, whoami_cache.get("data"))
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
     dm_mode = dm_respond_to(s)
@@ -4972,6 +5034,7 @@ def _start(d):
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
                                                  "legacyHeartbeat": uses_legacy_heartbeat(s),
                                                  "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
+                                                 **({"askerProof": "private-turn" if private_mode else "claude-acp"} if (private_mode or asker_mode) else {}),
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
@@ -6785,7 +6848,7 @@ def _whoami_business_ids(data):
     return ids
 
 
-def seated_problem(d, s):
+def seated_problem(d, s, whoami_cache=None):
     """Why this customer-facing agent may not start, or None. Black 4 acts as
     an agent's owner unless the agent is seated in a business (Platform
     Control's seat_agent), and then only in that business. So it starts only
@@ -6793,6 +6856,7 @@ def seated_problem(d, s):
     status, result = ask_black4(d, s, "whoami")
     if status != "ok": return f"Black 4 could not confirm this agent's seat ({result}), so it does not start."
     data = _whoami_data(result)
+    if isinstance(whoami_cache, dict): whoami_cache["data"] = data
     business = s.get("businessId")
     businesses = _whoami_business_ids(data)
     if data.get("kind") == "customer" and businesses == [business]: return None
@@ -6823,7 +6887,7 @@ def staff_agents_allowed():
     return runner().get("staffAgents") is True
 
 
-def customer_vm_principal_problem(d, s):
+def customer_vm_principal_problem(d, s, whoami_cache=None):
     """Why an agent on a dedicated customer cloud VM may not start, or None.
     Customer VMs run full-capability agents (`access: "full"`), so they must
     never start an agent whose Black 4 MCP identity resolves to Black 4 staff
@@ -6840,6 +6904,7 @@ def customer_vm_principal_problem(d, s):
     if status != "ok":
         return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
     data = _whoami_data(result)
+    if isinstance(whoami_cache, dict): whoami_cache["data"] = data
     kind = data.get("kind")
     businesses = _whoami_business_ids(data)
     if kind == "staff" and staff_agents_allowed(): return None

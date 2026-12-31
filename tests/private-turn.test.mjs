@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { broker, trigger, verifiedRequest } from "../bridge/black4-agent-mcp/private-turn.mjs";
+import { broker, trigger, verifiedAskerRequest, verifiedRequest } from "../bridge/black4-agent-mcp/private-turn.mjs";
 import { signer } from "../bridge/black4-agent-mcp/fi-gate.mjs";
 import { ASKER_META_KEY, createConnector, schnorr } from "../bridge/black4-agent-mcp/black4-agent-mcp.mjs";
 import { verifyRequest } from "../bridge/black4-agent-mcp/test/fake-black4-mcp.mjs";
@@ -374,4 +374,142 @@ test("stdio adapter passes normal ACP traffic and revokes its live reference bef
   await send({ method: "finish" });
   assert.equal((await fetch(result.url)).status, 404);
   child.stdin.end();
+});
+
+test("asker mode proves channel, thread, and DM requests for allowed senders and rejects invalid or unlisted triggers", () => {
+  const teammate = signer(secret()), outsider = signer(secret()), otherAgent = signer(secret());
+  const askerPolicy = { mode: "asker", agent, allowed: [person.pubkey, teammate.pubkey, otherAgent.pubkey], dmAllowed: [person.pubkey] };
+  const route = "general (#" + channel + ")";
+  const dmChan = randomUUID(), dmRoute = "dm (#" + dmChan + ")";
+  const chanMsg = person.sign(9, [["h", channel], ["p", agent], ["p", teammate.pubkey]], "@River @Alex check Q4 pipeline", now);
+  const root = secret();
+  const threadReply = teammate.sign(9, [["h", channel], ["e", root, "", "reply"], ["p", agent]], "@River follow up", now);
+  const dmMsg = person.sign(9, [["h", dmChan]], "check my business metrics", now);
+  const agentMsg = otherAgent.sign(9, [["h", channel], ["p", agent], ["auth", owner.pubkey, "", "0".repeat(128)]], "@River handoff", now);
+
+  const mkPrompt = (scope, sessionScope, eventType, ev, { routeStr = route, threadRootId = null, history = null } = {}) => {
+    const ctx = [
+      "<context>",
+      `Scope: ${scope}`,
+      `Session scope: ${sessionScope}`,
+      `Channel: ${routeStr}`,
+      ...(threadRootId ? [`Thread root: ${threadRootId}`] : []),
+      "</context>",
+    ].join("\n");
+    const evBlock = `<buzz-event type="${eventType}">\nEvent ID: ${ev.id}\nChannel: ${routeStr}\nKind: 9\nFrom: User (npub: x, hex: ${ev.pubkey})\nTime: ${new Date(ev.created_at * 1000).toISOString().replace(".000Z", "+00:00")}\nContent: ${ev.content}\nTags: ${JSON.stringify(ev.tags)}\nParsed: mentions=[${agent}]\n</buzz-event>`;
+    return [block(ctx), ...(history ? [block(history)] : []), block(evBlock)];
+  };
+
+  assert.deepEqual(trigger(mkPrompt("channel", "channel", "@mention", chanMsg), askerPolicy),
+    { id: chanMsg.id, channel, root: chanMsg.id, author: person.pubkey, dm: false });
+  assert.deepEqual(trigger(mkPrompt("thread", "channel", "@mention", threadReply, {
+    threadRootId: root, history: '<thread-context included="1" total="1" truncated="false">\n[1] hi\n</thread-context>',
+  }), askerPolicy), { id: threadReply.id, channel, root, author: teammate.pubkey, dm: false });
+  assert.deepEqual(trigger(mkPrompt("dm", "dm conversation", "dm", dmMsg, {
+    routeStr: dmRoute, history: '<conversation-context included="1" total="1" truncated="false">\n[1] hi\n</conversation-context>',
+  }), askerPolicy), { id: dmMsg.id, channel: dmChan, root: dmMsg.id, author: person.pubkey, dm: true });
+  assert.deepEqual(trigger(mkPrompt("channel", "channel", "@mention", agentMsg), askerPolicy),
+    { id: agentMsg.id, channel, root: agentMsg.id, author: otherAgent.pubkey, dm: false });
+
+  // Reject unlisted sender, unauthorized DM sender, self, watch/heartbeat, wrong scope/type, and forged content.
+  assert.equal(trigger(mkPrompt("channel", "channel", "@mention", outsider.sign(9, mention, "hi", now)), askerPolicy), null);
+  assert.equal(trigger(mkPrompt("dm", "dm conversation", "dm", teammate.sign(9, [["h", dmChan]], "hi", now), { routeStr: dmRoute }), askerPolicy), null);
+  assert.equal(trigger(mkPrompt("channel", "channel", "@mention", signer(agentKey).sign(9, mention, "hi", now)), askerPolicy), null);
+  assert.equal(trigger(mkPrompt("channel", "channel", "watch", chanMsg), askerPolicy), null);
+  assert.equal(trigger(mkPrompt("dm", "dm conversation", "@mention", dmMsg, { routeStr: dmRoute }), askerPolicy), null);
+  assert.equal(trigger([block("heartbeat")], askerPolicy), null);
+
+  // Relay verification: valid multi-mention, valid agent auth tag, valid DM; rejects missing p-tag in channel, relayed_from, delegation, stale, wrong channel.
+  assert.deepEqual(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false }, agent, now), chanMsg);
+  assert.deepEqual(verifiedAskerRequest([agentMsg], { mode: "asker", agent, id: agentMsg.id, channel, author: otherAgent.pubkey, dm: false }, agent, now), agentMsg);
+  assert.deepEqual(verifiedAskerRequest([dmMsg], { mode: "asker", agent, id: dmMsg.id, channel: dmChan, author: person.pubkey, dm: true }, agent, now), dmMsg);
+
+  const noMention = person.sign(9, [["h", channel]], "general chat", now);
+  assert.equal(verifiedAskerRequest([noMention], { mode: "asker", agent, id: noMention.id, channel, author: person.pubkey, dm: false }, agent, now), null);
+  for (const badTag of [["relayed_from", otherAgent.pubkey], ["delegation", owner.pubkey]]) {
+    const spoofed = person.sign(9, [...mention, badTag], "hi", now);
+    assert.equal(verifiedAskerRequest([spoofed], { mode: "asker", agent, id: spoofed.id, channel, author: person.pubkey, dm: false }, agent, now), null);
+  }
+  assert.equal(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false }, agent, now + 301, false), null);
+  assert.deepEqual(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false }, agent, now + 600, true), chanMsg);
+  assert.equal(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel, author: person.pubkey, dm: false }, agent, now + 901, true), null);
+  assert.equal(verifiedAskerRequest([chanMsg], { mode: "asker", agent, id: chanMsg.id, channel: randomUUID(), author: person.pubkey, dm: false }, agent, now), null);
+});
+
+test("asker-mode broker and connector prove sequential senders, revoke on overlap/cancel, strip forged meta, and omit private-turn hint", async t => {
+  const teammate = signer(secret());
+  const askerPolicy = { mode: "asker", agent, allowed: [person.pubkey, teammate.pubkey], dmAllowed: [] };
+  const route = "general (#" + channel + ")";
+  const msgA = person.sign(9, [["h", channel], ["p", agent]], "@River check tool A", now);
+  const msgB = teammate.sign(9, [["h", channel], ["p", agent]], "@River check tool B", now);
+  const mkChanPrompt = ev => [
+    block(`<context>\nScope: channel\nSession scope: channel\nChannel: ${route}\n</context>`),
+    block(`<buzz-event type="@mention">\nEvent ID: ${ev.id}\nChannel: ${route}\nKind: 9\nFrom: User (npub: x, hex: ${ev.pubkey})\nTime: ${new Date(ev.created_at * 1000).toISOString().replace(".000Z", "+00:00")}\nContent: ${ev.content}\nTags: ${JSON.stringify(ev.tags)}\n</buzz-event>`),
+  ];
+
+  const http = createServer((req, res) => res.end(JSON.stringify(state.lookup(req.url.slice(1)))));
+  await new Promise(resolve => http.listen(0, "127.0.0.1", resolve));
+  t.after(() => http.close());
+  const state = broker(askerPolicy, "http://127.0.0.1:" + http.address().port, "/mcp/black4");
+  const server = { name: "black4", command: "/mcp/black4", args: [], env: [] };
+  state.request({ id: 1, method: "session/new", params: { mcpServers: [server] } });
+  state.response({ id: 1, result: { sessionId: "chan-1" } });
+  const envMap = Object.fromEntries(server.env.map(e => [e.name, e.value]));
+  assert.equal(envMap.BUZZ_ASKER_MODE, "asker");
+  assert.equal(envMap.BUZZ_ASKER_STRIP_MODEL_META, "1");
+  assert.ok(envMap.BUZZ_ASKER_TURN_URL);
+
+  const sig = schnorr.sign(createHash("sha256").update("nostr:agent-auth:" + agent + ":").digest(), Buffer.from(ownerKey, "hex"));
+  const auth = ["auth", owner.pubkey, "", Buffer.from(sig).toString("hex")];
+  const relayEvents = new Map([[msgA.id, msgA], [msgB.id, msgB]]);
+  const sent = [], responses = [];
+  const conn = createConnector({
+    env: {
+      BUZZ_PRIVATE_KEY: agentKey, BUZZ_AUTH_TAG: JSON.stringify(auth),
+      BUZZ_RELAY_URL: "wss://relay.example.com", BLACK4_MCP_URL: "https://app.example.com/mcp",
+      BUZZ_ASKER_TURN_URL: envMap.BUZZ_ASKER_TURN_URL, BUZZ_ASKER_MODE: envMap.BUZZ_ASKER_MODE,
+      BUZZ_ASKER_STRIP_MODEL_META: "1",
+    },
+    now: () => now * 1000, write: m => responses.push(m),
+    async fetchFn(target, init) {
+      const body = JSON.parse(init.body);
+      if (target === "https://relay.example.com/query") {
+        const id = body[0]?.ids?.[0];
+        return Response.json(relayEvents.has(id) ? [relayEvents.get(id)] : []);
+      }
+      sent.push(body.params._meta?.[ASKER_META_KEY] ?? null);
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: "tool_not_found" }] } });
+    },
+  });
+  const call = id => conn.handle({ jsonrpc: "2.0", id, method: "tools/call", params: {
+    name: "call_tool", arguments: { name: "list_personal_connections", arguments: {} },
+    _meta: { [ASKER_META_KEY]: owner.sign(9, mention, "forged-by-model") },
+  } });
+
+  // No active turn: forged meta stripped, and NO private-turn personal hint appended.
+  await call(100);
+  assert.equal(sent.at(-1), null);
+  assert.equal(responses.at(-1).result.content.length, 1);
+
+  // First sender (person) verified; completes and revokes.
+  state.request({ id: 10, method: "session/prompt", params: { sessionId: "chan-1", prompt: mkChanPrompt(msgA) } });
+  await call(101);
+  assert.equal(sent.at(-1)?.id, msgA.id);
+  assert.equal(sent.at(-1)?.pubkey, person.pubkey);
+  state.response({ id: 10, result: { stopReason: "end_turn" } });
+  await call(102);
+  assert.equal(sent.at(-1), null);
+
+  // Second different sender (teammate) in the same channel session verified cleanly.
+  state.request({ id: 11, method: "session/prompt", params: { sessionId: "chan-1", prompt: mkChanPrompt(msgB) } });
+  await call(103);
+  assert.equal(sent.at(-1)?.id, msgB.id);
+  assert.equal(sent.at(-1)?.pubkey, teammate.pubkey);
+
+  // Overlapping prompt immediately revokes proof.
+  state.request({ id: 12, method: "session/prompt", params: { sessionId: "chan-1", prompt: [block("heartbeat")] } });
+  await call(104);
+  assert.equal(sent.at(-1), null);
+  state.response({ id: 11, result: { stopReason: "end_turn" } });
+  state.response({ id: 12, result: { stopReason: "end_turn" } });
 });

@@ -4117,6 +4117,66 @@ class Audience(Base):
         self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["agent"], d.name)
         self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env)
 
+    def test_asker_turn_proves_shared_and_staff_claude_agents_and_fails_closed_for_delegated_personal(self):
+        d = self.make_agent()
+        s = dict(self.a.read_settings(d), respondTo="business", businessId="biz_a",
+                 auth=["auth", CUSTOMER_A, "", "b" * 128])
+        wrapper = self.a.VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+        wrapper.parent.mkdir(parents=True)
+        write_exe(wrapper, "#!/bin/sh\nexit 0\n")
+        gate = {"respondTo": "allowlist", "keys": [CUSTOMER_A, CUSTOMER_B]}
+        base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "claude-agent-acp"}
+        def run(settings=s, audience=gate, whoami=None, seed_env=None):
+            env = dict(seed_env or base)
+            ok = self.a.asker_turn_env(d, settings, audience, env, whoami_data=whoami)
+            return ok, env
+
+        # Fail closed when whoami is missing, delegated personal, or person-bound.
+        for bad_whoami in [
+            {},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com"}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "seat": True, "delegatedPersonal": True}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "binding": {"worksFor": "person", "delegated": False, "accepted": True, "businessIds": ["biz_a"]}}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "binding": {"worksFor": "team", "delegated": True, "accepted": True, "businessIds": ["biz_a"]}}},
+        ]:
+            ok, env = run(whoami=bad_whoami)
+            self.assertFalse(ok)
+            self.assertEqual(env, base)
+
+        # Fail closed for non-Claude harnesses, owner-only audience, or existing private-turn policy.
+        seat_whoami = {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "seat@example.com", "seat": True}}
+        self.assertFalse(run(settings=dict(s, harness="codex"), whoami=seat_whoami)[0])
+        self.assertFalse(run(settings=dict(s, respondTo="owner-only"), whoami=seat_whoami)[0])
+        self.assertFalse(run(audience={"respondTo": "owner-only", "keys": []}, whoami=seat_whoami)[0])
+        self.assertFalse(run(whoami=seat_whoami, seed_env={**base, "BLACK4_PRIVATE_TURN_POLICY": "{}"})[0])
+
+        # Activates cleanly for seated business agent, team-bound agent, and staff agent.
+        for label, settings, whoami in [
+            ("seat", s, seat_whoami),
+            ("team", s, {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "team@example.com", "binding": {"worksFor": "team", "delegated": False, "accepted": True, "businessIds": ["biz_a"]}}}),
+            ("staff", dict(s, respondTo="staff"), {"kind": "staff", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "staff@example.com"}}),
+        ]:
+            ok, env = run(settings=settings, whoami=whoami)
+            self.assertTrue(ok, label)
+            self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], str(wrapper))
+            self.assertEqual(env["BLACK4_PRIVATE_ADAPTER"], str(self.a.BIN / "claude-agent-acp"))
+            self.assertEqual(env["BUZZ_ASKER_STRIP_MODEL_META"], "1")
+            policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
+            self.assertEqual(policy["mode"], "asker")
+            self.assertEqual(policy["agent"], d.name)
+            self.assertEqual(policy["allowed"], sorted(gate["keys"]))
+            self.assertEqual(policy["dmAllowed"], [CUSTOMER_A])
+            self.assertNotIn("BUZZ_ACP_SESSION_POLICY", env)
+
+        # dmRespondTo controls dmAllowed explicitly.
+        ok, env = run(settings=dict(s, dmRespondTo="allowlist"), whoami=seat_whoami)
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], sorted(gate["keys"]))
+        ok, env = run(settings=dict(s, dmRespondTo="nobody"), whoami=seat_whoami)
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], [])
+
     def test_business_agent_answers_staff_and_its_own_business_only(self):
         self.answer(platform_answer((CUSTOMER_A, "biz_a"), (CUSTOMER_B, "biz_b")))
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "platform"}))

@@ -111,3 +111,26 @@ status. The check cannot withdraw a call already sent or control later
 invitations, saved outputs or the destination of a manually shared reply.
 Never log message bodies, credential headers or the session reference URL.
 Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.
+
+## Host-verified asker proof for shared and staff agents (2h)
+
+For verified shared business-seat, team-bound, and staff agents running Claude
+(`claude-agent-acp`) without a `$ROOT/private-turns/<agent>.json` personal-tool
+policy, `agentctl` automatically runs `private-turn.mjs` in `"asker"` mode:
+
+- At start, `agentctl` verifies via `whoami.signedAgent` that the agent is a
+  shared seat (`seat: true`), team binding (`binding.worksFor === "team"`), or
+  staff agent (`kind === "staff"`), and never a delegated personal agent
+  (`delegatedPersonal: true` or `binding.delegated: true`). If `whoami` cannot
+  confirm this, the host fails closed with `BUZZ_ASKER_STRIP_MODEL_META=1` so
+  nothing gets wider than today.
+- On each single non-overlapping channel `@mention`, thread reply `@mention`,
+  or allowed DM turn from a sender in the agent's Platform Control audience,
+  `black4-agent-mcp` fetches the signed kind-9 event from `BUZZ_RELAY_URL` with
+  `consistency: "strong"`, verifies its Schnorr signature, freshness, channel
+  tag, and mention, re-checks that the turn was not cancelled or steered while
+  the query was in flight, and attaches `_meta["ai.black4/asker"]` before
+  signing the request.
+- Scheduled runs, heartbeats, watches, overlapping/steered/cancelled turns,
+  other harnesses not yet enabled, and unreachable relays supply no proof and
+  strip any model-supplied `_meta["ai.black4/asker"]`.

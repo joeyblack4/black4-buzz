@@ -1006,3 +1006,66 @@ test("each row says where it came from, opens it there, and From narrows by pers
   await page.choose("From", "#sales");
   assert.doesNotMatch(await page.text(), /Invoice question/);
 });
+
+test("customers don't see unfinished pinned daily choices, and roles without work:request don't see job-backed Work controls", async () => {
+  const pinnedRow = row("p", { title: "Spring prices", pin: 0, pinnedMode: "next_step" });
+
+  // Customer Viewer: no work:request and not staff
+  const viewerRig = rig([pinnedRow]);
+  await viewerRig.store.load("larkfield");
+  const viewerView = screen(viewerRig.store, { staff: false, canRequestWork: false }).page;
+  const viewerListText = await viewerView.text();
+  assert.match(viewerListText, /Spring prices/);
+  assert.doesNotMatch(viewerListText, /Daily check-in|Auto next step/);
+  const viewerMenus = (await viewerView.settle()).filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(viewerMenus.some((m) => m.includes("Unpin")), "pinning stays available");
+  assert.ok(!viewerMenus.some((m) => m.includes("Switch to daily check-in") || m.includes("Switch to auto next step")), "pinned daily switch hidden for customers");
+  await viewerView.click("Compact view"); await tick();
+  assert.doesNotMatch(await viewerView.text(), /\bDaily\b|\bAuto\b/);
+  await viewerView.click("Work settings"); await tick();
+  const viewerSettingsText = await viewerView.text();
+  assert.match(viewerSettingsText, /What feeds Work/);
+  assert.doesNotMatch(viewerSettingsText, /Your own tools|Slack|Gmail|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+
+  // Customer Admin / Teammate: has work:request, not staff
+  const adminRig = rig([pinnedRow]);
+  await adminRig.store.load("larkfield");
+  const adminView = screen(adminRig.store, { staff: false, canRequestWork: true }).page;
+  assert.doesNotMatch(await adminView.text(), /Daily check-in|Auto next step/);
+  await adminView.click("Work settings"); await tick();
+  const adminSettingsText = await adminView.text();
+  assert.match(adminSettingsText, /Your own tools/);
+  assert.match(adminSettingsText, /Prioritize Work automatically/);
+  assert.doesNotMatch(adminSettingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+});
+
+test("workspace wires staff and work:request permissions into Work for customer roles", async () => {
+  const biz = { businessId: "larkfield", status: "active", name: "Larkfield", buzzCommunity: { communityId: "relay:wss://larkfield.example" } };
+  const openSettings = async (can) => {
+    let page;
+    const person = { kind: "customer", email: "pat@larkfield.example", businesses: [{ businessId: "larkfield", permissions: can }], screens: { larkfield: { views: ["work", "jobs"], can } } };
+    const view = drawn((React) => {
+      const ctx = { react: React, effect() {}, relay: { snapshot: () => ({ origin, viewer, session: buzz([]) }), subscribe: () => () => {} }, reflect: { get: () => undefined },
+        pages: { register(p) { page = p; } }, panels: { register() {} } };
+      installWorkspace(ctx, { list: () => [biz], account: () => person, listen: () => () => {}, lookup: () => undefined,
+        sections: { registerCard() {} },
+        call: async (name) => name.endsWith("_my_work")
+          ? { rows: [row("p", { title: "Spring prices", pin: 0, pinnedMode: "next_step" })], more: false, settings }
+          : name === "get_goals_and_jobs" ? data : { businesses: [biz] } });
+      return () => page.component({ route: { params: { tab: "work", business: "larkfield" } } });
+    }, {});
+    const listText = await view.text();
+    await view.click("Work settings"); await tick();
+    return { listText, settingsText: await view.text() };
+  };
+
+  const viewerOut = await openSettings(["business:view"]);
+  assert.doesNotMatch(viewerOut.listText, /Daily check-in|Auto next step/);
+  assert.doesNotMatch(viewerOut.settingsText, /Your own tools|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+
+  const adminOut = await openSettings(["business:view", "work:request"]);
+  assert.doesNotMatch(adminOut.listText, /Daily check-in|Auto next step/);
+  assert.match(adminOut.settingsText, /Your own tools/);
+  assert.match(adminOut.settingsText, /Prioritize Work automatically/);
+  assert.doesNotMatch(adminOut.settingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+});

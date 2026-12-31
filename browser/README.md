@@ -35,11 +35,13 @@ for a list. It has no network of its own. The app hands it the tool's answer and
 sends what the person presses under their own sign-in. An app that takes no calls
 gets the decision sent straight to Black 4 with that decision's single-use token.
 
-- An app keeps `card.html` for weeks, so it holds nothing that may change. It
-  fetches `style.css` and `card.js` from the server each time it opens, and
-  `card.js` fetches `core.js` beside it. The server writes full addresses for the
-  two names in the page, so they stay as they are. The card's own styles are in
-  `card.css`, built into `card.js`.
+- An app keeps `card.html` for weeks, so the page and the files can be of different
+  releases, either one the older. It fetches `style.css` and `card.js` from the
+  server each time it opens, and `card.js` fetches `core.js` beside it. The server
+  writes full addresses for the two names in the page, so they stay as they are.
+- The card's own styles are in `card.css`. The build puts them in the page, for an
+  older `card.js` after a release is rolled back, and in `card.js`, which replaces
+  the page's with its own.
 - Core's regular look for news never calls the app, because an app may ask the
   person each time. Only a press does.
 

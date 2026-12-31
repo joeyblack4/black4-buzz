@@ -126,10 +126,20 @@ test("the card uses only what Core exports", () => {
   assert.deepEqual(used.filter(name => !(name in core)), []);
 });
 
-test("the page an app keeps for weeks holds nothing but the two files it fetches, by the names the server gives an address", () => {
-  const page = readFileSync(new URL("../site/card.html", import.meta.url), "utf8");
+const file = name => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+test("the page an app keeps for weeks fetches two files, by the names the server gives an address, and nothing else", () => {
+  const page = file("site/card.html");
   assert.deepEqual([...page.matchAll(/(?:href|src)="[^"]*"/g)].map(([file]) => file), ['href="style.css"', 'src="card.js"']);
-  assert.doesNotMatch(page, /<style|<script(?! type="module" src="card\.js"><\/script>)/);
+  assert.doesNotMatch(page, /<script(?! type="module" src="card\.js"><\/script>)/);
+});
+
+test("a page and files of different releases still draw the card right, whichever is older", () => {
+  const css = file("card.css"), page = file("site/card.html");
+  // An older card.js counts on the page for its styles: without them a decided item also shows as a row of its own.
+  assert.match(css, /\.decisions:not\(:empty\) \+ \.done \{ display: none; \}/);
+  assert.equal(page.match(/<style id="card-style">\n([^]*?)<\/style>/)?.[1], css);
+  // A newer one replaces what an older page kept, so a rule that has gone doesn't stay for weeks; a page from before has no such place.
+  assert.match(file("card.js"), /\(document\.getElementById\("card-style"\) \?\? document\.head\.appendChild\(document\.createElement\("style"\)\)\)\.textContent = style;/);
 });
 
 test("Core talks to these calls as it does to Black 4", async () => {

@@ -150,19 +150,39 @@ test("no business picked yet uses the union of all views across screens", () => 
   assert.equal(screenUnionViews({ kind: "customer" }), null);
 });
 
-test("bootstrap without screens keeps legacy local visibility and permission rules", () => {
+test("bootstrap without screens fails closed across every visibility and permission helper (2f)", () => {
   const legacyCustomer = {
     kind: "customer",
     email: "pat@example.com",
-    businesses: [{ businessId: "biz-a", status: "active", admin: true, permissions: ["connections:manage", "data:view"] }],
+    businesses: [{ businessId: "biz-a", status: "active", admin: true, buildAgents: true, permissions: ["connections:manage", "data:view", "business:manage", "users:manage", "work:request", "money-map:view", "money-map:edit"] }],
   };
-  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "jobs"), true);
-  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "tools"), false, "UNRELEASED_VIEWS still applies when server omits screens");
-  assert.deepEqual(toolsPermissions(legacyCustomer, "biz-a"), { view: true, manage: true, people: true });
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a"), false);
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "jobs"), false);
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "tools"), false);
+  assert.equal(workspaceCan(legacyCustomer, "biz-a", "connections:manage"), false);
+  assert.deepEqual(toolsPermissions(legacyCustomer, "biz-a"), { view: false, manage: false, people: false });
+  assert.deepEqual(dataPermissions(legacyCustomer, "biz-a"), { loading: false, places: false, manage: false, staff: false });
+  assert.deepEqual(numbersPermissions(legacyCustomer, "biz-a"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(companyPermissions(legacyCustomer, "biz-a"), { staff: false, brand: false });
+  assert.deepEqual(jobsAccess(legacyCustomer, "biz-a"), { staff: false, manage: false, create: false, run: false, people: false, email: "pat@example.com" });
+  assert.deepEqual(internal.contextSourcePermissions(legacyCustomer, "biz-a"), { view: false, connect: false });
+  assert.equal(moneyMapAccess(legacyCustomer, "biz-a"), null);
+  assert.deepEqual(bindingViewerOf(legacyCustomer, "biz-a"), { email: "pat@example.com", name: null, staff: false, admin: false, canBuild: false });
+  assert.deepEqual(bindingViewerOf(legacyCustomer), { email: "pat@example.com", name: null, staff: false, admin: false, canBuild: false });
 
-  const legacyStaff = { kind: "staff", email: "ops@black4.example" };
-  assert.equal(workspaceCanSee(legacyStaff, "biz-a", "tools"), true);
-  assert.deepEqual(toolsPermissions(legacyStaff, "biz-a"), { view: true, manage: true, people: true });
+  const legacyStaff = { kind: "staff", email: "ops@black4.example", businessPermissions: { "biz-a": ["money-map:view", "money-map:edit"] } };
+  assert.equal(workspaceCanSee(legacyStaff, "biz-a"), false);
+  assert.equal(workspaceCanSee(legacyStaff, "biz-a", "tools"), false);
+  assert.equal(workspaceCan(legacyStaff, "biz-a", "connections:manage"), false);
+  assert.deepEqual(toolsPermissions(legacyStaff, "biz-a"), { view: false, manage: false, people: false });
+  assert.deepEqual(dataPermissions(legacyStaff, "biz-a"), { loading: false, places: false, manage: false, staff: true });
+  assert.deepEqual(numbersPermissions(legacyStaff, "biz-a"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(companyPermissions(legacyStaff, "biz-a"), { staff: true, brand: false });
+  assert.deepEqual(jobsAccess(legacyStaff, "biz-a"), { staff: true, manage: false, create: false, run: false, people: false, email: "ops@black4.example" });
+  assert.deepEqual(internal.contextSourcePermissions(legacyStaff, "biz-a"), { view: false, connect: false });
+  assert.equal(moneyMapAccess(legacyStaff, "biz-a"), null);
+  assert.deepEqual(bindingViewerOf(legacyStaff, "biz-a"), { email: "ops@black4.example", name: null, staff: true, admin: false, canBuild: false });
+  assert.deepEqual(bindingViewerOf(legacyStaff), { email: "ops@black4.example", name: null, staff: true, admin: false, canBuild: false });
 });
 
 const textOf = (node) => {

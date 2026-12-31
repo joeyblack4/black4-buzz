@@ -30,12 +30,19 @@ function rig(answers, options = {}) {
 const started = { connectLink: "https://connect.example/one", externalConnectionId: "ext-1", expiresAt: new Date(Date.now() + 6e5).toISOString() };
 
 test("a person sees and changes tools by their own permissions at this business", () => {
-  const account = { kind: "customer", businesses: [{ businessId: "larkfield", permissions: ["connections:view"] }, { businessId: "other", admin: true }] };
+  const account = {
+    kind: "customer",
+    screens: {
+      larkfield: { views: ["tools"], can: ["connections:view"] },
+      other: { views: ["tools"], can: ["connections:view", "connections:manage", "users:manage"] },
+    },
+  };
   assert.deepEqual(toolsPermissions(account, "larkfield"), { view: true, manage: false, people: false });
   assert.deepEqual(toolsPermissions(account, "other"), { view: true, manage: true, people: true });
   assert.deepEqual(toolsPermissions(account, "elsewhere"), { view: false, manage: false, people: false });
   assert.deepEqual(toolsPermissions(null, "larkfield"), { view: false, manage: false, people: false });
-  assert.equal(toolsPermissions({ kind: "staff" }, "larkfield").manage, true);
+  assert.equal(toolsPermissions({ kind: "staff", screens: { larkfield: { views: ["tools"], can: ["connections:manage"] } } }, "larkfield").manage, true);
+  assert.deepEqual(toolsPermissions({ kind: "staff" }, "larkfield"), { view: false, manage: false, people: false });
 });
 
 test("tools read as products, with what needs a person first", () => {

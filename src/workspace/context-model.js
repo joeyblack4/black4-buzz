@@ -115,22 +115,9 @@ function contextPlatformUrl(businessId, { docId, brand = false, folders = null }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    return {
-      view: typeof hasServerScreens === "function" && hasServerScreens(account)
-        ? workspaceCanSee(account, businessId, "context")
-        : true,
-      connect: workspaceCan(account, businessId, "business:manage"),
-    };
-  }
-  if (account?.kind === "staff") return { view: true, connect: true };
-  const row = Array.isArray(account?.businesses)
-    ? account.businesses.find((b) => b?.businessId === businessId)
-    : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
   return {
-    view: true,
-    connect: row?.admin === true || held.includes("business:manage"),
+    view: workspaceCanSee(account, businessId, "context"),
+    connect: workspaceCan(account, businessId, "business:manage"),
   };
 }
 

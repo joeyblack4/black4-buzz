@@ -2290,18 +2290,16 @@ export function apply(ctx) {
     retryTimer = setTimeout(start, delay);
   };
 
-  // Bootstrap and whoami carry the same viewer. Staff visibility across
-  // businesses is separate from the optional grants for individual businesses.
+  // Bootstrap and whoami carry the same viewer. Screen visibility and permissions
+  // come strictly from bootstrap.screens.
   function accountFromViewer(me, rawScreens) {
     const name = [me?.name, me?.displayName].find(value => typeof value === "string" && value.trim())?.trim();
-    const grants = me?.kind === "staff" && me.businesses === "all" ? me.businessPermissions : null;
     const screens = normalizeScreens(rawScreens);
     return {
       kind: me?.kind,
       email: me?.email,
       ...(name ? { name } : {}),
       ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
-      ...(grants && typeof grants === "object" && !Array.isArray(grants) ? { businessPermissions: grants } : {}),
       ...(screens ? { screens } : {}),
     };
   }
@@ -3011,6 +3009,11 @@ export function apply(ctx) {
     subscribeState: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
     subscribeWorkspace: listener => businessWorkspace?.subscribe(listener),
     invokeRequest: request,
+    refreshAccount: async () => {
+      const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
+      const me = boot?.data?.viewer?.data ?? boot?.data?.viewer;
+      return me && typeof me === "object" ? accountFromViewer(me, boot.data.screens) : null;
+    },
     formatCall: screenCall,
     unwrapAnswer: readAnswer,
     readTimeoutMs: LINK_TIMEOUT_MS,
@@ -3026,9 +3029,7 @@ export function apply(ctx) {
         ? (!businessId || workspaceCanSee(state.account, businessId))
         : businessId
           ? workspaceCanSee(state.account, businessId, tab)
-          : hasServerScreens(state.account)
-            ? screenUnionViews(state.account).has(tab)
-            : (!UNRELEASED_VIEWS.has(tab) || state.account?.kind === "staff");
+          : Boolean(screenUnionViews(state.account)?.has(tab));
       if (!allowed) return false;
       try {
         const nav = navigation();
@@ -15703,39 +15704,28 @@ const BINDING_ROLE_LABELS = Object.freeze({
   "business-viewer": "Viewer",
 });
 
-/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
- * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+/** Derives the viewer role and build-agent permission strictly from `account.screens` for one business.
+ * Fails closed when `account.screens` or `businessId` is absent; never falls back to Admin in another business. */
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
-  if (typeof hasServerScreens === "function" && hasServerScreens(account)) {
-    if (businessId) {
-      return {
-        email: account.email ?? null,
-        name: account.name ?? null,
-        staff,
-        admin: workspaceCan(account, businessId, "users:manage"),
-        canBuild: workspaceCan(account, businessId, "agents:build"),
-      };
-    }
-    const ids = Object.keys(account.screens);
+  if (businessId) {
     return {
       email: account.email ?? null,
       name: account.name ?? null,
       staff,
-      admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
-      canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+      admin: workspaceCan(account, businessId, "users:manage"),
+      canBuild: workspaceCan(account, businessId, "agents:build"),
     };
   }
-  const rows = Array.isArray(account.businesses) ? account.businesses : [];
-  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
-  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
-  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
-  if (businessId) {
-    const active = rows.find((b) => b.businessId === businessId) ?? null;
-    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
-  }
-  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+  const ids = hasServerScreens(account) ? Object.keys(account.screens) : [];
+  return {
+    email: account.email ?? null,
+    name: account.name ?? null,
+    staff,
+    admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
+    canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+  };
 }
 
 /** Delegated assistants waiting on this viewer to accept. */
@@ -18495,7 +18485,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       .filter((b) => !dismissedRequests.has(String(b.agentKey).toLowerCase()));
     const extraBindings = eligibleBindings.filter(b => !knownAgentByKey.has(String(b.agentKey).toLowerCase()));
     const canBindAgent = (agent) => Boolean(liveBindings.supported && bindingScreens && viewer
-      && (viewer.staff || viewer.admin || (viewer.canBuild && agent?.yours)));
+      && (viewer.admin || (viewer.canBuild && agent?.yours)));
     const startBindingFor = (agent) => {
       const staffHost = viewer?.staff && agent.team?.kind === "staff";
       const hostBusinessId = agent.machine?.businessId ?? (agent.team?.kind === "customer" ? agent.team.business?.id : null);
@@ -18928,10 +18918,9 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
 }
 
 // ---- workspace: stamped from src/workspace/ by `npm run build`; edit it there ----
-// ---- Server-controlled screen visibility and permissions (Core/2) -----------
-// When Platform Control supplies `bootstrap.screens`, it is authoritative for
-// which screens and controls Core shows. Legacy local rules run only when an
-// older server (or `whoami` fallback) omits `screens`.
+// ---- Server-controlled screen visibility and permissions (2f) ---------------
+// Platform Control supplies `bootstrap.screens` on sign-in, and Core relies on
+// it exclusively: no local role, staff, admin, or unreleased-view shortcuts.
 
 /** Normalize raw `bootstrap.screens` into a clean map, or `null` when absent.
  * A valid empty `{}` stays `{}` so an account with no listed businesses gets nothing. */
@@ -18961,7 +18950,7 @@ export function screenEntry(account, businessId) {
   return entry;
 }
 
-/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when legacy. */
+/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when absent. */
 export function screenUnionViews(account) {
   if (!hasServerScreens(account)) return null;
   const views = new Set();
@@ -18973,17 +18962,20 @@ export function screenUnionViews(account) {
   return views;
 }
 
-/** Whether `account` holds `permission` for `businessId`.
- * With `account.screens`, only `screens[businessId].can` counts (no `staff` or `admin` shortcuts).
- * Without `account.screens` (older server or `whoami` fallback), falls back to the legacy local check. */
+/** Navigation policy for a selected business, strictly from `account.screens[businessId].views`.
+ * Fails closed when `account.screens` or `businessId` is absent. The API authorizes every call independently. */
+export function workspaceCanSee(account, businessId, view) {
+  const entry = screenEntry(account, businessId);
+  const views = Array.isArray(entry?.views) ? entry.views : [];
+  if (!views.length) return false;
+  return view == null ? true : views.includes(view);
+}
+
+/** Whether `account` holds `permission` for `businessId`, strictly from `account.screens[businessId].can`.
+ * Fails closed when `account.screens` or `businessId` is absent (no `staff`, `admin`, or local permission fallbacks). */
 export function workspaceCan(account, businessId, permission) {
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
-  }
-  if (account?.kind === "staff") return true;
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  return row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  const entry = screenEntry(account, businessId);
+  return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
 }
 
 const MAP_MARKS = {
@@ -22687,14 +22679,8 @@ export function jobScheduleSaid(schedule, own = jobOwnZone()) {
 
 /** What the signed-in person may do with this business's jobs. `people`: they may read who works there. */
 export function jobsAccess(account, businessId) {
-  const staff = account?.kind === "staff";
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
-  }
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
 /** Who may open the editor: Platform Control checks every save again. */
@@ -25204,22 +25190,9 @@ function contextPlatformUrl(businessId, { docId, brand = false, folders = null }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    return {
-      view: typeof hasServerScreens === "function" && hasServerScreens(account)
-        ? workspaceCanSee(account, businessId, "context")
-        : true,
-      connect: workspaceCan(account, businessId, "business:manage"),
-    };
-  }
-  if (account?.kind === "staff") return { view: true, connect: true };
-  const row = Array.isArray(account?.businesses)
-    ? account.businesses.find((b) => b?.businessId === businessId)
-    : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
   return {
-    view: true,
-    connect: row?.admin === true || held.includes("business:manage"),
+    view: workspaceCanSee(account, businessId, "context"),
+    connect: workspaceCan(account, businessId, "business:manage"),
   };
 }
 
@@ -29882,16 +29855,9 @@ const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
 const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** What this person may do with the business's tools. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may do with the business's tools, strictly from `screens[businessId].can`. */
 export function toolsPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
-  }
-  if (account?.kind === "staff") return { view: true, manage: true, people: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
+  const has = (permission) => workspaceCan(account, businessId, permission);
   return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
 }
 
@@ -31656,13 +31622,7 @@ const NUMBERS_PER_READ = 20;
 /** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for.
  * Single orders and customers are for the people who run the business, as in the web app. */
 export function numbersPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
-  }
-  if (account?.kind === "staff") return { view: true, answer: true, dispute: true, records: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  const has = (permission) => workspaceCan(account, businessId, permission);
   return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
 }
 
@@ -32795,17 +32755,10 @@ const DATA_SNOWFLAKE_FIELDS = Object.freeze([
 ]);
 const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
 
-/** What this person may see and do with the business's data. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may see and do with the business's data, strictly from `screens[businessId].can`. */
 export function dataPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
-  }
-  if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
-  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
 }
 
 /** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. One that
@@ -36226,14 +36179,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
 /** What this person may do in Company beside people. Every role can read the Brand Kit. */
 export function companyPermissions(account, businessId) {
-  const staff = account?.kind === "staff";
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, brand: has("business:manage") };
-  }
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, brand: has("business:manage") };
+  return { staff: account?.kind === "staff", brand: workspaceCan(account, businessId, "business:manage") };
 }
 
 const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);
@@ -38163,9 +38109,8 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
-/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
- * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
+/** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
+const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -38347,28 +38292,12 @@ function workspaceHost(input) {
 // staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (typeof businessId !== "string" || !businessId.trim()) return null;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const grants = entry?.can;
-    if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
-    if (grants.includes("money-map:edit")) return "edit";
-    if (grants.includes("money-map:view")) return "view";
-    return null;
-  }
-  let grants;
-  if (account?.kind === "staff") {
-    const byId = account.businessPermissions;
-    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
-    grants = byId[businessId];
-  } else {
-    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
-    const rows = account.businesses.filter(row => row?.businessId === businessId);
-    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-    grants = rows[0].permissions;
-  }
-  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
-  return grants.includes("money-map:edit") ? "edit" : "view";
+  const entry = screenEntry(account, businessId);
+  const grants = entry?.can;
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
+  if (grants.includes("money-map:edit")) return "edit";
+  if (grants.includes("money-map:view")) return "view";
+  return null;
 }
 
 function requireMoneyMapAccess(account, businessId, name) {
@@ -38376,23 +38305,6 @@ function requireMoneyMapAccess(account, businessId, name) {
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
     throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
   }
-}
-
-/** Navigation policy for a selected business. The API authorizes each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const views = Array.isArray(entry?.views) ? entry.views : [];
-    if (!views.length) return false;
-    return view == null ? true : views.includes(view);
-  }
-  // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
-  if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
-  if (!businessId) return false;
-  if (account?.kind === "staff") return true;
-  if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
-  const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
 /** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
@@ -38414,7 +38326,7 @@ export function workspaceBusinesses(rows, account, origin) {
   const live = all.filter(b => b.status !== "retired");
   const host = workspaceHost(origin);
   const allowed = b => workspaceCanSee(account, b.businessId);
-  const visible = hasServerScreens(account) ? live.filter(allowed) : live;
+  const visible = live.filter(allowed);
   // The shared staff relay intentionally has no customer binding. Default
   // only the local view, and only to our own record from the signed-in list.
   if (host === "black4.communities.buzz.xyz") {
@@ -38431,7 +38343,7 @@ export function workspaceBusinesses(rows, account, origin) {
   // open an unbound business for this visit, never over a known mapping.
   const choices = !host || all.some(matches) ? [] : live.filter(b =>
     b.buzzCommunity == null && (!b.status || b.status === "active") && allowed(b)
-    && !account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired")));
+    && !(Array.isArray(account?.businesses) && account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired"))));
   return { current: null, choices };
 }
 
@@ -38474,9 +38386,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person)
-      ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
-      : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(id => workspaceCanSee(person, id));
     state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
     emit();
     if (!member) return;
@@ -39087,8 +38997,9 @@ export function installWorkspace(ctx, options) {
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
+      if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : (id !== "money-map" && !UNRELEASED_VIEWS.has(id)));
+      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
@@ -39280,8 +39191,9 @@ export function installWorkspace(ctx, options) {
     }
     if (s.current) {
       if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        // An old tab or link can still ask for a screen this person doesn't have yet.
-        const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
+        // An old tab or link can still ask for a screen the server hasn't opened for this person in Buzz yet.
+        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+        const unreleased = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, unreleased
           ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
@@ -39656,6 +39568,7 @@ export function createBlack4AppProvider({
   subscribeState,
   subscribeWorkspace,
   invokeRequest,
+  refreshAccount,
   formatCall = (name, args) => ({ name, arguments: args }),
   unwrapAnswer,
   readTimeoutMs = 30_000,
@@ -39806,7 +39719,7 @@ export function createBlack4AppProvider({
       },
       snapshot: () => entry.attached && !providerDisposed ? readSnapshot() : EMPTY_SNAPSHOT,
       SignInPrompt,
-      // Poll only the grant for this visit. Never hand the app the full identity.
+      // Poll only the grant for this visit from server bootstrap `screens`. Never hand the app the full identity.
       async checkMoneyMapAccess() {
         const visit = getWorkspaceVisit?.();
         if (!active() || !visit?.current || visit.account !== getState().account) return null;
@@ -39814,11 +39727,10 @@ export function createBlack4AppProvider({
         const initial = moneyMapAccess(visit.account, id);
         if (!initial) return null;
         const started = getGeneration?.();
-        const result = await invokeRequest("tools/call", formatCall("whoami", {}), { timeoutMs: readTimeoutMs });
+        if (typeof refreshAccount !== "function") return null;
+        const viewer = await refreshAccount();
         if (!active() || started !== getGeneration?.() || visit !== getWorkspaceVisit?.() ||
             visit.account !== getState().account) return null;
-        const answer = unwrapAnswer(result);
-        const viewer = answer?.data ?? answer;
         if (viewer?.kind !== visit.account.kind || viewer.email !== visit.account.email) return null;
         const live = moneyMapAccess(viewer, id);
         return live === "edit" ? initial : live;

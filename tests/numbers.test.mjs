@@ -23,12 +23,13 @@ function rig(answers, options) {
 }
 
 test("reading, answering and disputing each follow their own permission", () => {
-  const may = (permissions) => numbersPermissions({ kind: "customer", businesses: [{ businessId: "larkfield", permissions }] }, "larkfield");
+  const may = (can, kind = "customer") => numbersPermissions({ kind, screens: { larkfield: { views: ["data"], can } } }, "larkfield");
   assert.deepEqual(may(["data:view"]), { view: true, answer: false, dispute: false, records: false });
   assert.deepEqual(may(["data:view", "work:request"]), { view: true, answer: true, dispute: false, records: false });
   assert.deepEqual(may(["work:request", "connections:manage"]), { view: false, answer: false, dispute: false, records: false });
-  assert.deepEqual(numbersPermissions({ kind: "customer", businesses: [{ businessId: "other", admin: true }] }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
-  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: true, answer: true, dispute: true, records: true });
+  assert.deepEqual(numbersPermissions({ kind: "customer", screens: { other: { views: ["data"], can: ["data:view", "business:manage"] } } }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(may(["data:view", "work:request", "connections:manage", "business:manage"], "staff"), { view: true, answer: true, dispute: true, records: true });
+  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
   assert.equal(may(["data:view", "business:manage"]).records, true);
   assert.equal(may(["business:manage"]).records, false);
 });

@@ -6,32 +6,40 @@ const businessId = "brook";
 const view = "money-map:view", edit = "money-map:edit";
 const reviewer = ["business:view", "context:edit", "connections:view", "data:view", "work:request",
   "reviews:view", "reviews:approve", "reviews:publish", "prospecting:view"];
-const account = (permissions, more = {}) => ({ kind: "customer", businesses: [{ businessId, permissions, ...more }] });
+const account = (can, { id = businessId, views = ["reviews"], kind = "customer" } = {}) => ({
+  kind,
+  screens: { [id]: { views, can } },
+});
 
 test("customer grants enable the optional Money Map plugin only", () => {
-  for (const person of [null, { kind: "staff" }, account(reviewer), account(reviewer, { admin: true }),
-    account([edit]), account(view), account([view], { status: "retired" }), account([view], { status: "paused" }),
-    account([view], { businessId: "other" }), { ...account([view]), kind: "unknown" },
-    { kind: "customer", businesses: [...account([view]).businesses, ...account([]).businesses] }]) {
+  for (const person of [
+    null,
+    { kind: "staff" },
+    { kind: "customer", businesses: [{ businessId, permissions: [view, edit], admin: true }] },
+    account(reviewer),
+    account(view),
+    account([view], { id: "other" }),
+    { kind: "customer", screens: Object.create({ [businessId]: { views: ["money-map"], can: [view] } }) },
+  ]) {
     assert.equal(moneyMapAccess(person, businessId), null);
     assert.equal(workspaceCanSee(person, businessId, "money-map"), false);
   }
   assert.equal(workspaceCanSee(account(reviewer), businessId, "reviews"), true);
   assert.equal(workspaceCanSee(account([view]), businessId, "money-map"), false);
-  assert.equal(workspaceCanSee(account([view, edit], { admin: true }), businessId, "money-map"), false);
+  assert.equal(workspaceCanSee(account([view, edit]), businessId, "money-map"), false);
   assert.equal(moneyMapAccess(account([view]), businessId), "view");
   assert.equal(moneyMapAccess(account([view, edit]), businessId), "edit");
 });
 
-test("staff need a named business grant and customers cannot inherit it", () => {
-  const staff = businessPermissions => ({ kind: "staff", businesses: "all", businessPermissions });
-  for (const grants of [undefined, null, [], { "*": [view] }, { other: [view] },
-    Object.create({ brook: [view] }), { brook: view }, { brook: [view, null] }, { brook: [edit] }]) {
-    assert.equal(moneyMapAccess(staff(grants), businessId), null);
+test("staff need a named business grant in screens and customers cannot inherit it", () => {
+  const staff = screens => ({ kind: "staff", screens });
+  for (const screens of [undefined, null, [], { "*": { views: ["money-map"], can: [view] } }, { other: { views: ["money-map"], can: [view] } },
+    Object.create({ brook: { views: ["money-map"], can: [view] } }), { brook: { views: ["money-map"], can: view } }, { brook: { views: ["money-map"], can: [view, null] } }]) {
+    assert.equal(moneyMapAccess(staff(screens), businessId), null);
   }
-  const grants = { brook: [view], other: [view, edit] };
-  assert.equal(moneyMapAccess({ ...account(reviewer), businessPermissions: grants }, businessId), null);
-  assert.equal(moneyMapAccess({ ...account([view]), kind: "staff" }, businessId), null);
+  const grants = { brook: { views: ["money-map"], can: [view] }, other: { views: ["money-map"], can: [view, edit] } };
+  assert.equal(moneyMapAccess({ kind: "customer", businessPermissions: { brook: [view] } }, businessId), null);
+  assert.equal(moneyMapAccess({ kind: "staff", businesses: [{ businessId, permissions: [view] }] }, businessId), null);
   assert.equal(moneyMapAccess(staff(grants), businessId), "view");
   assert.equal(moneyMapAccess(staff(grants), "other"), "edit");
   assert.equal(moneyMapAccess(staff(grants), ["brook"]), null);

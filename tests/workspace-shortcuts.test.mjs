@@ -80,8 +80,8 @@ test("bad device storage and changes from a second window", () => {
 
 test("a saved staff Money Map pin stays out of a granted customer's menu and shortcuts", () => {
   const grants = ["money-map:view"];
-  const staff = { kind: "staff", businessPermissions: { brook: grants } };
-  const customer = { kind: "customer", businesses: [{ businessId: "brook", permissions: grants }] };
+  const staff = { kind: "staff", screens: { brook: { views: ["context", "jobs", "reports", "reviews", "tools", "data", "money-map"], can: grants } } };
+  const customer = { kind: "customer", screens: { brook: { views: ["context", "jobs", "reports", "reviews"], can: grants } } };
   const pins = workspacePins(() => ({ getItem: () => '["money-map","jobs"]' }));
   const rows = [...choices, { id: "money-map", label: "Money Map" }];
   const menu = account => workspaceShortcuts(rows.filter(row => workspaceCanSee(account, "brook", row.id)), pins.snapshot(), pins.save);

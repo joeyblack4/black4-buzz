@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
-const staff = { kind: "staff" };
-const admin = { kind: "customer", businesses: [{ ...a, admin: true }] };
+const STAFF_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "you"];
+const CUSTOMER_VIEWS = ["context", "home", "jobs", "reviews", "reports", "you"];
+const FULL_CAN = ["business:view", "business:manage", "context:edit", "connections:view", "connections:manage", "data:view", "work:request", "reviews:view", "reviews:approve", "reviews:publish", "users:manage", "agents:build"];
+const screensFor = (ids, views, can = FULL_CAN) => Object.fromEntries(ids.map(id => [id, { views, can }]));
+const staff = { kind: "staff", screens: screensFor(["alpine", "brook", "business-black4"], STAFF_VIEWS) };
+const admin = { kind: "customer", businesses: [{ ...a, admin: true }], screens: screensFor(["alpine"], CUSTOMER_VIEWS) };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function harness(person = staff, list = () => [a,b]) {
   let origin = a.buzzCommunity.communityId;
@@ -98,10 +102,10 @@ test("change clears the old selection before the new list arrives, drops late re
 });
 test("a business someone just made opens once their sign-in includes it, and not over a draft", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }] };
+  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }], screens: screensFor([a.businessId], CUSTOMER_VIEWS) };
   let rows = [a], renewed = 0, busy = false;
   const sim = harness(mine, () => rows);
-  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })) }); }, busy: () => busy });
+  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })), screens: screensFor(rows.map(row => row.businessId), CUSTOMER_VIEWS) }); }, busy: () => busy });
   await tick(); assert.equal(scope.snapshot().current, a);
   const ready = scope.openNew(scope.snapshot(), c.businessId); await tick();
   assert.equal(renewed, 0, "nothing on screen moves until it's there");
@@ -178,7 +182,7 @@ test("All Features pins the seven available customer shortcuts for admins and me
   };
   const labels = rows => rows.map(row => row.props.label);
   const six = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Team Agents"];
-  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }] }]) {
+  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }], screens: screensFor([a.businessId], CUSTOMER_VIEWS, ["business:view"]) }]) {
     sim.switchTo(a, person);
     await tick();
     const sidebar = render();
@@ -225,7 +229,7 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   registered = [roster];
   sim.switchTo(a,admin); await tick();
   assert.ok(row("conversation"));
-  sim.switchTo(b,{ ...admin, businesses: [{ ...b, admin: true }] }); await tick();
+  sim.switchTo(b, { ...admin, businesses: [{ ...b, admin: true }], screens: screensFor([b.businessId], CUSTOMER_VIEWS) }); await tick();
   assert.equal(row("page"), undefined, "don't open the previous relay's agent roster");
   ctx.relay.snapshot = () => ({ origin: b.buzzCommunity.communityId });
   assert.ok(row("page"));
@@ -322,7 +326,7 @@ test("customer index excludes foreign or internal records and cannot open privat
 });
 
 test("a hundred changes with the relay still behind never reuse a previous scope", async () => {
-  const sim = harness({kind:"customer", businesses: [{...a,admin:true},{...b,admin:true}]});
+  const sim = harness({ kind: "customer", businesses: [{ ...a, admin: true }, { ...b, admin: true }], screens: screensFor([a.businessId, b.businessId], CUSTOMER_VIEWS) });
   const scope = workspaceSession(sim);
   await tick();
   for (let i = 0; i < 100; i++) {
@@ -562,7 +566,7 @@ test("a review's job opens beside the chat on screen, else on its page, and only
 test("unmapped customer members choose explicitly, never over a conflicting, retired or forbidden mapping", async () => {
   const origin = a.buzzCommunity.communityId;
   const unbound = { businessId: "own", name: "Orchard", status: "active" };
-  const customer = { kind: "customer", businesses: [{ ...unbound, admin: false }] };
+  const customer = { kind: "customer", businesses: [{ ...unbound, admin: false }], screens: screensFor([unbound.businessId], CUSTOMER_VIEWS, ["business:view"]) };
   const result = rows => workspaceBusinesses(rows, customer, origin);
   assert.deepEqual(result([unbound]), { current: null, choices: [unbound] });
   for (const rows of [[a,unbound], [{...a,status:"retired"},unbound], [{...unbound,status:"retired"}],
@@ -688,7 +692,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     { admin: false, permissions: ["business:view","reviews:view"] }, {}];
   const shown = [];
   for (const role of roles) {
-    const person = { kind: "customer", businesses: [{ ...a, ...role }] };
+    const person = { kind: "customer", businesses: [{ ...a, ...role }], screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.admin ? FULL_CAN : (role.permissions ?? [])) };
     const sim = harness(person);
     let card;
     const react = { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: "fragment",
@@ -712,14 +716,14 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     scope.dispose();
   }
   for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS) }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
   assert.equal(workspaceCanSee(staff, b.businessId), true);
-  for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, "you"), true, "customer always sees You");
+  for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.permissions ?? []) }, a.businessId, "you"), true, "customer always sees You");
   for (const tab of ["tools", "team", "data", "company"]) {
     assert.equal(workspaceCanSee(staff, b.businessId, tab), true, `staff: ${tab}`);
-    for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, tab), false, `customer: ${tab}`);
+    for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.permissions ?? []) }, a.businessId, tab), false, `customer: ${tab}`);
   }
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
 });
@@ -752,7 +756,7 @@ test("the Business tools button and old Team pages open Tools, and every page Co
 });
 
 test("Money Map offers a customer no way into Tools or Data while they're held", () => {
-  const person = { kind: "customer", businesses: [{ ...a, role: "Admin", admin: true, permissions: ["business:view", "business:manage", "connections:view", "connections:manage"] }] };
+  const person = { kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, ["business:view", "business:manage", "connections:view", "connections:manage"]) };
   assert.deepEqual(moneyMapLinks(person, a.businessId), { tools: { view: false, manage: false }, loading: false });
   assert.equal(moneyMapLinks(staff, a.businessId).tools.view, true);
 });
@@ -843,7 +847,7 @@ test("linked report threads use the selected business mapping and never borrow a
 
 test("the sidebar business picker switches the shared workspace without icon actions", async () => {
   const other = { ...b, buzzCommunity: a.buzzCommunity };
-  const sim = harness({ kind: "customer", businesses: [{...a,admin:true},{...other,admin:true}] });
+  const sim = harness({ kind: "customer", businesses: [{ ...a, admin: true }, { ...other, admin: true }], screens: screensFor([a.businessId, other.businessId], CUSTOMER_VIEWS) });
   let card;
   const ctx = { ...sim.ctx, pages:{register(){},snapshot:()=>[]}, effect(){},
     react:{createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_,read)=>read(),
@@ -1078,13 +1082,19 @@ test("Core opens its built-in Money Map only for staff with a named business gra
   assert.equal(page.route.validate({ tab: "money-map" }), true);
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
-  const staffAccount = { kind: "staff", businessPermissions: { [a.businessId]: ["money-map:view"] } };
+  const staffAccount = {
+    kind: "staff",
+    screens: {
+      [a.businessId]: { views: [...STAFF_VIEWS, "money-map"], can: [...FULL_CAN, "money-map:view"] },
+      [b.businessId]: { views: STAFF_VIEWS, can: FULL_CAN },
+    },
+  };
   sim.switchTo(a, staffAccount); await tick();
   assert.equal(row().props.label, "Money Map");
   const node = screen();
   assert.equal(node.type(node.props).children[0].type.name, "MoneyMap");
   // Reuse a tab and a pasted panel link after signing in as a customer who can edit the optional map.
-  sim.switchTo(a, { kind: "customer", businesses: [{ ...a, admin: true, permissions: ["money-map:view", "money-map:edit"] }] });
+  sim.switchTo(a, { kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, [...FULL_CAN, "money-map:view", "money-map:edit"]) });
   await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");

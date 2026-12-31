@@ -7,9 +7,8 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
-/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
- * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
+/** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
+const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -191,28 +190,12 @@ function workspaceHost(input) {
 // staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (typeof businessId !== "string" || !businessId.trim()) return null;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const grants = entry?.can;
-    if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
-    if (grants.includes("money-map:edit")) return "edit";
-    if (grants.includes("money-map:view")) return "view";
-    return null;
-  }
-  let grants;
-  if (account?.kind === "staff") {
-    const byId = account.businessPermissions;
-    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
-    grants = byId[businessId];
-  } else {
-    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
-    const rows = account.businesses.filter(row => row?.businessId === businessId);
-    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-    grants = rows[0].permissions;
-  }
-  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
-  return grants.includes("money-map:edit") ? "edit" : "view";
+  const entry = screenEntry(account, businessId);
+  const grants = entry?.can;
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
+  if (grants.includes("money-map:edit")) return "edit";
+  if (grants.includes("money-map:view")) return "view";
+  return null;
 }
 
 function requireMoneyMapAccess(account, businessId, name) {
@@ -220,23 +203,6 @@ function requireMoneyMapAccess(account, businessId, name) {
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
     throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
   }
-}
-
-/** Navigation policy for a selected business. The API authorizes each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const views = Array.isArray(entry?.views) ? entry.views : [];
-    if (!views.length) return false;
-    return view == null ? true : views.includes(view);
-  }
-  // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
-  if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
-  if (!businessId) return false;
-  if (account?.kind === "staff") return true;
-  if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
-  const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
 /** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
@@ -258,7 +224,7 @@ export function workspaceBusinesses(rows, account, origin) {
   const live = all.filter(b => b.status !== "retired");
   const host = workspaceHost(origin);
   const allowed = b => workspaceCanSee(account, b.businessId);
-  const visible = hasServerScreens(account) ? live.filter(allowed) : live;
+  const visible = live.filter(allowed);
   // The shared staff relay intentionally has no customer binding. Default
   // only the local view, and only to our own record from the signed-in list.
   if (host === "black4.communities.buzz.xyz") {
@@ -275,7 +241,7 @@ export function workspaceBusinesses(rows, account, origin) {
   // open an unbound business for this visit, never over a known mapping.
   const choices = !host || all.some(matches) ? [] : live.filter(b =>
     b.buzzCommunity == null && (!b.status || b.status === "active") && allowed(b)
-    && !account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired")));
+    && !(Array.isArray(account?.businesses) && account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired"))));
   return { current: null, choices };
 }
 
@@ -318,9 +284,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person)
-      ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
-      : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(id => workspaceCanSee(person, id));
     state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
     emit();
     if (!member) return;
@@ -931,8 +895,9 @@ export function installWorkspace(ctx, options) {
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
+      if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : (id !== "money-map" && !UNRELEASED_VIEWS.has(id)));
+      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
@@ -1124,8 +1089,9 @@ export function installWorkspace(ctx, options) {
     }
     if (s.current) {
       if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        // An old tab or link can still ask for a screen this person doesn't have yet.
-        const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
+        // An old tab or link can still ask for a screen the server hasn't opened for this person in Buzz yet.
+        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+        const unreleased = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, unreleased
           ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }

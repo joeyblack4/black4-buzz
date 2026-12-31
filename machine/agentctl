@@ -4755,21 +4755,31 @@ def choice(harness, settings, models=False, allow_legacy_alias=True):
     tries, default_effort = DEFAULTS[harness]
     model = (settings.get("model") or "").strip()
     effort = (settings.get("effort") or "").strip()
+    label = LABEL[harness]
+    legacy_alias = harness == "claude" and model.lower() in CLAUDE_LEGACY_ALIASES
+    if legacy_alias and not allow_legacy_alias:
+        return {"model": model, "effort": effort, "checked": True,
+                "problem": f"{label} alias {model} is rolling and cannot be pinned. Choose an exact model id for this agent."}
     models = offered(slot_of(harness, pays_of(settings))) if models is False else models
     if models is None:  # cannot check yet: what was asked for, or the first default
-        return {"model": model or tries[0], "effort": effort or default_effort, "checked": False}
-    label = LABEL[harness]
+        out = {"model": model or tries[0], "effort": effort or default_effort, "checked": False}
+        if legacy_alias:
+            out["note"] = f"{model} is a rolling alias; choose an exact model id so this agent stays pinned."
+        return out
     out = {"model": model, "effort": effort, "checked": True}
     if model:
         entry = find_model(models, model)
-        if not entry and allow_legacy_alias and harness == "claude" and model in CLAUDE_LEGACY_ALIASES:
-            prefix = f"claude-{model}-"
-            entry = next((m for m in models if m["id"].startswith(prefix)), None) or (models[0] if models else None)
+        if legacy_alias:
+            prefix = f"claude-{model.lower()}-"
+            exact = next((m for m in models if m["id"].startswith(prefix) and m["id"].lower() not in CLAUDE_LEGACY_ALIASES), None)
+            if not exact:
+                exact = next((m for m in models if m["id"].lower() not in CLAUDE_LEGACY_ALIASES), None)
+            if not entry:
+                entry = exact or (models[0] if models else None)
             if entry:
-                out["note"] = f"{model} is a rolling alias; choose an exact model id such as {entry['id']} so this agent stays pinned."
+                out["note"] = (f"{model} is a rolling alias; choose an exact model id such as {exact['id']} so this agent stays pinned."
+                               if exact else f"{model} is a rolling alias; choose an exact model id so this agent stays pinned.")
         if not entry:
-            if harness == "claude" and model in CLAUDE_LEGACY_ALIASES:
-                return {**out, "problem": f"{label} alias {model} is rolling and cannot be pinned. Choose an exact model id for this agent."}
             return {**out, "problem": f"{label} does not offer the model {model} on this machine. Choose another model for this agent."}
     else:
         entry = next((find_model(models, m) for m in tries if find_model(models, m)), None) or (models[0] if models else None)
@@ -4859,7 +4869,7 @@ def models_reply():
     return {"ok": True, "harnesses": rows, "controls": controls_schema()}
 
 
-def checked_choice(harness, model, effort, pays="subscription"):
+def checked_choice(harness, model, effort, pays="subscription", allow_legacy_alias=False):
     """Refuses a model or effort this harness does not offer here on the way
     the agent pays (when the machine can tell); returns the cleaned pair, ""
     meaning the default."""
@@ -4869,7 +4879,7 @@ def checked_choice(harness, model, effort, pays="subscription"):
     if effort and not EFFORT_ID.match(effort): fail("effort is not an effort level")
     if (model or effort) and harness not in DEFAULTS:
         fail(f"{LABEL.get(harness, harness)} takes its model from the machine; it has no model or effort to choose.")
-    picked = choice(harness, {"model": model, "effort": effort, "pays": pays}, allow_legacy_alias=False)
+    picked = choice(harness, {"model": model, "effort": effort, "pays": pays}, allow_legacy_alias=allow_legacy_alias)
     if picked.get("problem"): fail(picked["problem"])
     return model, effort
 
@@ -7317,6 +7327,8 @@ def handle(req):
         if (not isinstance(auth, list) or len(auth) != 4 or auth[0] != "auth"
                 or not HEX64.match(str(auth[1])) or not re.match(r"^[0-9a-f]{128}$", str(auth[3]))):
             fail("auth must be a NIP-OA tag: [auth, owner, conditions, signature]")
+        prev_harness = s.get("harness") or "claude"
+        prev_model = s.get("model").strip() if isinstance(s.get("model"), str) else ""
         s["auth"] = auth
         s["community"] = community_url(req.get("community") or s["community"])
         for key in ("harness", "model", "effort", "instructions", "heartbeat", "pays", "compactAt"):
@@ -7355,7 +7367,14 @@ def handle(req):
         harness = s.get("harness") or "claude"
         if harness not in HARNESS: fail(f"unknown harness {str(harness)[:40]!r}")
         s["pays"] = checked_pays(harness, s.get("pays"))
-        s["model"], s["effort"] = checked_choice(harness, s.get("model"), s.get("effort"), s["pays"])
+        next_model = s.get("model").strip() if isinstance(s.get("model"), str) else ""
+        keep_legacy = (
+            prev_harness == "claude" and harness == "claude"
+            and prev_model.lower() in CLAUDE_LEGACY_ALIASES
+            and next_model == prev_model
+        )
+        s["model"], s["effort"] = checked_choice(harness, s.get("model"), s.get("effort"), s["pays"],
+                                                 allow_legacy_alias=keep_legacy)
         if "compactAt" in s: s["compactAt"] = checked_compact(harness, s.get("compactAt"), s.get("model") or None)
         write_settings(d, s)
         # In a community that admits agents only with their owner's Builderlab
@@ -7429,7 +7448,8 @@ def handle(req):
             profile = any(k in fields and fields[k] != s.get(k) for k in ("name", "picture"))
             if "model" in fields or "effort" in fields:
                 s["model"], s["effort"] = checked_choice(s.get("harness") or "claude", fields.get("model", s.get("model")),
-                                                         fields.get("effort", s.get("effort")), pays_of(s))
+                                                         fields.get("effort", s.get("effort")), pays_of(s),
+                                                         allow_legacy_alias="model" not in fields)
             for k in ("name", "picture", "instructions"):
                 if k in fields: s[k] = fields[k]
             s["definition"] = wanted
@@ -7496,7 +7516,8 @@ def handle(req):
             changed = pays != pays_of(s) or ("billingAccount" in req and next_billing != (current.get("billingAccount") or ""))
             model = req["model"] if "model" in req else ("" if changed else s.get("model"))
             effort = req["effort"] if "effort" in req else ("" if changed else s.get("effort"))
-            s["model"], s["effort"] = checked_choice(harness, model, effort, pays)
+            s["model"], s["effort"] = checked_choice(harness, model, effort, pays,
+                                                     allow_legacy_alias="model" not in req and not changed)
             s["pays"] = pays
             if "compactAt" in req: s["compactAt"] = checked_compact(harness, req["compactAt"], s["model"] or choice(harness, s).get("model"))
             for name in CONTROLS:

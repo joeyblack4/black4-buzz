@@ -3799,8 +3799,111 @@ class ModelAndEffort(DeviceBase):
         self.assertEqual(env["ANTHROPIC_MODEL"], "opus")
         status = self.req(op="status", pubkey=agent.name)
         self.assertIn("rolling alias", status["modelNote"])
+        # Unrelated settings edits preserve an existing legacy-alias agent.
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        # Picking a rolling alias explicitly is refused.
         self.assertIn("rolling and cannot be pinned", self.req(op="settings.set", pubkey=agent.name, model="opus")["error"])
         self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")["ok"])
+
+    def test_claude_rolling_alias_rejected_before_lookup_when_models_unavailable(self):
+        # Model list unavailable (offered() stays None): reject new rolling aliases before lookup.
+        orig_refresh = self.a.spawn_models_refresh
+        self.a.spawn_models_refresh = lambda harness="claude": None
+        self.addCleanup(setattr, self.a, "spawn_models_refresh", orig_refresh)
+        self.assertIsNone(self.a.offered("claude"))
+        refused_provision = self.req(op="provision", name="AliasNoCache", community="wss://relay.example.com",
+                                     config={"harness": "claude", "model": "opus", "effort": "high"})
+        self.assertFalse(refused_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_provision["error"])
+        agent = self.make_agent("claude")
+        refused_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_set["error"])
+        # Existing agent with a saved legacy alias is preserved on start, status, and unrelated settings edits.
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+
+    def test_claude_rolling_alias_rejected_under_older_cli_fallback_models(self):
+        # Older CLI fallback (models cache contains rolling alias "opus"): still reject new picks, preserve existing.
+        (self.home / "claude-no-stream-models").write_text("x")
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertIn("opus", [m["id"] for m in row["models"]])
+        refused_fb_provision = self.req(op="provision", name="AliasFallback", community="wss://relay.example.com",
+                                        config={"harness": "claude", "model": "opus"})
+        self.assertFalse(refused_fb_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_provision["error"])
+        agent = self.make_agent("claude")
+        refused_fb_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_fb_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_set["error"])
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="high")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-fable-5-2")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "claude-fable-5-2")
+
+    def test_activate_rejects_new_or_changed_claude_alias_and_retains_existing_same_harness_alias(self):
+        auth = ["auth", "a" * 64, "", "b" * 128]
+        orig_start, orig_pub = self.a.start, self.a.publish_profile
+        self.a.start = lambda _d: 424242
+        self.a.publish_profile = lambda _d: (True, "")
+        self.addCleanup(setattr, self.a, "start", orig_start)
+        self.addCleanup(setattr, self.a, "publish_profile", orig_pub)
+
+        def check_activate(mode):
+            # 1. Starting with no saved model: activate with config.model="opus" is rejected.
+            fresh = self.make_agent("claude")
+            res = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "opus"})
+            self.assertFalse(res["ok"], f"{mode}: new alias must be refused")
+            self.assertIn("rolling and cannot be pinned", res["error"])
+            self.assertEqual(self.a.read_settings(fresh)["model"], "")
+
+            # 2. Existing saved Claude alias: changing to another alias ("sonnet") is rejected.
+            s = self.a.read_settings(fresh); s["model"] = "opus"; self.a.write_settings(fresh, s)
+            changed = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "sonnet"})
+            self.assertFalse(changed["ok"], f"{mode}: changing alias must be refused")
+            self.assertIn("rolling and cannot be pinned", changed["error"])
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+
+            # 3. Switching harness to Claude with an alias is rejected.
+            codex = self.make_agent("codex")
+            switched = self.req(op="activate", pubkey=codex.name, auth=auth, config={"harness": "claude", "model": "opus"})
+            self.assertFalse(switched["ok"], f"{mode}: cross-harness alias must be refused")
+            self.assertIn("rolling and cannot be pinned", switched["error"])
+
+            # 4. Reactivating the existing Claude alias on the same harness preserves it (omitted or same model).
+            ok_omit = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"heartbeat": 15})
+            self.assertTrue(ok_omit["ok"], f"{mode}: {ok_omit}")
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+            ok_same = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "opus"})
+            self.assertTrue(ok_same["ok"], f"{mode}: {ok_same}")
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+
+        # Unavailable models (offered() stays None throughout)
+        orig_refresh = self.a.spawn_models_refresh
+        self.a.spawn_models_refresh = lambda harness="claude": None
+        self.addCleanup(setattr, self.a, "spawn_models_refresh", orig_refresh)
+        self.assertIsNone(self.a.offered("claude"))
+        check_activate("unavailable")
+        # Older CLI fallback models (cache includes rolling alias "opus")
+        self.a.spawn_models_refresh = orig_refresh
+        (self.home / "claude-no-stream-models").write_text("x")
+        self.listed()
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertIn("opus", [m["id"] for m in row["models"]])
+        check_activate("fallback")
+        # Exact ID models (stream initialize listing)
+        (self.home / "claude-no-stream-models").unlink()
+        self.a.refresh_models("claude", wait=True, force=True)
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertNotIn("opus", [m["id"] for m in row["models"]])
+        check_activate("exact")
 
     def test_claude_falls_back_to_buzz_acp_when_stream_initialize_is_unavailable(self):
         (self.home / "claude-no-stream-models").write_text("x")

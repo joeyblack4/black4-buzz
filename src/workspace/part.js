@@ -684,10 +684,20 @@ export function installWorkspace(ctx, options) {
       };
       const toolKey = scopedClient(options.toolKey);
       const replaceBuzzInvite = scopedClient(options.replaceBuzzInvite);
-      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
+      let company, companyAccess;
+      const tools = toolsTabStore(invoke, {
+        pending: pendingSignIns(s),
+        toolKey,
+        onPeopleChange: async (id) => {
+          await Promise.all([
+            company?.stateOf(id).access ? company.load(id) : null,
+            companyAccess?.stateOf(id).access ? companyAccess.load(id, { force: true }) : null,
+          ]);
+        },
+      });
       // Tools lists who can use each one, so it reads people again once they change here.
-      const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
-      const companyAccess = companyAccessStore(invoke, { companyStore: company });
+      company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess?.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
+      companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
@@ -1089,7 +1099,7 @@ export function installWorkspace(ctx, options) {
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
-          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
+          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
           details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,

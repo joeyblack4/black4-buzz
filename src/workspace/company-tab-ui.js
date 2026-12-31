@@ -53,28 +53,36 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
     const pendingRequests = companyPending(state.requests);
+    const tools = companyTools(state.access);
+    const teams = accessGroupsList(state.access);
+    const namelessTeams = companyNamelessTeams(state.access, list.people);
+    const totalTeams = teams.length + namelessTeams.length;
     const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
+    const shownTeams = (filter === "all" || filter === "teams") ? teams.filter((t) => match(t.name, companyToolWords(t, tools))) : [];
+    const shownNameless = (filter === "all" || filter === "teams") ? namelessTeams.filter((t) => match(t.label, companyToolWords(t.selection, tools))) : [];
     const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
     const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
-    if (!list.people.length && !list.invited.length && !agents.length) {
+    if (!list.people.length && !list.invited.length && !agents.length && !teams.length) {
       return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
         h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
           action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
     }
-    const showFilters = list.people.length + list.invited.length + agents.length > 0;
+    const showFilters = list.people.length + list.invited.length + agents.length + totalTeams > 0;
     const filterItems = [
       { value: "all", label: "All" },
+      ...(totalTeams ? [{ value: "teams", label: `Teams (${totalTeams})` }] : []),
       { value: "admins", label: `Admins (${list.people.filter((p) => p.role === "business-admin").length})` },
       ...(list.invited.length ? [{ value: "invited", label: `Invited (${list.invited.length})` }] : []),
       ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
     ];
     return h(ui.Stack, { gap: 4 },
       // With only people here, the list's own count says it.
-      !wanted && pendingRequests.length + list.invited.length + agents.length ? h(ui.SignalSummary, {
+      !wanted && pendingRequests.length + list.invited.length + agents.length + totalTeams ? h(ui.SignalSummary, {
         label: "Company directory",
         items: [
           { tone: "attention", label: "Asked to join", count: pendingRequests.length },
           { tone: "good", label: "People", count: list.people.length },
+          { tone: "ready", label: "Teams", count: teams.length },
           { tone: "moving", label: "Invited", count: list.invited.length },
           { tone: "ready", label: "Agents", count: agents.length },
         ],
@@ -83,7 +91,31 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
-      list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
+      list.people.length + list.invited.length + agents.length + totalTeams > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person, team or agent", value: query, onChange: setQuery }) : null,
+      (filter === "all" || filter === "teams") && (!wanted || shownTeams.length || shownNameless.length)
+        ? h(ui.Stack, { gap: 2 },
+            shownTeams.length || shownNameless.length
+              ? h(ui.ListGroup, { label: "Teams", count: shownTeams.length + shownNameless.length },
+                  ...shownTeams.map((t) => h(ui.SelectRow, {
+                    key: t.groupId,
+                    avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: t.name }),
+                    title: t.name,
+                    subtitle: `${toolsPlural((t.members ?? []).length, "person", "people")} · ${companyToolWords(t, tools)}`,
+                    onOpen: () => open({ team: t.groupId }),
+                  })),
+                  ...shownNameless.map((nt) => h(ui.SelectRow, {
+                    key: `nameless:${nt.key}`,
+                    avatar: h(ui.GlyphTile, { glyph: "people", label: nt.label }),
+                    title: nt.label,
+                    subtitle: companyToolWords(nt.selection, tools),
+                    meta: h(ui.Chip, { label: "Name this team" }),
+                    onOpen: () => open({ view: "new-team", prefill: { members: nt.members, tools: nt.selection, clearDirectMembers: nt.members } }),
+                  })))
+              : h(ui.Stack, { gap: 1 },
+                  h(ui.SectionTitle, { title: "Teams", subtitle: "Share tools, job labels and data areas across people." }),
+                  ui.Line("No named teams yet.")),
+            !wanted ? h(ui.Actions, null, small("New team", () => open({ view: "new-team" }))) : null)
+        : null,
       people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
         avatar: face(p.name),
         title: p.you ? `${p.name} (you)` : p.name,
@@ -96,11 +128,175 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
         avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
         title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-        meta: h(ui.Chip, { label: companyToolWords(a.tools, companyTools(state.access)), tone: a.tools?.all ? "blue" : undefined }),
+        meta: h(ui.Chip, { label: companyToolWords(a.tools, tools), tone: a.tools?.all ? "blue" : undefined }),
         onOpen: () => open({ agent: a.agentKey }) }))) : null,
-      wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
-      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
+      wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
+  }
+
+  function TeamForm({ businessId, state, team, prefill = null, open, onDraft }) {
+    const isNew = !team;
+    const tools = companyTools(state.access) ?? [];
+    const members = accessMembers(state.access);
+    const labels = Array.isArray(state.access?.toolAccess?.labels) ? state.access.toolAccess.labels : [];
+    const dataAccess = state.dataAccess;
+    const initialPolicy = team ? accessGroupPolicy(dataAccess, team.groupId) : null;
+    React.useEffect(() => { void store.loadDataAccess(businessId); }, [businessId]);
+
+    const savedName = String(team?.name ?? "");
+    const savedTools = companyToolSelection(team ?? prefill?.tools ?? { all: false }, tools);
+    const savedMembers = Array.isArray(team?.members) ? team.members : Array.isArray(prefill?.members) ? prefill.members : [];
+    const savedLabels = Array.isArray(team?.labels) ? team.labels : [];
+
+    const [name, setName] = React.useState(savedName);
+    const [picked, setPicked] = React.useState(() => savedTools);
+    const mine = companyMyLevels(state.access, viewerEmail, staff);
+    const [pickedMembers, setPickedMembers] = React.useState(() => savedMembers);
+    const [pickedLabels, setPickedLabels] = React.useState(() => savedLabels);
+    const [dataDraft, setDataDraft] = React.useState(undefined);
+    const [confirmDelete, setConfirmDelete] = React.useState(false);
+
+    const currentData = dataDraft === undefined ? initialPolicy : dataDraft;
+    const dataMode = !currentData ? "inherit" : currentData.all ? "all" : "areas";
+    const pickedAreas = Array.isArray(currentData?.areas) ? currentData.areas : [];
+    const dataChanged = Boolean(dataAccess?.enabled && dataDraft !== undefined && !companySameData(currentData, initialPolicy));
+
+    const busy = !!state.busy;
+    const problem = accessGroupProblem({ name });
+    const sameIds = (a, b) => [...new Set(a)].sort().join("\n") === [...new Set(b)].sort().join("\n");
+    const dirty = isNew
+      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length || dataChanged)
+      : Boolean(
+          name.trim() !== savedName.trim()
+          || !companySameTools(picked, savedTools)
+          || !sameIds(pickedMembers, savedMembers)
+          || (labels.length > 0 && !sameIds(pickedLabels, savedLabels))
+          || dataChanged,
+        );
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+
+    const backTo = prefill?.backTo ?? {};
+    const toggleId = (list, setList, id) => {
+      if (busy) return;
+      setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
+    };
+    const chooseDataMode = (mode) => {
+      if (busy) return;
+      setDataDraft(mode === "inherit" ? null : mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas });
+    };
+    const toggleArea = (areaId) => {
+      if (busy) return;
+      const next = pickedAreas.includes(areaId) ? pickedAreas.filter((item) => item !== areaId) : [...pickedAreas, areaId];
+      setDataDraft({ all: false, areas: next });
+    };
+
+    const save = async () => {
+      if (problem) return;
+      const dataChange = dataChanged ? (currentData ?? { inherit: true }) : undefined;
+      const clearDirectMembers = isNew && Array.isArray(prefill?.clearDirectMembers)
+        ? prefill.clearDirectMembers.filter((uid) => pickedMembers.includes(uid))
+        : [];
+      const res = await store.saveTeam(businessId, {
+        ...(team ? { groupId: team.groupId } : {}),
+        name: name.trim(),
+        ...picked,
+        members: pickedMembers,
+        ...(labels.length ? { labels: pickedLabels } : {}),
+        ...(dataChange ? { dataAccess: dataChange } : {}),
+        ...(clearDirectMembers.length ? { clearDirectMembers } : {}),
+      });
+      if (res.ok || res.created) open(backTo, { keepNotice: true });
+    };
+
+    const remove = async () => {
+      if (!team) return;
+      const res = await store.saveTeam(businessId, { groupId: team.groupId, remove: true });
+      if (res.ok) open({}, { keepNotice: true });
+    };
+
+    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
+    const areaGroups = accessAreasBySource(dataAccess?.areas);
+    const nothingPicked = accessNothingPicked(dataMode, pickedAreas, "this team");
+
+    return h(ui.Stack, { gap: 4 },
+      h(Problem, { state }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "Team name",
+          description: "For example Sales, Marketing, or Operations.",
+          trailing: h(ui.Input, { value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
+        })),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Members", subtitle: "People in this team inherit its tool and data access. Agent seats set their own scope." }),
+        members.length
+          ? h(ui.ListGroup, null, ...members.map((m) => h(ui.SelectRow, {
+              key: m.userId,
+              title: m.name,
+              subtitle: m.email !== m.name ? m.email : undefined,
+              picked: pickedMembers.includes(m.userId),
+              pickLabel: `Include ${m.name}`,
+              onPick: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+              onOpen: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+            })))
+          : ui.Line("No active company members yet.")),
+      h(ToolPicker, { title: "Tools this team can use", subtitle: "Added to whatever each person already has.", tools, value: picked, onChange: setPicked, disabled: busy, mine }),
+      labels.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Job labels", subtitle: "Reviews from jobs with these labels route to this team." }),
+            h(ui.ListGroup, null, ...labels.map((label) => h(ui.SelectRow, {
+              key: label.labelId,
+              title: label.name,
+              picked: pickedLabels.includes(label.labelId),
+              pickLabel: `Include ${label.name}`,
+              onPick: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+              onOpen: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+            }))))
+        : null,
+      dataAccess?.enabled
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Data areas", subtitle: "Narrow which data areas this team's members and agents can read." }),
+            h(ui.ChoiceCards, {
+              label: "Team data areas",
+              value: dataMode,
+              disabled: busy,
+              onChange: chooseDataMode,
+              options: [
+                { id: "inherit", title: "Company default", description: "Follow the company's default data areas." },
+                ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Read every classified and unclassified area." }] : []),
+                { id: "areas", title: "Selected areas only", description: "Pick the specific areas this team can read." },
+              ],
+            }),
+            dataMode === "areas"
+              ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
+                  ...src.areas.map((area) => {
+                    const allowedArea = accessCanGrantArea(ownAccess, area.id);
+                    return h(ui.SelectRow, {
+                      key: area.id,
+                      title: area.label,
+                      subtitle: allowedArea ? undefined : "Not in your own data access",
+                      quiet: !allowedArea,
+                      picked: pickedAreas.includes(area.id),
+                      pickLabel: `Allow ${area.label}`,
+                      onPick: () => { if (allowedArea) toggleArea(area.id); },
+                      onOpen: () => { if (allowedArea) toggleArea(area.id); },
+                    });
+                  }))))
+              : null)
+        : null,
+      dataAccess?.enabled && nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
+      problem ? ui.ErrorLine(problem) : null,
+      confirmDelete && team
+        ? h(ui.Notice, { title: `Remove ${team.name}?` },
+            h(ui.Stack, { gap: 2 },
+              ui.Line("Members keep their own role and direct tool grants, but lose access that came only from this team."),
+              h(ui.Actions, null,
+                small("Remove team", remove, { variant: "destructive", loading: state.busy === `remove-team:${team.groupId}`, disabled: busy }),
+                small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
+        : h(ui.Actions, null,
+            small(isNew ? "Create team" : "Save team", save, { variant: "prominent", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
+            small("Cancel", () => open(backTo), { variant: "ghost", disabled: busy }),
+            !isNew ? small("Remove team", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
   }
 
   function Invite({ businessId, state, list, request, open, onDraft }) {
@@ -292,6 +488,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       && removePick.memberIds.every((id, idx) => id === activeRemoveIds[idx]),
     );
     const tools = companyMemberTools(state.access, inspected.userId);
+    const knownTools = companyTools(state.access);
+    const personTeams = companyPersonTeams(state.access, inspected.userId);
+    const ownSelection = companyOwnTools(state.access, inspected.userId);
+    const ownPicked = companyToolSelection(ownSelection, knownTools);
+    const canNameOwnTeam = ownPicked.all === false && ownPicked.allowed.length > 0 && Boolean(inspected.userId);
     const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
     const showLegacyTools = !inspected.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
     React.useEffect(() => {
@@ -379,6 +580,24 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
         h(ui.Actions, null, small("Change tools and data", () => open({ person: inspected.id, view: "tools" })))),
+      inspected.leaving || (!personTeams.length && !canNameOwnTeam) ? null : h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Teams", subtitle: person.you ? "Teams that grant you tool and data access." : "Teams that grant them tool and data access." }),
+        personTeams.length
+          ? h(ui.ListGroup, null, ...personTeams.map((team) => h(ui.SelectRow, {
+              key: team.groupId,
+              avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: team.name }),
+              title: team.name,
+              subtitle: companyToolWords(team, knownTools),
+              meta: h(ui.Chip, { label: "Manage" }),
+              onOpen: () => open({ team: team.groupId }),
+            })))
+          : null,
+        canNameOwnTeam
+          ? h(ui.Actions, null, small("Name this team", () => open({
+              view: "new-team",
+              prefill: { members: [inspected.userId], tools: ownPicked, clearDirectMembers: [inspected.userId], backTo: { person: person.id } },
+            }), { disabled: busy }))
+          : null),
       next || removing ? null : h(Problem, { state }),
       !person.editable || person.onlyAdmin ? null : removing
         ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${removeTargetText} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
@@ -410,17 +629,29 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
 
   function AgentDetail({ businessId, state, agent, open, onDraft }) {
     const tools = companyTools(state.access);
+    const teams = accessGroupsList(state.access);
     const saved = companyToolSelection(agent.tools, tools);
     const [toolDraft, setTools] = React.useState(null);
+    const [presetNote, setPresetNote] = React.useState(null);
     const [removing, setRemoving] = React.useState(false);
     const chosen = toolDraft ?? saved;
     const changed = !companySameTools(chosen, saved);
     const busy = !!state.busy;
     const mine = companyMyLevels(state.access, viewerEmail, staff);
     React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    const applyTeamPreset = (teamId) => {
+      const team = teams.find((t) => t.groupId === teamId);
+      if (!team) return;
+      const { tools: normalized, skippedReportsOnly, cappedByMine } = companyAgentTeamPreset(team, tools, mine);
+      const notes = [];
+      if (skippedReportsOnly.length) notes.push(`Reports-only tools aren't copied to agent seats (${skippedReportsOnly.join(", ")} skipped).`);
+      if (cappedByMine.length) notes.push(`Some tools were capped to your own access (${cappedByMine.join(", ")}).`);
+      setPresetNote(notes.length ? notes.join(" ") : null);
+      setTools(normalized);
+    };
     const save = async () => {
       const result = await store.setAgentTools(businessId, agent, chosen);
-      if (result.ok) setTools(null);
+      if (result.ok) { setPresetNote(null); setTools(null); }
     };
     const removeSeat = async () => {
       const result = await store.unseatAgent(businessId, agent);
@@ -433,11 +664,27 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         status: h(ui.SignalPill, { tone: agent.inEffect ? "ready" : "off" }, agent.worksFor === "team" ? "Team seat" : "Person agent"),
         detail: [agent.worksFor === "team" ? "Dedicated team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
       }),
-      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
+      teams.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.Group, null, h(ui.Row, {
+              title: "Copy a team's tools",
+              description: "An agent holds one tool scope. Pick a team to apply its tools here.",
+              trailing: h(ui.Pill, {
+                label: "Copy a team's tools",
+                value: "",
+                placeholder: "Choose a team",
+                disabled: busy,
+                options: teams.map((t) => ({ id: t.groupId, label: t.name })),
+                onChange: applyTeamPreset,
+              }),
+            })),
+            presetNote ? ui.Line(presetNote) : null)
+        : null,
+      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: (next) => { setPresetNote(null); setTools(next); }, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
         h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
-        small("Cancel", () => setTools(null), { variant: "ghost", disabled: busy })) : null,
+        small("Cancel", () => { setPresetNote(null); setTools(null); }, { variant: "ghost", disabled: busy })) : null,
       agent.seated ? (removing
         ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
             loading: state.busy === `unseat:${agent.agentKey}`, onYes: removeSeat, onNo: () => { store.dismiss(businessId); setRemoving(false); } })
@@ -482,6 +729,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const shared = { businessId, state, list, open, openExternal };
     const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
     if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
+    if (place.view === "new-team") return h(TeamForm, { key: "new-team", businessId, state, team: null, prefill: place.prefill ?? null, open, onDraft });
+    if (place.team) {
+      const team = accessGroupsList(state.access).find((g) => g.groupId === place.team);
+      return team ? h(TeamForm, { key: team.groupId, businessId, state, team, open, onDraft }) : gone("This team no longer exists");
+    }
     if (place.request) {
       const request = companyPending(state.requests).find((r) => r.id === place.request);
       return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
@@ -522,8 +774,16 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       return () => registerCommands(null);
     }, [registerCommands, place, draft]);
     const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
-    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent
-      ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
+      ? {
+          title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
+          ...(place.person && place.view === "tools"
+            ? { back: "Person", to: { person: place.person } }
+            : place.view === "new-team" && place.prefill?.backTo
+              ? { back: "Back", to: place.prefill.backTo }
+              : { back: "People", to: {} }),
+        }
+      : null;
     const ready = !!state.access?.binding, notice = state.notice;
     const email = companyEmail(viewerEmail);
     const myAccess = staff && manage && email && !state.error && !inside && section === "people"

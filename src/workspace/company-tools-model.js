@@ -51,6 +51,64 @@ const companyLevelOf = (value, tool) => {
 /** Tools in a choice that go further than the Admin's own. A choice is saved whole, so Platform Control refuses it while one is there. */
 export const companyBeyondMine = (value, tools, mine) => !mine ? [] : (tools ?? []).filter((tool) => toolsLevel(value, tool.id) > mine(tool.id));
 
+/** Copies a named team's tools into a single agent-seat tool scope.
+ * Fails closed: drops reports-only (`warehouseOnly`) tools because agent tool caps cannot represent them,
+ * and caps or drops anything above the signed-in Admin's own levels (`mine`). */
+export function companyAgentTeamPreset(team, tools, mine = null) {
+  const known = Array.isArray(tools) ? tools : [];
+  const labelOf = (id) => known.find((t) => t.id === id)?.label ?? id;
+  const preset = companyToolSelection(team, known);
+  const skippedReportsOnly = [];
+  const cappedByMine = [];
+  if (preset.all) {
+    if (!mine) {
+      return { tools: { all: true, allowed: [], readOnly: [], warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+    }
+    const allowed = [];
+    const readOnly = [];
+    for (const tool of known) {
+      const myLevel = mine(tool.id);
+      const teamLevel = tool.provider === COMPANY_FINANCE ? 2 : 3;
+      if (myLevel === 1) {
+        skippedReportsOnly.push(tool.label);
+        continue;
+      }
+      if (myLevel < 2) {
+        cappedByMine.push(tool.label);
+        continue;
+      }
+      const level = Math.min(teamLevel, myLevel);
+      if (level < teamLevel) cappedByMine.push(tool.label);
+      allowed.push(tool.id);
+      if (level === 2) readOnly.push(tool.id);
+    }
+    return { tools: { all: false, allowed, readOnly, warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+  }
+  const warehouseSet = new Set(preset.warehouseOnly ?? []);
+  const readOnlySet = new Set(preset.readOnly ?? []);
+  const allowed = [];
+  const readOnly = [];
+  for (const id of preset.allowed ?? []) {
+    if (warehouseSet.has(id)) {
+      skippedReportsOnly.push(labelOf(id));
+      continue;
+    }
+    const tool = known.find((t) => t.id === id);
+    const teamLevel = readOnlySet.has(id) || tool?.provider === COMPANY_FINANCE ? 2 : 3;
+    const myLevel = mine ? mine(id) : 3;
+    if (myLevel < 2) {
+      if (myLevel === 1) skippedReportsOnly.push(labelOf(id));
+      else cappedByMine.push(labelOf(id));
+      continue;
+    }
+    const level = Math.min(teamLevel, myLevel);
+    if (level < teamLevel) cappedByMine.push(labelOf(id));
+    allowed.push(id);
+    if (level === 2) readOnly.push(id);
+  }
+  return { tools: { all: false, allowed, readOnly, warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+}
+
 /** What a person's groups already give them for one tool, in words, or null. */
 export function companyThroughGroups(groups, tool) {
   const giving = groups.map((group) => ({ name: group.name, level: toolsLevel(group, tool.id) })).filter((group) => group.level);

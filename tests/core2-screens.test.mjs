@@ -14,6 +14,7 @@ import {
   workspaceCan,
   workspaceCanSee,
   workspaceBusinesses,
+  workspaceSession,
   moneyMapAccess,
   toolsPermissions,
   dataPermissions,
@@ -32,8 +33,8 @@ writeFileSync(
 );
 const internal = await import(pathToFileURL(copy));
 
-test("CORE_CONTRACT is 2 and normalizeScreens distinguishes missing vs empty server screens", () => {
-  assert.equal(CORE_CONTRACT, 2);
+test("CORE_CONTRACT is 3 and normalizeScreens distinguishes missing vs empty server screens", () => {
+  assert.equal(CORE_CONTRACT, 3);
   assert.equal(normalizeScreens(undefined), null);
   assert.equal(normalizeScreens(null), null);
   assert.equal(normalizeScreens([]), null);
@@ -150,19 +151,39 @@ test("no business picked yet uses the union of all views across screens", () => 
   assert.equal(screenUnionViews({ kind: "customer" }), null);
 });
 
-test("bootstrap without screens keeps legacy local visibility and permission rules", () => {
+test("bootstrap without screens fails closed across every visibility and permission helper (2f)", () => {
   const legacyCustomer = {
     kind: "customer",
     email: "pat@example.com",
-    businesses: [{ businessId: "biz-a", status: "active", admin: true, permissions: ["connections:manage", "data:view"] }],
+    businesses: [{ businessId: "biz-a", status: "active", admin: true, buildAgents: true, permissions: ["connections:manage", "data:view", "business:manage", "users:manage", "work:request", "money-map:view", "money-map:edit"] }],
   };
-  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "jobs"), true);
-  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "tools"), false, "UNRELEASED_VIEWS still applies when server omits screens");
-  assert.deepEqual(toolsPermissions(legacyCustomer, "biz-a"), { view: true, manage: true, people: true });
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a"), false);
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "jobs"), false);
+  assert.equal(workspaceCanSee(legacyCustomer, "biz-a", "tools"), false);
+  assert.equal(workspaceCan(legacyCustomer, "biz-a", "connections:manage"), false);
+  assert.deepEqual(toolsPermissions(legacyCustomer, "biz-a"), { view: false, manage: false, people: false });
+  assert.deepEqual(dataPermissions(legacyCustomer, "biz-a"), { loading: false, places: false, manage: false, staff: false });
+  assert.deepEqual(numbersPermissions(legacyCustomer, "biz-a"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(companyPermissions(legacyCustomer, "biz-a"), { staff: false, brand: false });
+  assert.deepEqual(jobsAccess(legacyCustomer, "biz-a"), { staff: false, manage: false, create: false, run: false, people: false, email: "pat@example.com" });
+  assert.deepEqual(internal.contextSourcePermissions(legacyCustomer, "biz-a"), { view: false, connect: false });
+  assert.equal(moneyMapAccess(legacyCustomer, "biz-a"), null);
+  assert.deepEqual(bindingViewerOf(legacyCustomer, "biz-a"), { email: "pat@example.com", name: null, staff: false, admin: false, canBuild: false });
+  assert.deepEqual(bindingViewerOf(legacyCustomer), { email: "pat@example.com", name: null, staff: false, admin: false, canBuild: false });
 
-  const legacyStaff = { kind: "staff", email: "ops@black4.example" };
-  assert.equal(workspaceCanSee(legacyStaff, "biz-a", "tools"), true);
-  assert.deepEqual(toolsPermissions(legacyStaff, "biz-a"), { view: true, manage: true, people: true });
+  const legacyStaff = { kind: "staff", email: "ops@black4.example", businessPermissions: { "biz-a": ["money-map:view", "money-map:edit"] } };
+  assert.equal(workspaceCanSee(legacyStaff, "biz-a"), false);
+  assert.equal(workspaceCanSee(legacyStaff, "biz-a", "tools"), false);
+  assert.equal(workspaceCan(legacyStaff, "biz-a", "connections:manage"), false);
+  assert.deepEqual(toolsPermissions(legacyStaff, "biz-a"), { view: false, manage: false, people: false });
+  assert.deepEqual(dataPermissions(legacyStaff, "biz-a"), { loading: false, places: false, manage: false, staff: true });
+  assert.deepEqual(numbersPermissions(legacyStaff, "biz-a"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(companyPermissions(legacyStaff, "biz-a"), { staff: true, brand: false });
+  assert.deepEqual(jobsAccess(legacyStaff, "biz-a"), { staff: true, manage: false, create: false, run: false, people: false, email: "ops@black4.example" });
+  assert.deepEqual(internal.contextSourcePermissions(legacyStaff, "biz-a"), { view: false, connect: false });
+  assert.equal(moneyMapAccess(legacyStaff, "biz-a"), null);
+  assert.deepEqual(bindingViewerOf(legacyStaff, "biz-a"), { email: "ops@black4.example", name: null, staff: true, admin: false, canBuild: false });
+  assert.deepEqual(bindingViewerOf(legacyStaff), { email: "ops@black4.example", name: null, staff: true, admin: false, canBuild: false });
 });
 
 const textOf = (node) => {
@@ -277,4 +298,214 @@ test("bootstrap wires screens into Core, enforces them in black4App.openWorkspac
   assert.equal(handle.openWorkspace({ businessId: "biz-a", tab: "tools" }), true);
   assert.equal(handle.openWorkspace({ businessId: "biz-a", tab: "company" }), false);
   assert.equal(opened.length, 1);
+});
+
+test("workspaceSession distinguishes missing screens from valid empty {} and retries bootstrap on reload", async (t) => {
+  for (const kind of ["customer", "staff"]) {
+    let currentAccount = { kind, email: "pat@example.com" }; // missing screens (e.g. bootstrap failed, whoami succeeded)
+    const listeners = new Set();
+    let renewals = 0;
+    const scope = workspaceSession({
+      ctx: { relay: { snapshot: () => ({ origin: "https://acme.communities.buzz.xyz" }), subscribe: () => () => {} } },
+      account: () => currentAccount,
+      listen: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+      list: async () => [{ businessId: "biz-a", name: "Acme", status: "active", buzzCommunity: { host: "acme.communities.buzz.xyz" } }],
+      renew: () => { renewals += 1; },
+    });
+    t.after(() => scope.dispose());
+
+    assert.equal(scope.snapshot().member, false, `${kind}: missing screens stays closed`);
+    assert.equal(scope.snapshot().missingScreens, true, `${kind}: missing screens is flagged`);
+    assert.equal(scope.snapshot().current, null);
+    assert.deepEqual(scope.snapshot().choices, []);
+    assert.equal(renewals, 0);
+
+    scope.reload();
+    assert.equal(renewals, 1, `${kind}: reload triggers a bootstrap/renewal retry when screens are missing`);
+
+    // Valid empty {} is distinct: access stays closed, missingScreens is false, reload makes zero renewal calls.
+    currentAccount = { kind, email: "pat@example.com", screens: {} };
+    for (const fn of listeners) fn();
+    assert.equal(scope.snapshot().member, false, `${kind}: valid empty {} stays closed`);
+    assert.equal(scope.snapshot().missingScreens, false, `${kind}: valid empty {} is not missingScreens`);
+    scope.reload();
+    assert.equal(renewals, 1, `${kind}: reload on valid empty {} makes zero renewal calls`);
+
+    // Supplying screens restores the business cleanly.
+    currentAccount = { kind, email: "pat@example.com", screens: { "biz-a": { views: ["jobs"], can: [] } } };
+    for (const fn of listeners) fn();
+    await settle(10);
+    assert.equal(scope.snapshot().member, true, `${kind}: supplied screens restores access`);
+    assert.equal(scope.snapshot().missingScreens, false);
+    assert.equal(scope.snapshot().current?.businessId, "biz-a");
+  }
+});
+
+test("failed bootstrap followed by whoami stays closed, offers a bootstrap retry, restores the business, and keeps valid {} distinct", async (t) => {
+  const findButton = (node, label) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) { for (const child of node) { const found = findButton(child, label); if (found) return found; } return null; }
+    if (typeof node.type === "function") return findButton(node.type(node.props), label);
+    const props = node.props ?? {};
+    if (typeof props.onClick === "function" && textOf(node).includes(label)) return props.onClick;
+    return findButton(node.children ?? props.children, label);
+  };
+
+  for (const kind of ["customer", "staff"]) {
+    const { apply, signInStore } = await freshPlugin();
+    const biz = { businessId: "biz-a", name: "Acme", status: "active", buzzCommunity: { host: "acme.communities.buzz.xyz" } };
+    const viewer = { kind, email: kind === "staff" ? "ops@black4.example" : "pat@example.com", businesses: [biz] };
+    const authkit = fakeAuthKit();
+    const mcp = fakeMcp(authkit, {
+      answer: (message) => {
+        if (message.method === "tools/list") {
+          return {
+            result: {
+              tools: [
+                { name: "whoami", description: "whoami", inputSchema: { type: "object" } },
+                { name: "list_businesses", description: "list_businesses", inputSchema: { type: "object" } },
+              ],
+            },
+          };
+        }
+        if (message.params?.name === "whoami") {
+          return { result: { content: [{ type: "text", text: JSON.stringify({ data: viewer }) }] } };
+        }
+        if (message.params?.name === "list_businesses") {
+          return { result: { content: [{ type: "text", text: JSON.stringify({ data: { businesses: [biz] } }) }] } };
+        }
+        return { result: { content: [{ type: "text", text: "{}" }] } };
+      },
+    });
+    const net = https({ authkit, mcp });
+    let bootCalls = 0;
+    let bootMode = "fail"; // "fail" -> "empty" -> "ready"
+    const request = async (input) => {
+      const pathname = new URL(input.url).pathname;
+      if (pathname === "/api/v1/client/bootstrap") {
+        bootCalls += 1;
+        if (bootMode === "fail") {
+          return { status: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "temporary_outage" }) };
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            viewer: { data: viewer },
+            businesses: { data: { businesses: [biz] } },
+            screens: bootMode === "empty" ? {} : { "biz-a": { views: ["jobs", "tools"], can: ["connections:view", "money-map:view"] } },
+            plugin: { oldest: CORE_CONTRACT },
+            reviewQueue: null,
+          }),
+        };
+      }
+      return net.request(input);
+    };
+    await signInStore.save(authkit.issue().refresh_token);
+    let workspacePage = null;
+    let sidebarCard = null;
+    let cleanup = null;
+    const provided = new Map();
+    const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
+    const ctx = {
+      pluginOwner: { id: "ai.black4" },
+      react: {
+        createElement: h,
+        Fragment: ({ children }) => children,
+        useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+        useReducer: (r, init) => [init, () => {}],
+        useEffect: () => {},
+        useLayoutEffect: () => {},
+        useMemo: (fn) => fn(),
+        useRef: (v) => ({ current: v }),
+        useSyncExternalStore: (_sub, snap) => snap(),
+        useId: (() => { let n = 0; return () => `id-${++n}`; })(),
+        Component: class {},
+      },
+      agents: { snapshot: () => ({ running: [] }), addTool: () => () => {}, register: () => {} },
+      relay: { snapshot: () => ({ status: "ready", origin: "https://acme.communities.buzz.xyz", viewer: "a".repeat(64), session: {} }), subscribe: () => () => {} },
+      settingsCards: { register: () => {} },
+      pages: {
+        register: (entry) => { if (entry?.id === "workspace") workspacePage = entry; },
+        snapshot: () => [{ pluginId: "ai.black4", id: "black4-agents" }],
+        subscribe: () => () => {},
+      },
+      panels: { register: () => {} },
+      conversation: { registerLink: () => {}, registerLinkPreview: () => {}, registerAccessory: () => {}, registerMessageAction: () => {} },
+      reflect: {
+        get: (name) => (
+          name === "navigation" ? { snapshot: () => ({ entry: null }), open: () => true }
+            : name === "sidebarSections" ? { registerCard: (entry) => { sidebarCard = entry; return () => {}; } }
+            : null
+        ),
+      },
+      provide: (name, value) => { provided.set(name, value); return () => provided.delete(name); },
+      browser: { available: true, View: "browser-view" },
+      effect: (fn) => { const off = fn(); if (off) cleanup = cleanup ? ((a, b) => () => { b(); a(); })(cleanup, off) : off; },
+      host: { request },
+    };
+    apply(ctx);
+    t.after(() => cleanup?.());
+    await settle(25);
+
+    // Connected via whoami, but bootstrap failed -> missing screens, fail closed, retry offered.
+    assert.equal(bootCalls, 1, `${kind}: initial bootstrap attempted once`);
+    const bridge = provided.get("black4App");
+    const handle = bridge.attach({ pluginId: "ai.black4.money-map", version: 2 });
+    t.after(() => handle.dispose());
+    assert.equal(handle.snapshot().activeBusinessId, null, `${kind}: no business opens without screens`);
+    assert.equal(handle.openWorkspace({ businessId: "biz-a", tab: "jobs" }), false, `${kind}: bridge refuses workspace open`);
+
+    const Row = (props) => h("row", props, props.label);
+    const cardTree = sidebarCard.component({ Row, target: null, open: () => {} });
+    const cardText = textOf(cardTree);
+    assert.match(cardText, /Screens unavailable/, `${kind}: sidebar shows Screens unavailable`);
+    assert.doesNotMatch(cardText, /Team Agents|Jobs|Tools/, `${kind}: sidebar exposes no business tabs or roster`);
+
+    const failTree = workspacePage.component({ route: { params: { tab: "jobs" } } });
+    const failText = textOf(failTree);
+    assert.match(failText, /Could not load your Black 4 screens\./, `${kind}: Workspace explains missing screens`);
+    assert.doesNotMatch(failText, /isn't connected to your business/, `${kind}: does not blame community connection`);
+    const retryClick = findButton(failTree, "Retry");
+    assert.equal(typeof retryClick, "function", `${kind}: offers a retry button for missing screens`);
+
+    // Retry while server returns valid empty {} -> distinct from missing screens, stays closed, no retry button.
+    bootMode = "empty";
+    retryClick();
+    await settle(25);
+    assert.equal(bootCalls, 2, `${kind}: clicking Retry calls bootstrap again`);
+    assert.equal(handle.snapshot().activeBusinessId, null, `${kind}: valid empty {} stays closed`);
+    const emptyTree = workspacePage.component({ route: { params: { tab: "jobs" } } });
+    const emptyText = textOf(emptyTree);
+    assert.match(emptyText, /This community isn't connected to your business/, `${kind}: valid empty {} shows unconnected state`);
+    assert.doesNotMatch(emptyText, /Could not load your Black 4 screens\./, `${kind}: valid empty {} is distinct from missing screens`);
+    assert.equal(findButton(emptyTree, "Retry"), null, `${kind}: valid empty {} offers no bootstrap retry`);
+
+    // Fresh retry from missing screens to populated screens restores the exact business.
+    bootMode = "fail";
+    // Simulate a second failed bootstrap reconnect, then retry to ready:
+    const { apply: apply2, signInStore: store2 } = await freshPlugin();
+    await store2.save(authkit.issue().refresh_token);
+    let page2 = null;
+    let cleanup2 = null;
+    const provided2 = new Map();
+    const ctx2 = {
+      ...ctx,
+      pages: { ...ctx.pages, register: (entry) => { if (entry?.id === "workspace") page2 = entry; } },
+      provide: (name, value) => { provided2.set(name, value); return () => provided2.delete(name); },
+      effect: (fn) => { const off = fn(); if (off) cleanup2 = cleanup2 ? ((a, b) => () => { b(); a(); })(cleanup2, off) : off; },
+    };
+    apply2(ctx2);
+    t.after(() => cleanup2?.());
+    await settle(25);
+    const retryToReady = findButton(page2.component({ route: { params: { tab: "jobs" } } }), "Retry");
+    assert.equal(typeof retryToReady, "function");
+    bootMode = "ready";
+    retryToReady();
+    const handle2 = provided2.get("black4App").attach({ pluginId: "ai.black4.money-map", version: 2 });
+    t.after(() => handle2.dispose());
+    for (let i = 0; i < 40 && !handle2.snapshot().activeBusinessId; i++) await settle(5);
+    assert.equal(handle2.snapshot().activeBusinessId, "biz-a", `${kind}: bootstrap retry restores the exact business`);
+    assert.equal(handle2.openWorkspace({ businessId: "biz-a", tab: "tools" }), true, `${kind}: restored screens unlock allowed tab`);
+  }
 });

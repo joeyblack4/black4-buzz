@@ -326,3 +326,26 @@ test("companyAccessStore loadLog ignores stale out-of-order person filter respon
   assert.deepEqual(store.stateOf("alpine").log.map((e) => e.id), ["new"]);
   assert.equal(store.stateOf("alpine").logPerson, "u2");
 });
+
+test("choosing selected areas with nothing picked says that nobody can read any data", async () => {
+  const answers = (policies) => companyAccessStore(async (name) => name === "list_customer_access"
+    ? { businessId: "alpine", memberships: [], invitations: [], toolAccess: { tools: [], groups: [{ groupId: "g1", name: "Sales", all: false, allowed: [], members: [] }] } }
+    : name === "get_data_access"
+      ? { businessId: "alpine", enabled: true, ownAccess: { all: true, areas: [] }, areas: [{ id: "shopify.sales", source: "shopify", sourceLabel: "Shopify", label: "Orders & sales" }], policies, resources: [] }
+      : {});
+  const shows = async (policies, place) => {
+    const store = answers(policies);
+    await store.load("alpine");
+    const react = makeReact();
+    return textOf(renderTree(companyAccessScreens(react, store, { manage: true, canTimezone: true }).View({ businessId: "alpine", place: { section: "access", ...place }, open: () => {}, onDraft: () => {} })));
+  };
+  const rule = (subject, areas) => [{ id: "p1", subject, selection: { all: false, areas } }];
+  const company = { kind: "company" }, group = { kind: "group", groupId: "g1" };
+  assert.match(await shows(rule(company, []), { view: "data-default" }), /Nothing is picked, so people without a rule of their own can't read any data\./);
+  assert.match(await shows(rule(group, []), { group: "g1" }), /Nothing is picked, so this group can't read any data\./);
+  for (const [policies, place] of [[rule(company, ["shopify.sales"]), { view: "data-default" }], [[], { view: "data-default" }], [rule(group, ["shopify.sales"]), { group: "g1" }], [[], { group: "g1" }]]) {
+    const text = await shows(policies, place);
+    assert.match(text, /data areas|default data access/i);
+    assert.doesNotMatch(text, /Nothing is picked/);
+  }
+});

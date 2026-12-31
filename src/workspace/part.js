@@ -7,9 +7,8 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
-/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
- * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
+/** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
+const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -247,28 +246,12 @@ function workspaceHost(input) {
 // for each business, including for administrators and staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (typeof businessId !== "string" || !businessId.trim()) return null;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const grants = entry?.can;
-    if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
-    if (grants.includes("money-map:edit")) return "edit";
-    if (grants.includes("money-map:view")) return "view";
-    return null;
-  }
-  let grants;
-  if (account?.kind === "staff") {
-    const byId = account.businessPermissions;
-    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
-    grants = byId[businessId];
-  } else {
-    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
-    const rows = account.businesses.filter(row => row?.businessId === businessId);
-    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-    grants = rows[0].permissions;
-  }
-  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
-  return grants.includes("money-map:edit") ? "edit" : "view";
+  const entry = screenEntry(account, businessId);
+  const grants = entry?.can;
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
+  if (grants.includes("money-map:edit")) return "edit";
+  if (grants.includes("money-map:view")) return "view";
+  return null;
 }
 
 function requireMoneyMapAccess(account, businessId, name) {
@@ -276,23 +259,6 @@ function requireMoneyMapAccess(account, businessId, name) {
   if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
     throw Object.assign(new Error("You don’t have permission for this Business Map action."), { code: "forbidden" });
   }
-}
-
-/** Navigation policy for a selected business. The API authorizes each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
-  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
-  if (view === "money-map") return false;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const views = Array.isArray(entry?.views) ? entry.views : [];
-    if (!views.length) return false;
-    return view == null ? true : views.includes(view);
-  }
-  if (!businessId) return false;
-  if (account?.kind === "staff") return true;
-  if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
-  const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
 /** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
@@ -308,7 +274,7 @@ export function workspaceBusinesses(rows, account, origin) {
   const live = all.filter(b => b.status !== "retired");
   const host = workspaceHost(origin);
   const allowed = b => workspaceCanSee(account, b.businessId);
-  const visible = hasServerScreens(account) ? live.filter(allowed) : live;
+  const visible = live.filter(allowed);
   // The shared staff relay intentionally has no customer binding. Default
   // only the local view, and only to our own record from the signed-in list.
   if (host === "black4.communities.buzz.xyz") {
@@ -325,7 +291,7 @@ export function workspaceBusinesses(rows, account, origin) {
   // open an unbound business for this visit, never over a known mapping.
   const choices = !host || all.some(matches) ? [] : live.filter(b =>
     b.buzzCommunity == null && (!b.status || b.status === "active") && allowed(b)
-    && !account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired")));
+    && !(Array.isArray(account?.businesses) && account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired"))));
   return { current: null, choices };
 }
 
@@ -333,7 +299,7 @@ export function workspaceBusinesses(rows, account, origin) {
 const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
 
 /** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
-export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, retryScreens = renew, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -368,12 +334,28 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person)
-      ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
-      : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [], all: [] };
+    const missingScreens = Boolean(person) && !hasServerScreens(person);
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(biz => workspaceCanSee(person, biz));
+    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [], all: [] };
     emit();
-    if (!member) return;
+    if (!member) {
+      if (force && missingScreens) {
+        state = { ...state, retrying: true };
+        emit();
+        const done = () => {
+          if (id === epoch && !stopped && state.retrying) {
+            state = { ...state, retrying: false };
+            emit();
+          }
+        };
+        try {
+          void Promise.resolve(retryScreens()).then(done, done);
+        } catch {
+          done();
+        }
+      }
+      return;
+    }
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
@@ -419,7 +401,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint",
+  "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
@@ -590,7 +572,7 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect, retryScreens: options.retryBootstrap ?? options.reconnect,
     busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
@@ -601,7 +583,7 @@ export function installWorkspace(ctx, options) {
     const name = business?.name?.trim();
     return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
-  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
+  const workspaceHeading = s => limited(s) || s.missingScreens ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -687,14 +669,16 @@ export function installWorkspace(ctx, options) {
       };
       const changes = changeMarks(scopedSync);
       const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
-      // A key goes to the business on screen only, the same as every other change here.
-      const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
+      // A key or Buzz invite goes to the business on screen only, the same as every other change here.
+      const scopedClient = (fn) => typeof fn !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
         here();
-        const answer = await options.toolKey(businessId, ...rest);
+        const answer = await fn(businessId, ...rest);
         here();
         return answer;
       };
+      const toolKey = scopedClient(options.toolKey);
+      const replaceBuzzInvite = scopedClient(options.replaceBuzzInvite);
       const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
       // Tools lists who can use each one, so it reads people again once they change here.
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
@@ -702,7 +686,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), buzz: companyBuzzStore(invoke, { replaceInvite: replaceBuzzInvite }), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -938,7 +922,7 @@ export function installWorkspace(ctx, options) {
     const counts = { // The same number the Waiting filter shows.
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
-      reports: reports.unreadCount(businessId),
+      reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
     const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
@@ -975,7 +959,7 @@ export function installWorkspace(ctx, options) {
   function Card({ Row, target: conversation, open }) {
     const s = useScope();
     const rosterReady = () => {
-      if (!s.account || (!s.current && !limited(s))) return false;
+      if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
       if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
@@ -985,16 +969,24 @@ export function installWorkspace(ctx, options) {
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
+      if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : !UNRELEASED_VIEWS.has(id));
+      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
+    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
+      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
+      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
+    // Missing server screens (e.g. bootstrap failed transiently after connect): keep
+    // access closed and offer a single entry to the Workspace retry screen.
+    if (s.missingScreens) {
+      return h(React.Fragment, null,
+        h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
+        pageRow("guide", "How it works", "list"));
+    }
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
     if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
       choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
-    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
-      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
-      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
       limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
@@ -1025,10 +1017,12 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
+      if (tab === "context" && editing(s)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -1065,7 +1059,7 @@ export function installWorkspace(ctx, options) {
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
-        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
+        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
           staff: s.staff, canRequestWork: jobAccess.run,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),
@@ -1089,7 +1083,8 @@ export function installWorkspace(ctx, options) {
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
           details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }) } }).CompanyView,
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -1223,7 +1218,7 @@ export function installWorkspace(ctx, options) {
     }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
@@ -1231,9 +1226,11 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        // An old tab or link can still ask for a screen this person doesn't have yet.
-        const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
+        // An old tab or link can still ask for a screen the server hasn't opened for this person in Buzz yet.
+        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+        const unreleased = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, unreleased
           ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
@@ -1269,7 +1266,8 @@ export function installWorkspace(ctx, options) {
       }
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
-      h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
+      h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })
+        : s.missingScreens ? h(ui.Failure, { message: "Could not load your Black 4 screens.", retry: scope.reload })
         : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })
         : s.choices.length ? h(BusinessPicker, { s })
         : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
@@ -1449,7 +1447,7 @@ export function installWorkspace(ctx, options) {
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
-      const subtitle = choice?.name || sole?.name || (!ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,
@@ -1520,7 +1518,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

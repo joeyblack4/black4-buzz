@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
 import { settle } from "./fakes.mjs";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates, numbersThings, numbersCounts, recordText, recordLine, recordFacts } from "../plugins/black4/plugin.js";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersOwnPeriod, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates, numbersThings, numbersCounts, recordText, recordLine, recordFacts } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
@@ -23,12 +23,13 @@ function rig(answers, options) {
 }
 
 test("reading, answering and disputing each follow their own permission", () => {
-  const may = (permissions) => numbersPermissions({ kind: "customer", businesses: [{ businessId: "larkfield", permissions }] }, "larkfield");
+  const may = (can, kind = "customer") => numbersPermissions({ kind, screens: { larkfield: { views: ["data"], can } } }, "larkfield");
   assert.deepEqual(may(["data:view"]), { view: true, answer: false, dispute: false, records: false });
   assert.deepEqual(may(["data:view", "work:request"]), { view: true, answer: true, dispute: false, records: false });
   assert.deepEqual(may(["work:request", "connections:manage"]), { view: false, answer: false, dispute: false, records: false });
-  assert.deepEqual(numbersPermissions({ kind: "customer", businesses: [{ businessId: "other", admin: true }] }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
-  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: true, answer: true, dispute: true, records: true });
+  assert.deepEqual(numbersPermissions({ kind: "customer", screens: { other: { views: ["data"], can: ["data:view", "business:manage"] } } }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(may(["data:view", "work:request", "connections:manage", "business:manage"], "staff"), { view: true, answer: true, dispute: true, records: true });
+  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
   assert.equal(may(["data:view", "business:manage"]).records, true);
   assert.equal(may(["business:manage"]).records, false);
 });
@@ -231,6 +232,60 @@ test("the list shows each number's figure and change, and its page every day", a
   assert.match(await page.text(), /290 \| 21% \| vs the 30 days before \(240\)/);
   await page.click("See every day");
   assert.match(await page.text(), /Dec 10 \| No data \| Dec 9 \| 10/);
+});
+
+const refused = (message) => Object.assign(new Error(message), { serverCode: "warehouse_request_refused" });
+test("a number that only answers for its own days is read for those, and says so", async () => {
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("commits", null, { type: "sql", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (args.window || args.grain) throw refused("MDW request failed (422): validation: metric 'commits' has no query spec"); return { result: { value: 571, values: [{ value: 571 }], window: null, grain: null, datasets: [{ freshness_as_of: "2026-12-15T08:00:00Z" }], metric: { window: "trailing 7 days", queryable: false } } }; } });
+  const at = (place) => drawn((react) => numbersScreens(react, store, { permissions: { view: true, answer: true, dispute: true } }).NumbersSection, { businessId: "larkfield", place, open() {}, onDraft() {} });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  const list = await at({ section: "numbers" }).text();
+  assert.match(list, /571/); assert.match(list, /Always the last 7 days/); assert.doesNotMatch(list, /couldn't read/i);
+  const page = await at({ section: "numbers", number: "commits" }).text();
+  assert.match(page, /571/); assert.match(page, /Always the last 7 days, whatever period you pick\./);
+  assert.doesNotMatch(page, /Compare with our report|isn't compared yet/, "nothing is offered or said about a period it doesn't follow");
+  assert.equal(named("query_metric").length, 2, "refused once for the period, then asked for its own");
+  await store.setWindow("larkfield", "last_7_days");
+  assert.equal(named("query_metric").length, 3, "asked straight away from then on");
+  assert.deepEqual(["trailing 7 days", "last_30_days", "7 final days (2-day lag)", "current", "latest snapshot", "day", ""].map(numbersOwnPeriod),
+    ["Always the last 7 days", "Always the last 30 days", "Always the last 7 days that are complete", "Always the latest count", "Always the latest count", "Always its own period", "Always its own period"]);
+});
+
+test("a total for days nobody picked is never shown under the picked ones", async () => {
+  // This one can answer for a period, but not for this one. Asked without a period it answers for 30 days.
+  const month = { result: { value: 900, values: [{ value: 900 }], window: { start: "2026-11-15", end: "2026-12-14" }, datasets: [], metric: { queryable: true, window: "last 30 days" } } };
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("fees", null, { type: "sql", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (args.window === "last_7_days") throw refused("MDW request failed (422): validation: too few days"); return month; } });
+  await store.load("larkfield"); await store.setWindow("larkfield", "last_7_days");
+  const fees = () => store.stateOf("larkfield").values.get(store.stateOf("larkfield").window).get("fees");
+  assert.equal(fees().value, null); assert.match(fees().problem, /can't count this number/); assert.equal(fees().said, "too few days");
+  await store.setWindow("larkfield", "last_30_days");
+  assert.equal(fees().value, 900); assert.equal(fees().own, undefined);
+  assert.equal(named("query_metric").filter((args) => !args.window).length, 1, "it isn't remembered as one that only knows its own days");
+  // Its definition changes from one that only knows its own days to one that answers for a period.
+  let changed = false;
+  const other = rig({ inspect_warehouse: semantics(metric("fees", null, { type: "sql", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (!args.window && !changed) return { result: { ...month.result, window: null, metric: { queryable: false, window: "trailing 7 days" } } }; if (!changed) throw refused("MDW request failed (422): validation: no query spec"); return month; } });
+  await other.store.load("larkfield"); await other.store.loadValues("larkfield");
+  assert.equal(other.store.stateOf("larkfield").values.get("last_30_days").get("fees").own, "Always the last 7 days");
+  changed = true; await other.store.setWindow("larkfield", "previous_month");
+  const now = other.store.stateOf("larkfield").values.get("previous_month").get("fees");
+  assert.equal(now.value, 900); assert.equal(now.own, undefined);
+  assert.equal(other.named("query_metric").some((args) => args.window === "previous_month" && args.grain === "total"), true, "then it's asked for the picked days");
+});
+
+test("a number the data won't count says so plainly, and keeps the data's own words behind a click", async () => {
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("talks"), metric("fees", null, { type: "sql", objects: [] }), metric("till", null, { type: "external", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { throw refused(args.name === "till" ? "MDW request failed (422): validation: Warehouse query failed: 000666: Your account is suspended." : "MDW request failed (422): validation: Warehouse query failed: 400 No matching signature"); } });
+  const at = (number) => drawn((react) => numbersScreens(react, store, { permissions: { view: true } }).NumbersSection, { businessId: "larkfield", place: { section: "numbers", number }, open() {}, onDraft() {} });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  assert.deepEqual(named("query_metric").map((args) => [args.name, args.window ?? null]).sort(), [["fees", null], ["fees", "last_30_days"], ["talks", "last_30_days"], ["till", "last_30_days"]], "only a number written as its own query is asked again without the period");
+  const talks = at("talks");
+  assert.match(await talks.text(), /can't count this number until its definition or its data is fixed\. \| Retry/); assert.doesNotMatch(await talks.text(), /MDW|No matching signature/);
+  await talks.click("What the data said");
+  assert.match(await talks.text(), /400 No matching signature/); assert.doesNotMatch(await talks.text(), /MDW|validation/);
+  assert.match(await at("till").text(), /The connected warehouse this number comes from didn't let Black 4 read it\./);
 });
 
 test("a number whose days can't be read still shows its value", async () => {

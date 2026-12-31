@@ -115,22 +115,9 @@ function contextPlatformUrl(businessId, { docId, brand = false, folders = null }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    return {
-      view: typeof hasServerScreens === "function" && hasServerScreens(account)
-        ? workspaceCanSee(account, businessId, "context")
-        : true,
-      connect: workspaceCan(account, businessId, "business:manage"),
-    };
-  }
-  if (account?.kind === "staff") return { view: true, connect: true };
-  const row = Array.isArray(account?.businesses)
-    ? account.businesses.find((b) => b?.businessId === businessId)
-    : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
   return {
-    view: true,
-    connect: row?.admin === true || held.includes("business:manage"),
+    view: workspaceCanSee(account, businessId, "context"),
+    connect: workspaceCan(account, businessId, "business:manage"),
   };
 }
 
@@ -456,9 +443,10 @@ function contextDraftFromMessage(message, { channelName = "", isPublic = false, 
 
 /** Check whether an error looks like an optimistic-concurrency revision conflict. */
 function contextIsRevisionConflict(error) {
-  const code = String(error?.serverCode ?? "").toLowerCase();
+  const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+  const status = Number(error?.status ?? error?.httpStatus ?? 0);
   const msg = String(error?.message ?? error ?? "").toLowerCase();
-  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+  return status === 409 || code.includes("revision") || code.includes("conflict") || /expectedrevision|revision (?:mismatch|conflict)|stale revision|changed since you read/i.test(msg);
 }
 
 /** Look up a plain-English description for a Context group (from defaults or canonical table). */

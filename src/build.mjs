@@ -67,6 +67,7 @@ export const MODULES = [
     "src/workspace/company-brand-data.js",
     "src/workspace/company-brand-ui.js",
     "src/workspace/company-details.js",
+    "src/workspace/company-buzz.js",
     "src/workspace/my-work-model.js",
     "src/workspace/my-work-data.js",
     "src/workspace/my-work-ui.js",

@@ -277,10 +277,28 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** What Black 4 has saved about linking a folder; Buzz never links or discards one itself. */
+  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
-    return invoke("connect_context_sharepoint", { businessId, read: String(input.read ?? "links").trim() });
+    const read = String(input.read ?? "links").trim();
+    return invoke("connect_context_sharepoint", {
+      businessId,
+      read,
+      ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
+      ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Browse and link permitted Google Drive folders shared with this business. */
+  async function connectGoogleDrive(businessId, input = {}) {
+    if (!businessId) return null;
+    return invoke("connect_google_drive", {
+      businessId,
+      action: String(input.action ?? "status").trim(),
+      ...(typeof input.url === "string" && input.url.trim() ? { url: input.url.trim() } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
   }
 
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
@@ -487,6 +505,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    connectGoogleDrive,
     recall,
     saveDocument,
     uploadDocument,

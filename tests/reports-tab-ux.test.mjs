@@ -1454,3 +1454,38 @@ test("a report's Details keep the agent's own note closed until someone opens it
   await view.expand("What the agent noted about this version");
   assert.match(await view.text(), /fixed the narrow layout/);
 });
+
+test("a Viewer without work:request sees no New mark, no Done button, and makes zero mark_report calls", async () => {
+  const calls = [];
+  const report = mkReport("r-view", { title: "Weekly pulse", takeaway: "Orders steady.", read: false, done: false, private: "you", updatedAt: "2026-12-14T18:00:00Z" });
+  const call = async (name, args) => {
+    calls.push({ name, args });
+    if (name === "list_reviews") return ok({ businessId: "business-crumb", reviews: [report], truncated: false });
+    if (name === "open_review") return ok({ kind: "black4_review", businessId: "business-crumb", assetId: args.assetId, focusItemKey: "k", items: [{ key: "k", version: 1, brief: { after: "Nothing changes" } }] });
+    if (name === "mark_report") throw new Error("Viewer must never call mark_report");
+    return ok({});
+  };
+  const store = reportsStore(call);
+  await store.load("business-crumb", { who: "me" });
+
+  // Wide list: no New section heading, no Done button, no D done hint, no mark_report on open.
+  const wide = drawn((react) => reportsScreens(react, store, { openExternal: () => {}, canMark: false }).ReportsView, { businessId: "business-crumb", compact: false, params: { reportId: "r-view" } });
+  await wide.settle();
+  const wideText = await wide.text();
+  assert.match(wideText, /Weekly pulse/);
+  assert.match(wideText, /J \/ K step/);
+  assert.doesNotMatch(wideText, /D done/, "Viewer footer omits D done shortcut");
+  assert.doesNotMatch(wideText, /\bNew\b/, "Viewer list omits New heading/chip");
+  assert.doesNotMatch(wideText, /\bDone\b/, "Viewer detail omits Done button");
+  assert.doesNotMatch(wideText, /Share with everyone/, "Viewer detail omits Share action");
+  assert.equal(calls.filter((c) => c.name === "mark_report").length, 0, "opening a report as Viewer makes zero mark_report calls");
+
+  // Compact list: no trailing row check/Done button, clicking a row opens without calling mark_report.
+  const narrow = drawn((react) => reportsScreens(react, store, { openExternal: () => {}, canMark: false }).ReportsView, { businessId: "business-crumb", compact: true, params: {} });
+  const nodes = await narrow.settle();
+  const narrowText = await narrow.text();
+  assert.match(narrowText, /Weekly pulse/);
+  assert.doesNotMatch(narrowText, /\bNew\b/, "compact Viewer list omits New heading");
+  assert.equal(nodes.filter((n) => n.type === "button" && /done/i.test(String(n.props?.["aria-label"] ?? n.props?.title ?? ""))).length, 0, "compact Viewer list omits row Done button");
+  assert.equal(calls.filter((c) => c.name === "mark_report").length, 0, "zero mark_report calls for Viewer");
+});

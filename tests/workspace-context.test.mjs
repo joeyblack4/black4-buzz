@@ -22,7 +22,7 @@ function find(node, label) {
 test("an old Add to Context link opens the selected workspace's Context list, never an editor, and reads or writes no document", async () => {
   let panel, card, instruction, opened = 0;
   const calls = [];
-  const account = { kind: "staff" };
+  const account = { kind: "staff", screens: { [business.businessId]: { views: ["context", "jobs", "reviews"], can: ["business:manage", "context:edit"] } } };
   const ctx = {
     react: { createElement: h, useSyncExternalStore: (_, read) => read() },
     agents: { addInstructions: item => { instruction = item; } },
@@ -145,7 +145,11 @@ test("a delayed author lookup cannot replace a newer edit or cross business boun
 
 test("chat links open a specific business item, with a switch before another business can load", async () => {
   const origin = business.buzzCommunity.communityId;
-  const account = { kind: "customer", businesses: [business] };
+  const account = {
+    kind: "customer",
+    businesses: [business],
+    screens: { [business.businessId]: { views: ["context", "home", "jobs", "reviews", "reports", "you"], can: ["business:view", "context:edit"] } },
+  };
   const cards = [], chips = [], calls = [];
   let panel, instruction;
   const ctx = {
@@ -257,7 +261,7 @@ test("Context reader keeps the document first and opens History and Links from t
   assert.ok(find(properties(), "Staff only"));
 });
 
-test("Context has no way to write a new document, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
+test("Context offers New document when editable, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
   const calls = [];
   let finish;
   const render = contextPanelFixture({
@@ -269,7 +273,7 @@ test("Context has no way to write a new document, keeps Refresh in the list menu
   const header = () => draw().props.header.props;
   const menu = find(header().actions, "Context actions").items;
   assert.equal(header().glyph, "bulb");
-  assert.equal(find(header().actions, "New document"), undefined);
+  assert.ok(find(header().actions, "New document"));
   assert.equal(menu.find((i) => i.label === "Upload"), undefined);
   const search = q => find(draw(), "Search documents").onChange(q);
   const ask = () => elementIn(draw(), n => n.props?.title?.startsWith?.("Ask about"));
@@ -314,7 +318,14 @@ test("Context uses whole words for minutes, hours and days on both list and read
 
 test("visible cards share an authorized index read without switching or loading details", async t => {
   const next = { ...business, businessId: "brook", name: "Brook Market" };
-  const account = { kind: "customer", businesses: [business, next] };
+  const account = {
+    kind: "customer",
+    businesses: [business, next],
+    screens: {
+      [business.businessId]: { views: ["context", "home", "jobs", "reviews", "reports", "you"], can: ["business:view", "context:edit"] },
+      [next.businessId]: { views: ["context", "home", "jobs", "reviews", "reports", "you"], can: ["business:view", "context:edit"] },
+    },
+  };
   const calls = [], cards = [], effects = [], watched = [];
   const tick = () => new Promise(resolve => setImmediate(resolve));
   let viewer = "one", finish;

@@ -66,7 +66,7 @@ async function app(t, options = {}) {
   apply({
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
-    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
+    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; if (value.id === "reports") registered.reportsPage = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
       registerLinkPreview: (value) => { registered[value.id] = value; },
@@ -1664,6 +1664,86 @@ test("inline chat report cards show Mark read / Done instead of Approve / Reject
   assert.equal(relayPosts.length, 0, "marking a report Read/Done must never trigger an approval wake ping in chat");
 });
 
+test("a Viewer without work:request makes zero mark_report calls and sees no Done or New marks on inline cards, side panel, or Reports page", async (t) => {
+  const reportMarks = [];
+  const viewerBootstrap = {
+    viewer: { kind: "customer", email: "viewer@crumb.example", businesses: [{ businessId: "business-crumb", name: "Crumb", role: "business-viewer" }] },
+    screens: { "business-crumb": { views: ["home", "jobs", "context", "reviews", "reports", "work", "company", "you"], can: ["business:view", "reviews:view"] } },
+  };
+  const a = await app(t, {
+    stateful: true,
+    http: (input) => {
+      if (new URL(input.url).pathname === "/api/v1/client/bootstrap") {
+        return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(viewerBootstrap) };
+      }
+      return undefined;
+    },
+    tool: (message) => {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      if (name === "mark_report") {
+        reportMarks.push(args);
+        return { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "tool_not_found" } }) }] } };
+      }
+      if (name === "list_businesses") return { result: { structuredContent: { data: { businesses: [{ businessId: "business-crumb", name: "Crumb" }] } } } };
+      if (name === "list_reviews") {
+        return { result: { structuredContent: { data: { reviews: [{ id: "rv_vrep", title: "Weekly Sales Summary", kind: "report", updatedAt: "2026-12-31T10:00:00Z", read: false, done: false }] } } } };
+      }
+      return { result: {} };
+    },
+  });
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_vrep",
+    title: "Weekly Sales Summary",
+    reviewKind: "report",
+    report: { read: false, done: false },
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Weekly Sales Summary",
+      workType: "document_feedback",
+      reviewType: "report",
+      action: "Read only.",
+      brief: { reviewType: "report", why: "Weekly recap", expectedResult: "Read only", before: "Prior week", after: "Nothing changes" },
+      card: null,
+      decidable: false,
+      reviewUrl: "https://app.black4.ai/r/rv_vrep?v=1&item=document-feedback",
+    }],
+  };
+  const reportUrl = "https://app.black4.ai/r/rv_vrep?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_vrep", content: `Report:\n${reportUrl}`, authorId: "agent_pub", channelId: "ch1" }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  const card = renderCard();
+  assert.equal(a.button(card, "Done"), null, "Viewer inline report card hides Done");
+  assert.equal(a.button(card, "Mark read"), null, "Viewer inline report card hides Mark read");
+
+  const panelView = () => a.expand({ type: a.registered.panel.component, props: { target: reportUrl }, children: [] });
+  panelView();
+  for (let n = 0; n < 4; n++) await settle();
+  const side = panelView();
+  assert.equal(a.button(side, "Done"), null, "Viewer side panel report hides Done");
+  assert.equal(a.button(side, "Mark read"), null, "Viewer side panel report hides Mark read");
+
+  const renderReports = () => a.expand({ type: a.registered.reportsPage.component, props: {}, children: [] });
+  renderReports();
+  for (let n = 0; n < 5; n++) await settle();
+  const reportsView = renderReports();
+  const reportsText = a.label(reportsView);
+  assert.match(reportsText, /Weekly Sales Summary/);
+  assert.doesNotMatch(reportsText, /\b1 new\b|\bNew\b/, "Viewer Reports page hides New chip and count");
+  assert.equal(a.button(reportsView, "Done"), null, "Viewer Reports page hides Done");
+  const badge = a.expand({ type: a.registered.reportsPage.badge, props: {}, children: [] });
+  assert.equal(badge, null, "Viewer Reports dock badge stays hidden");
+  assert.equal(reportMarks.length, 0, "Viewer triggers zero mark_report calls across every surface");
+});
+
 test("inline chat report cards still detect reports on older servers without reviewKind", async (t) => {
   const a = await app(t, { stateful: true });
   a.reviews.review = {
@@ -2320,4 +2400,97 @@ test("a collapsed group preview keeps its individual Undo available", async (t) 
   if (undo) undo.props.onClick();
   await pass(t);
   assert.deepEqual(g.sent(), []);
+});
+
+test("waiting reviews search narrows To decide and Not finished, clears picks, and offers Clear search", async (t) => {
+  const a = await app(t, {
+    stateful: true,
+    queue: (value) => ({
+      ...value,
+      total: 40,
+      listed: 3,
+      truncated: true,
+      blocked: [{ decisionId: "d_blocked", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", title: "Publish spring banner", waitingOn: "Storefront helper", age: "2d" }],
+      blockedTotal: 1,
+    }),
+  });
+  const draw = () => a.page();
+  let view = await settled(draw);
+  const searchInput = (tree) => a.find(tree, (node) => node.type === "input" && node.props?.type === "search" && node.props?.["aria-label"] === "Search waiting reviews");
+  assert.ok(searchInput(view), "search field appears above the waiting list");
+  // Pick a decision, then search: selection clears so hidden items are never approved by mistake.
+  const box = a.find(view, (node) => node.props?.role === "checkbox" && /Change hero/.test(node.props["aria-label"] ?? ""));
+  assert.ok(box);
+  box.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  view = await settled(draw);
+  assert.ok(a.button(view, "Approve 1"));
+  searchInput(view).props.onChange({ target: { value: "price" } });
+  view = await settled(draw);
+  assert.equal(a.button(view, "Approve 1"), null, "searching clears ticked selections");
+  assert.match(a.label(view), /Change price/);
+  assert.doesNotMatch(a.label(view), /Change hero/);
+  assert.match(a.label(view), /Searching the first 3 of 40 waiting decisions\./);
+  // Empty search state offers Clear search.
+  searchInput(view).props.onChange({ target: { value: "no-such-review" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "no-such-review"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Change hero.*Change price/);
+  // Follow-up ("Not finished") list also responds to the same search field.
+  a.button(view, /Not finished/).props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+  searchInput(view).props.onChange({ target: { value: "elsewhere" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "elsewhere"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+});
+
+test("copying a review link copies the canonical URL in both the full item and inline card, and handles clipboard errors", async (t) => {
+  const prevClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, "clipboard");
+  const copied = [];
+  let failCopy = false;
+  Object.defineProperty(globalThis.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (value) => {
+        if (failCopy) throw new Error("denied");
+        copied.push(value);
+      },
+    },
+  });
+  t.after(() => {
+    if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
+    else delete globalThis.navigator.clipboard;
+  });
+  const a = await app(t, { stateful: true });
+  clock(t);
+  // Full Reviews item header Copy review link button.
+  const drawPage = () => a.page();
+  let view = await settled(drawPage);
+  const copyBtn = a.button(view, "Copy review link");
+  assert.ok(copyBtn, "full review item offers Copy review link");
+  await copyBtn.props.onClick();
+  view = await settled(drawPage);
+  assert.deepEqual(copied, ["https://app.black4.ai/r/rv_bakery?v=1&item=hero"]);
+  assert.ok(a.button(view, "Review link copied"), "button confirms copy");
+  t.mock.timers.tick(2100);
+  view = await settled(drawPage);
+  assert.ok(a.button(view, "Copy review link"), "label resets after 2 seconds");
+  // Inline review card Copy review link button.
+  const drawCard = await cards(a, LINK);
+  const inlineBtn = a.button(drawCard(), "Copy review link");
+  assert.ok(inlineBtn, "inline review card offers Copy review link");
+  await inlineBtn.props.onClick();
+  assert.equal(copied.at(-1), "https://app.black4.ai/r/rv_bakery?v=1&item=hero");
+  // Clipboard failure does not claim copied or throw.
+  failCopy = true;
+  const before = copied.length;
+  await a.button(await settled(drawPage), "Copy review link").props.onClick();
+  view = await settled(drawPage);
+  assert.equal(copied.length, before);
+  assert.ok(a.button(view, "Copy review link"), "failed copy does not show copied confirmation");
 });

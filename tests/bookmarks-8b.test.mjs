@@ -5,6 +5,10 @@ import { installWorkspace, reviewUrl, workspaceChatTarget } from "../plugins/bla
 const site = "https://app.black4.ai";
 const meadow = { businessId: "meadow", name: "Meadow", buzzCommunity: { communityId: "wss://meadow.example.test" } };
 const larkfield = { businessId: "larkfield", name: "Larkfield", buzzCommunity: { communityId: "wss://larkfield.example.test" } };
+const ALL_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "you"];
+const FULL_CAN = ["business:view", "business:manage", "context:edit", "connections:view", "connections:manage", "data:view", "work:request", "reviews:view", "reviews:approve", "reviews:publish", "users:manage", "agents:build"];
+const screensFor = (businesses, views = ALL_VIEWS, can = FULL_CAN) =>
+  Object.fromEntries(businesses.map((b) => [b.businessId, { views, can }]));
 
 async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss://meadow.example.test", account = { kind: "staff" }, opened = [], navTarget = null } = {}) {
   const panels = new Map(), pages = new Map(), links = [], previews = [], effects = [];
@@ -33,7 +37,9 @@ async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss:/
     },
     effect() {},
   };
-  const stableAccount = account;
+  const stableAccount = account && account.screens === undefined
+    ? { ...account, screens: screensFor(account.kind === "customer" && Array.isArray(account.businesses) ? account.businesses : businesses) }
+    : account;
   const scope = installWorkspace(ctx, {
     account: () => stableAccount,
     listen: () => () => {},

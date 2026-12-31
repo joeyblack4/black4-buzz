@@ -63,7 +63,7 @@ export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
 /** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
 export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
-/** Honest per-row explanation for a social/ads action policy so "Allowed" never contradicts the live Review gate. */
+/** Honest per-row explanation for a social/ads action policy matching server enforcement. */
 export function toolsSocialActionHint(row) {
   if (!row) return undefined;
   if (row.locked) return row.locked;
@@ -72,7 +72,9 @@ export function toolsSocialActionHint(row) {
     if (row.mode === "approval_required") return "Always asks in Reviews first.";
     return "Policy allows this action; live changes still ask in Reviews first.";
   }
-  return row.mode === "disabled" ? "Blocked." : "Look action — runs without a Review.";
+  if (row.mode === "disabled") return "Blocked.";
+  if (row.mode === "approval_required") return "Blocked while set to Ask first — reads cannot run through Reviews. Choose Allowed or Never.";
+  return "Look action — allowed by this setting when reading is on above.";
 }
 /** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
 export function toolsConnectNotice(signIn, connection) {
@@ -99,9 +101,9 @@ export function toolsConnectNotice(signIn, connection) {
   };
 }
 const TOOL_CARD_BUCKET_META = Object.freeze([
-  { kind: "look", title: "Look", subtitle: "Read or measure. No yes needed." },
-  { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
-  { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
+  { kind: "look", title: "Look", subtitle: "Reads or measures data." },
+  { kind: "draft", title: "Draft", subtitle: "Creates or edits an unpublished draft." },
+  { kind: "publish", title: "Publish", subtitle: "Changes or publishes live data." },
 ]);
 /** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
 export function toolsCatalogCard(record, catalog = null) {
@@ -117,15 +119,15 @@ export function toolsCatalogCard(record, catalog = null) {
   return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
 }
 /** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Describes only what each action kind is (never predicts server runtime outcome).
  * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
-export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+export function toolsCardSummary(record, { catalog = null } = {}) {
   const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
   const what = String(raw.what ?? "").trim();
   const unproven = raw.unproven === true;
   const grouped = { look: [], draft: [], publish: [] };
   let hasMoney = false;
-  let hasBlockedDrafts = false;
   for (const item of raw.actions) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id ?? "").trim();
@@ -133,34 +135,17 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     if (!name) continue;
     const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
     const money = item.money === true;
-    const blocked = item.blocked === true;
     if (money) hasMoney = true;
-    if (kind === "draft" && blocked) hasBlockedDrafts = true;
-    grouped[kind].push({ id: id || name, name, kind, money, blocked });
+    grouped[kind].push({ id: id || name, name, kind, money });
   }
   const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
   if (!counts.total && !what) return null;
   const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
-  const effectiveFor = (kind, items) => {
-    if (!access) return null;
-    const paused = access.reads === false && access.writes === false;
-    if (kind === "look") return access.reads === false ? { label: "Paused", tone: "off" } : { label: "Allowed", tone: "good" };
-    if (canWrite === false) return { label: "Read-only tool", tone: "off" };
-    if (paused) return { label: "Paused", tone: "off" };
-    if (access.writes !== true) return { label: "Read only", tone: "off" };
-    if (kind === "draft") {
-      if (access.draftsWithoutReview === false) return { label: "Ask first", tone: "attention" };
-      if (items.length && items.every((item) => item.blocked)) return { label: "Ask first today", tone: "attention" };
-      return { label: "Allowed", tone: "good" };
-    }
-    return { label: "Ask first", tone: "attention" };
-  };
   const buckets = TOOL_CARD_BUCKET_META
     .filter(({ kind }) => grouped[kind].length > 0)
     .map((meta) => ({
       ...meta,
       items: grouped[meta.kind],
-      effective: effectiveFor(meta.kind, grouped[meta.kind]),
     }));
   const summaryParts = readOnly
     ? ["Look only"]
@@ -174,7 +159,6 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     unproven,
     readOnly,
     hasMoney,
-    hasBlockedDrafts,
     counts,
     buckets,
     summaryLine: summaryParts.join(" · "),
@@ -239,16 +223,9 @@ const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
 const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** What this person may do with the business's tools. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may do with the business's tools, strictly from `screens[businessId].can`. */
 export function toolsPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
-  }
-  if (account?.kind === "staff") return { view: true, manage: true, people: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
+  const has = (permission) => workspaceCan(account, businessId, permission);
   return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
 }
 

@@ -107,7 +107,7 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
 }
 
 /** The Reports dock page and its badge. `ReviewItem` draws the report's own page; its footer is Done, never Approve. */
-function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {} }) {
+function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {}, canMarkReport = (_account, _businessId) => true }) {
   const h = React.createElement;
   const useReports = () => {
     const [, setTick] = React.useState(0);
@@ -132,14 +132,15 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     const connected = link.status === "connected";
     React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
     const now = reports.state(who);
+    const canMark = (report) => canMarkReport(link.account, report?.businessId);
     const all = coreReportsShown(now.lists, { showDone: true });
-    const shown = coreReportsShown(now.lists, { showDone });
-    const doneCount = all.filter((report) => report.done === true).length;
+    const shown = all.filter((report) => !canMark(report) || showDone || report.done !== true);
+    const doneCount = all.filter((report) => canMark(report) && report.done === true).length;
     const several = now.lists.length > 1;
     const open = all.find((report) => report.id === openId) ?? null;
     const openReport = (report) => {
       setOpenId(report.id);
-      if (!report.read && !report.done) markAs(report, "read");
+      if (canMark(report) && !report.read && !report.done) markAs(report, "read");
     };
 
     let list;
@@ -154,7 +155,7 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
       subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
       meta: age(report.updatedAt),
       selected: report.id === openId,
-      chips: coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : report.done ? [{ label: "Done" }] : undefined,
+      chips: canMark(report) && coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : canMark(report) && report.done ? [{ label: "Done" }] : undefined,
       onOpen: () => openReport(report),
     })));
 
@@ -163,14 +164,19 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
         onChange: (value) => { setWho(value); setOpenId(null); } }),
       doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
 
-    const bar = open ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
-      h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done")) : null;
+    const bar = open
+      ? (canMark(open)
+        ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
+            h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done"))
+        : h(ui.DecisionBar, { status: ui.Caption("A report: nothing to approve") }))
+      : null;
     const detail = open
       ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
       : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
-    const unread = reports.unread();
+    const anyMarkable = now.lists.some((entry) => canMarkReport(link.account, entry.businessId));
+    const unread = coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length;
     return h(ui.Page, { label: "Reports", fill: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox",
-      meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
+      meta: connected && now.loaded && anyMarkable ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
       actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
       h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));
   }
@@ -180,7 +186,9 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     useReports();
     const link = useConnection();
     React.useEffect(() => { if (link.status === "connected") void reports.load("me"); }, [link.status]);
-    const unread = link.status === "connected" ? reports.unread() : 0;
+    const unread = link.status === "connected"
+      ? coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length
+      : 0;
     return unread ? ui.CountBadge({ count: unread, label: `${unread} new Black 4 report${unread === 1 ? "" : "s"}` }) : null;
   }
 

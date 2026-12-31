@@ -31,12 +31,19 @@ function rig(answers, options = {}) {
 const started = { connectLink: "https://connect.example/one", externalConnectionId: "ext-1", expiresAt: new Date(Date.now() + 6e5).toISOString() };
 
 test("a person sees and changes tools by their own permissions at this business", () => {
-  const account = { kind: "customer", businesses: [{ businessId: "larkfield", permissions: ["connections:view"] }, { businessId: "other", admin: true }] };
+  const account = {
+    kind: "customer",
+    screens: {
+      larkfield: { views: ["tools"], can: ["connections:view"] },
+      other: { views: ["tools"], can: ["connections:view", "connections:manage", "users:manage"] },
+    },
+  };
   assert.deepEqual(toolsPermissions(account, "larkfield"), { view: true, manage: false, people: false });
   assert.deepEqual(toolsPermissions(account, "other"), { view: true, manage: true, people: true });
   assert.deepEqual(toolsPermissions(account, "elsewhere"), { view: false, manage: false, people: false });
   assert.deepEqual(toolsPermissions(null, "larkfield"), { view: false, manage: false, people: false });
-  assert.equal(toolsPermissions({ kind: "staff" }, "larkfield").manage, true);
+  assert.equal(toolsPermissions({ kind: "staff", screens: { larkfield: { views: ["tools"], can: ["connections:manage"] } } }, "larkfield").manage, true);
+  assert.deepEqual(toolsPermissions({ kind: "staff" }, "larkfield"), { view: false, manage: false, people: false });
 });
 
 test("tools read as products, with what needs a person first", () => {
@@ -399,7 +406,7 @@ test("draft-capable tools default to draftsWithoutReview on, save toggle flips, 
 
 // ---- 3e: Canonical Look / Draft / Publish cards, honest social/read-only UX & out-of-order sign-ins ----
 
-test("3e: toolsCardSummary normalizes Look / Draft / Publish, fails closed on unknown kinds, and reflects effective access", () => {
+test("3e: toolsCardSummary normalizes Look / Draft / Publish, fails closed on unknown kinds, and never computes outcome labels", () => {
   assert.equal(toolsCardSummary(conn("legacy")), null, "older servers without toolCard degrade cleanly");
   const card = {
     what: "Create and publish campaigns.",
@@ -410,18 +417,16 @@ test("3e: toolsCardSummary normalizes Look / Draft / Publish, fails closed on un
       { id: "weird", name: "Future action", kind: "unexpected_kind" },
     ],
   };
-  const summary = toolsCardSummary({ toolCard: card }, { access: { reads: true, writes: true }, canWrite: true });
+  const summary = toolsCardSummary({ toolCard: card });
   assert.equal(summary.what, "Create and publish campaigns.");
   assert.deepEqual(summary.counts, { look: 1, draft: 1, publish: 2, total: 4 });
   assert.equal(summary.hasMoney, true);
-  assert.equal(summary.hasBlockedDrafts, true);
   assert.equal(summary.readOnly, false);
-  assert.equal(summary.buckets[0].effective.label, "Allowed");
-  assert.equal(summary.buckets[1].effective.label, "Ask first today", "all-blocked drafts do not claim direct run today");
-  assert.equal(summary.buckets[2].effective.label, "Ask first");
-
-  const paused = toolsCardSummary({ toolCard: card }, { access: { reads: false, writes: false }, canWrite: true });
-  assert.deepEqual(paused.buckets.map((b) => b.effective.label), ["Paused", "Paused", "Paused"]);
+  assert.deepEqual(summary.buckets.map((b) => b.title), ["Look", "Draft", "Publish"]);
+  for (const bucket of summary.buckets) {
+    assert.equal("effective" in bucket, false, "Tools card never computes Allowed/Ask first/Paused locally");
+    assert.doesNotMatch(bucket.subtitle, /no yes needed|one review each|ask first|allowed|paused/i);
+  }
 
   const lookOnly = conn("meadow-ro", {
     connectorName: "meadow-ro",
@@ -432,6 +437,114 @@ test("3e: toolsCardSummary normalizes Look / Draft / Publish, fails closed on un
   assert.equal(toolsCardSummary(lookOnly).summaryLine, "Look only");
   assert.equal(toolsCanWrite(lookOnly), false, "verified Look-only tool cards are read only");
   assert.match(toolsReadOnlyExplanation(lookOnly), /Edit access can only look things up/);
+});
+
+test("3e: expanded Tools card never promises an outcome for Higgsfield, ClickUp, or YouTube with reading off", async () => {
+  const higgsfield = conn("hf-1", {
+    connectorName: "higgsfield",
+    displayName: "Higgsfield",
+    access: { reads: true, writes: true, draftsWithoutReview: true, updatedAt: "2026-12-31T00:00:00Z" },
+  });
+  const clickup = conn("cu-1", {
+    connectorName: "clickup",
+    displayName: "ClickUp",
+    access: { reads: true, writes: true, draftsWithoutReview: true, updatedAt: "2026-12-31T00:00:00Z" },
+  });
+  const youtube = conn("yt-off", {
+    connectorName: "youtube",
+    displayName: "YouTube",
+    access: { reads: true, writes: true, updatedAt: "2026-12-31T00:00:00Z" },
+  });
+  const catalog = [
+    {
+      catalogId: "catalog-higgsfield",
+      name: "higgsfield",
+      displayName: "Higgsfield",
+      toolCard: {
+        what: "Generate images and videos.",
+        actions: [{ id: "generate_image", name: "generate_image", kind: "draft", money: true }],
+      },
+    },
+    {
+      catalogId: "catalog-clickup",
+      name: "clickup",
+      displayName: "ClickUp",
+      toolCard: {
+        what: "Manage tasks and lists.",
+        actions: [{ id: "clickup_create_task", name: "clickup_create_task", kind: "publish" }],
+      },
+    },
+    {
+      catalogId: "catalog-youtube",
+      name: "youtube",
+      displayName: "YouTube",
+      toolCard: {
+        what: "YouTube channel and videos.",
+        actions: [
+          { id: "read", name: "Inspect and measure organic", kind: "look" },
+          { id: "publish", name: "Publish", kind: "publish" },
+        ],
+      },
+    },
+  ];
+  const { store } = rig({
+    get_business_connections: { connections: [higgsfield, clickup, youtube] },
+    list_integration_catalog: { connectors: catalog },
+    list_customer_access: { memberships: [], toolAccess: { people: [], groups: [] } },
+    get_tool_settings: () => meta({
+      connectionId: "yt-off",
+      social: {
+        version: "v2",
+        oneAccount: false,
+        canTurnBackOn: true,
+        actions: [
+          { action: "read", label: "Read", mode: "disabled", locked: null },
+          { action: "ads_read", label: "Ads read", mode: "approval_required", locked: null },
+          { action: "publish", label: "Publish", mode: "automatic", locked: null },
+        ],
+        accounts: [],
+      },
+    }),
+    check_ad_access: google({}, { state: "not_connected", route: "none", selected: [] }),
+  });
+  await store.load("meadowlark", { manage: true });
+  await store.loadCatalog("meadowlark");
+  await store.loadSettings("meadowlark", "yt-off");
+
+  const cardAndFullTextOf = async (toolId) => {
+    const view = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, {
+      businessId: "meadowlark",
+      params: { tool: toolId },
+      compact: true,
+      openExternal: () => {},
+    });
+    await view.expand("Look, Draft, and Publish");
+    const text = await view.text();
+    const start = text.indexOf("Look, Draft, and Publish");
+    assert.ok(start >= 0, `${toolId}: Look, Draft, and Publish section rendered`);
+    const end = text.indexOf("What agents can do", start);
+    return { full: text, card: end > start ? text.slice(start, end) : text.slice(start) };
+  };
+
+  const forbidden = /\b(?:Allowed|Ask first|Ask first today|No yes needed|One Review each|Still asks for a Review today)\b|(?:\bPaused\b)/i;
+
+  const { card: hfCard } = await cardAndFullTextOf("hf-1");
+  assert.match(hfCard, /generate_image/);
+  assert.match(hfCard, /Draft/);
+  assert.match(hfCard, /Spends credits or money/);
+  assert.doesNotMatch(hfCard, forbidden, "Higgsfield generate_image must not promise Allowed or Ask first");
+
+  const { card: cuCard } = await cardAndFullTextOf("cu-1");
+  assert.match(cuCard, /clickup_create_task/);
+  assert.match(cuCard, /Publish/);
+  assert.doesNotMatch(cuCard, forbidden, "ClickUp clickup_create_task must not promise Ask first or One Review each");
+
+  const { card: ytCard, full: ytFull } = await cardAndFullTextOf("yt-off");
+  assert.match(ytCard, /Inspect and measure organic/);
+  assert.match(ytCard, /Look/);
+  assert.doesNotMatch(ytCard, forbidden, "YouTube with reading off must not promise Allowed or No yes needed");
+  assert.match(ytFull, /Blocked while set to Ask first — reads cannot run through Reviews/, "ads_read saved as approval_required explains server refusal");
+  assert.doesNotMatch(ytFull, /runs without a Review/i);
 });
 
 test("3e: YouTube/social connect notice and Allowed hints agree with the live Review gate and surface missing scopes", async () => {
@@ -466,6 +579,13 @@ test("3e: YouTube/social connect notice and Allowed hints agree with the live Re
   assert.match(toolsSocialActionHint({ action: "publish", mode: "automatic", locked: null }), /live changes still ask in Reviews first/i);
   assert.match(toolsSocialActionHint({ action: "publish", mode: "disabled", locked: null }), /even an approved Review cannot run/i);
   assert.match(toolsSocialActionHint({ action: "read", mode: "automatic", locked: null }), /Look action/i);
+  assert.doesNotMatch(toolsSocialActionHint({ action: "read", mode: "automatic", locked: null }), /runs without a Review/i);
+  for (const readAction of ["read", "ads_read"]) {
+    const hint = toolsSocialActionHint({ action: readAction, mode: "approval_required", locked: null });
+    assert.match(hint, /Blocked while set to Ask first/i, `${readAction} saved as approval_required is blocked by server`);
+    assert.match(hint, /reads cannot run through Reviews/i);
+    assert.doesNotMatch(hint, /runs without a Review/i);
+  }
 });
 
 test("3e: out-of-order sign-ins across Business A and Business B stay bound strictly to their original attempt", async () => {

@@ -2569,9 +2569,15 @@ test("Black 4 roster excludes unassigned clouds and customer agents on shared ha
 
 test("Team Agents offers Business tools only to staff and admins of the selected business", async () => {
   const business = { businessId: "brook", name: "Brook" };
-  const customer = attrs => ({ kind: "customer", businesses: [{ businessId: "other", admin: true }, { ...business, ...attrs }] });
-  for (const [account, allowed] of [[{ kind: "staff" }, true], [customer({ admin: true }), true],
-      [customer({ permissions: ["users:manage"] }), true], [customer({}), false], [customer({ status: "retired", admin: true }), false]]) {
+  const withScreens = (kind, screens) => ({ kind, screens });
+  for (const [account, allowed] of [
+    [withScreens("staff", { brook: { views: ["jobs", "tools"], can: ["users:manage"] } }), true],
+    [withScreens("staff", {}), false],
+    [withScreens("customer", { other: { views: ["jobs"], can: ["users:manage"] }, brook: { views: ["jobs"], can: ["users:manage"] } }), true],
+    [withScreens("customer", { other: { views: ["jobs"], can: ["users:manage"] }, brook: { views: ["jobs"], can: [] } }), false],
+    [withScreens("customer", { other: { views: ["jobs"], can: ["users:manage"] } }), false],
+    [{ kind: "staff" }, false],
+  ]) {
     const current = { id: 1, staff: account.kind === "staff", current: business };
     const clicks = [];
     const { pages, React, settle, unmount } = hardwareOn(fleet, { account, hosts: [],

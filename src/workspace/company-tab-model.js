@@ -65,7 +65,17 @@ export function companyPeople(access, viewerEmail = null) {
     const prev = byPerson.get(key);
     const ids = prev ? [...new Set([...prev.memberIds, m.id])] : [m.id];
     const userIds = prev ? [...new Set([...prev.userIds, ...(m.workosUserId ? [m.workosUserId] : [])])] : (m.workosUserId ? [m.workosUserId] : []);
-    const signIn = { id: m.id, userId: m.workosUserId ?? null, email: m.email ?? null, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), status: m.status };
+    const signIn = {
+      id: m.id,
+      userId: m.workosUserId ?? null,
+      email: m.email ?? null,
+      role: m.roleSlug,
+      roleName: companyRoleName(m.roleSlug),
+      status: m.status,
+      jobTitle: m.jobTitle?.trim() || null,
+      ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
+      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+    };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
     const latestSignIn = [prev?.lastSignInAt, m.lastSignInAt].filter(Boolean).sort().at(-1) ?? null;
@@ -93,17 +103,22 @@ export function companyPeople(access, viewerEmail = null) {
   }
   const members = [...byPerson.values()];
   const admins = members.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
+  const activeAdminMemberships = rawMembers.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
   const people = members.map((m) => {
     const you = Boolean(m.you);
     const leaving = m.status === "removal_pending";
     const emails = [...new Set([m.email, ...(m.memberships ?? []).map((entry) => entry.email)].map((value) => String(value ?? "").trim()).filter(Boolean))];
+    const memberships = (m.memberships ?? []).map((entry) => ({
+      ...entry,
+      onlyAdmin: activeAdminMemberships.length === 1 && activeAdminMemberships[0].id === entry.id,
+    }));
     return {
       id: m.id,
       ...(m.personId ? { personId: m.personId } : {}),
       userId: m.workosUserId,
       memberIds: m.memberIds,
       userIds: m.userIds,
-      memberships: m.memberships,
+      memberships,
       email: m.email,
       emails,
       name: m.name?.trim() || m.email,
@@ -275,14 +290,21 @@ function companyPersonForSignIn(person, target) {
   if (!person || !target || !Array.isArray(person.memberships) || person.memberships.length < 2) return person;
   const match = person.memberships.find((m) => m && (m.id === target || m.userId === target));
   if (!match) return person;
+  const { moneyMapAccess: _drop, ...base } = person;
+  const leaving = match.status === "removal_pending";
   return {
-    ...person,
+    ...base,
     id: match.id,
     userId: match.userId ?? person.userId,
     email: match.email ?? person.email,
     role: match.role ?? person.role,
     roleName: match.roleName ?? person.roleName,
-    leaving: match.status === "removal_pending",
+    jobTitle: match.jobTitle !== undefined ? match.jobTitle : person.jobTitle,
+    ...(match.moneyMapAccess ? { moneyMapAccess: match.moneyMapAccess } : {}),
+    buildAgents: typeof match.buildAgents === "boolean" ? match.buildAgents : person.buildAgents,
+    leaving,
+    editable: match.status === "active" && !person.you,
+    onlyAdmin: typeof match.onlyAdmin === "boolean" ? match.onlyAdmin : person.onlyAdmin,
   };
 }
 

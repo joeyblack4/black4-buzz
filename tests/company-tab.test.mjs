@@ -866,12 +866,12 @@ test("stale, mismatched, unsupported, and failed get_person_access reads never d
   assert.match(afterEdit, /Platform Control is busy\./);
 });
 
-test("Person with multiple sign-ins binds inspection and Change tools and data Save to the selected membership", async () => {
+test("Person with multiple sign-ins binds tools, role, job title, Business Map, and cloud agents to the selected membership and clears confirmations on switch", async () => {
   const raw = access({
     memberships: [
       member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
-      member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin" }),
-      member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate" }),
+      member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin", jobTitle: "Owner", moneyMapAccess: "edit", buildAgents: true }),
+      member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate", jobTitle: "Ops", moneyMapAccess: "off", buildAgents: false }),
     ],
     toolAccess: {
       tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }],
@@ -895,19 +895,68 @@ test("Person with multiple sign-ins binds inspection and Change tools and data S
     { person: "om_pat_1" },
   );
   assert.match(await screen.text(), /Primary sign-in builds agents\./);
+
+  // Pending Role confirmation on primary sign-in clears when switching to secondary sign-in.
+  await screen.pick("Viewer");
+  assert.match(await screen.text(), /Make Pat Doe a Viewer\?/);
   await screen.click("pat.alt@larkfield.example");
-  assert.match(await screen.text(), /Secondary sign-in cannot build agents\./);
+  const afterSwitch = await screen.text();
+  assert.match(afterSwitch, /Secondary sign-in cannot build agents\./);
+  assert.doesNotMatch(afterSwitch, /Make Pat Doe a Viewer\?/, "switching sign-in clears pending role confirmation");
+
+  // Pending Remove confirmation also clears on switch.
+  await screen.click("Remove from company");
+  assert.match(await screen.text(), /Remove Pat Doe from Larkfield\?/);
+  await screen.click("pat@larkfield.example");
+  assert.doesNotMatch(await screen.text(), /Remove Pat Doe from Larkfield\?/, "switching sign-in clears pending remove confirmation");
+  await screen.click("pat.alt@larkfield.example");
+
+  // 1. Role edit targets om_pat_2.
+  await screen.pick("Viewer");
+  assert.match(await screen.text(), /Sign-in: pat\.alt@larkfield\.example\./);
+  await screen.click("Make a Viewer");
+
+  // 2. Job title edit targets om_pat_2.
+  await screen.type("Job title", " Floor lead ");
+  await screen.click("Save job title");
+
+  // 3. Business Map edit targets om_pat_2.
+  const mapSelect = (await screen.settle()).find((n) => n.type === "select" && n.props["aria-label"] === "Business Map access");
+  assert.equal(mapSelect.props.value, "off");
+  await mapSelect.props.onChange({ target: { value: "view" } });
+  await screen.settle();
+
+  // 4. Cloud agent toggle targets om_pat_2.
+  const agentSwitch = (await screen.settle()).find((n) => n.props?.role === "switch" && n.props?.["aria-label"] === "Can build cloud agents");
+  assert.ok(agentSwitch, "cloud agents switch present for non-admin secondary sign-in");
+  assert.equal(agentSwitch.props["aria-checked"], false);
+  await agentSwitch.props.onClick();
+  await screen.settle();
+
+  // 5. Change tools and data -> Save targets om_pat_2 and returns with user_pat_2 selected.
   await screen.click("Change tools and data");
   assert.match(await screen.text(), /pat\.alt@larkfield\.example · Teammate/);
   await screen.choose("Access to Shopify", "Read only");
   await screen.click("Save");
+
   assert.deepEqual(writes(screen), [
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", role: "business-viewer" }],
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", jobTitle: "Floor lead" }],
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", moneyMapAccess: "view" }],
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", buildAgents: true }],
     ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", tools: { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: [] } }],
   ]);
-  // Returning after save keeps user_pat_2 selected and reloads its access.
+
+  // 6. All-sign-in Remove stays explicitly labeled for both sign-ins and revokes both.
   assert.match(await screen.text(), /Secondary sign-in cannot build agents\./);
+  await screen.click("Remove from company");
+  assert.match(await screen.text(), /pat@larkfield\.example and pat\.alt@larkfield\.example \(2 sign-ins\)/);
+  await screen.click("Remove");
   assert.deepEqual(
-    screen.calls.filter(([name]) => name === "get_person_access").map(([, args]) => args.person),
-    ["user_pat_1", "user_pat_2", "user_pat_2"],
+    writes(screen).filter(([name]) => name === "revoke_customer_access"),
+    [
+      ["revoke_customer_access", { businessId: "larkfield", membershipId: "om_pat_1" }],
+      ["revoke_customer_access", { businessId: "larkfield", membershipId: "om_pat_2" }],
+    ],
   );
 });

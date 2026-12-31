@@ -22,7 +22,7 @@
     "connect_context_sharepoint": { "tabs": ["context"], "sends": ["businessId", "read", "siteUrl", "via", "teams", "agent", "model", "requestedBy"] },
     "connect_google_drive": { "tabs": ["context"], "sends": ["businessId", "action", "url", "teams", "agent", "model", "requestedBy"] },
     "get_context_document": { "tabs": ["context"], "sends": ["businessId", "path"] },
-    "get_context_history": { "tabs": ["context"], "sends": ["businessId", "path"] },
+    "get_context_history": { "tabs": ["context"], "sends": ["businessId", "path", "revision"] },
     "get_context_references": { "tabs": ["context"], "sends": ["businessId"] },
     "get_context_deliveries": { "tabs": ["context"], "sends": ["businessId", "limit"] },
     "get_context_bundle": { "tabs": ["context"], "sends": ["businessId", "documentIds", "paths", "bodyBudgetBytes"] },

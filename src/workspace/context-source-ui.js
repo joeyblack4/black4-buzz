@@ -110,7 +110,7 @@ function contextSourceScreens(React, store) {
       return () => { alive = false; };
     }, [businessId]);
 
-    const openWeb = (from) => openExternal?.(contextPlatformUrl(businessId, { folders: from }));
+    const openWeb = (from) => openExternal?.(contextFoldersUrl(businessId, from));
 
     const openSharePointPicker = async () => {
       setPicker("sharepoint");

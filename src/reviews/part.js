@@ -567,7 +567,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
     const listFooter = picks.pending ? null : lane === "follow" ? removal.bar : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
-      ? ui.Caption("J / K step · A approve · C changes")
+      ? ui.keyHint("J / K step · A approve · C changes")
       : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [

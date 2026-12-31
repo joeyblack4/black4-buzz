@@ -59,7 +59,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
-    "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
+    "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage", "keyHint",
     "DocCanvas", "FactList", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
@@ -394,4 +394,14 @@ test("kit: a shortcut changes pins independently of opening its destination", ()
   assert.equal(item.props.trailing, "1");
   item.props.onClick();
   assert.deepEqual(actions, ["tools", "open"]);
+});
+
+test("kit: keyHint names keys where there are keys, and says nothing on a phone", (t) => {
+  const React = { Fragment: "f", createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }) };
+  const ui = loadKit()(React), before = globalThis.matchMedia;
+  t.after(() => { if (before) globalThis.matchMedia = before; else delete globalThis.matchMedia; });
+  globalThis.matchMedia = () => ({ matches: false });
+  assert.match(JSON.stringify(ui.keyHint("J / K step")), /J \/ K step/);
+  globalThis.matchMedia = (query) => ({ matches: query === "(hover: none)" });
+  assert.equal(ui.keyHint("J / K step"), null);
 });

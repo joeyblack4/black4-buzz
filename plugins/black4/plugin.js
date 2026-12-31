@@ -33511,7 +33511,9 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null,
     // What came of each question answered here, by its id, and the question about reading that is out.
-    answers: {}, reading: null };
+    answers: {}, reading: null,
+    // Last AI app connection check for a business (`{ businessId, loading, result, error }`).
+    connectionCheck: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -33592,8 +33594,40 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     } finally { signIn.checking = false; emit(); }
   }
 
+  let checkSeq = 0;
+  /** Checks whether an external AI app read this business's context in the last 30 minutes. */
+  async function checkConnection(businessId) {
+    if (!businessId) return null;
+    const seq = ++checkSeq;
+    const prev = state.connectionCheck?.businessId === businessId ? state.connectionCheck.result : null;
+    state.connectionCheck = { businessId, loading: true, result: prev, error: null };
+    emit();
+    try {
+      const data = await ask("get_agent_connection_status", { businessId });
+      if (seq !== checkSeq) return null;
+      if (!data || typeof data.connected !== "boolean") throw new Error("Black 4 couldn't check your AI app connection.");
+      const result = {
+        businessId: typeof data.businessId === "string" && data.businessId ? data.businessId : businessId,
+        email: typeof data.email === "string" ? data.email : "",
+        connected: data.connected === true,
+        hasUsedAgent: data.hasUsedAgent === true,
+        contextReadAt: typeof data.contextReadAt === "string" ? data.contextReadAt : null,
+        harness: typeof data.harness === "string" && data.harness.trim() ? data.harness.trim() : null,
+        checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : null,
+      };
+      state.connectionCheck = { businessId, loading: false, result, error: null };
+      emit();
+      return result;
+    } catch (error) {
+      if (seq !== checkSeq) return null;
+      state.connectionCheck = { businessId, loading: false, result: null, error: youProblem(error) };
+      emit();
+      return null;
+    }
+  }
+
   return {
-    state, load, lookFor, check,
+    state, load, lookFor, check, checkConnection,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
@@ -33902,18 +33936,56 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 
+  /** Checks whether an external AI app recently read this business's context (`get_agent_connection_status`). */
+  function ConnectionCheck({ businessId, businessName, inSetup = false }) {
+    if (!businessId) return null;
+    const entry = store.state.connectionCheck?.businessId === businessId ? store.state.connectionCheck : null;
+    const loading = Boolean(entry?.loading);
+    const result = entry?.result ?? null;
+    const error = entry?.error ?? null;
+    const label = businessName || "this business";
+    const run = () => { void store.checkConnection(businessId); };
+    if (error) {
+      return h(ui.Failure, { message: error, retry: run, retryLabel: "Check again" });
+    }
+    if (result?.connected) {
+      const readWhen = result.contextReadAt ? reviewsTabFormatAge(result.contextReadAt) : null;
+      const detail = readWhen
+        ? `Business context read ${readWhen}${result.harness ? ` from ${result.harness}` : ""}.`
+        : result.harness ? `Connected from ${result.harness}.` : "Business context read recently.";
+      return h(ui.Callout, {
+        tone: "good",
+        title: `Connected${result.email ? ` as ${result.email}` : ""}${businessName ? ` · ${businessName}` : ""}`,
+        detail,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    if (result && !result.connected) {
+      return h(ui.Callout, {
+        tone: "attention",
+        title: `Waiting for your AI app to read ${label}`,
+        detail: inSetup
+          ? `Send the message above from your AI app with the same Black 4 sign-in, then check again.`
+          : `Open one of the apps above, send its starter message with the same Black 4 sign-in, then check again.`,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    return h(ui.Actions, null, small(loading ? "Checking…" : "Check my connection", run, { loading, disabled: loading }));
+  }
+
   const setupFace = (app) => h(ui.InitialTile, { label: app.name, size: 32 });
-  function Setups({ setups, open }) {
+  function Setups({ setups, open, businessId, businessName }) {
     if (!setups) return null;
     const row = (app) => h(ui.SelectRow, { key: app.id, avatar: setupFace(app), title: app.name, onOpen: () => open({ setup: app.id }) });
     const coding = setups.apps.filter((app) => app.developer);
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Use Black 4 in other AI apps", subtitle: "Ask about your work there too. It signs in as you." }),
       h(ui.ListGroup, null, ...setups.apps.filter((app) => !app.developer).map(row)),
-      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null);
+      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null,
+      h(ConnectionCheck, { businessId, businessName }));
   }
 
-  function SetupDetail({ app, setups, openExternal, copyText }) {
+  function SetupDetail({ app, setups, openExternal, copyText, businessId, businessName }) {
     const [copied, setCopied] = React.useState(null);
     const take = (text, id) => Promise.resolve(copyText?.(text)).then(() => setCopied(id)).catch(() => {});
     const copyable = (text, id, label, shown = ui.Pre(text)) => h(ui.Stack, { gap: 2 }, shown, copyText ? h(ui.Actions, null, small(copied === id ? "Copied" : label, () => { void take(text, id); })) : null);
@@ -33926,7 +33998,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => { void (filled ? Promise.resolve() : take(setups.address, "address")).then(() => openExternal(app.open.href)); } }, filled || !copyText ? app.open.label : `Copy address and ${app.open.label.replace(/^O/, "o")}`)),
         filled ? ui.Line(app.open.note) : null) : null,
       filled ? h(ui.Disclosure, { title: "Do it by hand" }, steps) : steps,
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage))),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage)),
+        h(ConnectionCheck, { businessId, businessName, inSetup: true })),
       app.notes.length ? h(ui.Disclosure, { title: "If something doesn't work" }, h(ui.Stack, { gap: 2 }, ...app.notes.map((note, at) => h(React.Fragment, { key: at }, ui.Line(note))))) : null);
   }
 
@@ -33974,7 +34047,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
   }
 
-  function Overview({ businessId, agents, keys, accounts, apps, asks, setups, open }) {
+  function Overview({ businessId, businessName, agents, keys, accounts, apps, asks, setups, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
     const brokenAccounts = accounts.filter((a) => a.status === "attention");
@@ -34038,7 +34111,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
           keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
       h(Accounts, { accounts, apps, open }),
-      h(Setups, { setups, open }));
+      h(Setups, { setups, open, businessId, businessName }));
   }
 
   function AgentDetail({ agent, app, open }) {
@@ -34103,6 +34176,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const setups = youSetups(state.profile), setup = place.setup ? setups?.apps.find((a) => a.id === place.setup) : null;
     const ofProfile = !!(place.account || place.app || place.setup || place.title), inside = !!(place.agent || place.key || ofProfile);
     const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    const businessName = business?.name || businesses.find((b) => (b.businessId ?? b.id) === businessId)?.name || null;
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
@@ -34110,12 +34184,12 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
           : place.title ? h(Titles, { titles: youTitles(state.profile), done: () => setPlace({}), onDraft: setDraft })
           : account ? h(AccountDetail, { key: account.provider, account, openExternal, copyText, onDraft: setDraft })
-          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText })
+          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText, businessId, businessName })
           : app ? h(AppDetail, { key: app.id, app })
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
-          : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
+          : h(Overview, { businessId, businessName, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView, AskInChat };
 }

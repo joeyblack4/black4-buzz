@@ -454,3 +454,62 @@ test("an app's own link scheme is never opened, and a server without the steps s
   for (const given of [undefined, { aiApps: { apps: [] } }, { aiApps: aiApps({ apps: [{ id: "x", name: "X", steps: [] }] }) }]) assert.equal(youSetups(given), null);
   assert.doesNotMatch(await screen().text(), /other AI apps/);
 });
+
+test("Check my connection calls get_agent_connection_status from both You overview and a setup guide", async () => {
+  let reply = { businessId: "larkfield", email, connected: false, hasUsedAgent: false, contextReadAt: null, harness: null, checkedAt: "2026-12-31T00:00:00Z" };
+  const s = screen({
+    whoami: { email, name: "Pat Doe", kind: "customer", businesses: [{ businessId: "larkfield", name: "Larkfield", admin: true }] },
+    get_my_profile: profile({ aiApps: aiApps() }),
+    get_agent_connection_status: () => reply,
+  });
+  assert.match(await s.text(), /Check my connection/);
+  await s.click("Check my connection");
+  assert.deepEqual(s.calls.filter(([n]) => n === "get_agent_connection_status"), [["get_agent_connection_status", { businessId: "larkfield" }]]);
+  assert.match(await s.text(), /Waiting for your AI app to read Larkfield.*Check again/s);
+  // Once the AI app reads business context, Check again confirms it.
+  reply = { businessId: "larkfield", email, connected: true, hasUsedAgent: true, contextReadAt: new Date(Date.now() - 120_000).toISOString(), harness: "Claude", checkedAt: new Date().toISOString() };
+  await s.click("Check again");
+  assert.match(await s.text(), /Connected as pat@larkfield\.example · Larkfield.*from Claude\..*Check again/s);
+  // Also available inside an individual AI app setup view.
+  const detail = screen({
+    whoami: { email, name: "Pat Doe", kind: "customer", businesses: [{ businessId: "larkfield", name: "Larkfield", admin: true }] },
+    get_my_profile: profile({ aiApps: aiApps() }),
+    get_agent_connection_status: () => reply,
+  }, { setup: "claude" });
+  assert.match(await detail.text(), /Check my connection/);
+  await detail.click("Check my connection");
+  assert.match(await detail.text(), /Connected as pat@larkfield\.example · Larkfield/);
+});
+
+test("Check my connection shows an error on failure, ignores stale replies, hides without a business, and respects business scope", async () => {
+  const broken = screen({
+    get_my_profile: profile({ aiApps: aiApps() }),
+    get_agent_connection_status: () => { throw new Error("Connection status unavailable."); },
+  });
+  await broken.click("Check my connection");
+  assert.match(await broken.text(), /Connection status unavailable\..*Check again/s);
+  // Out-of-order replies: a slower first check must not overwrite a newer result.
+  const resolvers = [];
+  const { store } = rig({
+    get_agent_connection_status: () => new Promise((resolve) => { resolvers.push(resolve); }),
+  });
+  const first = store.checkConnection("larkfield");
+  const second = store.checkConnection("larkfield");
+  resolvers[1]({ businessId: "larkfield", email, connected: true, hasUsedAgent: true, contextReadAt: null, harness: "Codex" });
+  await second;
+  resolvers[0]({ businessId: "larkfield", email, connected: false, hasUsedAgent: false, contextReadAt: null, harness: null });
+  await first;
+  assert.equal(store.state.connectionCheck.result.connected, true);
+  assert.equal(store.state.connectionCheck.result.harness, "Codex");
+  // Hidden when no businessId is open.
+  const { store: noBizStore } = rig({ ...answers, get_my_profile: profile({ aiApps: aiApps() }) });
+  const noBiz = drawn((react) => youTabScreens(react, noBizStore).YouView, { businessId: null, params: {} });
+  assert.doesNotMatch(await noBiz.text(), /Check my connection/);
+  // workspaceCall scopes get_agent_connection_status to the open businessId.
+  const { call, calls } = gate({ get_agent_connection_status: { businessId: "larkfield", email, connected: true, hasUsedAgent: true } });
+  await assert.rejects(call("get_agent_connection_status", { businessId: "other" }), /Business changed/);
+  assert.equal(calls.length, 0);
+  const res = await call("get_agent_connection_status", { businessId: "larkfield" });
+  assert.equal(res.connected, true);
+  assert.deepEqual(calls, [["get_agent_connection_status", { businessId: "larkfield" }]]);
+});

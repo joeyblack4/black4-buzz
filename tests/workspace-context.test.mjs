@@ -287,6 +287,17 @@ test("Context has no way to write a new document, keeps Refresh in the list menu
   assert.deepEqual(calls.at(-1), ["refresh", "alpine"]);
 });
 
+test("only somebody who may link a folder is offered it in the Context menu", () => {
+  const labels = (connect) => {
+    const render = contextPanelFixture({ businesses: [business], businessState: () => ({ documents: [] }) },
+      { sourcePermissions: { view: true, connect } });
+    return find(render("ContextWorkspace", { openExternal() {} }).props.header.props.actions, "Context actions").items.map((i) => i.label);
+  };
+  assert.ok(labels(true).includes("Link a folder"));
+  assert.ok(!labels(false).includes("Link a folder"));
+  assert.ok(labels(false).includes("Refresh"));
+});
+
 test("Context uses whole words for minutes, hours and days on both list and reader", () => {
   const now = Date.parse("2026-12-14T12:00:00Z");
   for (const [minutes, expected] of [

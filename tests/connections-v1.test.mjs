@@ -543,12 +543,7 @@ test("ContextSourceView shows a saved SharePoint setup and continues it on the o
   const calls = [];
   const copied = [];
   const targetUrl = "https://meadowlark.sharepoint.com/sites/Operations";
-  let listeners = new Set();
   const fakeStore = {
-    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
-    revision: 1,
-    businessState: () => ({ source: { mode: "black4", steps: [] }, sourceLoading: false, sourceError: null }),
-    loadSource: async () => {},
     connectSharePoint: async (_businessId, input) => {
       calls.push(input);
       if (input.read === "links") {
@@ -574,11 +569,10 @@ test("ContextSourceView shows a saved SharePoint setup and continues it on the o
       }
       throw new Error("Buzz only reads what is saved");
     },
-    syncSource: async () => {},
   };
   const screen = drawn(
     (react) => contextSourceScreens(react, fakeStore).ContextSourceView,
-    { businessId: "meadowlark", businessName: "Meadowlark", permissions: { view: true, connect: true, sync: true }, onCopyLink: async (text) => { copied.push(text); }, openExternal: (url) => opened.push(url) },
+    { businessId: "meadowlark", businessName: "Meadowlark", permissions: { view: true, connect: true }, onCopyLink: async (text) => { copied.push(text); }, openExternal: (url) => opened.push(url) },
   );
   const rendered = await screen.text();
   assert.match(rendered, /Ask IT to grant the Operations site/);

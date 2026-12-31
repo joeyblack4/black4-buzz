@@ -114,7 +114,7 @@ test("when bootstrap.screens is present, every permission helper reads screens[b
   assert.deepEqual(numbersPermissions(customerAdminWithoutCan, "biz-a"), { view: true, answer: false, dispute: false, records: false });
   assert.deepEqual(companyPermissions(customerAdminWithoutCan, "biz-a"), { staff: false, brand: false });
   assert.deepEqual(jobsAccess(customerAdminWithoutCan, "biz-a"), { staff: false, manage: false, create: false, run: false, people: false, email: "pat@example.com" });
-  assert.deepEqual(internal.contextSourcePermissions(customerAdminWithoutCan, "biz-a"), { view: true, connect: false, sync: false });
+  assert.deepEqual(internal.contextSourcePermissions(customerAdminWithoutCan, "biz-a"), { view: true, connect: false });
   assert.equal(moneyMapAccess(customerAdminWithoutCan, "biz-a"), "edit", "money-map:edit implies edit without requiring money-map:view");
   assert.deepEqual(bindingViewerOf(customerAdminWithoutCan, "biz-a"), {
     email: "pat@example.com",

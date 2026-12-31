@@ -27359,11 +27359,13 @@ function contextScreens(React, store, helpers = {}) {
     };
 
     const refreshAll = () => {
-      if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
-      if (businessId) {
-        void store.loadBusiness(businessId, { force: true }).catch(() => {});
-        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
-      }
+      guardUnsaved("refreshing Context", () => {
+        if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
+        if (businessId) {
+          void store.loadBusiness(businessId, { force: true }).catch(() => {});
+          if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+        }
+      });
     };
 
     React.useEffect(() => {

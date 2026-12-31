@@ -92,7 +92,7 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
+  "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
   "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
 ]);
@@ -3054,10 +3054,9 @@ export function apply(ctx) {
           return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
             ? JSON.stringify([viewer, email.toLowerCase()]) : null;
         },
-        canSaveSubscriptionAccount: () => allowed() && listedNames.has("save_staff_subscription_account"),
         async deviceReporting(name, args = {}) {
           staffOnly();
-          if (!["list_staff_fleet_devices", "report_staff_fleet_device", "save_staff_subscription_account"].includes(name) || !listedNames.has(name))
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device"].includes(name) || !listedNames.has(name))
             throw new Error("Staff device reporting is unavailable.");
           const started = generation;
           const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });
@@ -35298,7 +35297,7 @@ export function companyPlace(params = {}, manage = false) {
     if (!manage) return { section: "roles" };
     if (group) return { team: group };
     if (view === "new-group") return { view: "new-team" };
-    return { section, ...(["data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) };
+    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
   }
   if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
@@ -35386,7 +35385,7 @@ export function companyValidPersonAccess(value, businessId, userId) {
   }
   if (!a.data || typeof a.data.known !== "boolean") return false;
   if (a.data.known) {
-    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    const validAreas = a.data.areas === undefined || a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
     if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
   } else if (typeof a.data.why !== "string") {
     return false;
@@ -35410,7 +35409,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -35442,17 +35441,6 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     else s.bindingsError = null;
     emit();
     return { accessOk, stale: false, access: accessOk ? access.value : null };
-  }
-
-  /** Which data areas there are and who is limited to some. Read by the screen that changes them, and by a person's page to name the ones they're limited to. */
-  async function loadDataAccess(businessId, { force = false } = {}) {
-    const s = stateOf(businessId);
-    if (s.dataAccess && !force) return;
-    const read = ++s.readingData;
-    s.dataError = null; emit();
-    try { const value = await ask("get_data_access", { businessId }); if (read === s.readingData) s.dataAccess = value; }
-    catch (error) { if (read === s.readingData) s.dataError = companyProblem(error) || "Black 4 couldn't read data access. Try again."; }
-    emit();
   }
 
   /** What one person sees in Black 4 and why (`get_person_access`). Stale/mismatched answers are dropped; errors clear prior data. */
@@ -35502,7 +35490,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   }
 
   return {
-    stateOf, load, loadDataAccess, loadPersonAccess,
+    stateOf, load, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
@@ -35606,13 +35594,12 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
       s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
     }),
-    /** Tools go as the whole choice, data areas with them or alone, and never with a role: Platform Control takes them that way. */
-    setAccess: (businessId, person, { tools, dataAccess }) => change(businessId, `access:${person.id}`, async (s) => {
-      try { await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}), ...(dataAccess ? { dataAccess } : {}) }); }
-      finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
+    /** Tools go as the whole choice, never with a role: Platform Control takes them that way. */
+    setAccess: (businessId, person, { tools }) => change(businessId, `access:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}) });
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
-    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes both people and data access. */
+    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes people. */
     saveTeam: async (businessId, input) => {
       let created = false;
       const clearFailed = [];
@@ -35627,33 +35614,28 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
           for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
           if (Array.isArray(input.members)) args.members = input.members;
           if (Array.isArray(input.labels)) args.labels = input.labels;
-          if (input.dataAccess) args.dataAccess = input.dataAccess;
         }
-        try {
-          await ask("set_access_group", args);
-          if (!input.remove && !input.groupId) created = true;
-          const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
-          if (toClear.length) {
-            const seen = new Set();
-            const targets = (s.access?.memberships ?? []).filter((m) =>
-              m?.id && m.workosUserId && toClear.includes(m.workosUserId)
-              && !companyIsAgentMembership(m)
-              && m.status !== "inactive" && m.status !== "removal_pending"
-              && !seen.has(m.id) && seen.add(m.id));
-            for (const member of targets) {
-              try {
-                await ask("set_customer_role", {
-                  businessId,
-                  membershipId: member.id,
-                  tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
-                });
-              } catch (error) {
-                clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
-              }
+        await ask("set_access_group", args);
+        if (!input.remove && !input.groupId) created = true;
+        const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
+        if (toClear.length) {
+          const seen = new Set();
+          const targets = (s.access?.memberships ?? []).filter((m) =>
+            m?.id && m.workosUserId && toClear.includes(m.workosUserId)
+            && !companyIsAgentMembership(m)
+            && m.status !== "inactive" && m.status !== "removal_pending"
+            && !seen.has(m.id) && seen.add(m.id));
+          for (const member of targets) {
+            try {
+              await ask("set_customer_role", {
+                businessId,
+                membershipId: member.id,
+                tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
+              });
+            } catch (error) {
+              clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
             }
           }
-        } finally {
-          if (input.dataAccess || input.remove) await loadDataAccess(businessId, { force: true });
         }
         if (clearFailed.length) {
           const who = clearFailed.map((f) => f.label).join(", ");
@@ -35758,7 +35740,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   };
 }
 
-// ---- Black 4 Company: which tools and data one person, group or invitation gets ----
+// ---- Black 4 Company: which tools one person, team or invitation gets --------
 // Zero React, zero network. Platform Control checks every change; this keeps a choice
 // whole while it's edited, and says up front what it would refuse.
 
@@ -35877,27 +35859,7 @@ export function companyThroughGroups(groups, tool) {
   return `${COMPANY_LEVELS[level].label} through ${giving.map((group) => group.name).join(", ")}`;
 }
 
-/** A person's data areas: their own setting if they have one, and what they get without it. */
-export function companyPersonData(dataAccess, access, userId) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  const own = policies.find((p) => p?.subject?.kind === "person" && p.subject.workosUserId === userId)?.selection ?? null;
-  const groups = companyGroupsOf(access, userId).map((group) => accessGroupPolicy(dataAccess, group.groupId)).filter(Boolean);
-  const inherited = !groups.length ? accessCompanyPolicy(dataAccess) ?? { all: true, areas: [] }
-    : groups.some((group) => group.all) ? { all: true, areas: [] } : { all: false, areas: [...new Set(groups.flatMap((group) => group.areas ?? []))].sort() };
-  return { own, inherited, from: groups.length ? "groups" : "company" };
-}
-const COMPANY_UNSORTED = "other.unclassified", COMPANY_MARKETING = { "google-marketing": ["google_ads", "ga4", "gsc"], "meta-ads": ["meta_ads"], ahrefs: ["ahrefs"] };
-/** The areas worth asking about: those of a connected tool, any already chosen, and data nobody has sorted yet. */
-export function companyDataAreas(areas, tools, chosen = []) {
-  const providers = new Set((tools ?? []).map((tool) => tool.provider));
-  const marketing = new Set([...providers].flatMap((provider) => COMPANY_MARKETING[provider] ?? []).map((key) => `marketing.${key}`));
-  return (Array.isArray(areas) ? areas : []).filter((area) => providers.has(area.source) || marketing.has(area.id) || area.source === "other" || chosen.includes(area.id));
-}
-/** Picking areas starts from what they can read now, less unsorted data, and never with more than the Admin holds. */
-export const companyStartAreas = (selection, areas, mine) => (selection.all ? (areas ?? []).map((area) => area.id).filter((id) => id !== COMPANY_UNSORTED) : selection.areas ?? []).filter((id) => accessCanGrantArea(mine, id));
-const companySameData = (a, b) => (!a || !b) ? a === b : a.all === b.all && (a.all || [...(a.areas ?? [])].sort().join("\n") === [...(b.areas ?? [])].sort().join("\n"));
-
-// ---- Black 4 Company: choosing tools and data, the same way for a person, a group and an invitation ----
+// ---- Black 4 Company: choosing tools, the same way for a person, a team and an invitation ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
 /** Every tool or chosen ones, and how far each goes. `mine`: what the Admin holds (`companyMyLevels`); `groups`: what already comes another way. */
@@ -35923,56 +35885,33 @@ function companyToolPicker(React) {
   };
 }
 
-/** One person's tools and data areas on their own screen, saved together. */
+/** One person's tools on their own screen. */
 function companyPersonAccess(React, store, { staff = false, viewerEmail = null } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Problem } = companyParts(React), ToolPicker = companyToolPicker(React);
 
-  function DataPicker({ person, data, tools, dataAccess, value, onChange, disabled }) {
-    const mine = dataAccess.ownAccess ?? { all: true, areas: [] };
-    const way = !value ? "inherit" : value.all ? "all" : "areas";
-    const shown = companyDataAreas(dataAccess.areas, tools, value?.areas);
-    const choose = (id) => onChange(id === "inherit" ? null : id === "all" ? { all: true, areas: [] } : { all: false, areas: companyStartAreas(value ?? data.inherited, dataAccess.areas, mine) });
-    const toggle = (id) => { if (!disabled && accessCanGrantArea(mine, id)) onChange({ all: false, areas: value.areas.includes(id) ? value.areas.filter((other) => other !== id) : [...value.areas, id] }); };
-    return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: person.you ? "Data you can read" : "Data they can read", subtitle: "Only from the tools above." }),
-      h(ui.ChoiceCards, { label: "Data they can read", value: way, disabled, onChange: choose, options: [
-        { id: "inherit", title: data.from === "groups" ? "What their teams get" : "Same as the company", description: accessDataSelectionWords(data.inherited, dataAccess.areas), disabled: !mine.all && way !== "inherit" },
-        { id: "areas", title: "Only the areas you pick", description: "Choose them below." },
-        { id: "all", title: "All data", description: mine.all ? "Including data nobody has sorted yet." : "Only someone who can read all data can choose this.", disabled: !mine.all && way !== "all" }] }),
-      way !== "areas" ? null : h(ui.Stack, { gap: 3 }, ...accessAreasBySource(shown).map((source) => h(ui.ListGroup, { key: source.source, label: source.label }, ...source.areas.map((area) => {
-        const can = accessCanGrantArea(mine, area.id);
-        return h(ui.SelectRow, { key: area.id, title: area.label, subtitle: can ? undefined : "You can't read this yourself", quiet: !can, picked: value.areas.includes(area.id), pickLabel: `Let them read ${area.label}`, onPick: () => toggle(area.id), onOpen: () => toggle(area.id) });
-      })))));
-  }
-
   return function PersonAccess({ businessId, state, person, open, onDraft }) {
-    const tools = companyTools(state.access), dataAccess = state.dataAccess;
-    const [toolDraft, setTools] = React.useState(null), [dataDraft, setData] = React.useState(undefined);
-    React.useEffect(() => { void store.loadDataAccess(businessId); }, [businessId]);
-    const saved = companyToolSelection(companyOwnTools(state.access, person.userId), tools), data = companyPersonData(dataAccess, state.access, person.userId);
-    const chosen = toolDraft ?? saved, area = dataDraft === undefined ? data.own : dataDraft;
-    const toolsChanged = !companySameTools(chosen, saved), dataChanged = !!dataAccess && !companySameData(area, data.own), changed = toolsChanged || dataChanged;
+    const tools = companyTools(state.access);
+    const [toolDraft, setTools] = React.useState(null);
+    const saved = companyToolSelection(companyOwnTools(state.access, person.userId), tools);
+    const chosen = toolDraft ?? saved;
+    const changed = !companySameTools(chosen, saved);
     React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
     const mine = companyMyLevels(state.access, viewerEmail, staff), groups = companyGroupsOf(state.access, person.userId);
     const beyond = saved.all ? (mine ? tools ?? [] : []) : companyBeyondMine(saved, tools, mine);
-    const paused = dataAccess?.enabled === false, busy = !!state.busy;
+    const busy = !!state.busy;
     const save = async () => {
-      const result = await store.setAccess(businessId, person, { ...(toolsChanged ? { tools: chosen } : {}), ...(dataChanged ? { dataAccess: area ?? { inherit: true } } : {}) });
+      const result = await store.setAccess(businessId, person, { tools: chosen });
       if (result.ok) open({ person: person.id }, { keepNotice: true });
     };
     if (!tools) return h(ui.Failure, { message: "Black 4 couldn't read your tools just now.", retry: () => store.load(businessId) });
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: h(ui.Avatar, { name: person.name, size: "compact" }), title: `${person.name}${person.you ? " (you)" : ""}`, description: [person.name === person.email ? null : person.email, person.roleName].filter(Boolean).join(" · ") })),
-      paused ? ui.Line("Black 4 has paused access changes for now. What's saved still applies.") : null,
       person.you && !staff ? ui.Line("If you take something away from yourself, only another Admin can give it back.") : null,
       beyond.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Tools they can use" }), ui.Line(`${person.name} can use tools you can't, so an Admin who has them needs to change this: ${saved.all ? "every connected tool" : beyond.map((tool) => tool.label).join(", ")}.`))
-        : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy || paused, mine, groups }),
-      state.dataError ? h(ui.Failure, { message: state.dataError, retry: () => store.loadDataAccess(businessId, { force: true }) })
-        : !dataAccess ? h(ui.Skeleton, { layout: "list" })
-        : h(DataPicker, { person, data, tools, dataAccess, value: area, onChange: setData, disabled: busy || paused }),
+        : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy, mine, groups }),
       h(Problem, { state }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || paused || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
-        !paused && !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+        !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
           ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, clearDirectMembers: [person.userId], backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
           : null,
         small("Cancel", () => open({ person: person.id }), { variant: "ghost", disabled: busy })));
@@ -36121,9 +36060,6 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const tools = companyTools(state.access) ?? [];
     const members = accessMembers(state.access);
     const labels = Array.isArray(state.access?.toolAccess?.labels) ? state.access.toolAccess.labels : [];
-    const dataAccess = state.dataAccess;
-    const initialPolicy = team ? accessGroupPolicy(dataAccess, team.groupId) : null;
-    React.useEffect(() => { void store.loadDataAccess(businessId); }, [businessId]);
 
     const savedName = String(team?.name ?? "");
     const savedTools = companyToolSelection(team ?? prefill?.tools ?? { all: false }, tools);
@@ -36135,25 +36071,18 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const mine = companyMyLevels(state.access, viewerEmail, staff);
     const [pickedMembers, setPickedMembers] = React.useState(() => savedMembers);
     const [pickedLabels, setPickedLabels] = React.useState(() => savedLabels);
-    const [dataDraft, setDataDraft] = React.useState(undefined);
     const [confirmDelete, setConfirmDelete] = React.useState(false);
-
-    const currentData = dataDraft === undefined ? initialPolicy : dataDraft;
-    const dataMode = !currentData ? "inherit" : currentData.all ? "all" : "areas";
-    const pickedAreas = Array.isArray(currentData?.areas) ? currentData.areas : [];
-    const dataChanged = Boolean(dataAccess?.enabled && dataDraft !== undefined && !companySameData(currentData, initialPolicy));
 
     const busy = !!state.busy;
     const problem = accessGroupProblem({ name });
     const sameIds = (a, b) => [...new Set(a)].sort().join("\n") === [...new Set(b)].sort().join("\n");
     const dirty = isNew
-      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length || dataChanged)
+      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length)
       : Boolean(
           name.trim() !== savedName.trim()
           || !companySameTools(picked, savedTools)
           || !sameIds(pickedMembers, savedMembers)
-          || (labels.length > 0 && !sameIds(pickedLabels, savedLabels))
-          || dataChanged,
+          || (labels.length > 0 && !sameIds(pickedLabels, savedLabels)),
         );
     React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
 
@@ -36162,19 +36091,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       if (busy) return;
       setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
     };
-    const chooseDataMode = (mode) => {
-      if (busy) return;
-      setDataDraft(mode === "inherit" ? null : mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas });
-    };
-    const toggleArea = (areaId) => {
-      if (busy) return;
-      const next = pickedAreas.includes(areaId) ? pickedAreas.filter((item) => item !== areaId) : [...pickedAreas, areaId];
-      setDataDraft({ all: false, areas: next });
-    };
 
     const save = async () => {
       if (problem) return;
-      const dataChange = dataChanged ? (currentData ?? { inherit: true }) : undefined;
       const clearDirectMembers = isNew && Array.isArray(prefill?.clearDirectMembers)
         ? prefill.clearDirectMembers.filter((uid) => pickedMembers.includes(uid))
         : [];
@@ -36184,7 +36103,6 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         ...picked,
         members: pickedMembers,
         ...(labels.length ? { labels: pickedLabels } : {}),
-        ...(dataChange ? { dataAccess: dataChange } : {}),
         ...(clearDirectMembers.length ? { clearDirectMembers } : {}),
       });
       if (res.ok || res.created) open(backTo, { keepNotice: true });
@@ -36196,10 +36114,6 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       if (res.ok) open({}, { keepNotice: true });
     };
 
-    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
-    const areaGroups = accessAreasBySource(dataAccess?.areas);
-    const nothingPicked = accessNothingPicked(dataMode, pickedAreas, "this team");
-
     return h(ui.Stack, { gap: 4 },
       h(Problem, { state }),
       h(ui.Group, null,
@@ -36209,7 +36123,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           trailing: h(ui.Input, { value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
         })),
       h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Members", subtitle: "People in this team inherit its tool and data access. Agent seats set their own scope." }),
+        h(ui.SectionTitle, { title: "Members", subtitle: "People in this team inherit its tool access. Agent seats set their own scope." }),
         members.length
           ? h(ui.ListGroup, null, ...members.map((m) => h(ui.SelectRow, {
               key: m.userId,
@@ -36234,38 +36148,6 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
               onOpen: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
             }))))
         : null,
-      dataAccess?.enabled
-        ? h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Data areas", subtitle: "Narrow which data areas this team's members and agents can read." }),
-            h(ui.ChoiceCards, {
-              label: "Team data areas",
-              value: dataMode,
-              disabled: busy,
-              onChange: chooseDataMode,
-              options: [
-                { id: "inherit", title: "Company default", description: "Follow the company's default data areas." },
-                ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Read every classified and unclassified area." }] : []),
-                { id: "areas", title: "Selected areas only", description: "Pick the specific areas this team can read." },
-              ],
-            }),
-            dataMode === "areas"
-              ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
-                  ...src.areas.map((area) => {
-                    const allowedArea = accessCanGrantArea(ownAccess, area.id);
-                    return h(ui.SelectRow, {
-                      key: area.id,
-                      title: area.label,
-                      subtitle: allowedArea ? undefined : "Not in your own data access",
-                      quiet: !allowedArea,
-                      picked: pickedAreas.includes(area.id),
-                      pickLabel: `Allow ${area.label}`,
-                      onPick: () => { if (allowedArea) toggleArea(area.id); },
-                      onOpen: () => { if (allowedArea) toggleArea(area.id); },
-                    });
-                  }))))
-              : null)
-        : null,
-      dataAccess?.enabled && nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
       problem ? ui.ErrorLine(problem) : null,
       confirmDelete && team
         ? h(ui.Notice, { title: `Remove ${team.name}?` },
@@ -36335,18 +36217,13 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const selectedSignIn = signIns.find((m) => m.userId === inspectUserId) ?? null;
     const editTargetId = selectedSignIn?.id ?? person.id;
     const canEditTools = !person.leaving && selectedSignIn?.status !== "removal_pending";
-    // The answer names data areas by id; their names come from the business's data settings, read only for someone who is limited to some.
-    const areaIds = access?.active && access.data.known && Array.isArray(access.data.areas) ? access.data.areas : [];
-    const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
-    const areaTitle = !areaIds.length ? "No data areas" : areaIds.every((id) => areaLabels.has(id)) ? areaIds.map((id) => areaLabels.get(id)).join(", ") : `${areaIds.length} data area${areaIds.length === 1 ? "" : "s"}`;
-    React.useEffect(() => { if (areaIds.length) void store.loadDataAccess(businessId); }, [businessId, areaIds.length > 0]);
 
     if (!inspectUserId || entry?.unsupported) return null;
 
     return h(ui.Stack, { gap: 3 },
       h(ui.SectionTitle, {
         title: person.you ? "What you see in Black 4" : "What they see in Black 4",
-        subtitle: "Every screen, tool and data area, and why.",
+        subtitle: "Every screen and tool, and why.",
       }),
       signIns.length > 1
         ? h(ui.SegmentedField, {
@@ -36401,12 +36278,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                   h(ui.SectionTitle, { title: "Data" }),
                   access.data.known
                     ? h(ui.Group, null, h(ui.Row, {
-                        title: access.data.areas === "all" ? "All data areas" : areaTitle,
+                        title: access.data.records ? "Records and totals" : "Totals only",
                         description: access.data.why,
                         trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
                       }))
                     : h(ui.Group, null, h(ui.Row, {
-                        title: "Data areas",
+                        title: "Data access",
                         description: access.data.why,
                         trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
                       }))),
@@ -36433,7 +36310,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                           trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
                         }))),
                 h(ui.Actions, null,
-                  canEditTools ? small("Change tools and data", () => open({ person: editTargetId, view: "tools" })) : null,
+                  canEditTools ? small("Change tools", () => open({ person: editTargetId, view: "tools" })) : null,
                   small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
   }
 
@@ -36560,9 +36437,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       !showLegacyTools ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
-        h(ui.Actions, null, small("Change tools and data", () => open({ person: inspected.id, view: "tools" })))),
+        h(ui.Actions, null, small("Change tools", () => open({ person: inspected.id, view: "tools" })))),
       inspected.leaving || (!personTeams.length && !canNameOwnTeam) ? null : h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Teams", subtitle: person.you ? "Teams that grant you tool and data access." : "Teams that grant them tool and data access." }),
+        h(ui.SectionTitle, { title: "Teams", subtitle: person.you ? "Teams that grant you tool access." : "Teams that grant them tool access." }),
         personTeams.length
           ? h(ui.ListGroup, null, ...personTeams.map((team) => h(ui.SelectRow, {
               key: team.groupId,
@@ -36757,7 +36634,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
     const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
       ? {
-          title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
+          title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
           ...(place.person && place.view === "tools"
             ? { back: "Person", to: { person: place.person } }
             : place.view === "new-team" && place.prefill?.backTo
@@ -36794,9 +36671,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   return { CompanyView };
 }
 
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone -------
+// ---- Black 4 Company Access: teams, audit log & timezone --------------------
 // Zero React, zero network. Platform Control enforces exact admin permissions
-// on every call; this model formats groups, data area policies and log entries.
+// on every call; this model formats teams, log entries and exports.
 
 const ACCESS_COMMON_TIMEZONES = Object.freeze([
   { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
@@ -36835,54 +36712,6 @@ function accessMembers(access) {
     }
   }
   return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name) || a.userId.localeCompare(b.userId));
-}
-
-/** Group data areas by sourceLabel for readable checklists. */
-function accessAreasBySource(areas) {
-  const bySource = new Map();
-  for (const area of Array.isArray(areas) ? areas : []) {
-    if (!area?.id) continue;
-    const key = area.source || "other";
-    if (!bySource.has(key)) bySource.set(key, { source: key, label: area.sourceLabel || key, areas: [] });
-    bySource.get(key).areas.push(area);
-  }
-  return [...bySource.values()];
-}
-
-/** Find the company default policy (or null when unconfigured). */
-function accessCompanyPolicy(dataAccess) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "company")?.selection ?? null;
-}
-
-/** Find a group's explicit data-access policy (or null when inheriting company default). */
-function accessGroupPolicy(dataAccess, groupId) {
-  if (!groupId) return null;
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "group" && p.subject.groupId === groupId)?.selection ?? null;
-}
-
-/** Plain-language summary of a data-access selection. */
-function accessDataSelectionWords(selection, areas) {
-  if (!selection) return "Inherits company default";
-  if (selection.all) return "All data areas";
-  const ids = Array.isArray(selection.areas) ? selection.areas : [];
-  if (!ids.length) return "No data areas";
-  const labels = new Map((Array.isArray(areas) ? areas : []).map((a) => [a.id, a.label]));
-  const names = ids.map((id) => labels.get(id) || id);
-  if (names.length <= 3) return names.join(", ");
-  return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
-}
-
-/** What saving "Selected areas only" with nothing picked would do, or null when it isn't so. */
-function accessNothingPicked(mode, picked, who) {
-  return mode === "areas" && !picked.length ? `Nothing is picked, so ${who} can't read any data.` : null;
-}
-
-/** Whether the signed-in admin can grant a given data area based on ownAccess. */
-function accessCanGrantArea(ownAccess, areaId) {
-  if (!ownAccess || ownAccess.all) return true;
-  return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
 }
 
 const ACCESS_REFUSAL_CODE = /read_only|readonly|forbidden|denied|not_allowed|not_permitted|unauthori[sz]ed|refused|no_access|requires_approval|review_required/i;
@@ -37021,7 +36850,7 @@ function accessTimezoneProblem(tz) {
   return "";
 }
 
-// ---- Black 4 Company Access: reactive store for groups, data areas & log ----
+// ---- Black 4 Company Access: reactive store for teams, audit log & timezone --
 // Uses Core's scoped workspaceCall (`call(name, args)`).
 
 function companyAccessStore(call, { companyStore = null, now } = {}) {
@@ -37040,8 +36869,6 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       businesses.set(businessId, {
         access: null,
         accessError: null,
-        dataAccess: null,
-        dataAccessError: null,
         log: [],
         logNextBefore: null,
         logPerson: "",
@@ -37064,21 +36891,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
   async function load(businessId, { force = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
-    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError && age.current(businessId)) return;
+    if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
     s.accessError = null;
-    s.dataAccessError = null;
     emit();
-    const [accRes, dataRes] = await Promise.allSettled([
-      ask("list_customer_access", { businessId }),
-      ask("get_data_access", { businessId }),
-    ]);
-    if (read !== s.reading) return;
-    if (accRes.status === "fulfilled" && dataRes.status === "fulfilled") age.seen(businessId);
-    if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
-    else s.accessError = errText(accRes.reason);
-    if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }
-    else s.dataAccessError = errText(dataRes.reason);
+    try {
+      const value = await ask("list_customer_access", { businessId });
+      if (read !== s.reading) return;
+      s.access = value;
+      s.accessError = null;
+      age.seen(businessId);
+    } catch (err) {
+      if (read !== s.reading) return;
+      s.accessError = errText(err);
+    }
     emit();
   }
 
@@ -37129,31 +36955,11 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
         if (Array.isArray(input.members)) args.members = input.members;
         if (Array.isArray(input.labels)) args.labels = input.labels;
-        if (input.dataAccess) args.dataAccess = input.dataAccess;
       }
       await ask("set_access_group", args);
       await load(businessId, { force: true });
       if (companyStore?.load) void companyStore.load(businessId, { force: true }).catch(() => {});
-      s.notice = { tone: "done", text: input.remove ? "Group removed." : input.groupId ? "Group updated." : "Group created." };
-      return { ok: true };
-    } catch (err) {
-      s.notice = { tone: "problem", text: errText(err) };
-      return { ok: false };
-    } finally {
-      s.busy = null;
-      emit();
-    }
-  }
-
-  async function saveDefaultDataAccess(businessId, dataAccess) {
-    const s = stateOf(businessId);
-    s.busy = "data-default";
-    s.notice = null;
-    emit();
-    try {
-      await ask("set_data_access_default", { businessId, dataAccess });
-      await load(businessId, { force: true });
-      s.notice = { tone: "done", text: "Saved default data access." };
+      s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
       return { ok: true };
     } catch (err) {
       s.notice = { tone: "problem", text: errText(err) };
@@ -37220,14 +37026,13 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     load,
     loadLog,
     saveGroup,
-    saveDefaultDataAccess,
     saveTimezone,
     runExport,
     dismiss,
   };
 }
 
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone UI ----
+// ---- Black 4 Company Access: teams, audit log & timezone UI ----------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 
 function companyAccessScreens(React, store, { manage = false, canTimezone = false } = {}) {
@@ -37235,67 +37040,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   const ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-
-  function DataDefaultForm({ businessId, state, open, onDraft }) {
-    const dataAccess = state.dataAccess;
-    const current = accessCompanyPolicy(dataAccess);
-    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
-    const [mode, setMode] = React.useState(!current || current.all ? "all" : "areas");
-    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(current?.areas) ? current.areas : []);
-    const busy = !!state.busy;
-
-    React.useEffect(() => { onDraft(true); return () => onDraft(false); }, []);
-
-    const toggleArea = (id) => {
-      if (busy || !accessCanGrantArea(ownAccess, id)) return;
-      setPickedAreas(pickedAreas.includes(id) ? pickedAreas.filter((a) => a !== id) : [...pickedAreas, id]);
-    };
-
-    const save = async () => {
-      const selection = mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
-      const res = await store.saveDefaultDataAccess(businessId, selection);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
-    };
-
-    const areaGroups = accessAreasBySource(dataAccess?.areas);
-    const nothingPicked = accessNothingPicked(mode, pickedAreas, "people without a rule of their own");
-    return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
-      h(ui.SectionTitle, {
-        title: "Company default data access",
-        subtitle: "Applies to people who have no explicit group or person data policy.",
-      }),
-      h(ui.ChoiceCards, {
-        label: "Default data access",
-        value: mode,
-        disabled: busy,
-        onChange: setMode,
-        options: [
-          ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Everyone with tool access reads all areas by default." }] : []),
-          { id: "areas", title: "Selected areas only", description: "Restrict default reads to specific areas." },
-        ],
-      }),
-      mode === "areas"
-        ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
-            ...src.areas.map((area) => {
-              const allowed = accessCanGrantArea(ownAccess, area.id);
-              return h(ui.SelectRow, {
-                key: area.id,
-                title: area.label,
-                subtitle: allowed ? undefined : "Not in your own data access",
-                quiet: !allowed,
-                picked: pickedAreas.includes(area.id),
-                pickLabel: `Allow ${area.label}`,
-                onPick: () => toggleArea(area.id),
-                onOpen: () => toggleArea(area.id),
-              });
-            }))))
-        : null,
-      nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
-      h(ui.Actions, null,
-        small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
-        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
-  }
 
   function AccessLogView({ businessId, state }) {
     const [outcomeFilter, setOutcomeFilter] = React.useState("all");
@@ -37477,9 +37221,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function Overview({ businessId, state, open }) {
     const groups = accessGroupsList(state.access);
-    const dataAccess = state.dataAccess;
-    const defaultPolicy = accessCompanyPolicy(dataAccess);
-    const resources = Array.isArray(dataAccess?.resources) ? dataAccess.resources : [];
 
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
@@ -37493,21 +37234,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           note: groups.length ? "Managed on People" : "None yet",
           status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No teams" },
           onOpen: () => open({}),
-        }),
-        h(ui.StatTile, {
-          key: "areas",
-          label: "Data restrictions",
-          value: dataAccess?.enabled ? "Active" : "All areas",
-          words: true,
-          note: dataAccess ? accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas) : "Loading…",
-          status: { tone: dataAccess?.enabled ? "good" : "off", label: dataAccess?.enabled ? "Restricted" : "Open" },
-          onOpen: dataAccess ? () => open({ section: "access", view: "data-default" }) : undefined,
-        }),
-        h(ui.StatTile, {
-          key: "resources",
-          label: "Classified resources",
-          value: String(resources.length),
-          note: resources.length ? "Warehouse & ERP tables" : "None classified",
         })),
 
       // Link to Teams on People
@@ -37517,38 +37243,9 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           h(ui.SelectRow, {
             avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
             title: groups.length ? `Manage ${toolsPlural(groups.length, "team", "teams")}` : "Set up teams",
-            subtitle: "Create teams, pick their tools and data areas, and add people on the People tab.",
+            subtitle: "Create teams, pick their tools, and add people on the People tab.",
             onOpen: () => open({}),
           }))),
-
-      // Data access
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Data access", subtitle: "Control which warehouse and ERP areas people and agents can read." }),
-        state.dataAccessError
-          ? h(ui.Failure, { message: state.dataAccessError, retry: () => void store.load(businessId, { force: true }) })
-          : !dataAccess
-            ? h(ui.Skeleton, { layout: "item" })
-            : h(ui.Stack, { gap: 2 },
-                h(ui.Group, null,
-                  h(ui.Row, {
-                    title: "Area restrictions",
-                    description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
-                    trailing: h(ui.SignalPill, { tone: dataAccess.enabled ? "good" : "off" }, dataAccess.enabled ? "Active" : "All areas"),
-                  }),
-                  h(ui.Row, {
-                    title: "Company default",
-                    description: accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas),
-                    trailing: small("Edit default", () => open({ section: "access", view: "data-default" })),
-                  })),
-                resources.length
-                  ? h(ui.Disclosure, { title: `Classified data resources (${resources.length})` },
-                      h(ui.Group, null, ...resources.map((r, idx) => h(ui.Row, {
-                        key: `${r.kind}:${r.connector}:${r.resource}:${idx}`,
-                        title: `${r.connector} · ${r.resource}`,
-                        description: r.areas.join(", "),
-                        trailing: ui.Caption(r.kind),
-                      }))))
-                  : null)),
 
       // Audit log & reporting timezone
       h(ui.Stack, { gap: 2 },
@@ -37578,11 +37275,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const { businessId, place, open, onDraft, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
-      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about teams or the access log." });
     }
     if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
 
-    if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
@@ -37594,7 +37290,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   const head = (place) => {
     if (!manage) return null;
-    if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
     if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
     if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
     if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
@@ -38304,7 +37999,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
 }
 
 // ---- Black 4 Company, Details: what the business is called and where it lives online ----
-// An agency's admin also adds the businesses of its clients here. Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
+// Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
 
 const COMPANY_DETAILS = Object.freeze([["name", "Business name", 200], ["legalName", "Legal name", 320], ["website", "Website", 320]]);
 const companyDetailsDraft = (details) => Object.fromEntries(COMPANY_DETAILS.map(([key]) => [key, details?.[key] ?? ""]));
@@ -38326,7 +38021,7 @@ function companyDetailsStore(call) {
   let revision = 0;
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
-  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null, added: null }); return businesses.get(businessId); };
+  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null }); return businesses.get(businessId); };
   const ask = async (name, args) => { const value = panelUnwrap(await call(name, args)); if (!value?.updatedAt || !value.name) throw new Error("Black 4 couldn't read your business's details."); return value; };
   async function load(businessId) {
     const s = stateOf(businessId), read = ++s.reading;
@@ -38338,7 +38033,6 @@ function companyDetailsStore(call) {
     stateOf, load,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    note(businessId, text) { stateOf(businessId).notice = { for: "client", tone: "problem", text }; emit(); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     async save(businessId, draft) {
       const s = stateOf(businessId);
@@ -38348,7 +38042,7 @@ function companyDetailsStore(call) {
       let ok = false;
       try {
         const saved = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
-        s.details = { ...saved, agency: saved?.agency ?? before.agency };
+        s.details = saved;
         ok = true; s.notice = { tone: "done", text: s.details.name === before.name ? "Saved." : "Saved. Buzz shows the new name everywhere after it restarts." };
       } catch (error) {
         const code = error?.serverCode ?? error?.code;
@@ -38359,51 +38053,11 @@ function companyDetailsStore(call) {
       s.busy = null; emit();
       return { ok };
     },
-    /** A client's own business. Asking again with the same name finishes one that stopped halfway, so nothing here makes two. */
-    async addClient(businessId, { name, website }) {
-      const s = stateOf(businessId), site = companyWebsite(website);
-      if (s.busy) return { ok: false };
-      s.busy = "client"; s.notice = null; s.added = null; emit();
-      try {
-        const id = panelUnwrap(await call("add_agency_client", { businessId, name: name.trim(), ...(site ? { website: site } : {}) }))?.clientBusinessId;
-        if (!id) throw new Error("Black 4 couldn't add that client. Try again.");
-        s.added = { businessId: id, name: name.trim() };
-      } catch (error) {
-        s.notice = { for: "client", tone: "problem", text: (error?.serverCode ?? error?.code) === "offline" ? "Black 4 couldn't confirm that. Add it again with the same name: it won't be added twice." : companyProblem(error) };
-      }
-      s.busy = null; emit();
-      return { ok: !!s.added };
-    },
   };
 }
 
-function companyDetailsScreens(React, store, { manage = false, openBusiness = null } = {}) {
+function companyDetailsScreens(React, store, { manage = false } = {}) {
   const h = React.createElement, ui = buzzUi(React);
-
-  function Clients({ businessId, state, onDraft }) {
-    const [typed, setTyped] = React.useState(null), busy = state.busy === "client", { added } = state;
-    const problem = typed?.name.trim() ? companyDetailsProblem(typed) : "", draft = !!typed && !!(typed.name.trim() || typed.website.trim());
-    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
-    const start = () => { store.dismiss(businessId); setTyped({ name: "", website: "" }); };
-    const field = (key, label, rest) => h(ui.TextField, { label, rows: 1, value: typed[key], disabled: !!state.busy, onChange: (text) => setTyped((now) => ({ ...now, [key]: text })), ...rest });
-    const [opening, setOpening] = React.useState(false), alive = React.useRef(true);
-    React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-    // It opens by itself, which takes this screen with it. Still here means it hasn't shown up yet.
-    const openAdded = async () => { store.dismiss(businessId); setOpening(true); const there = await openBusiness(added.businessId);
-      if (!there && alive.current) { setOpening(false); store.note(businessId, `${added.name} isn't ready to open yet. Try again in a minute.`); } };
-    return h(ui.Stack, { gap: 4 }, h(ui.SectionTitle, { title: "Clients", subtitle: "Each client gets a business of its own, with its own people, tools and data." }),
-      added ? h(ui.Callout, { tone: "good", eyebrow: "Client added", title: added.name, detail: opening ? "Opening it. A new business can take a minute to show up here." : "You're its Admin. Open it to connect its tools and invite its people." }) : null,
-      state.notice?.for === "client" ? h(ui.Failure, { message: state.notice.text }) : null,
-      typed ? h(React.Fragment, null,
-        field("name", "Client name", { maxLength: 200, autoFocus: true }),
-        field("website", "Client website", { maxLength: 320, optional: true, placeholder: "larkfield.example", error: problem || undefined })) : null,
-      h(ui.Actions, null,
-        typed ? h(ui.Button, { variant: "prominent", disabled: !!state.busy || !typed.name.trim() || !!problem, loading: busy,
-          onClick: async () => { if ((await store.addClient(businessId, typed)).ok) setTyped(null); } }, "Add client")
-          : added && openBusiness ? h(ui.Button, { variant: "prominent", loading: opening, disabled: opening, onClick: () => void openAdded() }, `Open ${added.name}`) : null,
-        typed ? h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { store.dismiss(businessId); setTyped(null); } }, "Cancel")
-          : h(ui.Button, { variant: "outline", onClick: start }, added ? "Add another" : "Add a client")));
-  }
 
   /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
   function Form({ businessId, state, onDraft }) {
@@ -38412,7 +38066,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
     React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
     const save = async () => { if ((await store.save(businessId, draft)).ok) setEdits({}); };
     return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" && !state.notice.for ? h(ui.Failure, { message: state.notice.text }) : null,
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
       ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
         return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
           description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
@@ -38423,17 +38077,14 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
   }
 
   function View({ businessId, onDraft }) {
-    // Two forms share the page: leaving either half typed is leaving a draft.
-    const drafts = React.useRef({}), drafting = (key) => (value) => { drafts.current[key] = value; onDraft(Object.values(drafts.current).some(Boolean)); };
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
     const state = store.stateOf(businessId), { details, error, notice } = state;
     if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 4 },
       notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
-      manage ? h(Form, { key: businessId, businessId, state, onDraft: drafting("details") })
+      manage ? h(Form, { key: businessId, businessId, state, onDraft })
         : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
-      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."),
-      details.agency ? h(Clients, { key: `clients:${businessId}`, businessId, state, onDraft: drafting("client") }) : null);
+      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }
   return { View, head: () => null, dismiss: store.dismiss, load: store.load };
 }
@@ -40422,7 +40073,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
   "set_agent_binding", "unseat_agent",
-  "set_access_group", "set_data_access_default", "set_reporting_timezone",
+  "set_access_group", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
@@ -41110,7 +40761,7 @@ export function installWorkspace(ctx, options) {
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
-          details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
+          details: companyDetailsScreens(React, details, { manage: may.brand }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
       };

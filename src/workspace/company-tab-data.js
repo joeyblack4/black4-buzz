@@ -7,7 +7,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -39,17 +39,6 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     else s.bindingsError = null;
     emit();
     return { accessOk, stale: false, access: accessOk ? access.value : null };
-  }
-
-  /** Which data areas there are and who is limited to some. Read by the screen that changes them, and by a person's page to name the ones they're limited to. */
-  async function loadDataAccess(businessId, { force = false } = {}) {
-    const s = stateOf(businessId);
-    if (s.dataAccess && !force) return;
-    const read = ++s.readingData;
-    s.dataError = null; emit();
-    try { const value = await ask("get_data_access", { businessId }); if (read === s.readingData) s.dataAccess = value; }
-    catch (error) { if (read === s.readingData) s.dataError = companyProblem(error) || "Black 4 couldn't read data access. Try again."; }
-    emit();
   }
 
   /** What one person sees in Black 4 and why (`get_person_access`). Stale/mismatched answers are dropped; errors clear prior data. */
@@ -99,7 +88,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   }
 
   return {
-    stateOf, load, loadDataAccess, loadPersonAccess,
+    stateOf, load, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
@@ -203,13 +192,12 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
       s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
     }),
-    /** Tools go as the whole choice, data areas with them or alone, and never with a role: Platform Control takes them that way. */
-    setAccess: (businessId, person, { tools, dataAccess }) => change(businessId, `access:${person.id}`, async (s) => {
-      try { await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}), ...(dataAccess ? { dataAccess } : {}) }); }
-      finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
+    /** Tools go as the whole choice, never with a role: Platform Control takes them that way. */
+    setAccess: (businessId, person, { tools }) => change(businessId, `access:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}) });
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
-    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes both people and data access. */
+    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes people. */
     saveTeam: async (businessId, input) => {
       let created = false;
       const clearFailed = [];
@@ -224,33 +212,28 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
           for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
           if (Array.isArray(input.members)) args.members = input.members;
           if (Array.isArray(input.labels)) args.labels = input.labels;
-          if (input.dataAccess) args.dataAccess = input.dataAccess;
         }
-        try {
-          await ask("set_access_group", args);
-          if (!input.remove && !input.groupId) created = true;
-          const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
-          if (toClear.length) {
-            const seen = new Set();
-            const targets = (s.access?.memberships ?? []).filter((m) =>
-              m?.id && m.workosUserId && toClear.includes(m.workosUserId)
-              && !companyIsAgentMembership(m)
-              && m.status !== "inactive" && m.status !== "removal_pending"
-              && !seen.has(m.id) && seen.add(m.id));
-            for (const member of targets) {
-              try {
-                await ask("set_customer_role", {
-                  businessId,
-                  membershipId: member.id,
-                  tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
-                });
-              } catch (error) {
-                clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
-              }
+        await ask("set_access_group", args);
+        if (!input.remove && !input.groupId) created = true;
+        const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
+        if (toClear.length) {
+          const seen = new Set();
+          const targets = (s.access?.memberships ?? []).filter((m) =>
+            m?.id && m.workosUserId && toClear.includes(m.workosUserId)
+            && !companyIsAgentMembership(m)
+            && m.status !== "inactive" && m.status !== "removal_pending"
+            && !seen.has(m.id) && seen.add(m.id));
+          for (const member of targets) {
+            try {
+              await ask("set_customer_role", {
+                businessId,
+                membershipId: member.id,
+                tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
+              });
+            } catch (error) {
+              clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
             }
           }
-        } finally {
-          if (input.dataAccess || input.remove) await loadDataAccess(businessId, { force: true });
         }
         if (clearFailed.length) {
           const who = clearFailed.map((f) => f.label).join(", ");

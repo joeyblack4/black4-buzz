@@ -28,7 +28,7 @@ const screens = {
   "Warehouse tables": { make: (call, o) => plugin.explorerStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).datasets?.[0].name,
     answers: (turn) => ({ inspect_warehouse: { result: { datasets: [{ name: `t${turn}` }] } } }), want: ["t0", "t1"] },
   "Who can use what": { make: (call, o) => plugin.companyAccessStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).access?.revision,
-    answers: (turn) => ({ list_customer_access: { revision: turn }, get_data_access: {} }), want: [0, 1] },
+    answers: (turn) => ({ list_customer_access: { revision: turn } }), want: [0, 1] },
   "A skill": { make: (call, o) => plugin.skillsDetailStore(call, {}, o), open: (s) => s.loadSkill(id, "Pricing"), shown: (s) => s.skillState(id, "Pricing").data?.body,
     answers: (turn) => ({ get_skill: { body: `v${turn}` } }), want: ["v0", "v1"] },
   "A Context page": { make: (call, o) => plugin.contextStore(call, o), open: (s) => s.loadDocument(id, "goals/a.md"), shown: (s) => s.docState(id, "goals/a.md")?.doc?.body,

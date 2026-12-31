@@ -1,4 +1,4 @@
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone UI ----
+// ---- Black 4 Company Access: teams, audit log & timezone UI ----------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 
 function companyAccessScreens(React, store, { manage = false, canTimezone = false } = {}) {
@@ -6,67 +6,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   const ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-
-  function DataDefaultForm({ businessId, state, open, onDraft }) {
-    const dataAccess = state.dataAccess;
-    const current = accessCompanyPolicy(dataAccess);
-    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
-    const [mode, setMode] = React.useState(!current || current.all ? "all" : "areas");
-    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(current?.areas) ? current.areas : []);
-    const busy = !!state.busy;
-
-    React.useEffect(() => { onDraft(true); return () => onDraft(false); }, []);
-
-    const toggleArea = (id) => {
-      if (busy || !accessCanGrantArea(ownAccess, id)) return;
-      setPickedAreas(pickedAreas.includes(id) ? pickedAreas.filter((a) => a !== id) : [...pickedAreas, id]);
-    };
-
-    const save = async () => {
-      const selection = mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
-      const res = await store.saveDefaultDataAccess(businessId, selection);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
-    };
-
-    const areaGroups = accessAreasBySource(dataAccess?.areas);
-    const nothingPicked = accessNothingPicked(mode, pickedAreas, "people without a rule of their own");
-    return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
-      h(ui.SectionTitle, {
-        title: "Company default data access",
-        subtitle: "Applies to people who have no explicit group or person data policy.",
-      }),
-      h(ui.ChoiceCards, {
-        label: "Default data access",
-        value: mode,
-        disabled: busy,
-        onChange: setMode,
-        options: [
-          ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Everyone with tool access reads all areas by default." }] : []),
-          { id: "areas", title: "Selected areas only", description: "Restrict default reads to specific areas." },
-        ],
-      }),
-      mode === "areas"
-        ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
-            ...src.areas.map((area) => {
-              const allowed = accessCanGrantArea(ownAccess, area.id);
-              return h(ui.SelectRow, {
-                key: area.id,
-                title: area.label,
-                subtitle: allowed ? undefined : "Not in your own data access",
-                quiet: !allowed,
-                picked: pickedAreas.includes(area.id),
-                pickLabel: `Allow ${area.label}`,
-                onPick: () => toggleArea(area.id),
-                onOpen: () => toggleArea(area.id),
-              });
-            }))))
-        : null,
-      nothingPicked ? h(ui.Notice, { title: nothingPicked }) : null,
-      h(ui.Actions, null,
-        small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
-        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
-  }
 
   function AccessLogView({ businessId, state }) {
     const [outcomeFilter, setOutcomeFilter] = React.useState("all");
@@ -248,9 +187,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function Overview({ businessId, state, open }) {
     const groups = accessGroupsList(state.access);
-    const dataAccess = state.dataAccess;
-    const defaultPolicy = accessCompanyPolicy(dataAccess);
-    const resources = Array.isArray(dataAccess?.resources) ? dataAccess.resources : [];
 
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
@@ -264,21 +200,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           note: groups.length ? "Managed on People" : "None yet",
           status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No teams" },
           onOpen: () => open({}),
-        }),
-        h(ui.StatTile, {
-          key: "areas",
-          label: "Data restrictions",
-          value: dataAccess?.enabled ? "Active" : "All areas",
-          words: true,
-          note: dataAccess ? accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas) : "Loading…",
-          status: { tone: dataAccess?.enabled ? "good" : "off", label: dataAccess?.enabled ? "Restricted" : "Open" },
-          onOpen: dataAccess ? () => open({ section: "access", view: "data-default" }) : undefined,
-        }),
-        h(ui.StatTile, {
-          key: "resources",
-          label: "Classified resources",
-          value: String(resources.length),
-          note: resources.length ? "Warehouse & ERP tables" : "None classified",
         })),
 
       // Link to Teams on People
@@ -288,38 +209,9 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           h(ui.SelectRow, {
             avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
             title: groups.length ? `Manage ${toolsPlural(groups.length, "team", "teams")}` : "Set up teams",
-            subtitle: "Create teams, pick their tools and data areas, and add people on the People tab.",
+            subtitle: "Create teams, pick their tools, and add people on the People tab.",
             onOpen: () => open({}),
           }))),
-
-      // Data access
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Data access", subtitle: "Control which warehouse and ERP areas people and agents can read." }),
-        state.dataAccessError
-          ? h(ui.Failure, { message: state.dataAccessError, retry: () => void store.load(businessId, { force: true }) })
-          : !dataAccess
-            ? h(ui.Skeleton, { layout: "item" })
-            : h(ui.Stack, { gap: 2 },
-                h(ui.Group, null,
-                  h(ui.Row, {
-                    title: "Area restrictions",
-                    description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
-                    trailing: h(ui.SignalPill, { tone: dataAccess.enabled ? "good" : "off" }, dataAccess.enabled ? "Active" : "All areas"),
-                  }),
-                  h(ui.Row, {
-                    title: "Company default",
-                    description: accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas),
-                    trailing: small("Edit default", () => open({ section: "access", view: "data-default" })),
-                  })),
-                resources.length
-                  ? h(ui.Disclosure, { title: `Classified data resources (${resources.length})` },
-                      h(ui.Group, null, ...resources.map((r, idx) => h(ui.Row, {
-                        key: `${r.kind}:${r.connector}:${r.resource}:${idx}`,
-                        title: `${r.connector} · ${r.resource}`,
-                        description: r.areas.join(", "),
-                        trailing: ui.Caption(r.kind),
-                      }))))
-                  : null)),
 
       // Audit log & reporting timezone
       h(ui.Stack, { gap: 2 },
@@ -349,11 +241,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const { businessId, place, open, onDraft, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
-      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about teams or the access log." });
     }
     if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
 
-    if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
@@ -365,7 +256,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   const head = (place) => {
     if (!manage) return null;
-    if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
     if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
     if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
     if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };

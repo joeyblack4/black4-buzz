@@ -1,4 +1,4 @@
-// ---- Black 4 Company: which tools and data one person, group or invitation gets ----
+// ---- Black 4 Company: which tools one person, team or invitation gets --------
 // Zero React, zero network. Platform Control checks every change; this keeps a choice
 // whole while it's edited, and says up front what it would refuse.
 
@@ -116,23 +116,3 @@ export function companyThroughGroups(groups, tool) {
   const top = Math.max(...giving.map((group) => group.level)), level = tool.provider === COMPANY_FINANCE && top === 3 ? 2 : top;
   return `${COMPANY_LEVELS[level].label} through ${giving.map((group) => group.name).join(", ")}`;
 }
-
-/** A person's data areas: their own setting if they have one, and what they get without it. */
-export function companyPersonData(dataAccess, access, userId) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  const own = policies.find((p) => p?.subject?.kind === "person" && p.subject.workosUserId === userId)?.selection ?? null;
-  const groups = companyGroupsOf(access, userId).map((group) => accessGroupPolicy(dataAccess, group.groupId)).filter(Boolean);
-  const inherited = !groups.length ? accessCompanyPolicy(dataAccess) ?? { all: true, areas: [] }
-    : groups.some((group) => group.all) ? { all: true, areas: [] } : { all: false, areas: [...new Set(groups.flatMap((group) => group.areas ?? []))].sort() };
-  return { own, inherited, from: groups.length ? "groups" : "company" };
-}
-const COMPANY_UNSORTED = "other.unclassified", COMPANY_MARKETING = { "google-marketing": ["google_ads", "ga4", "gsc"], "meta-ads": ["meta_ads"], ahrefs: ["ahrefs"] };
-/** The areas worth asking about: those of a connected tool, any already chosen, and data nobody has sorted yet. */
-export function companyDataAreas(areas, tools, chosen = []) {
-  const providers = new Set((tools ?? []).map((tool) => tool.provider));
-  const marketing = new Set([...providers].flatMap((provider) => COMPANY_MARKETING[provider] ?? []).map((key) => `marketing.${key}`));
-  return (Array.isArray(areas) ? areas : []).filter((area) => providers.has(area.source) || marketing.has(area.id) || area.source === "other" || chosen.includes(area.id));
-}
-/** Picking areas starts from what they can read now, less unsorted data, and never with more than the Admin holds. */
-export const companyStartAreas = (selection, areas, mine) => (selection.all ? (areas ?? []).map((area) => area.id).filter((id) => id !== COMPANY_UNSORTED) : selection.areas ?? []).filter((id) => accessCanGrantArea(mine, id));
-const companySameData = (a, b) => (!a || !b) ? a === b : a.all === b.all && (a.all || [...(a.areas ?? [])].sort().join("\n") === [...(b.areas ?? [])].sort().join("\n"));

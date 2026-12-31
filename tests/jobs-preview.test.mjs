@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readJobs, sampleJobs } from "./fixtures/jobs/adapter.js";
 import { customers, templates, owners, agents } from "./fixtures/jobs/examples.js";
-import { matchingJobs } from "./fixtures/jobs/screen.js";
+import { matchingJobs, runHistory } from "./fixtures/jobs/screen.js";
 
 const jobs = sampleJobs(customers, templates, owners, agents);
 test("one job across multiple channels, no channel requirement or cross-customer merge", () => {
@@ -60,6 +60,29 @@ test("output and history remain distinct from timing and status", () => {
   assert.equal(main[5].state, "Needs help");
   assert.equal(main[7].state, "Check what happened");
   assert.equal(main[9].state, "Late");
+});
+
+test("show a single run and a missed latest run separately from earlier output", () => {
+  const [guide] = matchingJobs(jobs, { query: "Fern gift" });
+  assert.deepEqual(runHistory(guide, guide.runs[0]), {
+    label: "Last run · Dec 30 · Done", single: true, report: null });
+  const [late] = matchingJobs(jobs, { query: "Fern links" });
+  assert.deepEqual(runHistory(late, late.runs.at(-1)), {
+    label: "Recent runs · Jan 1 · Missed", single: false, report: "No run recorded." });
+  assert.equal(runHistory(late, late.runs.at(-2)).report, late.full);
+  assert.equal(runHistory(guide, undefined), null);
+});
+
+test("a schedule can expire while the job is still open", () => {
+  const records = ["Schedule ended", "Ran out of time"].map((status, job_id) => ({
+    job_id, status, start_kind: "schedule", due_text: "Jan 5", hold_reason: job_id ? "A decision" : null }));
+  const [parent, waiting] = readJobs({ records });
+  assert.equal(parent.state, "Schedule ended");
+  assert.equal(parent.ended, false);
+  assert.equal(parent.timing, null);
+  assert.equal(waiting.state, "Ran out of time");
+  assert.equal(waiting.ended, false);
+  assert.deepEqual(waiting.timing, ["Waiting for", "A decision"]);
 });
 
 test("an absent agent cannot mask an unresolved send or progress on a parent", () => {

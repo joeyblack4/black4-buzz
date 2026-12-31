@@ -8,6 +8,14 @@ export function matchingJobs(jobs, { customer, owner, state, query }) {
   });
 }
 
+export function runHistory(job, run) {
+  if (!run) return null;
+  const single = job.runs.length === 1;
+  const covered = run === job.runs.at(-1) && (run.report === job.output || run.report === job.full);
+  return { label: (single ? "Last run" : "Recent runs") + " · " + run.label,
+    single, report: covered ? null : run.report };
+}
+
 export function jobsScreen(React, ui, jobs) {
   const h = React.createElement;
   const empty = { customer: "", owner: "", state: "", query: "" };
@@ -21,7 +29,7 @@ export function jobsScreen(React, ui, jobs) {
   const byKey = new Map(jobs.map(job => [job.key, job]));
   function status(job) {
     const label = job.state;
-    const tone = ["Late", "Needs help", "Check what happened", "Needs an agent", "Waiting"].includes(label)
+    const tone = ["Late", "Needs help", "Check what happened", "Needs an agent", "Waiting", "Ran out of time"].includes(label)
       ? "attention" : label === "Done" ? "good" : ["Under way", "Running", "Trying again"].includes(label) ? "moving" : "off";
     return { label, tone };
   }
@@ -29,14 +37,16 @@ export function jobsScreen(React, ui, jobs) {
   function Output({ job }) {
     const [expanded, expand] = React.useState(false);
     const [run, pick] = React.useState(job.runs.at(-1));
+    const history = runHistory(job, run);
     return h(ui.Stack, { gap: 2 },
       ui.Heading("Latest output"), ui.Paragraph(job.output || "No output yet"),
       job.full && h(ui.Actions, null, h(ui.Button, { variant: "link", size: "text",
         "aria-expanded": expanded, onClick: () => expand(!expanded) }, expanded ? "Hide full output" : "View full output")),
       expanded && ui.Paragraph(job.full),
-      job.runs.length > 1 && h(ui.RunStrip, { items: job.runs, label: "Recent runs · " + run.label,
-        value: run.id, onChange: id => pick(job.runs.find(item => item.id === id)) }),
-      run && run !== job.runs.at(-1) && ui.Line(run.report));
+      history && (history.single ? ui.Caption(history.label)
+        : h(ui.RunStrip, { items: job.runs, label: history.label,
+          value: run.id, onChange: id => pick(job.runs.find(item => item.id === id)) })),
+      history?.report && ui.Line(history.report));
   }
 
   function Detail({ job, back, parent, open }) {
@@ -106,7 +116,8 @@ export function jobsScreen(React, ui, jobs) {
         h(ui.Native, { label: "Owner", options: owners, value: filter.owner, onChange: owner => update({ owner }) }),
         h(ui.Native, { label: "Status", options: states, value: filter.state, onChange: state => update({ state }) }),
         filtered && h(ui.Button, { size: "sm", variant: "ghost", onClick: reset }, "Reset")));
-    const list = rows.length ? h(ui.ListGroup, { label: filtered ? rows.length + " results including parts" : mainCount + " jobs" },
+    const resultCount = rows.length === 1 ? "1 result" : rows.length + " results";
+    const list = rows.length ? h(ui.ListGroup, { label: filtered ? resultCount : mainCount + " jobs" },
       ...rows.map(job => h(ui.SelectRow, { key: job.key, title: rowTitle(job), meta: job.cadence,
         subtitle: [many && job.customer, job.owner, job.parentTitle && "Part of " + job.parentTitle].filter(Boolean).join(" · "),
         selected: job.key === highlighted, status: job.state === "On" ? undefined : status(job),

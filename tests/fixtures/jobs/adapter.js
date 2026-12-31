@@ -11,8 +11,10 @@ export function readJobs({ records }) {
     const ended = Boolean(row.finished) || ["Done", "Put away"].includes(row.status);
     const missing = !ended && !agent && !person && ["Not started", "Paused"].includes(row.status);
     const state = missing ? "Needs an agent" : row.status || "Unknown";
+    const pastSchedule = state === "Schedule ended" || state === "Ran out of time";
     const timing = ended ? ["Ended", row.finished] : state === "Needs an agent" ? ["Waiting for", "An agent"]
       : row.hold_reason ? ["Waiting for", row.hold_reason]
+      : pastSchedule ? null
       : row.due_text ? ["Next run", row.due_text]
       : row.start_kind === "request" ? ["Waiting for", "Someone to ask"] : null;
     jobs.set(key, { key, title: row.name, customer: row.business_name, owner: row.owner_name || "",

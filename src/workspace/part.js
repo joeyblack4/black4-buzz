@@ -1031,6 +1031,8 @@ export function installWorkspace(ctx, options) {
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
+      if (tab === "context" && editing(s)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);

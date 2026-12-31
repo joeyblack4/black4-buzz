@@ -909,6 +909,35 @@ test("repeat sidebar clicks reset only the list requested and protect unfinished
   assert.deepEqual(opened[0], opened[1], "same address, no throwaway history parameters");
 });
 
+test("a button elsewhere never opens Context over an unsaved document", async t => {
+  const sim = harness(admin);
+  const commands = { current: null }, opened = [];
+  let page;
+  const nav = { open: dest => opened.push(dest), snapshot: () => null };
+  const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => commands, useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: name => name === "navigation" ? nav : null,
+    call: async () => ({ businesses: [a] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const view = tab => {
+    const node = page.component({ route: { params: { business: a.businessId, tab } }, compact: false });
+    return node.type(node.props).children;
+  };
+  const folders = () => view("reports")[0].props.openTab("context", { businessId: a.businessId, params: { mode: "source" } });
+  view("context")[0].props.registerCommands({ editing: true });
+  await folders();
+  assert.equal(opened.length, 0, "the draft stays on screen");
+  assert.ok(view("context")[1], "and says why");
+  await view("reports")[0].props.openTab("jobs");
+  assert.equal(opened.length, 1, "other screens still open");
+  view("context")[0].props.registerCommands(null);
+  await folders();
+  assert.deepEqual(opened[1].route.params, { mode: "source", business: a.businessId, tab: "context" });
+});
+
 test("opening a job's conversation in another channel puts the job back when Buzz drops it", async () => {
   const origin = a.buzzCommunity.communityId, viewer = "d".repeat(64), root = "b".repeat(64);
   const url = "https://app.black4.ai/buzz-workspace?tab=jobs&business=acme&job=sw_1";

@@ -8,7 +8,7 @@ const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
 const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, feedsHere = () => true, me = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, inBuzz = true, feedsHere = () => true, me = () => null,
   active = () => null, subscribeActive = () => () => {}, staff = true, canRequestWork = true } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -34,7 +34,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           h(ui.Group, null,
             h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
             h(ui.Row, { title: "Reviews and job alerts", description: "Always on. Reviews waiting for your decision, and your jobs that have stopped moving." })),
-          !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
+          !inBuzz ? ui.Note("You choose its channels in Buzz, on this same screen.")
+            : !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
             : !channels.length ? ui.Note("Buzz hasn't loaded your channels yet.")
             : h(ui.Disclosure, { title: "Channels", summary: off ? `${off} of ${channels.length} off` : `All ${channels.length} on` }, h(ui.Stack, { gap: 2 },
               ui.Note("Turning one off stops new mentions from there. What's already in Work stays."),

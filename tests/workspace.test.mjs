@@ -913,6 +913,35 @@ test("repeat sidebar clicks reset only the list requested and protect unfinished
   assert.deepEqual(opened[0], opened[1], "same address, no throwaway history parameters");
 });
 
+test("a button elsewhere never opens Context over an unsaved document", async t => {
+  const sim = harness(admin);
+  const commands = { current: null }, opened = [];
+  let page;
+  const nav = { open: dest => opened.push(dest), snapshot: () => null };
+  const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => commands, useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: name => name === "navigation" ? nav : null,
+    call: async () => ({ businesses: [a] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const view = tab => {
+    const node = page.component({ route: { params: { business: a.businessId, tab } }, compact: false });
+    return node.type(node.props).children;
+  };
+  const folders = () => view("reports")[0].props.openTab("context", { businessId: a.businessId, params: { mode: "source" } });
+  view("context")[0].props.registerCommands({ editing: true });
+  await folders();
+  assert.equal(opened.length, 0, "the draft stays on screen");
+  assert.ok(view("context")[1], "and says why");
+  await view("reports")[0].props.openTab("jobs");
+  assert.equal(opened.length, 1, "other screens still open");
+  view("context")[0].props.registerCommands(null);
+  await folders();
+  assert.deepEqual(opened[1].route.params, { mode: "source", business: a.businessId, tab: "context" });
+});
+
 test("opening a job's conversation in another channel puts the job back when Buzz drops it", async () => {
   const origin = a.buzzCommunity.communityId, viewer = "d".repeat(64), root = "b".repeat(64);
   const url = "https://app.black4.ai/buzz-workspace?tab=jobs&business=acme&job=sw_1";
@@ -1099,6 +1128,32 @@ test("the map screen Core had is gone for everyone: an old link says so, whateve
   sim.switchTo(b, staffAccount); await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
+});
+
+test("Team Agents and How it works open beside chat when Black 4 lists the screens itself", async t => {
+  const sim = harness(admin);
+  let page;
+  const ctx = { ...sim.ctx, pages: { register(p) { if (p.id === "workspace") page = p; } }, effect() {}, panels: { register() {} },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => ({ current: null }), useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null, call: async () => ({ businesses: [a, b] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const screen = (tab) => page.component({ route: { params: { tab, business: a.businessId } }, compact: true });
+  // The exact list Platform Control sends: neither page is on it.
+  const views = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "roadmap", "you"];
+  for (const kind of ["staff", "customer"]) {
+    sim.switchTo(a, { kind, businesses: [a], screens: { [a.businessId]: { views, can: [] } } }); await tick();
+    for (const tab of ["agents", "guide"]) {
+      assert.notEqual(screen(tab).props.title, "This view is unavailable.", `${kind} ${tab}`);
+      assert.equal(screen(tab).props.params.tab, tab);
+    }
+    assert.equal(screen("money-map").props.title, "This view is unavailable.");
+  }
+  // Someone with no screens in this business still gets nothing.
+  sim.switchTo(a, { kind: "customer", businesses: [a], screens: { [a.businessId]: { views: [], can: [] } } }); await tick();
+  for (const tab of ["agents", "guide"]) assert.notEqual(screen(tab)?.props?.params?.tab, tab);
 });
 
 test("workspace links fit Buzz's small preview rail and keep their open and dismiss actions", async () => {

@@ -261,7 +261,7 @@ test("Context reader keeps the document first and opens History and Links from t
   assert.ok(find(properties(), "Staff only"));
 });
 
-test("Context has no way to write a new document, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
+test("Context offers New document when editable, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
   const calls = [];
   let finish;
   const render = contextPanelFixture({
@@ -273,7 +273,7 @@ test("Context has no way to write a new document, keeps Refresh in the list menu
   const header = () => draw().props.header.props;
   const menu = find(header().actions, "Context actions").items;
   assert.equal(header().glyph, "bulb");
-  assert.equal(find(header().actions, "New document"), undefined);
+  assert.ok(find(header().actions, "New document"));
   assert.equal(menu.find((i) => i.label === "Upload"), undefined);
   const search = q => find(draw(), "Search documents").onChange(q);
   const ask = () => elementIn(draw(), n => n.props?.title?.startsWith?.("Ask about"));

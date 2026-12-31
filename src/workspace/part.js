@@ -401,7 +401,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint",
+  "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
@@ -1019,6 +1019,8 @@ export function installWorkspace(ctx, options) {
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
+      if (tab === "context" && editing(s)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -1221,7 +1223,8 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
         // An old tab or link can still ask for a screen the server hasn't opened for this person in Buzz yet.
         const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
         const unreleased = knownView && workspaceCanSee(s.account, s.current.businessId);
@@ -1512,7 +1515,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

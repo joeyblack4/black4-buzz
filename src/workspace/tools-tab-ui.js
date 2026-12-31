@@ -47,6 +47,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
+  /** Folders are picked, linked and unlinked on one screen, in Context. */
+  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -55,24 +57,22 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
   }
-  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool. */
-  function ToolCardPanel({ record, catalog = null, access = null, canWrite = null, defaultOpen = false }) {
-    const card = toolsCardSummary(record, { catalog, access, canWrite });
+  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool.
+   * Shows only what each action kind is (never predicts runtime allow/review/paused outcomes). */
+  function ToolCardPanel({ record, catalog = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog });
     if (!card) return null;
-    const actionDescription = (item) => [
-      item.money ? "Spends credits or money" : null,
-      item.blocked ? "Still asks for a Review today" : null,
-    ].filter(Boolean).join(" · ") || undefined;
-    const wordPill = (bucket) => bucket.effective
-      ? h(ui.SignalPill, { tone: bucket.effective.tone }, bucket.effective.label)
-      : h(ui.SignalPill, { tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention" }, bucket.title);
+    const actionDescription = (item) => (item.money ? "Spends credits or money" : undefined);
+    const kindPill = (bucket) => h(ui.SignalPill, {
+      tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention",
+    }, bucket.title);
     return h(ui.Disclosure, {
       title: "Look, Draft, and Publish",
       summary: card.summaryLine || undefined,
       defaultOpen,
     }, h(ui.Stack, { gap: 3 },
       card.what ? ui.Paragraph(card.what) : null,
-      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet, so every change asks in Reviews first.") : null,
+      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet.") : null,
       card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
       ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
         h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
@@ -80,7 +80,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           key: item.id,
           title: item.name,
           description: actionDescription(item),
-          trailing: wordPill(bucket),
+          trailing: kindPill(bucket),
         })))))));
   }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
@@ -314,7 +314,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -355,7 +355,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -510,8 +510,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }) : null,
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
-        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
-        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -529,7 +529,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Row, { title: "Connected", description: facts.connected }),
         h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
         h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
-      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite, defaultOpen: false }) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, defaultOpen: false }) : null,
       effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
@@ -650,7 +650,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
         ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
         ui.Paragraph("3. Return here and press Check again.")) : null,
-      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite: toolsCanWrite(connection, state.catalog) }) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,
@@ -693,7 +693,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
+      if (folders) return chooseFolders(openTab, businessId);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });

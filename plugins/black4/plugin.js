@@ -8985,11 +8985,45 @@ function reviewServes(entry, goal) {
   if (goal === REVIEW_NO_GOAL) return !entry.goals?.length;
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
+/** Whether a waiting or follow-up entry matches a free-text search query
+ * (title, question, review title, brief, business, job, goals, maker, assignee,
+ * waiting-on note, or target tool). */
+function reviewMatchesSearch(entry, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  if (!entry) return false;
+  const destination = reviewDestination(entry);
+  const madeBy = typeof entry.madeBy === "string"
+    ? entry.madeBy
+    : [entry.madeBy?.name, entry.madeBy?.agent].filter(Boolean).join(" ");
+  const job = entry.producer?.job ?? entry.job ?? null;
+  const haystack = [
+    entry.title,
+    entry.question,
+    entry.reviewTitle,
+    entry.brief,
+    entry.businessName,
+    entry.workType,
+    entry.assigneeName,
+    entry.requestedBy,
+    madeBy,
+    entry.producer?.agent,
+    entry.producer?.requestedBy,
+    job?.jobName,
+    entry.waitingOn,
+    entry.why,
+    destination?.name,
+    destination?.shortLabel,
+    ...(Array.isArray(entry.goals) ? entry.goals.map((g) => `${g?.title ?? ""} ${g?.path ?? ""}`) : []),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return haystack.includes(q);
+}
+
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
- * approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
+ * goal (or all), one assignee scope (all or mine), and an optional search query.
+ * Next, previous, bulk approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
 }
 
 /** Why approved work sits in "Approved, not finished": the line under its
@@ -9010,16 +9044,18 @@ function reviewStalledWhy(entry) {
  * it waits for a decision. Work an agent reported it could not finish comes
  * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
  * only the newest), else what is shown. */
-function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  const searching = Boolean(String(search ?? "").trim());
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
-      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+      && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
       why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
-      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+      total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
   const open = lane(queue?.stalled, queue?.stalledTotal, false);
@@ -11137,6 +11173,37 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
+  /** One-click Copy review link button, matching Operations (`reviews-tab/ui.js`). */
+  function CopyLinkButton({ url, large = false }) {
+    const [copied, setCopied] = React.useState(false);
+    const timerRef = React.useRef(null);
+    React.useEffect(() => {
+      setCopied(false);
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+      return () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
+    }, [url]);
+    if (!url) return null;
+    const onClick = async () => {
+      let ok = false;
+      if (typeof bridge.copyLink === "function") {
+        ok = (await bridge.copyLink(url)) !== false;
+      } else {
+        try {
+          const write = globalThis.navigator?.clipboard?.writeText;
+          if (typeof write === "function") {
+            await write.call(globalThis.navigator.clipboard, url);
+            ok = true;
+          }
+        } catch { ok = false; }
+      }
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => { timerRef.current = null; setCopied(false); }, 2000);
+    };
+    return h(IconButton, { label: copied ? "Review link copied" : "Copy review link", glyph: copied ? "check" : "copy", large, onClick });
+  }
+
   function SelectedPreview({ review, item, onItem }) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection to decide only this one.")) });
@@ -11215,12 +11282,14 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
+    const copyUrl = review ? reviewLink({ assetId: review.assetId, itemKey: item?.key, version: item?.version }) : null;
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
       actions: [
         item ? h(Reviewer, { key: "reviewer", review, item }) : null,
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+        copyUrl ? h(CopyLinkButton, { key: "copy-link", url: copyUrl, large: true }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
@@ -11469,6 +11538,7 @@ function reviewScreens(React, store, bridge) {
         reviewerProblem(review)),
       h(Actions, { key: "controls" },
         h(Reviewer, { key: "reviewer", review, item }),
+        h(CopyLinkButton, { key: "copy-link", url: reviewLink({ assetId: review.assetId, itemKey: item.key, version: item.version }) }),
         onOpenBeside ? h(IconButton, { key: "beside", label: "Open beside the chat", glyph: "columns", onClick: onOpenBeside }) : null,
         onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
         h(IconButton, { key: "collapse", label: "Collapse", glyph: "up", onClick: () => { setCompose(null); setManualExpanded(false); } })),
@@ -11503,9 +11573,9 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+  /** The Search field plus Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
    * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
@@ -11547,9 +11617,15 @@ function reviewScreens(React, store, bridge) {
     // A menu only when there is another business to switch to.
     const customerPicker = onFilter && (businesses.length > 1 || filter) && businesses.some((business) => business.businessId !== filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    // Whose first, then what: each on its own line, so a long job name never splits them up.
+    const hasSearchable = Boolean(String(search).trim()) || reviewOrder(queue).some((entry) => !filter || entry.businessId === filter)
+      || attention.length > 0 || reviewFollowUps(queue, { businessId: filter, goal, assignee }).total > 0;
+    const searchField = onSearch && hasSearchable
+      ? h(ui.SearchField, { key: "search", width: "100%", label: "Search waiting reviews", placeholder: "Search reviews or jobs…", value: search, onChange: onSearch })
+      : null;
+    // Search first, then whose, then what: each on its own line, so a long job name never splits them up.
     const rows = [[assigneePicker, customerPicker].filter(Boolean), narrowers].filter((row) => row.length);
-    return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
+    const hasControls = Boolean(searchField) || rows.length > 0;
+    return { filterName, chosenNames, menus: hasControls ? h(Stack, { key: "menus", gap: 2 }, searchField, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
   /** To decide, Not finished once there is approved work to follow up, and for
@@ -11566,8 +11642,9 @@ function reviewScreens(React, store, bridge) {
 
   /** Approved work that isn't finished. One short line each; opening an item
    * explains where it stands. */
-  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, removal }) {
-    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, search = "", onSearch = null, removal }) {
+    const query = String(search ?? "").trim();
+    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
     const able = removal ? stuck.entries.filter(removal.can) : []; // what couldn't finish and can be removed
@@ -11580,7 +11657,13 @@ function reviewScreens(React, store, bridge) {
           onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
       })),
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
-    if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    if (!total) {
+      if (query) {
+        return h(EmptyState, { glyph: "search", title: "Nothing matches", description: `Nothing matched "${query}".`, frame: "none",
+          action: onSearch ? h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search") : undefined });
+      }
+      return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    }
     return h(Stack, { gap: 4 },
       Note(removal && [...stuck.entries, ...open.entries].some(removal.can) ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
       able.length > 1 && able.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(able) }, able.length === stuck.entries.length ? `Select the ${able.length} that couldn't finish` : `Select the ${able.length} that never ran`)) : null,
@@ -11589,21 +11672,22 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false, removal }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
+    const query = String(search ?? "").trim();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
-    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
-    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee,
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
+    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
     const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
     // The server's count when it is for what is shown (`exact`): the list itself is capped.
     const mineOnly = assignee === REVIEW_ASSIGNEE_MINE, drawn = groups.reduce((sum, group) => sum + group.items.length, 0);
     const known = exact && Number.isInteger(queue.total);
-    const team = mineOnly ? Math.max(known ? queue.total : 0, reviewShown(queue, { businessId: filter, goal }).length) - drawn : 0;
+    const team = mineOnly ? Math.max(known && !query ? queue.total : 0, reviewShown(queue, { businessId: filter, goal, search }).length) - drawn : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
-    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, removal }));
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, search, onSearch, removal }));
     return h(Stack, { gap: 4 },
       menus,
       // One business chosen: its name and count are already above the list.
@@ -11625,11 +11709,19 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
-        description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
-        action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
+      !groups.length ? (query
+        ? h(EmptyState, { glyph: "search", title: team ? "Nothing assigned to you matches" : "Nothing matches",
+            description: team ? `${team} waiting for the team matched "${query}".` : `Nothing matched "${query}".`, frame: "none",
+            action: showAll && onSearch
+              ? h(Actions, {}, showAll, h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search"))
+              : showAll || (onSearch ? h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search") : undefined) })
+        : h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+            description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
+            action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined })) : null,
       // Yours come first in what the server lists, so only a list full of yours leaves some of them out.
-      queue.truncated && (!mineOnly || drawn >= queue.listed) ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
+      queue.truncated && query
+        ? Note(`Searching the first ${queue.listed} of ${queue.total} waiting decisions.`)
+        : queue.truncated && (!mineOnly || drawn >= queue.listed) ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
   /** The menus alone, for a page that keeps them above its scrolling list, or while the list is on its way. */
@@ -12863,7 +12955,17 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   const carry = reviewCarry(bridge.call);
   const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
-  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const copyLink = async (url) => {
+    if (!url) return false;
+    try {
+      const write = globalThis.navigator?.clipboard?.writeText;
+      if (typeof write !== "function") return false;
+      await write.call(globalThis.navigator.clipboard, url);
+      try { optional("toast")?.({ message: "Review link copied" }); } catch {}
+      return true;
+    } catch { return false; }
+  };
+  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, copyLink, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -12877,8 +12979,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
   const useRemoval = reviewRemoval(React, store, { ui, refresh });
   /** Not finished as a surface shows it, with the boxes and bar to take work off it. */
-  const useFollowUps = (work, queue, businessId, assignee, onRemoved) => {
-    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee });
+  const useFollowUps = (work, queue, businessId, assignee, onRemoved, search = "") => {
+    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee, search });
     return { total, removal: useRemoval([...stuck.entries, ...open.entries], { onRemoved }) };
   };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
@@ -12920,7 +13022,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // business, one for what is chosen. Until that one arrives, what is loaded is
   // narrowed by each review's own goals; a job or label waits for its answer,
   // so a list never shows (or approves) work from outside it.
-  const worked = (businessId, assignee = view.assignee, only = null, linked = null) => {
+  const worked = (businessId, assignee = view.assignee, only = null, linked = null, search = "") => {
     // Named reviews are the whole list: no menu narrows them, and the business's queue never stands in for them.
     // Of those, only the decisions the message linked (`linked`).
     if (only) {
@@ -12946,11 +13048,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
+    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null) => {
-    const work = worked(businessId, assignee, only, linked);
+  const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null, search = "") => {
+    const work = worked(businessId, assignee, only, linked, search);
     React.useEffect(() => {
       if (!connected) return;
       if (only) { store.readScoped(work.scope).catch(() => {}); return; }
@@ -12990,10 +13092,10 @@ function reviewsPart(ctx, bridge, services = {}) {
    * On the Follow-up list (`lane: "follow"`) an item there steps through that
    * list; a decision left open still steps to the next decision. `after(review, item)`: what opens the decision a saved
    * one moves on to by itself, null when its review and job have none left. */
-  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = [], linked = null) {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = [], linked = null, search = "") {
     useStore();
-    const work = worked(businessId, assignee, only, linked);
-    const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee }) : null;
+    const work = worked(businessId, assignee, only, linked, search);
+    const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee, search }) : null;
     // Follow-up and the past lists step through themselves.
     const laneOrder = follow ? [...follow.stuck.entries, ...follow.open.entries] : reviewIsPast(lane) ? pastEntries : [];
     const order = entry && reviewStep(laneOrder, entry).found ? laneOrder : work.order;
@@ -13003,7 +13105,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const go = (target) => target ? () => setEntry({ businessId: target.businessId, assetId: target.assetId, itemKey: target.key }) : null;
     const upcoming = step.next ? { businessId: step.next.businessId, assetId: step.next.assetId, itemKey: step.next.key } : null;
     // Out of as many as the tab counts: the server lists only the first of a long queue.
-    const total = order === work.order && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
+    const total = order === work.order && !String(search).trim() && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
     const after = (review, item) => {
       const target = reviewAfter(review, item, work.order, { jobOf: problems.jobOf, listed: !!only || assignee === REVIEW_ASSIGNEE_MINE || work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY,
         done: (id) => ["pending", "sending", "saved"].includes(store.receipt(id)?.state) });
@@ -13188,6 +13290,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
     const [unsaved, setUnsaved] = React.useState(false);
+    const [search, setSearch] = React.useState("");
+    React.useEffect(() => { if (link.status !== "connected") setSearch(""); }, [link.status]);
+    React.useEffect(() => { setSearch(""); }, [locked]);
     const setEntry = (entry) => {
       if (visitKey) {
         selections.delete(visitKey);
@@ -13198,7 +13303,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       else setView({ entry });
     };
     // The first waiting item is open from the start: one less click per session.
-    const work = useWorked(current.filter, link.status === "connected", current.assignee);
+    const work = useWorked(current.filter, link.status === "connected", current.assignee, null, null, search);
     const picks = usePicks(work.order, link.status === "connected", { open: current.entry });
     const { live, pick, notes, bar: bulkBar } = picks;
     useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
@@ -13214,28 +13319,33 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [first?.id, current.filter]);
     const openEntry = entry => { setEntry(entry); setOpened(true); };
     const pastList = usePast(lane, current.filter, shared.past, link.status === "connected");
-    const step = useStepping(current.entry, openEntry, current.filter, current.assignee, lane, null, pastList.entries);
+    const step = useStepping(current.entry, openEntry, current.filter, current.assignee, lane, null, pastList.entries, null, search);
     const toggleList = () => { setOpened(false); setFocus(!focused); };
     surface = { kind: "page", hasEntry: !!current.entry, toggleList, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     // Work taken off Not finished closes if it was the one open.
     const { total: following, removal } = useFollowUps(work, queue, current.filter, current.assignee, (gone) => {
       if (gone.some((one) => one.assetId === current.entry?.assetId && one.key === current.entry.itemKey)) { setOpened(false); setEntry(null); }
-    });
+    }, search);
     const order = work.order;
     const here = reviewStep(order, current.entry);
     // A new goal, job or label: its first decision opens, and picks from the old one drop.
     const onNarrow = (kind) => (id) => {
       choose(kind, current.filter, id);
       picks.clear();
-      const next = worked(current.filter, current.assignee).order[0];
+      const next = worked(current.filter, current.assignee, null, null, search).order[0];
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
     const onAssignee = (assignee) => {
       picks.clear();
-      const next = worked(current.filter, assignee).order[0];
+      const next = worked(current.filter, assignee, null, null, search).order[0];
       setView({ assignee });
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
+    };
+    const onSearch = (next) => {
+      picks.clear();
+      removal.clear();
+      setSearch(next);
     };
     const onFilter = locked ? null : (filter) => { picks.clear(); setView({ filter, entry: null }); };
     // Picks belong to the decisions on screen: they don't follow you to the other list.
@@ -13253,13 +13363,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact, removal });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, search, onSearch, filters: false, exact: work.exact, removal });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
-    const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
+    const searching = Boolean(search.trim());
+    const waitingCount = !searching && current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
         h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting, past: !!current.filter }),
-        pastList.on ? h(PastFilters, { lane, filters: shared.past, onFilters }) : h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee })) : null;
+        pastList.on ? h(PastFilters, { lane, filters: shared.past, onFilters }) : h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, search, onSearch, lane })) : null;
     // With nothing to open, the list says so once; this side stays quiet.
     const empty = pastList.on ? (pastList.entries.length ? h(ui.EmptyState, { glyph: lane === REVIEW_SHELVED ? "inbox" : "decisions", title: lane === REVIEW_SHELVED ? "Choose a shelved review" : "Choose a decision", frame: "none" }) : null)
       : lane === "follow" ? (following ? h(ui.EmptyState, { glyph: "clock", title: "Choose an item", description: "See what was approved and what's left to finish.", frame: "none" }) : null)
@@ -13327,12 +13438,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [linked, setLinked] = React.useState(locator?.picks ?? null);
     const [lane, setLane] = React.useState(laneOf(params?.lane));
     const [unsaved, setUnsaved] = React.useState(false);
+    const [search, setSearch] = React.useState("");
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
       setOnly(next?.only ?? null);
       setLinked(next?.picks ?? null);
+      setSearch("");
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
@@ -13347,16 +13460,17 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
-    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
-    const work = useWorked(filter, link.status === "connected", assignee, only, linked);
+    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked, search);
+    const work = useWorked(filter, link.status === "connected", assignee, only, linked, search);
     const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
     React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
-    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee);
+    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee, undefined, search);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); removal.clear(); change(value); };
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
+    const onSearch = relist(setSearch);
     let body;
     // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
     const toFull = () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey });
@@ -13374,10 +13488,11 @@ function reviewsPart(ctx, bridge, services = {}) {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
-        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
+        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), search, onSearch, lane }), narrowing(work));
+      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), search, onSearch, picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
+      const searching = Boolean(search.trim());
+      const waiting = !searching && (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : lane === "follow" ? removal.bar : null },
@@ -13850,7 +13965,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewMatchesSearch, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------
@@ -25118,9 +25233,10 @@ function contextDraftFromMessage(message, { channelName = "", isPublic = false, 
 
 /** Check whether an error looks like an optimistic-concurrency revision conflict. */
 function contextIsRevisionConflict(error) {
-  const code = String(error?.serverCode ?? "").toLowerCase();
+  const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+  const status = Number(error?.status ?? error?.httpStatus ?? 0);
   const msg = String(error?.message ?? error ?? "").toLowerCase();
-  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+  return status === 409 || code.includes("revision") || code.includes("conflict") || /expectedrevision|revision (?:mismatch|conflict)|stale revision|changed since you read/i.test(msg);
 }
 
 /** Look up a plain-English description for a Context group (from defaults or canonical table). */
@@ -25582,10 +25698,28 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** What Black 4 has saved about linking a folder; Buzz never links or discards one itself. */
+  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
-    return invoke("connect_context_sharepoint", { businessId, read: String(input.read ?? "links").trim() });
+    const read = String(input.read ?? "links").trim();
+    return invoke("connect_context_sharepoint", {
+      businessId,
+      read,
+      ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
+      ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Browse and link permitted Google Drive folders shared with this business. */
+  async function connectGoogleDrive(businessId, input = {}) {
+    if (!businessId) return null;
+    return invoke("connect_google_drive", {
+      businessId,
+      action: String(input.action ?? "status").trim(),
+      ...(typeof input.url === "string" && input.url.trim() ? { url: input.url.trim() } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
   }
 
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
@@ -25792,6 +25926,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    connectGoogleDrive,
     recall,
     saveDocument,
     uploadDocument,
@@ -25802,10 +25937,46 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   };
 }
 
-// ---- Black 4 Context: Link a folder (Buzz UI kit) ---------------------------
+// ---- Black 4 Context: Pick & link a folder (Buzz UI kit, 6d.1) --------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
-// Buzz only opens Black 4's folder screen and shows who a saved setup waits on;
-// it reads `connect_context_sharepoint` with `read: "links"` and nothing else.
+// Only folders returned by Platform Control (`connect_context_sharepoint` with `read`
+// and `connect_google_drive`) are selectable; files are shown read-only and never
+// linkable. Legacy whole-Context folder sync is never used.
+
+function contextFolderItemUrl(parentUrl, item) {
+  if (typeof item?.url === "string" && item.url.trim()) return item.url.trim();
+  const base = String(parentUrl ?? "").replace(/\/+$/, "");
+  const name = String(item?.name ?? "").trim();
+  if (!base || !name) return null;
+  return `${base}/${encodeURIComponent(name)}`;
+}
+
+function contextFolderName(url) {
+  try {
+    const u = new URL(String(url ?? ""));
+    const parts = u.pathname.split("/").filter(Boolean);
+    const tail = parts[parts.length - 1];
+    return tail ? decodeURIComponent(tail) : u.host;
+  } catch {
+    return String(url ?? "Folder");
+  }
+}
+
+/** Case-sensitive Google Drive folder identifier (Drive IDs are case-sensitive). */
+function contextDriveFolderKey(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const match = u.pathname.match(/\/folders\/([^/?#]+)/);
+    if (match?.[1]) return decodeURIComponent(match[1]);
+    const idParam = u.searchParams.get("id");
+    if (idParam) return idParam;
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
+}
 
 function contextSourceScreens(React, store) {
   const h = React.createElement;
@@ -25823,42 +25994,491 @@ function contextSourceScreens(React, store) {
     return small(copied ? "Copied" : label, copy, { variant: "ghost" });
   }
 
-  /**
-   * Linking a folder is one screen, on Black 4's own page (Joey, 2026-12-22: it can't be two components doing two
-   * different things). Buzz opens it, and says who a saved setup is waiting on; it never links or discards one itself.
-   */
   function LinkFolder({ businessId, openExternal, onCopy }) {
     const [saved, setSaved] = React.useState(null);
+    const [spLinks, setSpLinks] = React.useState([]);
+    const [spAccess, setSpAccess] = React.useState(null);
+    const [picker, setPicker] = React.useState(null); // null | "sharepoint" | "google-drive"
+    const [loading, setLoading] = React.useState(false);
+    const [busyUrl, setBusyUrl] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+
+    // SharePoint browse state (populated strictly from server responses)
+    const [spSites, setSpSites] = React.useState([]);
+    const [spBrowse, setSpBrowse] = React.useState(null); // { url, parent, drive, items }
+    const [spGrantUrl, setSpGrantUrl] = React.useState(null);
+
+    // Google Drive browse state (populated strictly from server responses)
+    const [driveStatus, setDriveStatus] = React.useState(null);
+    const [driveShared, setDriveShared] = React.useState([]);
+    const [driveSharedError, setDriveSharedError] = React.useState("");
+    const [drivePlace, setDrivePlace] = React.useState(null); // { url, name, path, items }
+
+    const loadSpLinks = async () => {
+      const res = await store.connectSharePoint(businessId, { read: "links" });
+      setSaved(res?.read?.resumableSetup ?? null);
+      setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+      setSpAccess(res?.read?.access ?? null);
+      return res;
+    };
+
     React.useEffect(() => {
       let alive = true;
       setSaved(null);
+      setSpLinks([]);
+      setSpAccess(null);
+      setPicker(null);
+      setSpSites([]);
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setDriveStatus(null);
+      setDriveShared([]);
+      setDriveSharedError("");
+      setDrivePlace(null);
+      setError("");
+      setNotice("");
       void store.connectSharePoint(businessId, { read: "links" })
-        .then((res) => { if (alive) setSaved(res?.read?.resumableSetup ?? null); })
+        .then((res) => {
+          if (!alive) return;
+          setSaved(res?.read?.resumableSetup ?? null);
+          setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+          setSpAccess(res?.read?.access ?? null);
+        })
         .catch(() => {});
       return () => { alive = false; };
     }, [businessId]);
-    const open = (from) => openExternal(contextPlatformUrl(businessId, { folders: from }));
+
+    const openWeb = (from) => openExternal?.(contextPlatformUrl(businessId, { folders: from }));
+
+    const openSharePointPicker = async () => {
+      setPicker("sharepoint");
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "sites" });
+        const sites = Array.isArray(res?.read?.sites) ? res.read.sites : [];
+        setSpSites(sites);
+        if (res?.step === "grant" && res?.consentUrl) setSpGrantUrl(res.consentUrl);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not list SharePoint sites."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const browseSharePoint = async (siteUrl) => {
+      if (!siteUrl) return;
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "browse", siteUrl });
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet.");
+          return;
+        }
+        setSpBrowse({
+          url: res?.read?.url || siteUrl,
+          parent: res?.read?.parent || null,
+          drive: res?.drive ?? null,
+          items: Array.isArray(res?.read?.items) ? res.read.items : [],
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not open SharePoint folder."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const normalizeLinkUrl = (u) => String(u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+
+    const linkSharePointFolder = async (folderUrl) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
+        if (Array.isArray(res?.read?.links)) setSpLinks(res.read.links);
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not linked.");
+          return;
+        }
+        const refreshed = await loadSpLinks();
+        const linksAfter = Array.isArray(refreshed?.read?.links)
+          ? refreshed.read.links
+          : Array.isArray(res?.read?.links) ? res.read.links : [];
+        const target = normalizeLinkUrl(folderUrl);
+        if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
+          setError(`Could not confirm ${contextFolderName(folderUrl)} was linked. Refresh and try again.`);
+          return;
+        }
+        setNotice(`Linked ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not link SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const unlinkSharePointFolder = async (folderUrl) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        await store.connectSharePoint(businessId, { read: "unlink", siteUrl: folderUrl });
+        await loadSpLinks();
+        setNotice(`Unlinked ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not unlink SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const openDrivePicker = async () => {
+      setPicker("google-drive");
+      setDrivePlace(null);
+      setError("");
+      setDriveSharedError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const statusRes = await store.connectGoogleDrive(businessId, { action: "status" });
+        setDriveStatus(statusRes ?? null);
+        if (!statusRes?.address) {
+          setDriveShared([]);
+          return;
+        }
+        try {
+          const sharedRes = await store.connectGoogleDrive(businessId, { action: "shared" });
+          if (sharedRes) setDriveStatus((prev) => ({ ...(prev ?? {}), ...sharedRes }));
+          setDriveShared(Array.isArray(sharedRes?.shared) ? sharedRes.shared : Array.isArray(statusRes?.shared) ? statusRes.shared : []);
+        } catch (sharedErr) {
+          setDriveShared([]);
+          setDriveSharedError(String(sharedErr?.message ?? sharedErr ?? "Could not load shared Google Drive folders."));
+        }
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not load Google Drive folders."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const getDriveAddress = async () => {
+      if (busyUrl) return;
+      setBusyUrl("__drive_address__");
+      setError("");
+      setDriveSharedError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "address" });
+        if (res) setDriveStatus(res);
+        setNotice(res?.next || "Business Drive address is ready. Share a folder with it as Viewer, then refresh here.");
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not create a Google Drive address."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const browseDriveFolder = async (url) => {
+      if (!url) return;
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "browse", url });
+        setDrivePlace(res?.place ?? null);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not open Google Drive folder."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const linkDriveFolder = async (url, label) => {
+      if (!url || busyUrl) return;
+      setBusyUrl(url);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "use", url });
+        if (res) setDriveStatus(res);
+        const targetKey = contextDriveFolderKey(url);
+        const foldersAfter = Array.isArray(res?.folders) ? res.folders : [];
+        if (!targetKey || !foldersAfter.some((f) => contextDriveFolderKey(f?.url) === targetKey)) {
+          setError(`Could not confirm ${label || contextFolderName(url)} was linked. Refresh and try again.`);
+          return;
+        }
+        setNotice(`Linked ${label || contextFolderName(url)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not link Google Drive folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const removeDriveFolder = async (url, label) => {
+      if (!url || busyUrl) return;
+      setBusyUrl(url);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "remove", url });
+        if (res) setDriveStatus(res);
+        setNotice(`Removed ${label || contextFolderName(url)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not remove Google Drive folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
     const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
-    const drive = h(ui.Row, {
-      title: "Link a Google Drive folder",
-      description: "Read only. Share the folder with your business's own Black 4 address, then choose who can use it. Opens Black 4 in your browser.",
-      trailing: small("Link a Drive folder", () => open("google-drive"), { variant: saved ? "outline" : "prominent" }),
+
+    if (picker === "sharepoint") {
+      const linkedSet = new Set(spLinks.map((u) => normalizeLinkUrl(u)));
+      const items = spBrowse?.items ?? [];
+      const folders = items.filter((item) => item?.folder === true);
+      const files = items.filter((item) => item?.folder !== true);
+      const inLibrary = Boolean(spBrowse?.drive);
+      return h(ui.Stack, { gap: 3 },
+        h(ui.Actions, null,
+          small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
+          spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
+            : spBrowse ? small("All sites", () => { setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
+          spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
+            ? small("Link this folder", () => void linkSharePointFolder(spBrowse.url), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
+            : null,
+          openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+        notice ? h(ui.Notice, { title: notice }) : null,
+        error ? ui.ErrorLine(error) : null,
+        spGrantUrl && openExternal
+          ? h(ui.Callout, {
+              tone: "attention",
+              title: "Microsoft approval needed",
+              detail: "Approve Black 4 on this SharePoint site, then come back and pick the folder.",
+              action: small("Open approval link", () => openExternal(spGrantUrl), { variant: "prominent" }),
+            })
+          : null,
+        loading ? ui.Status("Loading permitted SharePoint folders") : null,
+        !loading && !spBrowse
+          ? (spSites.length
+              ? h(ui.Group, null, ...spSites.map((site) => h(ui.Row, {
+                  key: site.url,
+                  title: site.name || contextFolderName(site.url),
+                  description: site.url,
+                  trailing: small("Open", () => void browseSharePoint(site.url)),
+                })))
+              : h(ui.EmptyState, {
+                  glyph: "link",
+                  title: "No SharePoint sites available yet",
+                  description: spAccess?.approvalUrl || openExternal
+                    ? "Sign in with Microsoft or approve a SharePoint site first, then return here to pick a folder."
+                    : "Ask your SharePoint administrator to approve a site for Black 4.",
+                  action: openExternal ? small("Set up in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : undefined,
+                  frame: "none",
+                }))
+          : null,
+        !loading && spBrowse
+          ? h(ui.Stack, { gap: 3 },
+              ui.Caption(inLibrary
+                ? `Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be linked.`
+                : `Choose a library in ${contextFolderName(spBrowse.url)} to browse its folders.`),
+              folders.length
+                ? h(ui.Group, null, ...folders.map((item) => {
+                    const url = contextFolderItemUrl(spBrowse.url, item);
+                    const isLinked = url ? linkedSet.has(normalizeLinkUrl(url)) : false;
+                    return h(ui.Row, {
+                      key: url || item.name,
+                      title: item.name,
+                      description: isLinked ? "Already linked" : inLibrary ? "Permitted folder" : "Document library",
+                      trailing: url ? h(ui.Actions, null,
+                        small("Open", () => void browseSharePoint(url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkSharePointFolder(url), { variant: "prominent", loading: busyUrl === url, disabled: Boolean(busyUrl) })) : null,
+                    });
+                  }))
+                : h(ui.EmptyState, {
+                    glyph: "link",
+                    title: inLibrary ? "No subfolders here" : "No libraries here",
+                    description: inLibrary ? "You can link this folder above, or go up one level." : "Go back to all sites to pick another SharePoint site.",
+                    frame: "none",
+                  }),
+              files.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    h(ui.Group, null, ...files.slice(0, 10).map((file) => h(ui.Row, {
+                      key: file.name,
+                      title: file.name,
+                      description: "File (not selectable)",
+                    }))))
+                : null)
+          : null);
+    }
+
+    if (picker === "google-drive") {
+      const linkedFolders = Array.isArray(driveStatus?.folders) ? driveStatus.folders : [];
+      const linkedSet = new Set(linkedFolders.map((f) => contextDriveFolderKey(f.url)).filter(Boolean));
+      const placeItems = drivePlace?.items ?? [];
+      const placeFolders = placeItems.filter((item) => item?.folder === true);
+      const placeFiles = placeItems.filter((item) => item?.folder !== true);
+      const parentStep = Array.isArray(drivePlace?.path) && drivePlace.path.length > 1 ? drivePlace.path[drivePlace.path.length - 2] : null;
+      return h(ui.Stack, { gap: 3 },
+        h(ui.Actions, null,
+          small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
+          parentStep ? small("Up one level", () => void browseDriveFolder(parentStep.url), { disabled: loading })
+            : drivePlace ? small("Shared folders", () => { setDrivePlace(null); setError(""); }, { disabled: loading }) : null,
+          drivePlace?.url && !linkedSet.has(contextDriveFolderKey(drivePlace.url))
+            ? small("Link this folder", () => void linkDriveFolder(drivePlace.url, drivePlace.name), { variant: "prominent", loading: busyUrl === drivePlace.url, disabled: Boolean(busyUrl) })
+            : null,
+          openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
+        notice ? h(ui.Notice, { title: notice }) : null,
+        error ? (driveStatus ? ui.ErrorLine(error) : h(ui.Failure, { message: error, retry: () => void openDrivePicker() })) : null,
+        driveStatus?.address
+          ? h(ui.Group, null, h(ui.Row, {
+              title: "Share folders with this address",
+              description: driveStatus.address,
+              trailing: h(CopyAction, { text: driveStatus.address, label: "Copy address", onCopy }),
+            }))
+          : null,
+        loading ? ui.Status("Loading shared Google Drive folders") : null,
+        !loading && driveStatus && !drivePlace
+          ? h(ui.Stack, { gap: 3 },
+              driveSharedError
+                ? h(ui.Failure, { message: driveSharedError, retry: () => void openDrivePicker() })
+                : driveShared.length
+                ? h(ui.Group, null, ...driveShared.map((folder) => {
+                    const isLinked = linkedSet.has(contextDriveFolderKey(folder.url));
+                    return h(ui.Row, {
+                      key: folder.url,
+                      title: folder.name || contextFolderName(folder.url),
+                      description: [folder.sharedBy ? `Shared by ${folder.sharedBy}` : "Shared with this business", isLinked ? "Linked" : null].filter(Boolean).join(" · "),
+                      trailing: h(ui.Actions, null,
+                        small("Open", () => void browseDriveFolder(folder.url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Remove", () => void removeDriveFolder(folder.url, folder.name), { loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkDriveFolder(folder.url, folder.name), { variant: "prominent", loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })),
+                    });
+                  }))
+                : driveStatus?.address
+                  ? h(ui.EmptyState, {
+                      glyph: "link",
+                      title: "No shared Drive folders yet",
+                      description: driveStatus.next || `Share a Google Drive folder with ${driveStatus.address}, then refresh to pick it here.`,
+                      action: small("Refresh", () => void openDrivePicker()),
+                      frame: "none",
+                    })
+                  : driveStatus?.available
+                    ? h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Get this business’s Drive address",
+                        description: driveStatus.next || "Create a dedicated sharing address for this business, then share Google Drive folders with it as Viewer.",
+                        action: small("Get address", () => void getDriveAddress(), { variant: "prominent", loading: busyUrl === "__drive_address__", disabled: Boolean(busyUrl) }),
+                        frame: "none",
+                      })
+                    : h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Google Drive folders unavailable",
+                        description: "Google Drive folder sharing is not enabled for this business yet.",
+                        frame: "none",
+                      }),
+              linkedFolders.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Linked Drive folders"),
+                    h(ui.Group, null, ...linkedFolders.map((f) => h(ui.Row, {
+                      key: f.url,
+                      title: f.name || contextFolderName(f.url),
+                      description: `Visible to ${f.audience === "everyone" ? "everyone" : f.audience === "teams" ? `${(f.teams ?? []).length} team(s)` : "managers only"}`,
+                      trailing: small("Remove", () => void removeDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
+                    }))))
+                : null)
+          : null,
+        !loading && drivePlace
+          ? h(ui.Stack, { gap: 3 },
+              ui.Caption(`Browsing ${drivePlace.name || contextFolderName(drivePlace.url)} · Only permitted folders can be linked.`),
+              placeFolders.length
+                ? h(ui.Group, null, ...placeFolders.map((item) => {
+                    const isLinked = linkedSet.has(contextDriveFolderKey(item.url));
+                    return h(ui.Row, {
+                      key: item.url || item.name,
+                      title: item.name,
+                      description: isLinked ? "Already linked" : "Permitted folder",
+                      trailing: item.url ? h(ui.Actions, null,
+                        small("Open", () => void browseDriveFolder(item.url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Remove", () => void removeDriveFolder(item.url, item.name), { loading: busyUrl === item.url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkDriveFolder(item.url, item.name), { variant: "prominent", loading: busyUrl === item.url, disabled: Boolean(busyUrl) })) : null,
+                    });
+                  }))
+                : h(ui.EmptyState, { glyph: "link", title: "No subfolders here", description: "You can link this folder above, or go back.", frame: "none" }),
+              placeFiles.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    h(ui.Group, null, ...placeFiles.slice(0, 10).map((file) => h(ui.Row, {
+                      key: file.url || file.name,
+                      title: file.name,
+                      description: "File (not selectable)",
+                    }))))
+                : null)
+          : null);
+    }
+
+    const hasDrivePicker = typeof store.connectGoogleDrive === "function";
+    const driveRow = h(ui.Row, {
+      title: "Pick a Google Drive folder",
+      description: "Read only. Choose from folders shared with your business's Black 4 address.",
+      trailing: h(ui.Actions, null,
+        hasDrivePicker
+          ? small("Pick a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
+          : null,
+        openExternal
+          ? small(hasDrivePicker ? "Open in browser" : "Link a Drive folder", () => openWeb("google-drive"), { variant: hasDrivePicker ? "ghost" : "outline" })
+          : null),
     });
-    if (saved) return h(ui.Stack, { gap: 2 }, h(ui.Callout, {
-      tone: "attention",
-      eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
-      title: handoff?.headline || "Finish linking your SharePoint folder",
-      detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
-      action: h(ui.Actions, null,
-        small("Continue", () => open("sharepoint"), { variant: "prominent" }),
-        handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
-    }), h(ui.Group, null, drive));
-    return h(ui.Group, null,
-      h(ui.Row, {
-        title: "Link a SharePoint folder",
-        description: "Read only. Sign in with Microsoft or approve one site, then choose the folder. Opens Black 4 in your browser.",
-        trailing: small("Link a folder", () => open("sharepoint"), { variant: "prominent" }),
-      }), drive);
+
+    const sharePointRow = h(ui.Row, {
+      title: "Pick a SharePoint folder",
+      description: "Read only. Browse permitted SharePoint sites and choose a folder right in Buzz.",
+      trailing: h(ui.Actions, null,
+        small("Pick a folder", () => void openSharePointPicker(), { variant: "prominent" }),
+        openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+    });
+
+    return h(ui.Stack, { gap: 3 },
+      notice ? h(ui.Notice, { title: notice }) : null,
+      error ? ui.ErrorLine(error) : null,
+      saved
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
+            title: handoff?.headline || "Finish linking your SharePoint folder",
+            detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
+            action: h(ui.Actions, null,
+              openExternal ? small("Continue", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
+              handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
+          })
+        : null,
+      h(ui.Group, null, ...(saved ? [driveRow] : [sharePointRow, driveRow])),
+      spLinks.length
+        ? h(ui.Stack, { gap: 1 },
+            ui.Caption("Linked SharePoint folders"),
+            h(ui.Group, null, ...spLinks.map((url) => h(ui.Row, {
+              key: url,
+              title: contextFolderName(url),
+              description: url,
+              trailing: small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
+            }))))
+        : null);
   }
 
   function ContextSourceView({
@@ -25874,7 +26494,7 @@ function contextSourceScreens(React, store) {
       title: "Link a folder",
       glyph: "link",
     });
-    const body = permissions.connect && openExternal
+    const body = permissions.connect
       ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
       : h(ui.EmptyState, {
           glyph: "link", title: "An administrator links folders", frame: "none",
@@ -25938,20 +26558,23 @@ function contextScreens(React, store, helpers = {}) {
     onCancel,
     onReloadLatest,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
   }) {
-    const isCreate = !existingDoc;
+    const [baseDoc] = React.useState(existingDoc);
+    const isCreate = !baseDoc;
     const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
     const [group, setGroup] = React.useState(
-      initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
+      initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
     );
     const [pickedGroup, setPickedGroup] = React.useState(Boolean(initial.group));
-    const [path, setPath] = React.useState(initial.path ?? existingDoc?.path ?? "");
-    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || existingDoc?.path));
-    const [title, setTitle] = React.useState(initial.title ?? existingDoc?.title ?? "");
-    const [body, setBody] = React.useState(initial.body ?? existingDoc?.body ?? "");
+    const [path, setPath] = React.useState(initial.path ?? baseDoc?.path ?? "");
+    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || baseDoc?.path));
+    const [title, setTitle] = React.useState(initial.title ?? baseDoc?.title ?? "");
+    const [body, setBody] = React.useState(initial.body ?? baseDoc?.body ?? "");
     const [note, setNote] = React.useState(initial.note ?? "");
     const [audience, setAudience] = React.useState(
-      initial.audience ?? (contextIsInternal(existingDoc) ? "internal" : "customer"),
+      initial.audience ?? (contextIsInternal(baseDoc) ? "internal" : "customer"),
     );
     const [summary, setSummary] = React.useState("");
     const [pickedFile, setPickedFile] = React.useState(null); // { name, contentType, sizeBytes, sizeLabel, bytes }
@@ -25963,12 +26586,12 @@ function contextScreens(React, store, helpers = {}) {
     const [conflict, setConflict] = React.useState(false);
     const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
-    const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
+    const initialGroup = initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
       || group !== initialGroup
-      || title !== (initial.title ?? existingDoc?.title ?? "")
-      || body !== (initial.body ?? existingDoc?.body ?? "")
-      || path !== (initial.path ?? existingDoc?.path ?? "")
+      || title !== (initial.title ?? baseDoc?.title ?? "")
+      || body !== (initial.body ?? baseDoc?.body ?? "")
+      || path !== (initial.path ?? baseDoc?.path ?? "")
       || note !== (initial.note ?? ""));
 
     const derivedPath = isCreate && !pathEdited
@@ -25985,15 +26608,15 @@ function contextScreens(React, store, helpers = {}) {
     // or when the user explicitly chose the Meetings section. An untouched auto-derived
     // draft switching Customer -> Staff only -> Customer must switch back freely.
     const pathLockedInternal = Boolean(
-      (existingDoc && (isRestrictedPath(existingDoc.path || "") || contextDocGroup(existingDoc) === "Meetings"))
+      (baseDoc && (isRestrictedPath(baseDoc.path || "") || contextDocGroup(baseDoc) === "Meetings"))
       || (pathEdited && isRestrictedPath(path.trim()))
       || (isCreate && group === "Meetings"),
     );
     const effectiveAudience = pathLockedInternal ? "internal" : audience;
 
-    const metadata = contextWithGroup(existingDoc?.contextMetadata, group);
+    const metadata = contextWithGroup(baseDoc?.contextMetadata, group);
     const destination = [helpers.businessName, group, helpers.staff ? (effectiveAudience === "internal" ? "Staff only" : "Shared with business") : null].filter(Boolean).join(" · ");
-    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file || pickedFile);
+    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || baseDoc?.file || pickedFile);
     const ready = valid && !!effectivePath && (!isCreate || !!title.trim() || pathEdited);
     const changeBody = next => { setBody(next); setError(""); };
     const handleFilePick = async (rawFile) => {
@@ -26038,6 +26661,14 @@ function contextScreens(React, store, helpers = {}) {
       if (saving) return;
       if (isCreate && !title.trim() && !pathEdited) { setError("Give this document a title."); return; }
       if (!effectivePath) { setError("Enter a title or document path before saving."); return; }
+      if (isCreate) {
+        const existing = (store.businessState(businessId)?.documents ?? [])
+          .find((d) => String(d.path ?? "").toLowerCase() === effectivePath.toLowerCase());
+        if (existing) {
+          setError(`A document already exists at ${existing.path}. Open it to edit, or choose a different title or path.`);
+          return;
+        }
+      }
       if (isCreate && createMode === "upload") {
         if (!pickedFile) { setError("Choose a file to upload (PDF, Word, Markdown, CSV, or text)."); return; }
         setSaving(true);
@@ -26065,7 +26696,7 @@ function contextScreens(React, store, helpers = {}) {
         }
         return;
       }
-      if (!body.trim() && !existingDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
+      if (!body.trim() && !baseDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
       const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : pickedFile ? `Attached ${pickedFile.name} in Buzz` : `Updated ${effectivePath} in Buzz`);
       setSaving(true);
       setError("");
@@ -26073,15 +26704,15 @@ function contextScreens(React, store, helpers = {}) {
       try {
         let saved;
         if (!isCreate && pickedFile) {
-          const bodyChanged = body !== (existingDoc?.body ?? "");
+          const bodyChanged = body !== (baseDoc?.body ?? "");
           saved = await store.uploadDocument({
             businessId,
-            path: existingDoc.path,
-            expectedRevision: existingDoc.revision,
-            ...(effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            path: baseDoc.path,
+            expectedRevision: baseDoc.revision,
+            ...(effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
             ...(title.trim() ? { title: title.trim() } : {}),
             ...(bodyChanged ? { body } : {}),
-            audience: effectiveAudience,
+            ...(helpers.staff ? { audience: effectiveAudience } : {}),
             contextMetadata: metadata,
             note: trimmedNote,
             file: pickedFile,
@@ -26090,14 +26721,14 @@ function contextScreens(React, store, helpers = {}) {
         } else {
           const payload = {
             businessId,
-            path: existingDoc ? existingDoc.path : effectivePath,
+            path: baseDoc ? baseDoc.path : effectivePath,
             body,
             note: trimmedNote,
             ...(title.trim() ? { title: title.trim() } : {}),
-            audience: effectiveAudience,
+            ...(helpers.staff ? { audience: effectiveAudience } : {}),
             ...(group && (isCreate || group !== initialGroup) ? { contextMetadata: metadata } : {}),
-            ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
-            ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            ...(baseDoc ? { expectedRevision: baseDoc.revision } : {}),
+            ...(baseDoc && effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
           };
           saved = await store.saveDocument(payload);
         }
@@ -26122,6 +26753,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const formBody = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         conflict
           ? h(ui.Notice, { title: "This document changed while you were editing" },
               h(ui.Stack, { gap: 2 },
@@ -26239,9 +26878,9 @@ function contextScreens(React, store, helpers = {}) {
                   onChange: changeBody,
                 })),
         !isCreate
-          ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
+          ? h(ui.Disclosure, { title: baseDoc?.file ? `Replace attached file (${baseDoc.file.name})` : "Attach original file", defaultOpen: false },
               h(ui.FileDropZone, {
-                label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
+                label: baseDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
                 description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
                 file: pickedFile,
                 disabled: saving,
@@ -26314,8 +26953,11 @@ function contextScreens(React, store, helpers = {}) {
     openTab,
     openExternal,
     onArchived,
+    onDocSaved,
     onEditRequested,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
     editRequestTick = 0,
     session,
   }) {
@@ -26375,19 +27017,28 @@ function contextScreens(React, store, helpers = {}) {
 
     if (editing && doc) {
       return h(ContextDocEditor, {
-        key: `edit:${businessId}:${doc.path}:${doc.revision}`,
+        key: `edit:${businessId}:${doc.path}`,
         businessId,
         existingDoc: doc,
         onUnsaved,
+        leaveWarning,
+        onDismissLeaveWarning,
         compact,
         onSaved: (saved) => {
           setEditing(false);
-          if (saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
+          onDocSaved?.(saved);
+          if (!onDocSaved && saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
         },
-        onCancel: () => setEditing(false),
+        onCancel: () => {
+          setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
+        },
         onReloadLatest: async () => {
           await store.loadDocument(businessId, doc.path, { force: true }).catch(() => {});
           setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
         },
       });
     }
@@ -26857,6 +27508,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const body = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { gap: 3 },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         copyStatus ? h(ui.QuietLine, { glyph: "link" }, copyStatus) : null,
         savedTo && tab === "document" && !archiving ? h(ui.QuietLine, { glyph: "circleCheck" }, savedTo) : null,
         archiving
@@ -27214,6 +27873,7 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
+    const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -27221,7 +27881,11 @@ function contextScreens(React, store, helpers = {}) {
     const [search, setSearch] = React.useState("");
     const [listCollapsed, setListCollapsed] = React.useState(false);
     const [editingDoc, setEditingDoc] = React.useState(false);
+    const [leaveWarning, setLeaveWarning] = React.useState(null);
     const [editRequestTick, setEditRequestTick] = React.useState(0);
+    React.useEffect(() => {
+      if (!editingDoc) setLeaveWarning(null);
+    }, [editingDoc]);
 
     React.useEffect(() => {
       if (!embedded || !requestedBusinessId) void store.loadBusinesses().catch(() => {});
@@ -27232,12 +27896,13 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") setSourceOpen(true);
-    }, [initialMode]);
+      if (initialMode === "source") { setSourceOpen(true); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); }
+    }, [initialMode, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
       requestedId: selectedBusinessId,
@@ -27282,37 +27947,73 @@ function contextScreens(React, store, helpers = {}) {
       });
     }, [businessId], () => store.changed?.(businessId));
 
+    const guardUnsaved = (actionLabel, proceed) => {
+      if (editingDoc) {
+        setLeaveWarning(`Save or cancel your draft before ${actionLabel}.`);
+        return;
+      }
+      setLeaveWarning(null);
+      proceed();
+    };
+
     const switchBusiness = (nextId) => {
-      setSelectedBusinessId(nextId);
-      store.rememberBusiness(nextId);
-      setSelectedPath(null);
-      setSourceOpen(false);
+      if (nextId === selectedBusinessId) return;
+      guardUnsaved("switching businesses", () => {
+        setSelectedBusinessId(nextId);
+        store.rememberBusiness(nextId);
+        setSelectedPath(null);
+        setSourceOpen(false);
+        setCreating(false);
+      });
     };
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      setSourceOpen(true);
+      guardUnsaved("linking a folder", () => {
+        setCreating(false);
+        setSourceOpen(true);
+      });
+    };
+    const openCreate = () => {
+      if (!canEdit) return;
+      guardUnsaved("starting a new document", () => {
+        setSourceOpen(false);
+        setCreating(true);
+      });
+    };
+    const handleDocSaved = (saved) => {
+      const savedPath = saved?.path ?? null;
+      setCreating(false);
+      setEditingDoc(false);
+      setLeaveWarning(null);
+      if (savedPath) {
+        setLastSave({ path: savedPath, group: contextDocGroup(saved), revision: saved?.revision ?? null });
+        setSelectedPath(savedPath);
+        if (saved?.body == null) void store.loadDocument(businessId, savedPath, { force: true }).catch(() => {});
+      }
     };
 
     const refreshAll = () => {
-      if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
-      if (businessId) {
-        void store.loadBusiness(businessId, { force: true }).catch(() => {});
-        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
-      }
+      guardUnsaved("refreshing Context", () => {
+        if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
+        if (businessId) {
+          void store.loadBusiness(businessId, { force: true }).catch(() => {});
+          if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+        }
+      });
     };
 
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({
-        editing: editingDoc,
+        editing: editingDoc || creating,
         getParams: () => selectedPath ? { path: selectedPath } : {},
         edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
       return () => registerCommands(null);
-    }, [selectedPath, businessId, registerCommands, editingDoc]);
+    }, [selectedPath, businessId, registerCommands, editingDoc, creating]);
 
     const businessOptions = store.businesses.map((b) => ({
       id: b.businessId,
@@ -27336,9 +28037,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setSourceOpen(false); setSelectedPath(docPath); },
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -27366,7 +28067,24 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
-    const detailNode = sourceOpen && ContextSourceView
+    const shownDoc = selectedPath ? store.docState(businessId, selectedPath)?.doc : null;
+    const savedNoticeMatches = Boolean(
+      lastSave
+      && lastSave.path === selectedPath
+      && (!lastSave.revision || !shownDoc?.revision || shownDoc.revision === lastSave.revision),
+    );
+    const detailNode = creating && canEdit
+      ? h(ContextDocEditor, {
+          key: `create:${businessId}`,
+          businessId,
+          compact,
+          onSaved: handleDocSaved,
+          onCancel: () => { setCreating(false); setEditingDoc(false); setLeaveWarning(null); },
+          onUnsaved: setEditingDoc,
+          leaveWarning,
+          onDismissLeaveWarning: () => setLeaveWarning(null),
+        })
+      : sourceOpen && ContextSourceView
       ? h(ContextSourceView, {
           key: `source:${businessId}`,
           businessId,
@@ -27381,17 +28099,20 @@ function contextScreens(React, store, helpers = {}) {
             key: `doc:${businessId}:${selectedPath}`,
             businessId,
             path: selectedPath,
-            savedTo: lastSave?.path === selectedPath
-              ? `Saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
+            savedTo: savedNoticeMatches
+              ? `Saved${lastSave.revision ? ` rev ${lastSave.revision}` : ""} to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
             compact,
             onBack: compact ? () => setSelectedPath(null) : null,
-            onOpenDoc: (nextPath) => { setSelectedPath(nextPath); },
+            onOpenDoc: (nextPath) => guardUnsaved("opening another document", () => { setSelectedPath(nextPath); }),
             onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
             onCopyLink,
             openTab,
             openExternal,
             onArchived: () => setSelectedPath(null),
+            onDocSaved: handleDocSaved,
             onUnsaved: setEditingDoc,
+            leaveWarning,
+            onDismissLeaveWarning: () => setLeaveWarning(null),
             editRequestTick,
             session,
           })
@@ -27399,14 +28120,18 @@ function contextScreens(React, store, helpers = {}) {
             h(ui.EmptyState, {
               glyph: "bulb",
               title: activeBusiness?.name ? `${activeBusiness.name} Context` : "Business Context",
-              description: "Choose a document on the left to read or edit it.",
+              description: canEdit
+                ? "Choose a document on the left to read or edit it, or write a new document right here."
+                : "Choose a document on the left to read it.",
+              action: canEdit ? h(ui.Button, { variant: "prominent", size: "sm", onClick: openCreate }, "New document") : undefined,
               frame: "none",
             }));
 
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
+      canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        ...(sourcePermissions.connect && openExternal ? [{ label: "Link a folder", onSelect: openSource }] : []),
+        ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [
@@ -27415,7 +28140,7 @@ function contextScreens(React, store, helpers = {}) {
         ] : []),
       ] }));
     if (compact) {
-      if (sourceOpen || selectedPath) return detailNode;
+      if (creating || sourceOpen || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -27433,7 +28158,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(sourceOpen || selectedPath),
+      showing: Boolean(creating || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -29438,7 +30163,7 @@ export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
 /** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
 export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
-/** Honest per-row explanation for a social/ads action policy so "Allowed" never contradicts the live Review gate. */
+/** Honest per-row explanation for a social/ads action policy matching server enforcement. */
 export function toolsSocialActionHint(row) {
   if (!row) return undefined;
   if (row.locked) return row.locked;
@@ -29447,7 +30172,9 @@ export function toolsSocialActionHint(row) {
     if (row.mode === "approval_required") return "Always asks in Reviews first.";
     return "Policy allows this action; live changes still ask in Reviews first.";
   }
-  return row.mode === "disabled" ? "Blocked." : "Look action — runs without a Review.";
+  if (row.mode === "disabled") return "Blocked.";
+  if (row.mode === "approval_required") return "Blocked while set to Ask first — reads cannot run through Reviews. Choose Allowed or Never.";
+  return "Look action — allowed by this setting when reading is on above.";
 }
 /** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
 export function toolsConnectNotice(signIn, connection) {
@@ -29474,9 +30201,9 @@ export function toolsConnectNotice(signIn, connection) {
   };
 }
 const TOOL_CARD_BUCKET_META = Object.freeze([
-  { kind: "look", title: "Look", subtitle: "Read or measure. No yes needed." },
-  { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
-  { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
+  { kind: "look", title: "Look", subtitle: "Reads or measures data." },
+  { kind: "draft", title: "Draft", subtitle: "Creates or edits an unpublished draft." },
+  { kind: "publish", title: "Publish", subtitle: "Changes or publishes live data." },
 ]);
 /** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
 export function toolsCatalogCard(record, catalog = null) {
@@ -29492,15 +30219,15 @@ export function toolsCatalogCard(record, catalog = null) {
   return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
 }
 /** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Describes only what each action kind is (never predicts server runtime outcome).
  * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
-export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+export function toolsCardSummary(record, { catalog = null } = {}) {
   const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
   const what = String(raw.what ?? "").trim();
   const unproven = raw.unproven === true;
   const grouped = { look: [], draft: [], publish: [] };
   let hasMoney = false;
-  let hasBlockedDrafts = false;
   for (const item of raw.actions) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id ?? "").trim();
@@ -29508,34 +30235,17 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     if (!name) continue;
     const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
     const money = item.money === true;
-    const blocked = item.blocked === true;
     if (money) hasMoney = true;
-    if (kind === "draft" && blocked) hasBlockedDrafts = true;
-    grouped[kind].push({ id: id || name, name, kind, money, blocked });
+    grouped[kind].push({ id: id || name, name, kind, money });
   }
   const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
   if (!counts.total && !what) return null;
   const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
-  const effectiveFor = (kind, items) => {
-    if (!access) return null;
-    const paused = access.reads === false && access.writes === false;
-    if (kind === "look") return access.reads === false ? { label: "Paused", tone: "off" } : { label: "Allowed", tone: "good" };
-    if (canWrite === false) return { label: "Read-only tool", tone: "off" };
-    if (paused) return { label: "Paused", tone: "off" };
-    if (access.writes !== true) return { label: "Read only", tone: "off" };
-    if (kind === "draft") {
-      if (access.draftsWithoutReview === false) return { label: "Ask first", tone: "attention" };
-      if (items.length && items.every((item) => item.blocked)) return { label: "Ask first today", tone: "attention" };
-      return { label: "Allowed", tone: "good" };
-    }
-    return { label: "Ask first", tone: "attention" };
-  };
   const buckets = TOOL_CARD_BUCKET_META
     .filter(({ kind }) => grouped[kind].length > 0)
     .map((meta) => ({
       ...meta,
       items: grouped[meta.kind],
-      effective: effectiveFor(meta.kind, grouped[meta.kind]),
     }));
   const summaryParts = readOnly
     ? ["Look only"]
@@ -29549,7 +30259,6 @@ export function toolsCardSummary(record, { catalog = null, access = null, canWri
     unproven,
     readOnly,
     hasMoney,
-    hasBlockedDrafts,
     counts,
     buckets,
     summaryLine: summaryParts.join(" · "),
@@ -30721,6 +31430,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
+  /** Folders are picked, linked and unlinked on one screen, in Context. */
+  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -30729,24 +31440,22 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
   }
-  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool. */
-  function ToolCardPanel({ record, catalog = null, access = null, canWrite = null, defaultOpen = false }) {
-    const card = toolsCardSummary(record, { catalog, access, canWrite });
+  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool.
+   * Shows only what each action kind is (never predicts runtime allow/review/paused outcomes). */
+  function ToolCardPanel({ record, catalog = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog });
     if (!card) return null;
-    const actionDescription = (item) => [
-      item.money ? "Spends credits or money" : null,
-      item.blocked ? "Still asks for a Review today" : null,
-    ].filter(Boolean).join(" · ") || undefined;
-    const wordPill = (bucket) => bucket.effective
-      ? h(ui.SignalPill, { tone: bucket.effective.tone }, bucket.effective.label)
-      : h(ui.SignalPill, { tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention" }, bucket.title);
+    const actionDescription = (item) => (item.money ? "Spends credits or money" : undefined);
+    const kindPill = (bucket) => h(ui.SignalPill, {
+      tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention",
+    }, bucket.title);
     return h(ui.Disclosure, {
       title: "Look, Draft, and Publish",
       summary: card.summaryLine || undefined,
       defaultOpen,
     }, h(ui.Stack, { gap: 3 },
       card.what ? ui.Paragraph(card.what) : null,
-      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet, so every change asks in Reviews first.") : null,
+      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet.") : null,
       card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
       ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
         h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
@@ -30754,7 +31463,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           key: item.id,
           title: item.name,
           description: actionDescription(item),
-          trailing: wordPill(bucket),
+          trailing: kindPill(bucket),
         })))))));
   }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
@@ -30988,7 +31697,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -31029,7 +31738,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -31184,8 +31893,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }) : null,
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
-        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
-        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -31203,7 +31912,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Row, { title: "Connected", description: facts.connected }),
         h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
         h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
-      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite, defaultOpen: false }) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, defaultOpen: false }) : null,
       effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
@@ -31324,7 +32033,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
         ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
         ui.Paragraph("3. Return here and press Check again.")) : null,
-      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite: toolsCanWrite(connection, state.catalog) }) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,
@@ -31367,7 +32076,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
+      if (folders) return chooseFolders(openTab, businessId);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
@@ -33306,7 +34015,9 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null,
     // What came of each question answered here, by its id, and the question about reading that is out.
-    answers: {}, reading: null };
+    answers: {}, reading: null,
+    // Last AI app connection check for a business (`{ businessId, loading, result, error }`).
+    connectionCheck: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -33387,8 +34098,40 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     } finally { signIn.checking = false; emit(); }
   }
 
+  let checkSeq = 0;
+  /** Checks whether an external AI app read this business's context in the last 30 minutes. */
+  async function checkConnection(businessId) {
+    if (!businessId) return null;
+    const seq = ++checkSeq;
+    const prev = state.connectionCheck?.businessId === businessId ? state.connectionCheck.result : null;
+    state.connectionCheck = { businessId, loading: true, result: prev, error: null };
+    emit();
+    try {
+      const data = await ask("get_agent_connection_status", { businessId });
+      if (seq !== checkSeq) return null;
+      if (!data || typeof data.connected !== "boolean") throw new Error("Black 4 couldn't check your AI app connection.");
+      const result = {
+        businessId: typeof data.businessId === "string" && data.businessId ? data.businessId : businessId,
+        email: typeof data.email === "string" ? data.email : "",
+        connected: data.connected === true,
+        hasUsedAgent: data.hasUsedAgent === true,
+        contextReadAt: typeof data.contextReadAt === "string" ? data.contextReadAt : null,
+        harness: typeof data.harness === "string" && data.harness.trim() ? data.harness.trim() : null,
+        checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : null,
+      };
+      state.connectionCheck = { businessId, loading: false, result, error: null };
+      emit();
+      return result;
+    } catch (error) {
+      if (seq !== checkSeq) return null;
+      state.connectionCheck = { businessId, loading: false, result: null, error: youProblem(error) };
+      emit();
+      return null;
+    }
+  }
+
   return {
-    state, load, lookFor, check,
+    state, load, lookFor, check, checkConnection,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
@@ -33697,18 +34440,56 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 
+  /** Checks whether an external AI app recently read this business's context (`get_agent_connection_status`). */
+  function ConnectionCheck({ businessId, businessName, inSetup = false }) {
+    if (!businessId) return null;
+    const entry = store.state.connectionCheck?.businessId === businessId ? store.state.connectionCheck : null;
+    const loading = Boolean(entry?.loading);
+    const result = entry?.result ?? null;
+    const error = entry?.error ?? null;
+    const label = businessName || "this business";
+    const run = () => { void store.checkConnection(businessId); };
+    if (error) {
+      return h(ui.Failure, { message: error, retry: run, retryLabel: "Check again" });
+    }
+    if (result?.connected) {
+      const readWhen = result.contextReadAt ? reviewsTabFormatAge(result.contextReadAt) : null;
+      const detail = readWhen
+        ? `Business context read ${readWhen}${result.harness ? ` from ${result.harness}` : ""}.`
+        : result.harness ? `Connected from ${result.harness}.` : "Business context read recently.";
+      return h(ui.Callout, {
+        tone: "good",
+        title: `Connected${result.email ? ` as ${result.email}` : ""}${businessName ? ` · ${businessName}` : ""}`,
+        detail,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    if (result && !result.connected) {
+      return h(ui.Callout, {
+        tone: "attention",
+        title: `Waiting for your AI app to read ${label}`,
+        detail: inSetup
+          ? `Send the message above from your AI app with the same Black 4 sign-in, then check again.`
+          : `Open one of the apps above, send its starter message with the same Black 4 sign-in, then check again.`,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    return h(ui.Actions, null, small(loading ? "Checking…" : "Check my connection", run, { loading, disabled: loading }));
+  }
+
   const setupFace = (app) => h(ui.InitialTile, { label: app.name, size: 32 });
-  function Setups({ setups, open }) {
+  function Setups({ setups, open, businessId, businessName }) {
     if (!setups) return null;
     const row = (app) => h(ui.SelectRow, { key: app.id, avatar: setupFace(app), title: app.name, onOpen: () => open({ setup: app.id }) });
     const coding = setups.apps.filter((app) => app.developer);
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Use Black 4 in other AI apps", subtitle: "Ask about your work there too. It signs in as you." }),
       h(ui.ListGroup, null, ...setups.apps.filter((app) => !app.developer).map(row)),
-      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null);
+      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null,
+      h(ConnectionCheck, { businessId, businessName }));
   }
 
-  function SetupDetail({ app, setups, openExternal, copyText }) {
+  function SetupDetail({ app, setups, openExternal, copyText, businessId, businessName }) {
     const [copied, setCopied] = React.useState(null);
     const take = (text, id) => Promise.resolve(copyText?.(text)).then(() => setCopied(id)).catch(() => {});
     const copyable = (text, id, label, shown = ui.Pre(text)) => h(ui.Stack, { gap: 2 }, shown, copyText ? h(ui.Actions, null, small(copied === id ? "Copied" : label, () => { void take(text, id); })) : null);
@@ -33721,7 +34502,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => { void (filled ? Promise.resolve() : take(setups.address, "address")).then(() => openExternal(app.open.href)); } }, filled || !copyText ? app.open.label : `Copy address and ${app.open.label.replace(/^O/, "o")}`)),
         filled ? ui.Line(app.open.note) : null) : null,
       filled ? h(ui.Disclosure, { title: "Do it by hand" }, steps) : steps,
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage))),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage)),
+        h(ConnectionCheck, { businessId, businessName, inSetup: true })),
       app.notes.length ? h(ui.Disclosure, { title: "If something doesn't work" }, h(ui.Stack, { gap: 2 }, ...app.notes.map((note, at) => h(React.Fragment, { key: at }, ui.Line(note))))) : null);
   }
 
@@ -33769,7 +34551,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
   }
 
-  function Overview({ businessId, agents, keys, accounts, apps, asks, setups, open }) {
+  function Overview({ businessId, businessName, agents, keys, accounts, apps, asks, setups, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
     const brokenAccounts = accounts.filter((a) => a.status === "attention");
@@ -33833,7 +34615,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
           keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
       h(Accounts, { accounts, apps, open }),
-      h(Setups, { setups, open }));
+      h(Setups, { setups, open, businessId, businessName }));
   }
 
   function AgentDetail({ agent, app, open }) {
@@ -33898,6 +34680,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const setups = youSetups(state.profile), setup = place.setup ? setups?.apps.find((a) => a.id === place.setup) : null;
     const ofProfile = !!(place.account || place.app || place.setup || place.title), inside = !!(place.agent || place.key || ofProfile);
     const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    const businessName = business?.name || businesses.find((b) => (b.businessId ?? b.id) === businessId)?.name || null;
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
@@ -33905,12 +34688,12 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
           : place.title ? h(Titles, { titles: youTitles(state.profile), done: () => setPlace({}), onDraft: setDraft })
           : account ? h(AccountDetail, { key: account.provider, account, openExternal, copyText, onDraft: setDraft })
-          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText })
+          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText, businessId, businessName })
           : app ? h(AppDetail, { key: app.id, app })
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
-          : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
+          : h(Overview, { businessId, businessName, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView, AskInChat };
 }
@@ -38663,7 +39446,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint",
+  "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
@@ -39281,6 +40064,8 @@ export function installWorkspace(ctx, options) {
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
+      if (tab === "context" && editing(s)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -39483,7 +40268,8 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
         // An old tab or link can still ask for a screen the server hasn't opened for this person in Buzz yet.
         const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
         const unreleased = knownView && workspaceCanSee(s.account, s.current.businessId);
@@ -39774,7 +40560,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

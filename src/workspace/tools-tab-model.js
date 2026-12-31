@@ -103,10 +103,23 @@ const TOOL_CARD_BUCKET_META = Object.freeze([
   { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
   { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
 ]);
+/** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
+export function toolsCatalogCard(record, catalog = null) {
+  if (record?.toolCard && typeof record.toolCard === "object") return record.toolCard;
+  if (!record || !Array.isArray(catalog) || !catalog.length) return null;
+  const name = String(record.connectorName ?? record.name ?? "").trim().toLowerCase();
+  const catalogId = String(record.catalogId ?? "").trim();
+  const match = catalog.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (name && String(entry.name ?? "").trim().toLowerCase() === name) return true;
+    return Boolean(catalogId && String(entry.catalogId ?? "").trim() === catalogId);
+  });
+  return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
+}
 /** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
  * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
-export function toolsCardSummary(record, { access = null, canWrite = null } = {}) {
-  const raw = record?.toolCard ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
+export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+  const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
   const what = String(raw.what ?? "").trim();
   const unproven = raw.unproven === true;
@@ -168,13 +181,13 @@ export function toolsCardSummary(record, { access = null, canWrite = null } = {}
   };
 }
 /** Plain-English explanation shown on a read-only connection so people with Edit access know why agents still cannot write. */
-export function toolsReadOnlyExplanation(connection) {
-  if (!connection || toolsCanWrite(connection)) return null;
+export function toolsReadOnlyExplanation(connection, catalog = null) {
+  if (!connection || toolsCanWrite(connection, catalog)) return null;
   const label = toolsName(connection.displayName);
   return `${label} only connects read only in Black 4. Even people with Edit access can only look things up here — agents cannot make changes.`;
 }
 /** Distinguishes connected, verified, and permitted states for one tool connection. */
-export function toolsConnectionFacts(connection, { canWrite = toolsCanWrite(connection), standing = connectionStanding(connection) } = {}) {
+export function toolsConnectionFacts(connection, { catalog = null, canWrite = toolsCanWrite(connection, catalog), standing = connectionStanding(connection) } = {}) {
   if (!connection) return null;
   const accountLabel = String(connection.connectedAccountLabel ?? "").trim() || null;
   const owner = connection.connectionView?.accountOwner === "black4"
@@ -501,12 +514,12 @@ export function toolsIsManagedInternal(connection) {
 }
 
 /** False for connectors that only support read access (never offer Read and edit / writes:true). */
-export function toolsCanWrite(connection) {
+export function toolsCanWrite(connection, catalog = null) {
   if (toolsIsManagedInternal(connection)) return false;
   const name = String(connection?.connectorName ?? "").trim().toLowerCase();
   if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
   if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
-  if (toolsCardSummary(connection)?.readOnly === true) return false;
+  if (toolsCardSummary(connection, { catalog })?.readOnly === true) return false;
   return true;
 }
 

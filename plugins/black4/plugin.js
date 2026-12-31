@@ -29440,10 +29440,23 @@ const TOOL_CARD_BUCKET_META = Object.freeze([
   { kind: "draft", title: "Draft", subtitle: "Make or edit a native draft — nothing goes live." },
   { kind: "publish", title: "Publish", subtitle: "Goes live or changes something live. One Review each." },
 ]);
+/** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
+export function toolsCatalogCard(record, catalog = null) {
+  if (record?.toolCard && typeof record.toolCard === "object") return record.toolCard;
+  if (!record || !Array.isArray(catalog) || !catalog.length) return null;
+  const name = String(record.connectorName ?? record.name ?? "").trim().toLowerCase();
+  const catalogId = String(record.catalogId ?? "").trim();
+  const match = catalog.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (name && String(entry.name ?? "").trim().toLowerCase() === name) return true;
+    return Boolean(catalogId && String(entry.catalogId ?? "").trim() === catalogId);
+  });
+  return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
+}
 /** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
  * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
-export function toolsCardSummary(record, { access = null, canWrite = null } = {}) {
-  const raw = record?.toolCard ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
+export function toolsCardSummary(record, { catalog = null, access = null, canWrite = null } = {}) {
+  const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
   const what = String(raw.what ?? "").trim();
   const unproven = raw.unproven === true;
@@ -29505,13 +29518,13 @@ export function toolsCardSummary(record, { access = null, canWrite = null } = {}
   };
 }
 /** Plain-English explanation shown on a read-only connection so people with Edit access know why agents still cannot write. */
-export function toolsReadOnlyExplanation(connection) {
-  if (!connection || toolsCanWrite(connection)) return null;
+export function toolsReadOnlyExplanation(connection, catalog = null) {
+  if (!connection || toolsCanWrite(connection, catalog)) return null;
   const label = toolsName(connection.displayName);
   return `${label} only connects read only in Black 4. Even people with Edit access can only look things up here — agents cannot make changes.`;
 }
 /** Distinguishes connected, verified, and permitted states for one tool connection. */
-export function toolsConnectionFacts(connection, { canWrite = toolsCanWrite(connection), standing = connectionStanding(connection) } = {}) {
+export function toolsConnectionFacts(connection, { catalog = null, canWrite = toolsCanWrite(connection, catalog), standing = connectionStanding(connection) } = {}) {
   if (!connection) return null;
   const accountLabel = String(connection.connectedAccountLabel ?? "").trim() || null;
   const owner = connection.connectionView?.accountOwner === "black4"
@@ -29838,12 +29851,12 @@ export function toolsIsManagedInternal(connection) {
 }
 
 /** False for connectors that only support read access (never offer Read and edit / writes:true). */
-export function toolsCanWrite(connection) {
+export function toolsCanWrite(connection, catalog = null) {
   if (toolsIsManagedInternal(connection)) return false;
   const name = String(connection?.connectorName ?? "").trim().toLowerCase();
   if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
   if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
-  if (toolsCardSummary(connection)?.readOnly === true) return false;
+  if (toolsCardSummary(connection, { catalog })?.readOnly === true) return false;
   return true;
 }
 
@@ -30686,8 +30699,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
   }
   /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool. */
-  function ToolCardPanel({ record, access = null, canWrite = null, defaultOpen = false }) {
-    const card = toolsCardSummary(record, { access, canWrite });
+  function ToolCardPanel({ record, catalog = null, access = null, canWrite = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog, access, canWrite });
     if (!card) return null;
     const actionDescription = (item) => [
       item.money ? "Spends credits or money" : null,
@@ -31076,10 +31089,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
     const managedInternal = toolsIsManagedInternal(connection);
     const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
-    const canWrite = toolsCanWrite(connection);
-    const readOnlyNote = toolsReadOnlyExplanation(connection);
-    const facts = toolsConnectionFacts(connection, { canWrite, standing });
-    const hasToolCard = Boolean(toolsCardSummary(connection));
+    const canWrite = toolsCanWrite(connection, state.catalog);
+    const readOnlyNote = toolsReadOnlyExplanation(connection, state.catalog);
+    const facts = toolsConnectionFacts(connection, { catalog: state.catalog, canWrite, standing });
+    const hasToolCard = Boolean(toolsCardSummary(connection, { catalog: state.catalog }));
     const cleanupPending = toolsIsCleanupPending(connection);
     const disconnectedPause = toolsIsDisconnectedPause(connection);
     const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
@@ -31159,7 +31172,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Row, { title: "Connected", description: facts.connected }),
         h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
         h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
-      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, access: connection.access, canWrite, defaultOpen: false }) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite, defaultOpen: false }) : null,
       effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
@@ -31257,6 +31270,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal }) {
     const ads = card.tool === "ads", tone = card.status === "active" ? "good" : card.status === "attention" ? "attention" : "off";
     const connection = state.connections?.find((c) => c.id === card.connectionId) ?? null;
+    React.useEffect(() => { if (permissions.manage && !state.catalog && !state.catalogError) void store.loadCatalog(businessId); }, [businessId, permissions.manage, state.catalog, state.catalogError]);
+    const googleCard = toolsCatalogCard(connection, state.catalog);
     // While its sign-in is open, the card above is what to do next.
     const action = state.signIn?.googleTool === card.tool ? undefined : ads
       ? card.status === "active" ? undefined : small("Check again", () => store.load(businessId, { manage: permissions.manage, force: true }), { variant: "prominent", disabled: !!state.busy || state.loading, loading: state.loading })
@@ -31278,7 +31293,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
         ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
         ui.Paragraph("3. Return here and press Check again.")) : null,
-      connection?.toolCard ? h(ToolCardPanel, { record: connection, access: connection.access, canWrite: toolsCanWrite(connection) }) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, access: connection.access, canWrite: toolsCanWrite(connection, state.catalog) }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, toolsSocialActionRequiresReview, toolsSocialActionHint, toolsConnectNotice, toolsCardSummary, toolsReadOnlyExplanation, toolsConnectionFacts, toolsCanWrite, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, toolsSocialActionRequiresReview, toolsSocialActionHint, toolsConnectNotice, toolsCatalogCard, toolsCardSummary, toolsReadOnlyExplanation, toolsConnectionFacts, toolsCanWrite, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -550,29 +550,46 @@ test("3e: toolsConnectionFacts distinguishes connected, verified, and permitted"
   assert.match(verifiedReadOnly.permitted, /Read only.*Read-only tool/);
 });
 
-test("3e: Tools UI renders canonical Look/Draft/Publish card, read-only explanation, honest YouTube notice, and inline Google Ads steps", async () => {
+test("3e: Tools UI renders canonical Look/Draft/Publish card from list_integration_catalog when connections omit toolCard", async () => {
+  // Connections intentionally omit toolCard (lean get_business_connections payload); cards live on list_integration_catalog.
   const yt = conn("yt-1", {
     connectorName: "youtube",
     displayName: "YouTube",
     connectedAccountLabel: "Meadowlark Channel",
-    toolCard: {
-      what: "YouTube channel and videos",
-      actions: [
-        { id: "read", name: "Inspect and measure organic", kind: "look" },
-        { id: "publish", name: "Publish", kind: "publish" },
-      ],
-    },
   });
-  const ahrefs = conn("ah-1", {
-    connectorName: "ahrefs",
-    displayName: "Ahrefs",
+  const meadowRo = conn("mro-1", {
+    connectorName: "meadow-ro",
+    displayName: "Meadow Analytics",
     connectedAccountLabel: "meadowlark.example",
     access: { reads: true, writes: false, updatedAt: "2026-12-31T00:00:00Z" },
-    toolCard: { what: "SEO metrics and backlinks", actions: [{ id: "ahrefs:read", name: "Read SEO reports", kind: "look" }] },
   });
+  const catalog = [
+    {
+      catalogId: "catalog-youtube",
+      name: "youtube",
+      displayName: "YouTube",
+      toolCard: {
+        what: "YouTube channel and videos",
+        actions: [
+          { id: "read", name: "Inspect and measure organic", kind: "look" },
+          { id: "publish", name: "Publish", kind: "publish" },
+        ],
+      },
+    },
+    {
+      catalogId: "catalog-meadow-ro",
+      name: "meadow-ro",
+      displayName: "Meadow Analytics",
+      toolCard: { what: "Read-only analytics", actions: [{ id: "meadow-ro:read", name: "Read metrics", kind: "look" }] },
+    },
+  ];
+  assert.equal(toolsCatalogCard(yt, catalog)?.what, "YouTube channel and videos");
+  assert.equal(toolsCanWrite(meadowRo, catalog), false, "look-only catalog card makes connection read-only");
+  assert.match(toolsReadOnlyExplanation(meadowRo, catalog), /Even people with Edit access can only look things up here/);
+
   const { store } = rig({
-    get_business_connections: { connections: [yt, ahrefs] },
-    list_integration_catalog: { connectors: [] },
+    get_business_connections: { connections: [yt, meadowRo] },
+    list_integration_catalog: { connectors: catalog },
     list_customer_access: {
       memberships: [{ workosUserId: "u1", email: "pat@meadowlark.example", name: "Pat", status: "active" }],
       toolAccess: { people: [{ workosUserId: "u1", all: true, allowed: [] }], groups: [] },
@@ -581,6 +598,7 @@ test("3e: Tools UI renders canonical Look/Draft/Publish card, read-only explanat
     check_ad_access: google({}, { state: "not_connected", route: "none", selected: [] }),
   });
   await store.load("meadowlark", { manage: true });
+  await store.loadCatalog("meadowlark");
   await store.loadPeople("meadowlark");
 
   // Inject honest post-connect YouTube notice and render YouTube detail.
@@ -594,12 +612,13 @@ test("3e: Tools UI renders canonical Look/Draft/Publish card, read-only explanat
   assert.match(ytText, /Verified/);
   assert.match(ytText, /Permitted/);
 
-  // Render read-only Ahrefs detail: explains why Edit people still cannot write.
+  // Render read-only Meadow Analytics detail (not in hardcoded read-only list; driven purely by catalog card).
   store.stateOf("meadowlark").notice = null;
-  const ahRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { tool: "ah-1" }, compact: true, openExternal: () => {} });
-  const ahText = await ahRender.text();
-  assert.match(ahText, /Even people with Edit access can only look things up here/);
-  assert.match(ahText, /Edit role \(read only here\)/);
+  const roRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { tool: "mro-1" }, compact: true, openExternal: () => {} });
+  const roText = await roRender.text();
+  assert.match(roText, /Look, Draft, and Publish/);
+  assert.match(roText, /Even people with Edit access can only look things up here/);
+  assert.match(roText, /Edit role \(read only here\)/);
 
   // Render unlinked Google Ads detail: inline instructions + Check again right in Buzz.
   const adsRender = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: true } }).ToolsView, { businessId: "meadowlark", params: { google: "google-ads" }, compact: true, openExternal: () => {} });

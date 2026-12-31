@@ -127,12 +127,15 @@ test("a link to a goal: one newer than the list is found, and a missing one says
 });
 
 test("a link to a job that isn't there says so plainly", async () => {
-  const store = workStore(async (name) => { if (name === "get_standing_work") throw new Error("standing_work_not_found: Standing work not found"); return goals(); });
+  const store = workStore(async (name) => {
+    if (name === "get_standing_work") throw Object.assign(new Error("No standing work sw_gone."), { serverCode: "standing_work_not_found" });
+    return goals();
+  });
   const view = stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-gone", params: { job: "sw_gone" } });
   view.draw(); await settle();
   const now = words(view.draw());
   assert.match(now, /This job isn't here/);
-  assert.doesNotMatch(now, /standing_work_not_found/);
+  assert.doesNotMatch(now, /No standing work|standing_work_not_found/);
   view.close();
 });
 

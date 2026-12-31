@@ -251,6 +251,29 @@ test("a number that only answers for its own days is read for those, and says so
     ["Always the last 7 days", "Always the last 30 days", "Always the last 7 days that are complete", "Always the latest count", "Always the latest count", "Always its own period", "Always its own period"]);
 });
 
+test("a total for days nobody picked is never shown under the picked ones", async () => {
+  // This one can answer for a period, but not for this one. Asked without a period it answers for 30 days.
+  const month = { result: { value: 900, values: [{ value: 900 }], window: { start: "2026-11-15", end: "2026-12-14" }, datasets: [], metric: { queryable: true, window: "last 30 days" } } };
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("fees", null, { type: "sql", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (args.window === "last_7_days") throw refused("MDW request failed (422): validation: too few days"); return month; } });
+  await store.load("larkfield"); await store.setWindow("larkfield", "last_7_days");
+  const fees = () => store.stateOf("larkfield").values.get(store.stateOf("larkfield").window).get("fees");
+  assert.equal(fees().value, null); assert.match(fees().problem, /can't count this number/); assert.equal(fees().said, "too few days");
+  await store.setWindow("larkfield", "last_30_days");
+  assert.equal(fees().value, 900); assert.equal(fees().own, undefined);
+  assert.equal(named("query_metric").filter((args) => !args.window).length, 1, "it isn't remembered as one that only knows its own days");
+  // Its definition changes from one that only knows its own days to one that answers for a period.
+  let changed = false;
+  const other = rig({ inspect_warehouse: semantics(metric("fees", null, { type: "sql", objects: [] })), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (!args.window && !changed) return { result: { ...month.result, window: null, metric: { queryable: false, window: "trailing 7 days" } } }; if (!changed) throw refused("MDW request failed (422): validation: no query spec"); return month; } });
+  await other.store.load("larkfield"); await other.store.loadValues("larkfield");
+  assert.equal(other.store.stateOf("larkfield").values.get("last_30_days").get("fees").own, "Always the last 7 days");
+  changed = true; await other.store.setWindow("larkfield", "previous_month");
+  const now = other.store.stateOf("larkfield").values.get("previous_month").get("fees");
+  assert.equal(now.value, 900); assert.equal(now.own, undefined);
+  assert.equal(other.named("query_metric").some((args) => args.window === "previous_month" && args.grain === "total"), true, "then it's asked for the picked days");
+});
+
 test("a number the data won't count says so plainly, and keeps the data's own words behind a click", async () => {
   const { store, named } = rig({ inspect_warehouse: semantics(metric("talks"), metric("fees", null, { type: "sql", objects: [] }), metric("till", null, { type: "external", objects: [] })), get_glossary_questions: { questions: [] },
     query_metric: (args) => { throw refused(args.name === "till" ? "MDW request failed (422): validation: Warehouse query failed: 000666: Your account is suspended." : "MDW request failed (422): validation: Warehouse query failed: 400 No matching signature"); } });

@@ -60,6 +60,8 @@ export function numbersProblem(error, metric) {
   const said = String(error?.message ?? "").replace(/^MDW request failed \(\d+\):\s*/, "").replace(/^validation:\s*/, "").replace(/^Warehouse query failed:\s*/, "").trim().slice(0, 1200);
   return { problem: metric?.type === "external" ? "The connected warehouse this number comes from didn't let Black 4 read it." : "Black 4 can't count this number until its definition or its data is fixed.", ...(said ? { said } : {}) };
 }
+/** Whether an answer is for the number's own days instead of a period someone picked. */
+export const numbersOwnDays = (answer) => answer?.result?.metric?.queryable === false && !answer.result.window;
 /** Some numbers always cover their own days, whatever period is picked. Says which, in the definition's own words when they aren't known. */
 export function numbersOwnPeriod(window) {
   const said = String(window ?? "").trim(), days = /^(?:trailing|last)[ _](\d+)[ _]days$/i.exec(said)?.[1], final = /^(\d+) final days/i.exec(said)?.[1];
@@ -75,7 +77,7 @@ export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(result.metric?.queryable === false ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(numbersOwnDays(answer) ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.

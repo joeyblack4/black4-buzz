@@ -1,5 +1,9 @@
-// Optional adapter for the stock buzz-acp 0.5.30 Claude wire format. The
-// harness sends separate ACP text blocks. Never search user text or history
+// Host-side turn proof adapter for the stock buzz-acp 0.5.30 Claude wire format.
+// Supports two strict modes:
+//   - "private" (default): strict 2-member private stream for delegated personal tools.
+//   - "asker": verified channel/thread/DM asker proof for shared business-seat or
+//     staff agents (narrows access to agent ∩ asker; never widens).
+// The harness sends separate ACP text blocks. Never search user text or history
 // for a trigger. A turn reference contains no message, signature or key material.
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -17,6 +21,19 @@ const only = (event, key, value) => {
   const matches = tags(event, key);
   return matches.length === 1 && matches[0][1] === value;
 };
+const MAX_SEEN_IDS = 2000;
+
+function validEventShape(e) {
+  return Boolean(e && Array.isArray(e.tags) &&
+    e.tags.every(t => Array.isArray(t) && t.length && t.every(v => typeof v === "string")) &&
+    typeof e.content === "string" && Number.isSafeInteger(e.created_at) &&
+    /^[0-9a-f]{128}$/.test(e.sig) && verifyEvent(e));
+}
+
+function rememberSeen(seen, id) {
+  seen.add(id);
+  while (seen.size > MAX_SEEN_IDS) seen.delete(seen.values().next().value);
+}
 
 // The thread a message belongs to: its own id at the top level, the root its
 // `e` tags name in a reply, null when those tags are anything else.
@@ -56,14 +73,66 @@ function parseMention(blocks) {
   } catch { return null; }
 }
 
+function parseAskerPrompt(blocks) {
+  if (!Array.isArray(blocks) || blocks.length < 2 || blocks.length > 3 ||
+      !blocks.every(b => b?.type === "text" && typeof b.text === "string")) return null;
+  const texts = blocks.map(b => b.text), context = texts[0], event = texts.at(-1);
+  // Prior history is in its own block and is never read or searched.
+  const history = texts.length === 3 ? texts[1] : null;
+  if (event.length > 65536 || !context.endsWith("\n</context>")) return null;
+  const route = /^<context>\nScope: (channel|thread|dm)\nSession scope: (channel|thread|dm conversation)\nChannel: ([^\n]+)\n/.exec(context);
+  const match = /^<buzz-event type="(@mention|dm)">\nEvent ID: ([0-9a-f]{64})\nChannel: ([^\n]+)\nKind: 9\nFrom: [^\n]+hex: ([0-9a-f]{64})\)\nTime: ([^\n]+)\nContent: ([\s\S]*)\nTags: (\[[^\n]+\])(?:\nParsed: [^\n]*)?\n<\/buzz-event>$/.exec(event);
+  if (!match || !route) return null;
+  const [, scope, sessionScope, routeChannel] = route;
+  const [, eventType, id, channel, author, time, content, rawTags] = match;
+  const channelId = /\(#([a-f0-9-]+)\)$/.exec(channel)?.[1] ?? channel;
+  if (channel !== routeChannel || !uuid.test(channelId) || !content.trim()) return null;
+  const root = /\nThread root: ([0-9a-f]{64})\n/.exec(context)?.[1] ?? null;
+  if (scope === "channel") {
+    if (sessionScope !== "channel" || eventType !== "@mention" || history !== null || root !== null) return null;
+  } else if (scope === "thread") {
+    if ((sessionScope !== "thread" && sessionScope !== "channel") || eventType !== "@mention" || !root) return null;
+    if (history !== null && (!(history.startsWith("<thread-context ") && history.endsWith("\n</thread-context>")) || root === id)) return null;
+  } else if (scope === "dm") {
+    if (sessionScope !== "dm conversation" || (eventType !== "dm" && eventType !== "@mention")) return null;
+    if (history !== null && !(
+      (history.startsWith("<conversation-context ") && history.endsWith("\n</conversation-context>")) ||
+      (history.startsWith("<thread-context ") && history.endsWith("\n</thread-context>"))
+    )) return null;
+  } else {
+    return null;
+  }
+  try {
+    const parsedTags = JSON.parse(rawTags);
+    const createdAt = Date.parse(time) / 1000;
+    if (!Number.isSafeInteger(createdAt)) return null;
+    if (hash(JSON.stringify([0, author, createdAt, 9, parsedTags, content])) !== id) return null;
+    const derivedRoot = threadRoot({ id, tags: parsedTags });
+    if (scope === "thread" && derivedRoot !== root) return null;
+    if (scope === "channel" && derivedRoot !== id) return null;
+    if (scope === "dm" && root && derivedRoot !== root) return null;
+    return { id, channel: channelId, root: root ?? id, author, scope, mentioned: eventType === "@mention", tags: parsedTags };
+  } catch { return null; }
+}
+
 function matchesPolicy(event, policy) {
+  if (policy.mode === "asker") {
+    if (!hex.test(policy.agent) || event.author === policy.agent) return false;
+    if (event.mentioned && !tags(event, "p").some(t => t[1] === policy.agent)) return false;
+    const allow = event.scope === "dm" ? policy.dmAllowed : policy.allowed;
+    return Array.isArray(allow) && allow.includes(event.author);
+  }
   return event.author === policy.person &&
     (policy.channel === "person-created" || event.channel === policy.channel);
 }
 
 export function trigger(blocks, policy) {
-  const event = parseMention(blocks);
+  const event = policy.mode === "asker" ? parseAskerPrompt(blocks) : parseMention(blocks);
   if (!event || !matchesPolicy(event, policy)) return null;
+  if (policy.mode === "asker") {
+    const { id, channel, root, author, scope, mentioned } = event;
+    return { id, channel, root, author, dm: scope === "dm", mentioned };
+  }
   const { id, channel, root } = event;
   return { id, channel, root };
 }
@@ -75,9 +144,7 @@ export function verifiedRequest(rows, ref, agent, now, continuing = false) {
   if (!Array.isArray(rows) || rows.length !== 3 || !hex.test(ref.id) ||
       !hex.test(ref.person) || !uuid.test(ref.channel) || !hex.test(ref.relay) ||
       ref.agent !== agent || agent === ref.person ||
-      !rows.every(e => e && Array.isArray(e.tags) && e.tags.every(t => Array.isArray(t) && t.length && t.every(v => typeof v === "string")) &&
-        typeof e.content === "string" && Number.isSafeInteger(e.created_at) &&
-        /^[0-9a-f]{128}$/.test(e.sig) && verifyEvent(e))) return null;
+      !rows.every(validEventShape)) return null;
   const [event, meta, roster] = [9, 39000, 39002].map(kind => rows.find(e => e.kind === kind));
   if (!event || !meta || !roster || event.id !== ref.id || event.pubkey !== ref.person ||
       event.created_at > now + 30 || now - event.created_at > (continuing ? 900 : 300) ||
@@ -93,6 +160,25 @@ export function verifiedRequest(rows, ref, agent, now, continuing = false) {
   return { id, pubkey, created_at, kind, tags: event.tags, content, sig };
 }
 
+// Shared/staff asker proof: verifies the signed kind-9 triggering event from
+// the relay with strong consistency. Allows multi-mentions and NIP-OA `auth`
+// tags (verified by Platform Control's verifyAskerEvent); rejects spoofable
+// `relayed_from`/`delegation` tags, stale events, wrong channels, and self.
+export function verifiedAskerRequest(rows, ref, agent, now, continuing = false) {
+  if (!Array.isArray(rows) || rows.length !== 1 || !hex.test(ref.id) ||
+      !hex.test(ref.author) || !uuid.test(ref.channel) ||
+      ref.agent !== agent || agent === ref.author ||
+      !validEventShape(rows[0])) return null;
+  const event = rows[0];
+  if (event.kind !== 9 || event.id !== ref.id || event.pubkey !== ref.author ||
+      event.created_at > now + 30 || now - event.created_at > (continuing ? 900 : 300) ||
+      !only(event, "h", ref.channel) ||
+      ["relayed_from", "delegation"].some(key => tags(event, key).length)) return null;
+  if ((!ref.dm || ref.mentioned) && !tags(event, "p").some(t => t[1] === agent)) return null;
+  const { id, pubkey, created_at, kind, content, sig } = event;
+  return { id, pubkey, created_at, kind, tags: event.tags, content, sig };
+}
+
 // Read the live turn twice so a cancel, completion, or steer while the
 // authenticated relay query is in flight cannot authorize the outgoing call.
 export async function resolveTurn(endpoint, agent, query, now = Date.now, current = {}) {
@@ -104,11 +190,18 @@ export async function resolveTurn(endpoint, agent, query, now = Date.now, curren
     };
     const ref = await read();
     if (!ref || !hex.test(ref.id) || !hex.test(ref.turn) || !uuid.test(ref.channel) || ref.agent !== agent) return null;
-    const rows = await query([{ ids: [ref.id], kinds: [9] },
-      ...[39000, 39002].map(kind => ({ kinds: [kind], "#d": [ref.channel] }))]
-      .map(filter => ({ ...filter, consistency: "strong", limit: 1 })));
+    const isAsker = ref.mode === "asker";
+    const filters = isAsker
+      ? [{ ids: [ref.id], kinds: [9], consistency: "strong", limit: 1 }]
+      : [{ ids: [ref.id], kinds: [9] },
+          ...[39000, 39002].map(kind => ({ kinds: [kind], "#d": [ref.channel] }))]
+          .map(filter => ({ ...filter, consistency: "strong", limit: 1 }));
+    const rows = await query(filters);
     const continuing = current.turn === ref.turn && current.id === ref.id;
-    const proof = verifiedRequest(rows, ref, agent, Math.floor(now() / 1000), continuing);
+    const nowSec = Math.floor(now() / 1000);
+    const proof = isAsker
+      ? verifiedAskerRequest(rows, ref, agent, nowSec, continuing)
+      : verifiedRequest(rows, ref, agent, nowSec, continuing);
     if (!proof || (await read())?.turn !== ref.turn) return null;
     current.turn = ref.turn;
     current.id = ref.id;
@@ -121,6 +214,7 @@ export async function resolveTurn(endpoint, agent, query, now = Date.now, curren
 // Count even unproven prompts until they settle. An overlapping or cancelled
 // turn cannot recover access by finishing out of order.
 export function broker(policy, origin, command) {
+  const isAsker = policy.mode === "asker";
   const pending = new Map(), sessions = new Map(), active = new Map(), prompts = new Map();
   function revoke(session) {
     if (session) active.delete(session.token);
@@ -140,8 +234,11 @@ export function broker(policy, origin, command) {
         const token = nonce();
         const server = servers[0];
         server.env = server.env.filter(e => !e.name.startsWith("BUZZ_ASKER_"));
-        server.env.push({ name: "BUZZ_ASKER_STRIP_MODEL_META", value: "1" },
-          { name: "BUZZ_ASKER_TURN_URL", value: origin + "/" + token });
+        server.env.push(
+          { name: "BUZZ_ASKER_STRIP_MODEL_META", value: "1" },
+          { name: "BUZZ_ASKER_TURN_URL", value: origin + "/" + token },
+          ...(isAsker ? [{ name: "BUZZ_ASKER_MODE", value: "asker" }] : []),
+        );
         pending.set(id, { token });
         return;
       }
@@ -153,19 +250,25 @@ export function broker(policy, origin, command) {
           close(prompts.get(id));
           return close(session);
         }
-        const event = parseMention(params.prompt);
-        if (event && (!matchesPolicy(event, policy) ||
+        const event = isAsker ? parseAskerPrompt(params.prompt) : parseMention(params.prompt);
+        if (!isAsker && event && (!matchesPolicy(event, policy) ||
             (session.root && (session.root !== event.root || session.channel !== event.channel)))) {
           return close(session);
         }
         prompts.set(id, session);
         session.running++;
-        if (!event || session.seen.has(event.id)) return;
-        session.root = event.root;
-        session.channel = event.channel;
-        session.seen.add(event.id);
+        if (!event || !matchesPolicy(event, policy) || session.seen.has(event.id)) return;
+        if (!isAsker) {
+          session.root = event.root;
+          session.channel = event.channel;
+          session.seen.add(event.id);
+        } else {
+          rememberSeen(session.seen, event.id);
+        }
         if (session.running !== 1) return;
-        active.set(session.token, { ...policy, id: event.id, channel: event.channel, turn: nonce() });
+        active.set(session.token, isAsker
+          ? { mode: "asker", agent: policy.agent, id: event.id, channel: event.channel, author: event.author, dm: event.scope === "dm", mentioned: event.mentioned, turn: nonce() }
+          : { ...policy, id: event.id, channel: event.channel, turn: nonce() });
       } else if (/close|delete|load|resume/i.test(method)) {
         close(session);
       } else if (/steer|cancel/i.test(method)) {

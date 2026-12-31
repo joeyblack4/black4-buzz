@@ -368,7 +368,7 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint", "sync_context_source",
+  "connect_context_sharepoint",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
@@ -1009,7 +1009,6 @@ export function installWorkspace(ctx, options) {
           staff: s.staff,
           canEdit: canEditContext,
           businessName: business.name,
-          openCoreReview,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,

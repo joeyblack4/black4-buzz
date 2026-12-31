@@ -102,16 +102,36 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
   return query ? `${base}?${query}` : base;
 }
 
-/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
-function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = null } = {}) {
+/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, folder linking). */
+function contextPlatformUrl(businessId, { docId, brand = false, folders = null } = {}) {
   if (!businessId) return CONTEXT_HOME;
   const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
   if (brand) return `${base}/brand`;
-  if (source) return `${base}?source=1`;
   // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
   if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
   if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
   return base;
+}
+
+/** Who may see the Link a folder screen, and who may link one for this business. */
+function contextSourcePermissions(account, businessId) {
+  if (typeof workspaceCan === "function") {
+    return {
+      view: typeof hasServerScreens === "function" && hasServerScreens(account)
+        ? workspaceCanSee(account, businessId, "context")
+        : true,
+      connect: workspaceCan(account, businessId, "business:manage"),
+    };
+  }
+  if (account?.kind === "staff") return { view: true, connect: true };
+  const row = Array.isArray(account?.businesses)
+    ? account.businesses.find((b) => b?.businessId === businessId)
+    : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  return {
+    view: true,
+    connect: row?.admin === true || held.includes("business:manage"),
+  };
 }
 
 /** Whether a Context document is Black 4 staff-internal (hidden from customers). */

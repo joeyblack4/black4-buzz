@@ -69,10 +69,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
         business: null,
         documents: [],
         defaults: null,
-        source: null,
-        sourceLoading: false,
-        sourceError: null,
-        sourceLoadedAt: 0,
         references: null,
         deliveries: null,
         loadedAt: 0,
@@ -157,15 +153,13 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
           entry.business = data.business ?? entry.business;
           entry.documents = Array.isArray(data.documents) ? data.documents : [];
           if (data.defaults) entry.defaults = data.defaults;
-          if (data.source) entry.source = data.source;
           entry.loadedAt = now();
           entry.error = null;
           return entry;
         }
-        const [pack, defaults, source] = await Promise.all([
+        const [pack, defaults] = await Promise.all([
           invoke("get_business_context", { businessId, bodies: false }),
           invoke("get_context_defaults", { businessId }).catch(() => null),
-          invoke("get_context_source", { businessId }).catch(() => null),
         ]);
         entry.business = pack?.business ?? entry.business;
         const docs = pack?.context?.state === "read" && Array.isArray(pack.context.documents)
@@ -173,11 +167,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
           : Array.isArray(pack?.documents) ? pack.documents : [];
         entry.documents = docs;
         if (defaults) entry.defaults = defaults;
-        if (source) {
-          entry.source = source;
-          entry.sourceError = null;
-          entry.sourceLoadedAt = now();
-        }
         entry.loadedAt = now();
         entry.error = null;
         return entry;
@@ -288,59 +277,10 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  async function loadSource(businessId, { force = false } = {}) {
-    if (!businessId) return null;
-    const entry = ensureBiz(businessId);
-    if (!force && entry.source && entry.sourceLoadedAt && (now() - entry.sourceLoadedAt) < CONTEXT_INDEX_TTL_MS && !entry.sourceError) {
-      return entry.source;
-    }
-    return dedup(`source:${businessId}`, async () => {
-      entry.sourceLoading = true;
-      entry.sourceError = null;
-      emit();
-      try {
-        const data = await invoke("get_context_source", { businessId });
-        entry.source = data;
-        entry.sourceLoadedAt = now();
-        entry.sourceError = null;
-        return data;
-      } catch (error) {
-        entry.sourceError = contextErrorText(error);
-        throw error;
-      } finally {
-        entry.sourceLoading = false;
-        emit();
-      }
-    });
-  }
-
-  async function syncSource(businessId) {
-    if (!businessId) return null;
-    const result = await invoke("sync_context_source", { businessId });
-    await Promise.all([
-      loadSource(businessId, { force: true }).catch(() => null),
-      loadBusiness(businessId, { force: true }).catch(() => null),
-    ]);
-    return result;
-  }
-
+  /** What Black 4 has saved about linking a folder; Buzz never links or discards one itself. */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
-    const args = { businessId };
-    if (input.read) args.read = String(input.read).trim();
-    if (input.via) args.via = String(input.via).trim();
-    if (input.setupVersion) args.setupVersion = String(input.setupVersion).trim();
-    if (input.tenantId) args.tenantId = String(input.tenantId).trim();
-    if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
-    if (input.folderPath) args.folderPath = String(input.folderPath).trim();
-    const result = await invoke("connect_context_sharepoint", args);
-    if (result?.step === "connected" || result?.step === "review") {
-      await Promise.all([
-        loadSource(businessId, { force: true }).catch(() => null),
-        loadBusiness(businessId, { force: true }).catch(() => null),
-      ]);
-    }
-    return result;
+    return invoke("connect_context_sharepoint", { businessId, read: String(input.read ?? "links").trim() });
   }
 
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
@@ -546,8 +486,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadReferences,
     loadDeliveries,
     loadBundle,
-    loadSource,
-    syncSource,
     connectSharePoint,
     recall,
     saveDocument,

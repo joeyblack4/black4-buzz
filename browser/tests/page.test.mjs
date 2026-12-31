@@ -86,7 +86,7 @@ test("old website addresses open the screen that took their place", async () => 
   for (const [path, place] of [
     ["", { tab: "jobs" }],
     ["r/rv_abc-1", { tab: "reviews", asset: "rv_abc-1" }],
-    ["r/rv_abc-1?item=hero%20image&v=2", { tab: "reviews", asset: "rv_abc-1", item: "hero image" }],
+    ["r/rv_abc-1?item=hero%20image&v=2", { tab: "reviews", asset: "rv_abc-1", item: "hero image", v: "2" }],
     ["integrations?businessId=business-shop", { tab: "tools", ...shop }],
     ["integrations", { tab: "tools" }],
     ["businesses/business-shop/context", { tab: "context", ...shop }],
@@ -104,7 +104,7 @@ test("old website addresses open the screen that took their place", async () => 
 
 test("an address and its place are the same both ways", async () => {
   const { pages } = await started(), opens = pages.get("workspace").route.validate;
-  for (const place of [{ tab: "jobs", business: "business-shop", job: "sw_1" }, { tab: "reviews", asset: "rv_1" }, { tab: "context", business: "business-shop", doc: "notes/a & b.md" }, { tab: "guide" }]) {
+  for (const place of [{ tab: "jobs", business: "business-shop", job: "sw_1" }, { tab: "reviews", asset: "rv_1" }, { tab: "reviews", asset: "rv_1", item: "hero", v: "2" }, { tab: "context", business: "business-shop", doc: "notes/a & b.md" }, { tab: "guide" }]) {
     assert.deepEqual(placeOf(core, new URL(addressOf(place, "/next/"), "https://app.black4.ai"), { base: "/next/", opens }), place);
   }
 });

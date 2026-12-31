@@ -516,7 +516,7 @@ test("the message card: three links share one card, while already-decided or she
     kind: "page",
     pluginId: "ai.black4",
     pageId: "reviews",
-    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } },
+    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero", v: "1" } },
   });
   assert.deepEqual(openedFallback, [], "side panel fallback not called when Reviews dock page opened");
 
@@ -1158,6 +1158,32 @@ test("Back restores the decision reached with Next, while a fresh visit opens th
   assert.deepEqual(decided(a), []);
 });
 
+test("a link to an earlier version says that a newer one is open, on the page and beside the chat, and only then", async (t) => {
+  const NEWER = /Your link is to version 1\. This is version 3, the newest\./;
+  for (const [what, link, review, item, says] of [
+    ["the decision changed", { item: "hero", v: "1" }, 3, 3, true],
+    ["its agent left this decision alone", { item: "hero", v: "1" }, 3, 1, false],
+    ["the whole review moved on", { v: "1" }, 3, 1, true],
+    ["nothing newer", { item: "hero", v: "3" }, 3, 3, false],
+    ["a link with no version", { item: "hero" }, 3, 3, false],
+    ["a version that is no number", { item: "hero", v: "one" }, 3, 3, false],
+  ]) await t.test(what, async (t) => {
+    const a = await app(t, { stateful: true }), { business, ...params } = { business: "business-crumb", asset: "rv_bakery", ...link };
+    a.reviews.review.version = review; a.reviews.review.items[0].version = item;
+    assert.ok(a.registered.page.route.validate({ business, ...params }));
+    const page = () => a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e1", target: { route: { version: 1, params: { business, ...params } } } } }, children: [] });
+    page(); await settled(page);
+    assert.match(a.label(page()), /Change the hero\?/);
+    assert.equal(NEWER.test(a.label(page())), says, "on the page");
+    a.button(page(), "Next decision (J)").props.onClick();
+    assert.doesNotMatch(a.label(page()), /Your link is to version/, "it speaks of the decision the link opened, not of the next one");
+    const target = new URL("https://app.black4.ai/r/rv_bakery"); for (const [key, value] of Object.entries(link)) target.searchParams.set(key, value);
+    const panel = () => a.expand({ type: a.registered.panel.component, props: { target: target.href }, children: [] });
+    panel(); await settled(panel);
+    assert.equal(NEWER.test(a.label(panel())), says, "beside the chat");
+  });
+});
+
 test("a missing linked decision cannot offer approval of the first one instead", async (t) => {
   const a = await app(t);
   const panel = await a.shown(LINK.replace("item=hero", "item=removed"));
@@ -1200,7 +1226,7 @@ test("a review opened beside the chat has Full view, which opens that decision a
   assert.ok(full, "offered in the panel's own bar");
   full.props.onClick();
   await settle();
-  assert.deepEqual(opened.map((target) => [target.pageId, target.route.params]), [["reviews", { business: "business-crumb", asset: "rv_bakery", item: "hero" }]]);
+  assert.deepEqual(opened.map((target) => [target.pageId, target.route.params]), [["reviews", { business: "business-crumb", asset: "rv_bakery", item: "hero", v: "1" }]]);
 });
 
 test("Black 4 system object reviews identify the target by text alone in queue and detail views", async (t) => {

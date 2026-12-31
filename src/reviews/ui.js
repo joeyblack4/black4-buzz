@@ -613,7 +613,7 @@ function reviewScreens(React, store, bridge) {
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.
-    const at = review.items.indexOf(item);
+    const at = review.items.indexOf(item), since = reviewSinceLink(entry, review, item);
     const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     // Older cards keep their original renderer when the review marks them as not work-first.
     const older = item.workFirst === false && card.show && card.show.type !== "media";
@@ -631,6 +631,8 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         fit ? null : among,
         Question(headline),
+        // Someone who was sent an earlier version is told that this is not it, before they decide.
+        since ? h(ui.Callout, { tone: "attention", title: `Your link is to version ${entry.version}. This is version ${since}, the newest.` }) : null,
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,

@@ -13,9 +13,9 @@ const REVIEWS_PAGE = "reviews";
 const INLINE_REPORT_COLLAPSE_THRESHOLD = 3;
 /** How long a message's decisions wait for each other before the ones that are in show as a group. */
 const REVIEW_GROUP_WAIT_MS = 1500;
-/** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
+/** The page's route: { business?, asset?, item?, v? } (a sidebar row, a notification, a link: `v` is the version it names). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
-  && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
+  && Object.entries(params).every(([key, value]) => ["business", "asset", "item", "v"].includes(key) && typeof value === "string" && value.length <= 200) });
 const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
 /** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
 function reviewLinksIn(text) {
@@ -419,10 +419,11 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (entry?.assetId && (!businessId || entry.businessId === businessId)) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
+        if (entry.kind === "review" && entry.version) params.v = String(entry.version);
       }
       registerCommands({ editing, getParams: () => params });
       return () => registerCommands(null);
-    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane, editing]);
+    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, entry?.version, lane, editing]);
   }
 
   // Where each list was scrolled to, for coming back from a job, a conversation or a wide view.
@@ -444,7 +445,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const visitId = locked ? reviewVisit : pageNavigation?.entryId;
     const visitKey = visitId && params?.asset
       ? JSON.stringify([visitId, locked, params.business, params.asset, params.item]) : null;
-    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item };
+    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item, ...reviewLinkedAt(params.v) };
     const [local, setLocal] = React.useState(() => workspaceParams?.asset ? linkedEntry() : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
     // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
@@ -754,14 +755,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     const business = param(review?.businessId ?? locator?.businessId);
     const asset = param(review?.assetId ?? locator?.assetId);
     const itemKey = param(item?.key ?? locator?.itemKey);
+    const version = asset && asset === locator?.assetId ? locator.version : undefined;
     const nav = optional("navigation");
     if (typeof nav?.open === "function" && asset) {
       const params = {
         ...(business ? { business } : {}),
         asset,
         ...(itemKey ? { item: itemKey } : {}),
+        ...(version ? { v: String(version) } : {}),
       };
-      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey, ...reviewLinkedAt(version) }, focus: true });
       try {
         Promise.resolve(nav.open(pageTarget(params))).then(
           (result) => {

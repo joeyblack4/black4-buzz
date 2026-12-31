@@ -102,6 +102,15 @@ function reviewLink({ assetId, businessId, itemKey, version } = {}) {
   return url.href;
 }
 
+/** The version a link names, as a page's address carries it (`v`), on the entry it opens. Nothing for one from a list. */
+const reviewLinkedAt = (v) => { const version = Number(v); return Number.isInteger(version) && version > 0 ? { kind: "review", version } : {}; };
+/** The version shown, when the link that opened it names an older one; else null. A decision its agent left alone keeps
+ * its own version while its review moves on, so a link to one decision goes by that decision. */
+function reviewSinceLink(link, review, item) {
+  const now = link?.itemKey ? item?.version : review?.version;
+  return link?.kind === "review" && link.version && now > link.version ? now : null;
+}
+
 const reviewItemId = (businessId, assetId, key) => `${businessId}/${assetId}/${key}`;
 const reviewAssetKey = (businessId, assetId) => `${businessId}/${assetId}`;
 

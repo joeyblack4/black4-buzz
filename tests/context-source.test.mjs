@@ -1,4 +1,4 @@
-// The Context tab's Linked folders screen. Black 4 has one way to use SharePoint from Context: a person links a
+// The Context tab's Link a folder screen. Black 4 has one way to use SharePoint from Context: a person links a
 // folder on Black 4's own page, and agents read it. The older way (moving the whole Context into one synced
 // SharePoint folder, `sync_context_source` and `connect_context_sharepoint` with a site and folder) is gone from
 // this tab for good; the last test here keeps it from coming back.
@@ -72,7 +72,7 @@ test("an admin links a SharePoint or Google Drive folder on Black 4's own page i
     { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: (url) => opened.push(url) },
   );
   const text = await screen.text();
-  assert.match(text, /Linked folders/);
+  assert.match(text, /Link a folder/);
   assert.match(text, /Link a SharePoint folder/);
   assert.match(text, /Link a Google Drive folder/);
   for (const gone of [/Where Context lives/, /Move Context/, /Sync now/, /Approve Black 4 in Microsoft/, /Default/, /Kept in/, /Word, Excel/, /Not imported/]) {

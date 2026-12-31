@@ -113,7 +113,7 @@ function contextPlatformUrl(businessId, { docId, brand = false, folders = null }
   return base;
 }
 
-/** Who may see the Linked folders screen, and who may link a folder for this business. */
+/** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
   if (typeof workspaceCan === "function") {
     return {

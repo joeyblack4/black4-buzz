@@ -1517,7 +1517,7 @@ function contextScreens(React, store, helpers = {}) {
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        { label: "Linked folders", onSelect: openSource },
+        { label: "Link a folder", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [

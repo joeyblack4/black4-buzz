@@ -25202,7 +25202,7 @@ function contextPlatformUrl(businessId, { docId, brand = false, folders = null }
   return base;
 }
 
-/** Who may see the Linked folders screen, and who may link a folder for this business. */
+/** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
   if (typeof workspaceCan === "function") {
     return {
@@ -26229,7 +26229,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   };
 }
 
-// ---- Black 4 Context: Linked folders (Buzz UI kit) --------------------------
+// ---- Black 4 Context: Link a folder (Buzz UI kit) ---------------------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 // Buzz only opens Black 4's folder screen and shows who a saved setup waits on;
 // it reads `connect_context_sharepoint` with `read: "links"` and nothing else.
@@ -26298,12 +26298,12 @@ function contextSourceScreens(React, store) {
   }) {
     const header = h(ui.PanelHeader, {
       navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : null,
-      title: "Linked folders",
+      title: "Link a folder",
       glyph: "link",
     });
     const body = permissions.connect && openExternal
       ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
-      : h(ui.Notice, { title: "Linked folders" },
+      : h(ui.Notice, { title: "Link a folder" },
           ui.Line(`Linking a folder is for an administrator of ${businessName}. Ask an admin or Black 4 staff.`));
     return h(ui.Subview, { header }, h(ui.PanelBody, null, body));
   }
@@ -27830,7 +27830,7 @@ function contextScreens(React, store, helpers = {}) {
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        { label: "Linked folders", onSelect: openSource },
+        { label: "Link a folder", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [

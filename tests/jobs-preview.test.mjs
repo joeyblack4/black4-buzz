@@ -61,3 +61,29 @@ test("output and history remain distinct from timing and status", () => {
   assert.equal(main[7].state, "Check what happened");
   assert.equal(main[9].state, "Late");
 });
+
+test("an absent agent cannot mask an unresolved send or progress on a parent", () => {
+  for (const status of ["Check what happened", "Needs help", "Ready to close", "Under way", "Running", "Late", "Waiting", "Unknown"]) {
+    const [row] = readJobs({ records: [{ job_id: 4, status, hold_reason: "Verify delivery" }] });
+    assert.equal(row.state, status);
+    assert.deepEqual(row.timing, ["Waiting for", "Verify delivery"]);
+  }
+  const [late] = matchingJobs(jobs, { query: "Maple links" });
+  assert.match(late.missed, /Jan 1/);
+  assert.match(late.timing[1], /Jan 2/);
+});
+
+test("only children with an accessible top-level parent leave the unfiltered list", () => {
+  const records = [
+    { job_id: 0, business_id: 1, name: "Top" },
+    { job_id: 1, business_id: 1, part_of: 0, name: "Part" },
+    { job_id: 2, business_id: 1, part_of: 1, name: "Deep" },
+    { job_id: 3, business_id: 2, part_of: 0, name: "Other" },
+    { job_id: 4, business_id: 1, part_of: 9, name: "Orphan" },
+  ];
+  const all = readJobs({ records });
+  assert.deepEqual(matchingJobs(all, { query: "" }).map(x => x.title), ["Top", "Deep", "Other", "Orphan"]);
+  assert.equal(all[0].parts[0], all[1]);
+  assert.equal(all[1].parts.length, 0);
+  assert.equal(all[3].parentTitle, undefined);
+});

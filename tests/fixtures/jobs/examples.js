@@ -21,7 +21,7 @@ const links = "All 84 links opened, including 24 products, 12 collections and 48
 export const templates = [
   ["Launch the spring collection", "Get all 24 pieces ready for the spring shop opening.",
     "The page is ready for review. Two pieces still need photos.", "once", {
-      status: "Waiting", wait: "Studio team to send two photos", channels: ["studio", "store"],
+      status: "Waiting", unassigned: true, wait: "Studio team to send two photos", channels: ["studio", "store"],
       full: "All 24 items have prices and descriptions. The linen tote and reed basket still need photos. Keep the collection hidden until those photos arrive and the page is approved.",
       parts: [
         { title: "Check stock and prices", status: "Done", agent: "Scout", owner: "Mina Reed",
@@ -44,9 +44,9 @@ export const templates = [
     { status: "Needs help", wait: "Store team to reconnect sales data", full: sales, runs: history(sales, "150 orders. No change from the prior week.", true) }],
   ["Plan a loyalty offer", null, null, "once", { status: "Paused", unassigned: true }],
   ["Review a product photo", "Check color, crop and image quality.", null, "request",
-    { status: "Check what happened", wait: "Studio team to verify delivery" }],
+    { status: "Check what happened", unassigned: true, wait: "Studio team to verify delivery" }],
   ["Prepare the winter archive", null, "Saved 16 product descriptions.", "once",
     { status: "With a person", person: "Ari Moss", full: "Saved copy for all 16 winter products. Image exports are still in progress." }],
   ["Find broken links", "Keep product links working.", "Checked 84 links. All opened.", "schedule",
-    { status: "Late", due: "Jan 2 at 7 AM PT · Daily", channels: ["store"], full: links, runs: history(links, "All 80 links opened.") }],
+    { status: "Late", missed: "Jan 1 at 7 AM PT", due: "Jan 2 at 7 AM PT · Daily", channels: ["store"], full: links, runs: history(links, "All 80 links opened.") }],
 ];

@@ -1,7 +1,7 @@
 export function matchingJobs(jobs, { customer, owner, state, query }) {
   const words = query.toLowerCase().trim().split(/\s+/);
   return jobs.filter(job => {
-    if (job.parentKey && !customer && !owner && !state && !query.trim()) return false;
+    if (job.nested && !customer && !owner && !state && !query.trim()) return false;
     if (customer && customer !== job.customer || owner && owner !== job.owner || state && state !== job.state) return false;
     const text = [job.title, job.customer, job.owner, job.agent, job.person, job.cadence, job.state].join(" ").toLowerCase();
     return words.every(word => text.includes(word));
@@ -17,7 +17,7 @@ export function jobsScreen(React, ui, jobs) {
   const many = customers.length > 2;
   const owners = choices("owner", "All owners");
   const states = choices("state", "All statuses");
-  const mainCount = jobs.filter(job => !job.parentKey).length;
+  const mainCount = jobs.filter(job => !job.nested).length;
   const byKey = new Map(jobs.map(job => [job.key, job]));
   function status(job) {
     const label = job.state;
@@ -52,13 +52,14 @@ export function jobsScreen(React, ui, jobs) {
       h(ui.FactList, { label: "Job details", items: [
         job.owner && { label: "Owner", value: job.owner },
         job.person ? { label: "Assigned to", value: job.person }
-          : { label: "Agent", value: job.agent || (job.ended ? "None" : job.state) },
+          : { label: "Agent", value: job.agent || (job.state === "Needs an agent" ? job.state : "None") },
         { label: "Approver", value: job.approver },
+        job.missed && { label: "Missed", value: job.missed },
         job.timing && { label: job.timing[0], value: job.timing[1] },
       ] }),
       job.parts.length > 0 && h(ui.Section, { title: "Parts", action: ui.Caption(done + " of " + job.parts.length + " ended") },
         h(ui.ListGroup, null, ...job.parts.map(part => h(ui.SelectRow, { key: part.key, title: part.title,
-          subtitle: part.agent || part.person, meta: part.state, onOpen: () => open(part) })))));
+          subtitle: part.agent || part.person, status: status(part), onOpen: () => open(part) })))));
   }
 
   return function Jobs() {
@@ -70,6 +71,8 @@ export function jobsScreen(React, ui, jobs) {
     const returnTo = React.useRef(null);
     const rows = matchingJobs(jobs, filter);
     const current = byKey.get(opened || origin) || rows[0];
+    const highlighted = rows.includes(current) ? current.key
+      : rows.some(job => job.key === current?.parentKey) ? current.parentKey : origin;
     const filtered = Object.values(filter).some(Boolean);
     function update(patch) {
       setOpened(null);
@@ -106,13 +109,13 @@ export function jobsScreen(React, ui, jobs) {
     const list = rows.length ? h(ui.ListGroup, { label: filtered ? rows.length + " results including parts" : mainCount + " jobs" },
       ...rows.map(job => h(ui.SelectRow, { key: job.key, title: rowTitle(job), meta: job.cadence,
         subtitle: [many && job.customer, job.owner, job.parentTitle && "Part of " + job.parentTitle].filter(Boolean).join(" · "),
-        selected: job.key === (opened || origin || current.key), status: status(job),
+        selected: job.key === highlighted, status: job.state === "On" ? undefined : status(job),
         onOpen: () => { setOrigin(job.key); setOpened(job.key); } })))
       : h(ui.EmptyState, { title: "No matching jobs", description: "Try a different customer, owner or search.",
         action: h(ui.Button, { onClick: reset }, "Clear filters") });
     return h(ui.Page, { label: "Jobs", header, fill: true },
       h(ui.Split, { label: "Job list", listHeader: filters, list, showing: opened !== null, place,
         detail: narrow => current && h(Detail, { key: current.key, job: current, back: narrow && back,
-          parent: byKey.get(current.parentKey), open: job => { setOrigin(origin || current.key); setOpened(job.key); } }) }));
+          parent: current.nested && byKey.get(current.parentKey), open: job => { setOrigin(origin || current.key); setOpened(job.key); } }) }));
   };
 }

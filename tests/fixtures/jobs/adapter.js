@@ -1,5 +1,5 @@
 // All provisional server fields live here. Keep the supplied status even when
-// a schedule looks healthy. The only fallback for missing staff is on open jobs.
+// a schedule looks healthy. Missing staff only overrides an idle status.
 export function readJobs({ records }) {
   const jobs = new Map();
   const identity = (row, id) => JSON.stringify([row.business_id, id]);
@@ -9,22 +9,23 @@ export function readJobs({ records }) {
     const agent = row.assigned_agent || null;
     const person = row.start_kind === "once" && row.assigned_person || null;
     const ended = Boolean(row.finished) || ["Done", "Put away"].includes(row.status);
-    const missing = !ended && !agent && !person;
+    const missing = !ended && !agent && !person && ["Not started", "Paused"].includes(row.status);
     const state = missing ? "Needs an agent" : row.status || "Unknown";
-    const timing = ended ? ["Ended", row.finished] : missing ? ["Waiting for", "An agent"]
+    const timing = ended ? ["Ended", row.finished] : state === "Needs an agent" ? ["Waiting for", "An agent"]
       : row.hold_reason ? ["Waiting for", row.hold_reason]
       : row.due_text ? ["Next run", row.due_text]
       : row.start_kind === "request" ? ["Waiting for", "Someone to ask"] : null;
     jobs.set(key, { key, title: row.name, customer: row.business_name, owner: row.owner_name || "",
-      goal: row.objective, output: row.last_result, full: row.result_text, agent, person, ended,
+      goal: row.objective, output: row.last_result, full: row.result_text, agent, person, ended, missed: row.missed_time,
       approver: row.approval_label || "Unknown", state, timing: timing?.[1] ? timing : null,
       cadence: { schedule: "Repeats", request: "When asked", once: "One time" }[row.start_kind],
       runs: (row.recent_runs || []).map(([id, label, tone, report]) => ({ id, label, tone, report })),
-      parentKey: row.part_of == null ? null : identity(row, row.part_of), parts: [] });
+      parentKey: row.part_of == null ? null : identity(row, row.part_of), nested: false, parts: [] });
   }
   for (const job of jobs.values()) {
     const parent = jobs.get(job.parentKey);
     if (parent && parent.parentKey === null) {
+      job.nested = true;
       job.parentTitle = parent.title;
       parent.parts.push(job);
     }
@@ -40,7 +41,7 @@ export function sampleJobs(customers, templates, owners, agents) {
       assigned_agent: opt.unassigned || opt.person ? null : agents[(i + c) % agents.length],
       assigned_person: opt.person, status: opt.status, start_kind: kind, finished: opt.done,
       approval_label: [owners[(c + 1) % owners.length], "Anyone", "Merchandising team"][i % 3],
-      hold_reason: opt.wait, due_text: opt.due, recent_runs: opt.runs, last_result: output,
+      hold_reason: opt.wait, due_text: opt.due, missed_time: opt.missed, recent_runs: opt.runs, last_result: output,
       result_text: opt.full, channels: opt.channels || [] };
     records.push(base);
     for (const [index, part] of (opt.parts || []).entries()) {

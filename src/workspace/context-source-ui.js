@@ -23,6 +23,22 @@ function contextFolderName(url) {
   }
 }
 
+/** Case-sensitive Google Drive folder identifier (Drive IDs are case-sensitive). */
+function contextDriveFolderKey(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const match = u.pathname.match(/\/folders\/([^/?#]+)/);
+    if (match?.[1]) return decodeURIComponent(match[1]);
+    const idParam = u.searchParams.get("id");
+    if (idParam) return idParam;
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
+}
+
 function contextSourceScreens(React, store) {
   const h = React.createElement;
   const ui = buzzUi(React);
@@ -161,7 +177,7 @@ function contextSourceScreens(React, store) {
           : Array.isArray(res?.read?.links) ? res.read.links : [];
         const target = normalizeLinkUrl(folderUrl);
         if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
-          setError(res?.next || `Could not confirm ${contextFolderName(folderUrl)} was linked. Try again.`);
+          setError(`Could not confirm ${contextFolderName(folderUrl)} was linked. Refresh and try again.`);
           return;
         }
         setNotice(`Linked ${contextFolderName(folderUrl)}.`);
@@ -257,6 +273,12 @@ function contextSourceScreens(React, store) {
       try {
         const res = await store.connectGoogleDrive(businessId, { action: "use", url });
         if (res) setDriveStatus(res);
+        const targetKey = contextDriveFolderKey(url);
+        const foldersAfter = Array.isArray(res?.folders) ? res.folders : [];
+        if (!targetKey || !foldersAfter.some((f) => contextDriveFolderKey(f?.url) === targetKey)) {
+          setError(`Could not confirm ${label || contextFolderName(url)} was linked. Refresh and try again.`);
+          return;
+        }
         setNotice(`Linked ${label || contextFolderName(url)}.`);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Could not link Google Drive folder."));
@@ -367,7 +389,7 @@ function contextSourceScreens(React, store) {
 
     if (picker === "google-drive") {
       const linkedFolders = Array.isArray(driveStatus?.folders) ? driveStatus.folders : [];
-      const linkedSet = new Set(linkedFolders.map((f) => String(f.url ?? "").toLowerCase()));
+      const linkedSet = new Set(linkedFolders.map((f) => contextDriveFolderKey(f.url)).filter(Boolean));
       const placeItems = drivePlace?.items ?? [];
       const placeFolders = placeItems.filter((item) => item?.folder === true);
       const placeFiles = placeItems.filter((item) => item?.folder !== true);
@@ -377,12 +399,12 @@ function contextSourceScreens(React, store) {
           small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
           parentStep ? small("Up one level", () => void browseDriveFolder(parentStep.url), { disabled: loading })
             : drivePlace ? small("Shared folders", () => { setDrivePlace(null); setError(""); }, { disabled: loading }) : null,
-          drivePlace?.url && !linkedSet.has(drivePlace.url.toLowerCase())
+          drivePlace?.url && !linkedSet.has(contextDriveFolderKey(drivePlace.url))
             ? small("Link this folder", () => void linkDriveFolder(drivePlace.url, drivePlace.name), { variant: "prominent", loading: busyUrl === drivePlace.url, disabled: Boolean(busyUrl) })
             : null,
           openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
         notice ? h(ui.Notice, { title: notice }) : null,
-        error ? h(ui.Failure, { message: error, retry: () => void openDrivePicker() }) : null,
+        error ? (driveStatus ? ui.ErrorLine(error) : h(ui.Failure, { message: error, retry: () => void openDrivePicker() })) : null,
         driveStatus?.address
           ? h(ui.Group, null, h(ui.Row, {
               title: "Share folders with this address",
@@ -391,13 +413,13 @@ function contextSourceScreens(React, store) {
             }))
           : null,
         loading ? ui.Status("Loading shared Google Drive folders") : null,
-        !loading && !error && !drivePlace
+        !loading && driveStatus && !drivePlace
           ? h(ui.Stack, { gap: 3 },
               driveSharedError
                 ? h(ui.Failure, { message: driveSharedError, retry: () => void openDrivePicker() })
                 : driveShared.length
                 ? h(ui.Group, null, ...driveShared.map((folder) => {
-                    const isLinked = linkedSet.has(String(folder.url ?? "").toLowerCase());
+                    const isLinked = linkedSet.has(contextDriveFolderKey(folder.url));
                     return h(ui.Row, {
                       key: folder.url,
                       title: folder.name || contextFolderName(folder.url),
@@ -447,7 +469,7 @@ function contextSourceScreens(React, store) {
               ui.Caption(`Browsing ${drivePlace.name || contextFolderName(drivePlace.url)} · Only permitted folders can be linked.`),
               placeFolders.length
                 ? h(ui.Group, null, ...placeFolders.map((item) => {
-                    const isLinked = linkedSet.has(String(item.url ?? "").toLowerCase());
+                    const isLinked = linkedSet.has(contextDriveFolderKey(item.url));
                     return h(ui.Row, {
                       key: item.url || item.name,
                       title: item.name,

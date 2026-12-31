@@ -369,6 +369,74 @@ test("6d.1: Drive offers Get address when enabled without address, and surfaces 
   assert.match(retryText, /Ops Folder/);
 });
 
+test("6d.1: SharePoint and Drive never announce Linked when the refreshed list omits the exact folder (case-sensitive Drive ID)", async () => {
+  const site = "https://alpine.sharepoint.com/sites/Operations";
+  const spUrl = `${site}/Documents/Policies`;
+  const spStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_context_sharepoint") return {};
+      if (args.read === "links") return { step: "folder", read: { links: [] } };
+      if (args.read === "sites") return { step: "folder", read: { links: [], sites: [{ name: "Operations", url: site }] } };
+      if (args.read === "browse") {
+        return {
+          step: "folder",
+          drive: { id: "lib", name: "Documents" },
+          read: { links: [], url: `${site}/Documents`, items: [{ name: "Policies", folder: true }] },
+        };
+      }
+      if (args.read === "link") {
+        return { step: "folder", read: { links: [spUrl] }, next: "Folder linked. Black 4 read a file." };
+      }
+      return {};
+    },
+  ));
+  const spScreen = drawn(
+    (react) => contextSourceScreens(react, spStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await spScreen.text();
+  await spScreen.click("Pick a folder");
+  await spScreen.click("Open");
+  await spScreen.click("Link folder");
+  const spText = await spScreen.text();
+  assert.doesNotMatch(spText, /Linked Policies\.|Folder linked\./i);
+  assert.match(spText, /Could not confirm Policies was linked/i);
+
+  // Drive: returning a different-case ID (aa1234567890 instead of Aa1234567890) or empty folders must not confirm success
+  const driveUrl = "https://drive.google.com/drive/folders/Aa1234567890";
+  const wrongCaseUrl = "https://drive.google.com/drive/folders/aa1234567890";
+  const driveStore = contextStore(workspaceCall(
+    { valid: () => true },
+    { current: business, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      if (name !== "connect_google_drive") return {};
+      const base = { businessId: "alpine", available: true, address: "drive-alpine@black4.ai", teams: [], folders: [] };
+      if (args.action === "status") return base;
+      if (args.action === "shared") return { ...base, shared: [{ url: driveUrl, name: "Policies" }] };
+      if (args.action === "use") {
+        return {
+          ...base,
+          folders: [{ url: wrongCaseUrl, name: "Other", audience: "managers", teams: [] }],
+          next: "Black 4 can use this folder.",
+        };
+      }
+      return {};
+    },
+  ));
+  const driveScreen = drawn(
+    (react) => contextSourceScreens(react, driveStore).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", permissions: admin, openExternal: () => {} },
+  );
+  await driveScreen.text();
+  await driveScreen.click("Pick a Drive folder");
+  await driveScreen.click("Link folder");
+  const driveText = await driveScreen.text();
+  assert.doesNotMatch(driveText, /Linked Policies\.|Black 4 can use this folder\./i);
+  assert.match(driveText, /Could not confirm Policies was linked/i);
+});
+
 test("the Context tab never again sends sync_context_source, or connect_context_sharepoint without read", () => {
   const files = readdirSync(join(root, "src"), { recursive: true }).filter((f) => f.endsWith(".js"));
   const named = files.filter((f) => readFileSync(join(root, "src", f), "utf8").includes("sync_context_source"));

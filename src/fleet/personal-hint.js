@@ -60,6 +60,7 @@ function personalAgentMentionHints({
   bindings = [],
   bindingsComplete = false,
   directoryReady = false,
+  bindingLookup = (/** @type {string} */ _key) => undefined,
   people = [],
   businesses = [],
   viewer = null,
@@ -103,7 +104,22 @@ function personalAgentMentionHints({
 
   const hints = [];
   for (const key of targets) {
-    const binding = byKey.get(key) ?? null;
+    let binding = byKey.get(key) ?? null;
+    if (!binding) {
+      // Fail closed for agents absent from the bulk list (which omits revoked rows by
+      // default and is server-capped at 500): require complete bindings, a fresh ready
+      // directory, no cloud/hardware host, AND a targeted per-key lookup (includeRevoked)
+      // confirming whether this exact key is bound or truly unbound.
+      if (!bindingsComplete || !directoryReady) continue;
+      if (hostOf(key) || newerThanHosts(key)) continue;
+      const looked = bindingLookup(key);
+      if (!looked) continue;
+      if (looked.bound) {
+        if (!looked.binding) continue;
+        binding = looked.binding;
+      }
+    }
+
     if (binding) {
       // Suppress hints (including NIP-OA owner fallback) for team agents, revoked bindings,
       // and any binding not yet in effect — e.g. a delegated personal assignment awaiting
@@ -156,12 +172,7 @@ function personalAgentMentionHints({
       continue;
     }
 
-    // Fail closed for agents with no visible binding: only fall back to NIP-OA owner
-    // attestation once the business's full bindings, audience, and host lists are all
-    // confirmed complete and the agent is confirmed not on a cloud/hardware host.
-    if (!bindingsComplete || !directoryReady) continue;
-    if (hostOf(key) || newerThanHosts(key)) continue;
-
+    // Confirmed unbound laptop agent: fall back to verified NIP-OA owner attestation.
     const ownerKey = ownerOf(key);
     if (!ownerKey || String(ownerKey).toLowerCase() === meKey) continue;
     const ownerLower = String(ownerKey).toLowerCase();

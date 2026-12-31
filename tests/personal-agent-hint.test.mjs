@@ -176,28 +176,31 @@ test("1h: unbound agents fail closed unless bindingsComplete, directoryReady, an
     profileName: (k) => names.get(k) ?? null,
   };
 
-  // Defaults fail closed: missing bindingsComplete or directoryReady yields nothing.
-  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT] }), []);
-  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: false }), []);
-  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: false, directoryReady: true }), []);
-  // Cloud-hosted or newer-than-hosts unbound agent also yields nothing.
-  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true, hostOf: () => ({ kind: "cloud" }) }), []);
-  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true, newerThanHosts: () => true }), []);
+  const confirmedUnbound = () => ({ bound: false, binding: null });
 
-  // Only with complete bindings, ready directory, and no host does the laptop fallback speak.
+  // Defaults fail closed: missing bindingsComplete, directoryReady, or bindingLookup yields nothing.
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT] }), []);
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: false, bindingLookup: confirmedUnbound }), []);
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: false, directoryReady: true, bindingLookup: confirmedUnbound }), []);
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true }), [], "without targeted per-key lookup, absent row never falls back to NIP-OA owner");
+  // Cloud-hosted or newer-than-hosts unbound agent also yields nothing.
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound, hostOf: () => ({ kind: "cloud" }) }), []);
+  assert.deepEqual(personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound, newerThanHosts: () => true }), []);
+
+  // Only with complete bindings, ready directory, no host, and confirmed-unbound lookup does the laptop fallback speak.
   assert.deepEqual(
-    personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true }),
+    personalAgentMentionHints({ ...base, mentions: [LAPTOP_COWORKER_AGENT], bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound }),
     ["Dana Laptop works only for Dana Patel. Ask Front Desk instead."],
   );
-  const outsider = personalAgentMentionHints({ ...base, mentions: [LAPTOP_OUTSIDER_AGENT], bindingsComplete: true, directoryReady: true });
+  const outsider = personalAgentMentionHints({ ...base, mentions: [LAPTOP_OUTSIDER_AGENT], bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound });
   assert.deepEqual(outsider, ["Outsider Bot works only for its owner. Ask Front Desk instead."]);
   assert.doesNotMatch(outsider[0], /Secret Person/);
   assert.deepEqual(
-    personalAgentMentionHints({ ...base, mentions: [LAPTOP_STAFF_AGENT], viewer: STAFF_VIEWER, bindingsComplete: true, directoryReady: true }),
+    personalAgentMentionHints({ ...base, mentions: [LAPTOP_STAFF_AGENT], viewer: STAFF_VIEWER, bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound }),
     [],
   );
   assert.deepEqual(
-    personalAgentMentionHints({ ...base, mentions: [LAPTOP_STAFF_AGENT], bindingsComplete: true, directoryReady: true }),
+    personalAgentMentionHints({ ...base, mentions: [LAPTOP_STAFF_AGENT], bindingsComplete: true, directoryReady: true, bindingLookup: confirmedUnbound }),
     ["Staff Coder works only for Black 4 staff. Ask Front Desk instead."],
   );
 });
@@ -251,12 +254,11 @@ test("1h end-to-end with raw wrapped MCP replies: team agent signed by Dana neve
       }
       if (name === "list_agent_bindings") {
         if (args?.businessId === "biz-larkfield") {
-          return mcpOk({
-            bindings: [
-              { agentKey: desk.pubkey, worksFor: "team", label: "Desk", businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
-              { agentKey: danaPersonal.pubkey, worksFor: "person", label: "Dana's assistant", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
-            ],
-          });
+          const all = [
+            { agentKey: desk.pubkey, worksFor: "team", label: "Desk", businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
+            { agentKey: danaPersonal.pubkey, worksFor: "person", label: "Dana's assistant", principal: { email: "dana@larkfield.example" }, businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null },
+          ];
+          return mcpOk({ bindings: args?.agentKey ? all.filter((b) => b.agentKey === args.agentKey) : all });
         }
         // Without businessId, server returns only Maya's own personal bindings (empty).
         return mcpOk({ bindings: [] });
@@ -309,7 +311,15 @@ test("1h end-to-end with raw wrapped MCP replies: team agent signed by Dana neve
     renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session),
     ["Dana's assistant works only for Dana Patel. Ask Desk instead."],
   );
-  // Warm: Dana's unbound laptop agent (verified NIP-OA, not on cloud host) -> shows coworker hint once owner loads.
+  // Warm: Dana's unbound laptop agent (verified NIP-OA, not on cloud host) -> waits for targeted
+  // per-key confirmation ({ agentKey, businessId, includeRevoked: true }) before showing hint.
+  assert.equal(renderHint({ authorId: maya.pubkey, mentions: [danaLaptop.pubkey] }, session), null, "waits for per-key binding confirmation before laptop fallback");
+  await flush();
+  assert.ok(
+    calls.some(([name, args]) => name === "list_agent_bindings" && args?.agentKey === danaLaptop.pubkey && args?.businessId === "biz-larkfield" && args?.includeRevoked === true),
+    "confirms specific agentKey with businessId and includeRevoked: true before inferring laptop owner",
+  );
+  // First render after per-key confirmation loads ownerOf -> next flush yields hint.
   renderHint({ authorId: maya.pubkey, mentions: [danaLaptop.pubkey] }, session);
   await flush();
   assert.deepEqual(
@@ -451,6 +461,7 @@ test("1h fail-closed: unaccepted delegated, inactive, and revoked bindings suppr
   const shared = {
     bindingsComplete: true,
     directoryReady: true,
+    bindingLookup: () => ({ bound: false, binding: null }),
     people: PEOPLE,
     businesses: BUSINESSES,
     viewer: MAYA_VIEWER,
@@ -626,4 +637,102 @@ test("1h fail-closed: expired evidence (>300s) hides hints during refresh and af
     renderHint({ authorId: maya.pubkey, mentions: [danaPersonal.pubkey] }, session),
     ["Dana's assistant works only for Dana Patel. Ask Desk instead."],
   );
+});
+
+test("1h fail-closed: missing bindings field, omitted revoked team binding, and 500-capped bulk list never misclassify Desk as Dana's", async () => {
+  const maya = keypair();
+  const dana = keypair();
+  const desk = keypair();
+  const clock = 1_800_000_000_000;
+
+  const adminAccount = {
+    kind: "customer",
+    email: "maya@larkfield.example",
+    name: "Maya Brooks",
+    organizationId: "org_larkfield",
+    businesses: [{ businessId: "biz-larkfield", name: "Larkfield", organizationId: "org_larkfield" }],
+    screens: { "biz-larkfield": { views: ["work", "company"], can: ["users:manage"] } },
+  };
+  const profilesMap = new Map([
+    [dana.pubkey, { name: "Dana Patel", isAgent: false }],
+    [desk.pubkey, { name: "Desk", isAgent: true }],
+  ]);
+  const relay = { readRemote: async () => [attested(desk, dana)] };
+  const session = { readRemote: relay.readRemote, profiles: { snapshot: () => profilesMap } };
+
+  const runCase = async (name, handleBindings) => {
+    const calls = [];
+    const dir = fleetTeamDirectory({
+      call: async (tool, args) => {
+        calls.push([tool, args]);
+        if (tool === "list_businesses") return mcpOk({ businesses: [{ businessId: "biz-larkfield", name: "Larkfield", buzzCommunity: { communityId: "wss://larkfield.example.org" } }] });
+        if (tool === "get_buzz_audience") return mcpOk({ keys: [{ pubkey: dana.pubkey, kind: "customer", businessId: "biz-larkfield" }] });
+        if (tool === "list_agent_bindings") return handleBindings(args);
+        if (tool === "list_customer_access") return mcpOk({ memberships: [{ email: "dana@larkfield.example", name: "Dana Patel", roleSlug: "business-teammate", status: "active" }], toolAccess: { tools: [] } });
+        if (tool === "discover_business_tools") return mcpOk({ tools: [] });
+        throw new Error(`unexpected tool: ${tool}`);
+      },
+      hosts: () => [],
+      community: () => "wss://larkfield.example.org",
+      session: () => relay,
+      account: () => adminAccount,
+      now: () => clock,
+      later: (fn) => setTimeout(fn, 0),
+    });
+    const teams = fleetTeamSession();
+    teams.use(dir);
+    const { renderHint } = makeAccessoryHarness(teams, maya.pubkey);
+    dir.ownerOf(desk.pubkey, relay);
+    assert.equal(renderHint({ authorId: maya.pubkey, mentions: [desk.pubkey] }, session), null, `${name}: initial render`);
+    await flush();
+    await flush();
+    assert.equal(renderHint({ authorId: maya.pubkey, mentions: [desk.pubkey] }, session), null, `${name}: after bulk load`);
+    await flush();
+    assert.equal(renderHint({ authorId: maya.pubkey, mentions: [desk.pubkey] }, session), null, `${name}: after per-key confirmation`);
+    return { calls, teams };
+  };
+
+  // 1) Missing `bindings` field on business list (or own list) is treated as a failed read, never empty.
+  const missingField = await runCase("missing bindings field", (args) => (args?.businessId ? mcpOk({}) : mcpOk({ bindings: [] })));
+  assert.equal(missingField.teams.bindingsSnapshot()?.businessBindingsComplete, false);
+  assert.equal(missingField.teams.bindingsSnapshot()?.businessBindingsFailed, true);
+
+  // 2) Revoked team binding omitted from default bulk list, caught by per-key lookup with includeRevoked: true.
+  const revokedDesk = { agentKey: desk.pubkey, worksFor: "team", label: "Desk", businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: false, revokedAt: "2026-12-01T00:00:00Z" };
+  const revokedCase = await runCase("revoked team assignment omitted by default", (args) => {
+    if (args?.agentKey === desk.pubkey && args?.businessId === "biz-larkfield" && args?.includeRevoked === true) {
+      return mcpOk({ bindings: [revokedDesk] });
+    }
+    return mcpOk({ bindings: [] });
+  });
+  assert.ok(
+    revokedCase.calls.some(([tool, args]) => tool === "list_agent_bindings" && args?.agentKey === desk.pubkey && args?.businessId === "biz-larkfield" && args?.includeRevoked === true),
+    "queries per-key with includeRevoked: true before inferring laptop owner",
+  );
+
+  // 3) Bulk list capped at 500 omits Desk; targeted per-key lookup finds Desk's team binding.
+  const fiveHundred = Array.from({ length: 500 }, (_, i) => ({
+    agentKey: i.toString(16).padStart(64, "0"),
+    worksFor: "team",
+    label: `Other ${i}`,
+    businessIds: ["biz-larkfield"],
+    organizationId: "org_larkfield",
+    inEffect: true,
+    revokedAt: null,
+  }));
+  const activeDesk = { agentKey: desk.pubkey, worksFor: "team", label: "Desk", businessIds: ["biz-larkfield"], organizationId: "org_larkfield", inEffect: true, revokedAt: null };
+  const cappedCase = await runCase("bulk list capped at 500", (args) => {
+    if (args?.agentKey === desk.pubkey && args?.businessId === "biz-larkfield" && args?.includeRevoked === true) {
+      return mcpOk({ bindings: [activeDesk] });
+    }
+    if (args?.businessId === "biz-larkfield") return mcpOk({ bindings: fiveHundred });
+    return mcpOk({ bindings: [] });
+  });
+  assert.ok(
+    cappedCase.calls.some(([tool, args]) => tool === "list_agent_bindings" && args?.agentKey === desk.pubkey && args?.businessId === "biz-larkfield" && args?.includeRevoked === true),
+    "confirms specific agentKey even when bulk list hit 500",
+  );
+
+  // 4) Malformed per-key lookup (missing `bindings` field) also fails closed.
+  await runCase("missing bindings field on per-key lookup", (args) => (args?.agentKey ? mcpOk({}) : mcpOk({ bindings: [] })));
 });

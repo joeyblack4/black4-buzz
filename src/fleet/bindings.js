@@ -523,19 +523,25 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   const empty = { supported: false, businessBindingsComplete: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
-  const client = bindingsClient(call);
+  const listStrict = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    if (!Array.isArray(result?.bindings)) {
+      throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+    }
+    return result.bindings;
+  };
   let bindings = [];
   let businessBindingsComplete = false;
   let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
-      bindings = await client.listAll(businessId ? { businessId } : {});
+      bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
       businessBindingsComplete = true;
     } else {
-      const ownPromise = client.list({});
+      const ownPromise = listStrict({});
       let businessPromise = null;
       if (businessId && viewer.admin) {
-        businessPromise = client.list({ businessId }).then(
+        businessPromise = listStrict({ businessId }).then(
           (rows) => ({ ok: true, rows }),
           () => ({ ok: false, rows: [] }),
         );

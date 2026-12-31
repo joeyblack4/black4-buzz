@@ -16069,19 +16069,25 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   const empty = { supported: false, businessBindingsComplete: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
-  const client = bindingsClient(call);
+  const listStrict = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    if (!Array.isArray(result?.bindings)) {
+      throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+    }
+    return result.bindings;
+  };
   let bindings = [];
   let businessBindingsComplete = false;
   let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
-      bindings = await client.listAll(businessId ? { businessId } : {});
+      bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
       businessBindingsComplete = true;
     } else {
-      const ownPromise = client.list({});
+      const ownPromise = listStrict({});
       let businessPromise = null;
       if (businessId && viewer.admin) {
-        businessPromise = client.list({ businessId }).then(
+        businessPromise = listStrict({ businessId }).then(
           (rows) => ({ ok: true, rows }),
           () => ({ ok: false, rows: [] }),
         );
@@ -16622,6 +16628,7 @@ function personalAgentMentionHints({
   bindings = [],
   bindingsComplete = false,
   directoryReady = false,
+  bindingLookup = (/** @type {string} */ _key) => undefined,
   people = [],
   businesses = [],
   viewer = null,
@@ -16665,7 +16672,22 @@ function personalAgentMentionHints({
 
   const hints = [];
   for (const key of targets) {
-    const binding = byKey.get(key) ?? null;
+    let binding = byKey.get(key) ?? null;
+    if (!binding) {
+      // Fail closed for agents absent from the bulk list (which omits revoked rows by
+      // default and is server-capped at 500): require complete bindings, a fresh ready
+      // directory, no cloud/hardware host, AND a targeted per-key lookup (includeRevoked)
+      // confirming whether this exact key is bound or truly unbound.
+      if (!bindingsComplete || !directoryReady) continue;
+      if (hostOf(key) || newerThanHosts(key)) continue;
+      const looked = bindingLookup(key);
+      if (!looked) continue;
+      if (looked.bound) {
+        if (!looked.binding) continue;
+        binding = looked.binding;
+      }
+    }
+
     if (binding) {
       // Suppress hints (including NIP-OA owner fallback) for team agents, revoked bindings,
       // and any binding not yet in effect — e.g. a delegated personal assignment awaiting
@@ -16718,12 +16740,7 @@ function personalAgentMentionHints({
       continue;
     }
 
-    // Fail closed for agents with no visible binding: only fall back to NIP-OA owner
-    // attestation once the business's full bindings, audience, and host lists are all
-    // confirmed complete and the agent is confirmed not on a cloud/hardware host.
-    if (!bindingsComplete || !directoryReady) continue;
-    if (hostOf(key) || newerThanHosts(key)) continue;
-
+    // Confirmed unbound laptop agent: fall back to verified NIP-OA owner attestation.
     const ownerKey = ownerOf(key);
     if (!ownerKey || String(ownerKey).toLowerCase() === meKey) continue;
     const ownerLower = String(ownerKey).toLowerCase();
@@ -17488,6 +17505,9 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   let readingBindings = null;
   let bindingsFailed = null; // { at, community, businessId }
   let wantBindings = false;
+  const keyBindings = new Map(); // `${community}|${businessId}|${agentKey}` -> { at, bound, binding }
+  const readingKeyBindings = new Map(); // cacheKey -> Promise
+  const keyBindingsFailed = new Map(); // cacheKey -> ms of failed read
   const owners = new Map(); // agent key -> verified owner key, or null for none
   // agent key -> ms its newest profile was published. A host list read before an agent's profile
   // existed can't say the agent isn't on a host: it was likely just created there.
@@ -17653,10 +17673,42 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     void readBindings();
   };
 
+  const readKeyBinding = (where, bizId, viewer, key, cacheKey) => {
+    if (readingKeyBindings.has(cacheKey)) return readingKeyBindings.get(cacheKey);
+    const args = viewer.staff
+      ? { agentKey: key, includeRevoked: true }
+      : { agentKey: key, businessId: bizId, includeRevoked: true };
+    const p = (async () => {
+      const res = await callDecoded(BINDING_OPERATIONS.list, args);
+      if (!Array.isArray(res?.bindings)) {
+        throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+      }
+      const rows = res.bindings;
+      let binding = null;
+      if (rows.length > 0) {
+        const matched = rows.filter((b) => String(b?.agentKey ?? "").toLowerCase() === key);
+        if (!matched.length) {
+          throw Object.assign(new Error("list_agent_bindings returned mismatched agentKey."), { code: "invalid_response" });
+        }
+        binding = matched.find((b) => !b.revokedAt) ?? matched[0];
+      }
+      keyBindings.set(cacheKey, { at: now(), bound: Boolean(binding), binding });
+      keyBindingsFailed.delete(cacheKey);
+    })().catch(() => {
+      keyBindings.delete(cacheKey);
+      keyBindingsFailed.set(cacheKey, now());
+    }).finally(() => {
+      readingKeyBindings.delete(cacheKey);
+      bump();
+    });
+    readingKeyBindings.set(cacheKey, p);
+    return p;
+  };
+
   return {
     version: () => version,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; return readRemote(); },
+    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; keyBindings.clear(); keyBindingsFailed.clear(); return readRemote(); },
     ownerOf,
     viewer() {
       const person = account();
@@ -17696,6 +17748,26 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       const ttl = bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
       if (now() - bindingsCache.at >= ttl) return null;
       return bindingsCache.data ?? null;
+    },
+    /** Targeted per-key confirmation (with includeRevoked: true) for an agent absent from the bulk list.
+     * Returns `{ bound, binding }` when fresh, or `undefined` while unread/refreshing/expired/failed/unauthorized. */
+    bindingLookup(pubkey) {
+      const key = String(pubkey ?? "").toLowerCase();
+      if (!FLEET_HEX64.test(key)) return undefined;
+      fresh();
+      const where = fleetHost(community());
+      if (!remoteFresh(where) || !remote.businessesKnown) return undefined;
+      const bizId = remote.communityBusiness?.id ?? null;
+      const person = account();
+      const viewer = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
+      if (!viewer || (!viewer.staff && !(viewer.admin && bizId))) return undefined;
+      const cacheKey = `${where}|${bizId ?? ""}|${key}`;
+      const cached = keyBindings.get(cacheKey);
+      if (cached && now() - cached.at < maxAgeMs) return { bound: cached.bound, binding: cached.binding };
+      if (!readingKeyBindings.has(cacheKey) && now() - (keyBindingsFailed.get(cacheKey) ?? -Infinity) >= FLEET_TEAM_RETRY_MS) {
+        void readKeyBinding(where, bizId, viewer, key, cacheKey);
+      }
+      return undefined;
     },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */
     ownerTeam(ownerKey) {
@@ -17794,6 +17866,7 @@ function fleetTeamSession() {
     directoryReady: (...args) => current?.directoryReady?.(...args) ?? false,
     newerThanHosts: (...args) => current?.newerThanHosts?.(...args) ?? true,
     bindingsSnapshot: (...args) => current?.bindingsSnapshot?.(...args) ?? null,
+    bindingLookup: (...args) => current?.bindingLookup?.(...args),
   };
 }
 
@@ -17905,6 +17978,10 @@ function fleetTeamMarks(ctx, teams) {
       bindings: snap.bindings ?? [],
       bindingsComplete: Boolean(snap.businessBindingsComplete),
       directoryReady,
+      bindingLookup: (key) => {
+        if (!isAgent(session?.profiles, key)) return undefined;
+        return teams.bindingLookup?.(key);
+      },
       people: snap.people ?? [],
       businesses: (viewer.businesses ?? []).map((b) => ({ id: b.businessId ?? b.id, name: b.name })),
       viewer,

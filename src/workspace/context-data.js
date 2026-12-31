@@ -363,28 +363,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     return saved;
   }
 
-  /** Sends a file ahead of its save, in pieces small enough for Buzz, and says which upload it is. */
-  async function sendFile({ businessId, path, name, contentType, bytes, onProgress }) {
-    const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
-    const uploadId = prepared?.uploadId;
-    if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
-    const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
-    let next = 0, sent = 0, failed = false;
-    onProgress?.(0);
-    const send = async () => {
-      while (next < parts && !failed) {
-        const part = next++;
-        const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
-        // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
-        try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
-        sent++;
-        onProgress?.(sent / parts);
-      }
-    };
-    await Promise.all([send(), send(), send()]);
-    return uploadId;
-  }
-
   /** A link that downloads a document's original for the next few minutes. A plugin can't save a file itself. */
   async function fileLink(businessId, documentId) {
     const link = await invoke("get_context_file_link", { businessId, documentId });
@@ -400,10 +378,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
     if (!bytes.length) throw new Error("Choose a nonempty file.");
     if (bytes.length > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB or smaller.`);
-    const contentType = file.contentType || "application/octet-stream";
-    const filePayload = { name: file.name, contentType, ...(bytes.length <= CONTEXT_INLINE_FILE_BYTES
-      ? { contentBase64: contextFileBase64(bytes) }
-      : { uploadId: await sendFile({ businessId, path, name: file.name, contentType, bytes, onProgress }) }) };
+    const filePayload = await contextFilePayload(invoke, { businessId, path, file: { ...file, bytes }, onProgress });
     return saveDocument({
       businessId,
       path,

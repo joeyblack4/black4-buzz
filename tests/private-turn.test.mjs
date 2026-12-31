@@ -602,11 +602,13 @@ test("codex-acp launch-prefix mode accepts turn-1 standing sections only, reject
   assert.equal((await fetch(result.url)).status, 404);
   await send({ method: "finish" });
 
-  // Normal Turn 3 (no standing prefix) proves msg2 cleanly.
+  // Normal Turn 3 (no standing prefix) proves msg2 cleanly, and Goose non-cancelling steer immediately revokes proof.
   await send({ id: 4, method: "session/prompt", params: { sessionId: "codex-1", prompt: mkChanBlocks(msg2) } });
   const ref3 = await (await fetch(result.url)).json();
   assert.equal(ref3.id, msg2.id);
   assert.equal(ref3.author, teammate.pubkey);
+  await send({ id: 5, method: "_goose/unstable/session/steer", params: { sessionId: "codex-1", prompt: [block("follow-up")] } });
+  assert.equal((await fetch(result.url)).status, 404);
   await send({ method: "finish" });
   assert.equal((await fetch(result.url)).status, 404);
   child.stdin.end();

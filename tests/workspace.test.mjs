@@ -27,6 +27,15 @@ test("match the exact selected communityId before the relay or previous business
   assert.equal(workspaceBusinesses([a,{...b,buzzCommunity:a.buzzCommunity}],staff,a.buzzCommunity.communityId).current,null);
   assert.equal(workspaceBusinesses([{...a,status:"retired"}],staff,a.buzzCommunity.communityId).current,null);
 });
+test("in a browser tab, without a community, a person opens any business they may see, and nobody else's", () => {
+  const site = "https://app.black4.ai", c = { ...a, businessId: "cove", name: "cove" };
+  const both = { kind: "customer", businesses: [], screens: screensFor(["alpine", "brook"], CUSTOMER_VIEWS) };
+  assert.deepEqual(workspaceBusinesses([a, b], admin, site), { current: a, choices: [a] });
+  assert.deepEqual(workspaceBusinesses([a, b, c], both, site), { current: null, choices: [a, b] });
+  assert.deepEqual(workspaceBusinesses([a, { ...b, status: "retired" }], both, site), { current: a, choices: [a] });
+  assert.deepEqual(workspaceBusinesses([b], admin, site), { current: null, choices: [] });
+  for (const other of ["https://app.black4.ai.example.test", "https://api.black4.ai"]) assert.equal(workspaceBusinesses([a, b], both, other).current, null);
+});
 test("the shared community opens the authorized internal workspace and keeps explicit business switching", async () => {
   const shared = { buzzCommunity: { communityId: "wss://black4.communities.buzz.xyz" } };
   const own = { businessId: "business-black4", status: "active", name: "Internal" };
@@ -755,7 +764,7 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   scope.dispose();
 });
 
-test("a customer who lands on a screen that isn't out yet is told so and sent to the web, and nothing of it is drawn", async () => {
+test("a customer who lands on a screen that isn't theirs is told who has it, and nothing of it is drawn", async () => {
   const sim = harness(admin);
   let page;
   const ctx = { ...sim.ctx,
@@ -767,14 +776,52 @@ test("a customer who lands on a screen that isn't out yet is told so and sent to
   assert.equal(scope.snapshot().current, a);
   for (const tab of ["tools", "team", "data", "company"]) {
     const node = page.component({ route: { params: { tab, business: a.businessId } } });
-    assert.equal(node.props.title, "This screen isn’t in Buzz yet", tab);
-    assert.equal(node.props.action.children[0], "Open Black 4 on the web");
+    assert.equal(node.props.title, "This screen is for your company's Admins", tab);
+    assert.equal(node.props.action, undefined);
   }
   for (const compact of [true, false]) {
     const pageOrPanel = page.component({ compact, route: { params: { business: a.businessId, tab: "company", section: "brand" } } });
-    assert.equal(pageOrPanel.props.title, "This screen isn’t in Buzz yet");
+    assert.equal(pageOrPanel.props.title, "This screen is for your company's Admins");
   }
   assert.equal(typeof page.component({ route: { params: { tab: "jobs", business: a.businessId } } }).type, "function");
+  scope.dispose();
+});
+
+test("in a browser tab the address says which business it is, and a review's own link needs none", async () => {
+  const both = { kind: "customer", businesses: [], screens: screensFor(["alpine", "brook"], CUSTOMER_VIEWS) }, site = "https://app.black4.ai";
+  const effects = [], opened = [], cards = [], every = { id: "reviews", component() {} };
+  const nav = { open(target) { opened.push(target.route.params); return { status: "opened" }; }, snapshot: () => ({}), subscribe: () => () => {} };
+  let page;
+  const ctx = { relay: { origin: site, snapshot: () => ({ origin: site }) },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: "fragment", useRef: v => ({ current: v }), useState: v => [v, () => {}], useReducer: () => [0, () => {}],
+      useMemo: f => f(), useCallback: f => f, useEffect: f => { effects.push(f); }, useSyncExternalStore: (_, read) => read() },
+    pages: { register(p) { page = p; }, snapshot: () => [every], subscribe: () => () => {} }, panels: { register() {} }, effect() {} };
+  const scope = installWorkspace(ctx, { list: () => [a, b], account: () => both, listen: () => () => {}, lookup: key => key === "navigation" ? nav : undefined, call: async () => ({ businesses: [a, b] }),
+    sections: { registerCard(card) { cards.push(card); } } });
+  await tick();
+  const draw = params => { effects.length = 0; const node = page.component({ route: { params } }); effects.splice(0).forEach(run => run()); return node; };
+  assert.equal(scope.snapshot().current, null);
+
+  const review = draw({ tab: "reviews", asset: "rv_1" });
+  assert.equal(review.type, every.component);
+  assert.deepEqual(review.props.route, { version: 1, params: { asset: "rv_1" } });
+  assert.equal(scope.snapshot().current, null, "a review's link picks no business");
+
+  draw({ tab: "jobs", business: "cove" });
+  assert.equal(scope.snapshot().current, null, "a business that isn't theirs is never chosen");
+  draw({ tab: "jobs", business: "alpine" });
+  assert.equal(scope.snapshot().current, a);
+  draw({ tab: "jobs", business: "brook" });
+  assert.equal(scope.snapshot().current, b, "another address is another business");
+
+  const find = (node, label) => !node || typeof node !== "object" ? undefined : Array.isArray(node) ? node.map(n => find(n, label)).find(Boolean)
+    : node.props?.label === label ? node : typeof node.type === "function" && /^(BusinessPicker|BusinessRows)$/.test(node.type.name) ? find(node.type(node.props), label) : find(node.children, label);
+  const menu = selected => cards.at(-1).component({ Row: "row", selected });
+  assert.deepEqual(["Goals", "Reviews"].map(label => find(menu("home"), label)?.props.selected), [true, false]);
+  opened.length = 0;
+  find(menu("home"), "Switch business").props.onChange("alpine");
+  assert.deepEqual(opened, [{ tab: "home", business: "alpine" }], "the address moves with the business, on the same screen");
+  assert.equal(scope.snapshot().current, a);
   scope.dispose();
 });
 

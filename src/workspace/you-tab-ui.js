@@ -1,6 +1,7 @@
 // ---- Black 4 You: who you are here, the agents that act for you, and your own accounts ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
+/** `openSettings` is null outside Buzz, where there is no key to link. */
 function youTabScreens(React, store, { viewer = () => null, nameOf = () => null, openSettings = () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
@@ -380,7 +381,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             meta: key.here ? h(ui.SignalPill, { tone: "good" }, "This Buzz") : undefined,
             onOpen: () => open({ key: key.id }) })))
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
-          keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
+          keys.some((key) => key.here) ? null : openSettings ? h(ui.Actions, null, small("Link my agents", openSettings)) : ui.Line("You link your agents in Buzz, on this same screen.")))),
       h(Accounts, { accounts, apps, open }),
       h(Setups, { setups, open, businessId, businessName }));
   }

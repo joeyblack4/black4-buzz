@@ -482,6 +482,7 @@ yet.
 | --- | --- |
 | `plugins/<name>/` | Each plugin exactly as Buzz installs it: `manifest.json` and `plugin.js`. Buzz never runs a build, so nothing else belongs in these folders. |
 | `subscriptions/` | Source, build and tests for Black 4 Local Subscriptions. `npm run build --prefix subscriptions` writes `plugins/subscriptions`; the check refuses a stale copy. Its tests start one provider at a time from `subscriptions/bundles/` (built, not committed). |
+| `browser/` | Core's own screens in a browser tab, for people without Buzz: the page around them, and what it serves in `browser/site/`. See [browser/README.md](browser/README.md). |
 | `bridge/black4-agent-mcp/` | The Black 4 MCP for agents that run on a Black 4 machine. `buzz-acp` starts it as the agent's MCP server; it signs every request with the agent's own Buzz key and owner attestation (`Authorization: Nostr`), so there is no sign-in. One pinned dependency, `@noble/curves`. |
 | `machine/` | The machine side: `agentctl` (what Black 4 hardware in the plugin calls through the machine's door), `setup.sh` and `deploy.sh <ssh-host>`, which installs it on a machine, and `teammates.sh`, legacy forced-command keys. |
 | `install.sh` | Optional: opens Buzz's install review for the plugin, and with `--hardware` / `--check-hardware` sets up legacy direct SSH access for admins. |

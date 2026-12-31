@@ -3486,17 +3486,24 @@ def _shared_asker_identity_ok(data):
     return False
 
 
+ASKER_PREFIX_HARNESSES = {
+    "codex": "codex-acp",
+    "antigravity": "antigravity-acp",
+}
+
+
 def asker_turn_env(d, s, gate, env, whoami_data=None):
     """Host-controlled asker proof (2h) for verified shared team/business-seat
     and staff agents. Enabled one host at a time:
       - Host 1: Claude ACP (`claude-agent-acp` wrapper)
       - Host 2: Codex ACP (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`)
+      - Host 3: Antigravity ACP (`agy acp` via `BUZZ_ACP_LAUNCH_PREFIX`)
     Proves who asked on live channel, thread, and DM turns so Platform Control
     narrows to agent ∩ asker. Fails closed (leaves BUZZ_ASKER_STRIP_MODEL_META=1,
     zero widening) when identity is unconfirmed, delegated personal, or unsupported."""
     if env.get("BLACK4_PRIVATE_TURN_POLICY"): return None
     harness = s.get("harness")
-    if (harness not in ("claude", "codex") or respond_to(s) not in AUDIENCE_MODES or
+    if ((harness != "claude" and harness not in ASKER_PREFIX_HARNESSES) or respond_to(s) not in AUDIENCE_MODES or
             gate["respondTo"] != "allowlist" or not gate["keys"] or
             not all(re.fullmatch("[0-9a-f]{64}", k) for k in gate["keys"]) or
             env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return None
@@ -3536,7 +3543,7 @@ def asker_turn_env(d, s, gate, env, whoami_data=None):
         policy["allowStandingPrefix"] = True
         env["BUZZ_ACP_LAUNCH_PREFIX"] = json.dumps([str(node_bin), str(script)])
         env.pop("BLACK4_PRIVATE_ADAPTER", None)
-        proof_label = "codex-acp"
+        proof_label = ASKER_PREFIX_HARNESSES[harness]
     env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps(policy)
     env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
     for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL", "BUZZ_ASKER_MODE"):

@@ -4171,25 +4171,40 @@ class Audience(Base):
             self.assertNotIn("allowStandingPrefix", policy)
             self.assertNotIn("BUZZ_ACP_SESSION_POLICY", env)
 
-        # Host 2 (Codex ACP): uses BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance; fails closed without runtime files or for delegated personal.
+        # Host 2 (Codex ACP) and Host 3 (Antigravity ACP): use BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance;
+        # fail closed without runtime files or for delegated personal agents.
         codex_base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "codex-acp"}
         codex_s = dict(s, harness="codex")
+        agy_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "agy",
+            "BUZZ_ACP_AGENT_ARGS": "acp,--dangerously-skip-permissions,--disable-telemetry,--gemini-dir,/tmp/agy",
+        }
+        agy_s = dict(s, harness="antigravity")
         self.assertIsNone(run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)[0])
+        self.assertIsNone(run(settings=agy_s, whoami=seat_whoami, seed_env=agy_base)[0])
         node_bin = self.a.BIN / "node"
         script = self.a.VENDOR / "black4-agent-mcp" / "private-turn.mjs"
         write_exe(node_bin, "#!/bin/sh\nexit 0\n")
         script.write_text("// stub\n")
-        self.assertIsNone(run(settings=codex_s, whoami={"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}}, seed_env=codex_base)[0])
-        ok, env = run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)
-        self.assertEqual(ok, "codex-acp")
-        self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "codex-acp")
-        self.assertNotIn("BLACK4_PRIVATE_ADAPTER", env)
-        self.assertEqual(json.loads(env["BUZZ_ACP_LAUNCH_PREFIX"]), [str(node_bin), str(script)])
-        codex_policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
-        self.assertEqual(codex_policy["mode"], "asker")
-        self.assertTrue(codex_policy["allowStandingPrefix"])
-        self.assertEqual(codex_policy["allowed"], sorted(gate["keys"]))
-        self.assertEqual(codex_policy["dmAllowed"], [CUSTOMER_A])
+        delegated_whoami = {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}}
+        for expected_label, h_settings, h_base, expected_cmd in [
+            ("codex-acp", codex_s, codex_base, "codex-acp"),
+            ("antigravity-acp", agy_s, agy_base, "agy"),
+        ]:
+            self.assertIsNone(run(settings=h_settings, whoami=delegated_whoami, seed_env=h_base)[0], expected_label)
+            ok, env = run(settings=h_settings, whoami=seat_whoami, seed_env=h_base)
+            self.assertEqual(ok, expected_label)
+            self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], expected_cmd)
+            self.assertNotIn("BLACK4_PRIVATE_ADAPTER", env)
+            self.assertEqual(json.loads(env["BUZZ_ACP_LAUNCH_PREFIX"]), [str(node_bin), str(script)])
+            if "BUZZ_ACP_AGENT_ARGS" in h_base:
+                self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], h_base["BUZZ_ACP_AGENT_ARGS"])
+            h_policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
+            self.assertEqual(h_policy["mode"], "asker")
+            self.assertTrue(h_policy["allowStandingPrefix"])
+            self.assertEqual(h_policy["allowed"], sorted(gate["keys"]))
+            self.assertEqual(h_policy["dmAllowed"], [CUSTOMER_A])
 
         # dmRespondTo controls dmAllowed explicitly.
         ok, env = run(settings=dict(s, dmRespondTo="allowlist"), whoami=seat_whoami)

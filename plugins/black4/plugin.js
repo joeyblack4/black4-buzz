@@ -8828,6 +8828,15 @@ function reviewLink({ assetId, businessId, itemKey, version } = {}) {
   return url.href;
 }
 
+/** The version a link names, as a page's address carries it (`v`), on the entry it opens. Nothing for one from a list. */
+const reviewLinkedAt = (v) => { const version = Number(v); return Number.isInteger(version) && version > 0 ? { kind: "review", version } : {}; };
+/** The version shown, when the link that opened it names an older one; else null. A decision its agent left alone keeps
+ * its own version while its review moves on, so a link to one decision goes by that decision. */
+function reviewSinceLink(link, review, item) {
+  const now = link?.itemKey ? item?.version : review?.version;
+  return link?.kind === "review" && link.version && now > link.version ? now : null;
+}
+
 const reviewItemId = (businessId, assetId, key) => `${businessId}/${assetId}/${key}`;
 const reviewAssetKey = (businessId, assetId) => `${businessId}/${assetId}`;
 
@@ -11391,7 +11400,7 @@ function reviewScreens(React, store, bridge) {
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.
-    const at = review.items.indexOf(item);
+    const at = review.items.indexOf(item), since = reviewSinceLink(entry, review, item);
     const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     // Older cards keep their original renderer when the review marks them as not work-first.
     const older = item.workFirst === false && card.show && card.show.type !== "media";
@@ -11409,6 +11418,8 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         fit ? null : among,
         Question(headline),
+        // Someone who was sent an earlier version is told that this is not it, before they decide.
+        since ? h(ui.Callout, { tone: "attention", title: `Your link is to version ${entry.version}. This is version ${since}, the newest.` }) : null,
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
@@ -12927,9 +12938,9 @@ const REVIEWS_PAGE = "reviews";
 const INLINE_REPORT_COLLAPSE_THRESHOLD = 3;
 /** How long a message's decisions wait for each other before the ones that are in show as a group. */
 const REVIEW_GROUP_WAIT_MS = 1500;
-/** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
+/** The page's route: { business?, asset?, item?, v? } (a sidebar row, a notification, a link: `v` is the version it names). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
-  && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
+  && Object.entries(params).every(([key, value]) => ["business", "asset", "item", "v"].includes(key) && typeof value === "string" && value.length <= 200) });
 const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
 /** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
 function reviewLinksIn(text) {
@@ -13333,10 +13344,11 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (entry?.assetId && (!businessId || entry.businessId === businessId)) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
+        if (entry.kind === "review" && entry.version) params.v = String(entry.version);
       }
       registerCommands({ editing, getParams: () => params });
       return () => registerCommands(null);
-    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane, editing]);
+    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, entry?.version, lane, editing]);
   }
 
   // Where each list was scrolled to, for coming back from a job, a conversation or a wide view.
@@ -13358,7 +13370,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const visitId = locked ? reviewVisit : pageNavigation?.entryId;
     const visitKey = visitId && params?.asset
       ? JSON.stringify([visitId, locked, params.business, params.asset, params.item]) : null;
-    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item };
+    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item, ...reviewLinkedAt(params.v) };
     const [local, setLocal] = React.useState(() => workspaceParams?.asset ? linkedEntry() : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
     // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
@@ -13668,14 +13680,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     const business = param(review?.businessId ?? locator?.businessId);
     const asset = param(review?.assetId ?? locator?.assetId);
     const itemKey = param(item?.key ?? locator?.itemKey);
+    const version = asset && asset === locator?.assetId ? locator.version : undefined;
     const nav = optional("navigation");
     if (typeof nav?.open === "function" && asset) {
       const params = {
         ...(business ? { business } : {}),
         asset,
         ...(itemKey ? { item: itemKey } : {}),
+        ...(version ? { v: String(version) } : {}),
       };
-      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey, ...reviewLinkedAt(version) }, focus: true });
       try {
         Promise.resolve(nav.open(pageTarget(params))).then(
           (result) => {
@@ -41159,7 +41173,7 @@ export function installWorkspace(ctx, options) {
     const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
-      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
+      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       workspaceBusiness: business };

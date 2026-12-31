@@ -1136,7 +1136,7 @@ export function installWorkspace(ctx, options) {
     const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
-      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
+      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       workspaceBusiness: business };

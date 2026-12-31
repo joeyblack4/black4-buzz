@@ -424,3 +424,80 @@ test("6d: creating a doc then editing and saving rev 2 updates Saved notice to r
   assert.doesNotMatch(rev3Text, /Saved rev 2/);
   assert.doesNotMatch(rev3Text, /Saved rev 1/);
 });
+
+test("6d: Context actions Refresh guards unsaved edits when a newer revision exists on the server", async () => {
+  let serverDoc = {
+    id: "doc-1",
+    businessId: "meadow",
+    path: "context/returns.md",
+    title: "Returns policy",
+    body: "Revision 1 text.",
+    revision: 1,
+    audience: "customer",
+    contextMetadata: { group: "Operations & rules" },
+    updatedAt: "2026-12-31T09:50:00Z",
+  };
+  let docReads = 0;
+  const store = contextStore(async (name, args) => {
+    if (name === "list_businesses") return { businesses: [{ businessId: "meadow", name: "Meadow" }] };
+    if (name === "get_business_context") return { businessId: "meadow", documents: [serverDoc] };
+    if (name === "get_context_document") {
+      docReads += 1;
+      return serverDoc;
+    }
+    if (name === "get_context_history") return { revisions: [] };
+    return {};
+  });
+  await store.loadBusinesses();
+  await store.loadBusiness("meadow");
+
+  let registered = null;
+  const withReducer = (r) => ({
+    ...r,
+    useReducer: (fn, init) => {
+      const [v, set] = r.useState(init);
+      return [v, (a) => set((prev) => fn(prev, a))];
+    },
+  });
+  const screen = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false, initialPath: "context/returns.md", registerCommands: (cmds) => { registered = cmds; } },
+  );
+  await screen.text();
+  await screen.click("Edit document");
+  await screen.type("Document content", "My unsaved local edits.");
+
+  // Someone else saves revision 2 on the server while we are editing
+  serverDoc = { ...serverDoc, body: "Server rev 2 text.", revision: 2 };
+  await screen.settle();
+  const readsBefore = docReads;
+  const clickMenuItem = async (label) => {
+    await screen.click("Context actions");
+    const items = await screen.settle();
+    const item = items.find((n) => n.props?.role === "menuitem" && JSON.stringify(n).includes(label));
+    assert.ok(item, `a ${label} menu item`);
+    await item.props.onClick({ stopPropagation() {} });
+  };
+
+  // Trigger Context actions -> Refresh
+  await clickMenuItem("Refresh");
+  const afterMenuRefresh = await screen.text();
+  assert.match(afterMenuRefresh, /Unsaved draft/);
+  assert.match(afterMenuRefresh, /Save or cancel your draft before refreshing Context/);
+  assert.equal(docReads, readsBefore, "Context actions -> Refresh does not overwrite an unsaved edit");
+  const nodes = await screen.settle();
+  assert.ok(nodes.find((n) => n.type === "textarea" && n.props?.value === "My unsaved local edits."), "unsaved edits stay intact");
+
+  // Dismiss warning and verify keyboard shortcut (registerCommands.refresh) is also guarded
+  await screen.click("Keep editing");
+  await screen.settle();
+  await registered.refresh();
+  assert.match(await screen.text(), /Save or cancel your draft before refreshing Context/);
+  assert.equal(docReads, readsBefore, "Keyboard R refresh does not overwrite an unsaved edit");
+
+  // After Cancel, Refresh loads revision 2 cleanly
+  await screen.click("Cancel");
+  await screen.settle();
+  await clickMenuItem("Refresh");
+  assert.match(await screen.text(), /Server rev 2 text\./);
+});

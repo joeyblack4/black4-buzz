@@ -221,3 +221,35 @@ test("Data shows a calm empty state instead of an error when a business has no w
   assert.match(words, /No data connected yet/);
   assert.doesNotMatch(words, /Retry/);
 });
+
+test("only Black 4 staff see Remove on a connected warehouse; customer Admins still see Snowflake settings", async () => {
+  const sf = place("snowflake");
+  const pg = place("analytics_pg", { engine: "postgres", plugin: "black4.postgres", connection: { host: "db.example" } });
+  const render = (conn, permissions) => {
+    const { store, named } = rig({
+      inspect_warehouse: () => inspected({ connections: [conn] }),
+      save_warehouse_connection: (args) => ({ result: { deleted: args.name } }),
+    });
+    const view = drawn((react) => dataTabScreens(react, store, { permissions }).DataView, { businessId: "larkfield", params: { place: conn.name } });
+    return { view, named };
+  };
+
+  const adminSf = render(sf, { loading: false, places: true, manage: true, staff: false });
+  const adminSfWords = await adminSf.view.text();
+  assert.match(adminSfWords, /Change settings/);
+  assert.match(adminSfWords, /Show setup command/);
+  assert.doesNotMatch(adminSfWords, /\bRemove\b/);
+
+  const adminPg = render(pg, { loading: false, places: true, manage: true, staff: false });
+  const adminPgWords = await adminPg.view.text();
+  assert.doesNotMatch(adminPgWords, /Change settings|Show setup command|\bRemove\b/);
+
+  const staffSf = render(sf, { loading: false, places: true, manage: true, staff: true });
+  const staffSfWords = await staffSf.view.text();
+  assert.match(staffSfWords, /Change settings/);
+  assert.match(staffSfWords, /\bRemove\b/);
+  await staffSf.view.click("Remove");
+  assert.match(await staffSf.view.text(), /Remove Snowflake\?/);
+  await staffSf.view.click("Remove");
+  assert.deepEqual(staffSf.named("save_warehouse_connection"), [{ businessId: "larkfield", name: "snowflake", remove: true }]);
+});

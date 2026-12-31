@@ -33882,6 +33882,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false), [copiedHandoff, setCopiedHandoff] = React.useState(false);
     const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
     const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const canRemove = Boolean(permissions.staff && permissions.manage);
+    const hasActions = Boolean(permissions.manage && (snowflake || canRemove));
     const view = check?.connectionView ?? connection.connectionView ?? null;
     const handoff = typeof connectionHandoff === "function" ? connectionHandoff(view) : null;
     const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
@@ -33920,7 +33922,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Settings" }),
           h(ui.Group, null, ...Object.entries(connection.connection).sort(([a], [b]) => dataFieldOrder(a) - dataFieldOrder(b)).map(([key, value]) =>
             h(ui.Row, { key, title: DATA_SNOWFLAKE_FIELDS.find((f) => f.key === key)?.label ?? dataSetName(key), trailing: ui.Value(value) })))),
-      !permissions.manage || editing ? null : leaving
+      !hasActions || editing ? null : leaving && canRemove
         ? h(ui.Notice, { title: `Remove ${label}?` }, h(ui.Stack, { gap: 2 }, ui.Line("Numbers that come from it stop working. Nothing in the warehouse itself changes."),
             h(ui.Actions, null,
               small("Remove", async () => { const gone = await store.removePlace(businessId, connection); if (gone.ok) open({}, { keep: true }); else setLeaving(false); }, { variant: "destructive", disabled: busy, loading: state.busy === `remove:${name}` }),
@@ -33928,7 +33930,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         : h(ui.Actions, null,
             snowflake ? small("Change settings", () => setEditing(true), { disabled: busy }) : null,
             snowflake && ready && !setup ? small("Show setup command", () => store.showSetup(businessId, name), { disabled: busy, loading: state.busy === `setup:${name}` }) : null,
-            small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+            canRemove ? small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy }) : null));
   }
   const dataFieldOrder = (key) => { const at = DATA_SNOWFLAKE_FIELDS.findIndex((f) => f.key === key); return at < 0 ? 99 : at; };
 

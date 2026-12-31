@@ -34275,10 +34275,12 @@ export function companyPeople(access, viewerEmail = null) {
     const prev = byPerson.get(key);
     const ids = prev ? [...new Set([...prev.memberIds, m.id])] : [m.id];
     const userIds = prev ? [...new Set([...prev.userIds, ...(m.workosUserId ? [m.workosUserId] : [])])] : (m.workosUserId ? [m.workosUserId] : []);
+    const signIn = { id: m.id, userId: m.workosUserId ?? null, email: m.email ?? null, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), status: m.status };
+    const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
     const latestSignIn = [prev?.lastSignInAt, m.lastSignInAt].filter(Boolean).sort().at(-1) ?? null;
     if (!prev) {
-      byPerson.set(key, { ...m, memberIds: ids, userIds, you: isYou, lastSignInAt: latestSignIn });
+      byPerson.set(key, { ...m, memberIds: ids, userIds, memberships: [signIn], you: isYou, lastSignInAt: latestSignIn });
       continue;
     }
     const better = statusRank(m.status) > statusRank(prev.status)
@@ -34294,6 +34296,7 @@ export function companyPeople(access, viewerEmail = null) {
       moneyMapAccess: chosen.moneyMapAccess ?? other.moneyMapAccess,
       memberIds: ids,
       userIds,
+      memberships: better ? [signIn, ...prevMemberships] : [...prevMemberships, signIn],
       you: isYou,
       lastSignInAt: latestSignIn,
     });
@@ -34303,13 +34306,16 @@ export function companyPeople(access, viewerEmail = null) {
   const people = members.map((m) => {
     const you = Boolean(m.you);
     const leaving = m.status === "removal_pending";
+    const emails = [...new Set([m.email, ...(m.memberships ?? []).map((entry) => entry.email)].map((value) => String(value ?? "").trim()).filter(Boolean))];
     return {
       id: m.id,
       ...(m.personId ? { personId: m.personId } : {}),
       userId: m.workosUserId,
       memberIds: m.memberIds,
       userIds: m.userIds,
+      memberships: m.memberships,
       email: m.email,
+      emails,
       name: m.name?.trim() || m.email,
       role: m.roleSlug,
       roleName: companyRoleName(m.roleSlug),
@@ -34416,7 +34422,10 @@ function companyMemberTools(access, userId) {
 /** Why an invitation can't go to these addresses as typed, or null. `answering`: the address that asked to join. */
 export function companyInviteProblem(list, { valid, invalid }, answering = null) {
   if (invalid.length) return `Check ${invalid.join(", ")}. Each needs to be a full email address.`;
-  const here = valid.filter((email) => list?.people.some((p) => companyEmail(p.email) === email));
+  const here = valid.filter((email) => list?.people.some((p) => {
+    const addresses = Array.isArray(p.emails) && p.emails.length ? p.emails : [p.email];
+    return addresses.some((address) => companyEmail(address) === email);
+  }));
   if (here.length) return `${here.join(", ")} ${here.length === 1 ? "is" : "are"} already in the company.`;
   const waiting = valid.filter((email) => email !== companyEmail(answering) && list?.invited.some((i) => companyEmail(i.email) === email && COMPANY_OPEN_INVITATION.has(i.status)));
   if (waiting.length) return `${waiting.join(", ")} ${waiting.length === 1 ? "has" : "have"} already been invited. You can send an invitation again from the list.`;
@@ -34466,9 +34475,11 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       ask("list_access_requests", { businessId }),
       ask("list_agent_bindings", { businessId }),
     ]);
-    if (read !== s.reading) return;
-    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
-    else {
+    if (read !== s.reading) return { accessOk: false, stale: true, access: null };
+    let accessOk = false;
+    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) {
+      s.access = access.value; s.error = null; accessOk = true;
+    } else {
       const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
       s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
     }
@@ -34477,6 +34488,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
     else s.bindingsError = null;
     emit();
+    return { accessOk, stale: false, access: accessOk ? access.value : null };
   }
 
   /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
@@ -34498,10 +34510,10 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
-    await load(businessId);
+    const refreshed = await load(businessId);
     s.busy = null; emit();
     try { onChange(businessId); } catch {}
-    return outcome;
+    return { ...outcome, refreshed };
   }
 
   return {
@@ -34615,11 +34627,93 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
-    remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
-      const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
-      const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);
-      s.notice = { tone: "done", text: `${person.name} no longer has access.${jobs.length ? ` ${jobs.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${jobs.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
-    }),
+    async remove(businessId, person) {
+      const rawTargets = Array.isArray(person.memberships) && person.memberships.length
+        ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
+        : Array.isArray(person.memberIds) && person.memberIds.length
+          ? person.memberIds.map((id) => ({ id, email: person.email }))
+          : [{ id: person.id, email: person.email }];
+      const targets = rawTargets.length ? rawTargets : [{ id: person.id, email: person.email }];
+      const revoked = [], failed = [], jobs = new Set();
+      const s = stateOf(businessId);
+      const result = await change(businessId, `remove:${person.id}`, async () => {
+        if (targets.length === 1) {
+          const done = await ask("revoke_customer_access", { businessId, membershipId: targets[0].id });
+          revoked.push(targets[0]);
+          for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          return;
+        }
+        for (const [at, target] of targets.entries()) {
+          try {
+            const done = await ask("revoke_customer_access", { businessId, membershipId: target.id });
+            revoked.push(target);
+            for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          } catch (error) {
+            failed.push({ ...target, text: companyProblem(error) });
+            if ((error?.serverCode ?? error?.code) === "offline") {
+              for (const rest of targets.slice(at + 1)) failed.push({ ...rest, text: "Not removed yet." });
+              break;
+            }
+          }
+        }
+      });
+      if (!result.ok) return result;
+      const freshAccess = result.refreshed?.accessOk ? result.refreshed.access : null;
+      if (!freshAccess) {
+        const failedLabels = [...new Set(failed.map((entry) => entry.email || entry.id).filter(Boolean))];
+        const reasons = [...new Set(failed.map((entry) => entry.text).filter(Boolean))];
+        const suffix = reasons.length ? ` (${reasons.join(" ")})` : "";
+        s.notice = {
+          tone: "problem",
+          text: failedLabels.length
+            ? `${failedLabels.join(", ")} could not be removed${suffix}. Black 4 couldn't refresh the list to confirm whether ${person.name} still has access. Refresh to check.`
+            : `Black 4 sent the removal for ${person.name}, but couldn't refresh the list to confirm whether they still have access. Refresh to check.`,
+        };
+        emit();
+        return { ok: false, unconfirmed: true, failed };
+      }
+      const knownIds = new Set([
+        ...(person.memberIds ?? []),
+        ...(Array.isArray(person.memberships) ? person.memberships.map((m) => m?.id) : []),
+        ...targets.map((entry) => entry.id),
+        person.id,
+      ].filter(Boolean));
+      const retained = freshAccess.memberships.filter((m) =>
+        m?.id && !companyIsAgentMembership(m)
+        && m.status !== "inactive" && m.status !== "removal_pending"
+        && ((person.personId && m.personId === person.personId) || knownIds.has(m.id)));
+      if (failed.length || retained.length) {
+        const retainedIds = new Set(retained.map((m) => m.id));
+        const actuallyRemoved = revoked.filter((entry) => !retainedIds.has(entry.id));
+        const activeRetainedLabels = [...new Set(retained.map((m) => m.email || m.id).filter(Boolean))];
+        const failedActive = failed.filter((entry) => retainedIds.has(entry.id));
+        const failedInactive = failed.filter((entry) => !retainedIds.has(entry.id));
+        const unconfirmedLabels = [...new Set(failedInactive.map((entry) => entry.email || entry.id).filter(Boolean))];
+        if (!retained.length) {
+          const reasons = [...new Set(failedInactive.map((entry) => entry.text).filter(Boolean))];
+          const suffix = reasons.length ? ` (${reasons.join(" ")})` : "";
+          s.notice = {
+            tone: "problem",
+            text: `Black 4 didn't get a reply confirming removal of ${unconfirmedLabels.join(", ")}${suffix}, though ${person.name} is no longer listed as active. Refresh to verify.`,
+          };
+          emit();
+          return { ok: false, unconfirmed: true, retained: [], failed };
+        }
+        const removedLabels = [...new Set(actuallyRemoved.map((entry) => entry.email || entry.id).filter(Boolean))];
+        const reasons = [...new Set(failedActive.map((entry) => entry.text).filter(Boolean))];
+        const verb = activeRetainedLabels.length === 1 ? "still has access" : "still have access";
+        const prefix = removedLabels.length ? `Removed ${removedLabels.join(", ")}, but ` : "";
+        const suffix = reasons.length ? ` (${reasons.join(" ")})` : ".";
+        const unconfirmedNote = unconfirmedLabels.length ? ` Removal reply for ${unconfirmedLabels.join(", ")} was unconfirmed.` : "";
+        s.notice = { tone: "problem", text: `${prefix}${activeRetainedLabels.join(", ")} ${verb}${suffix}${unconfirmedNote}` };
+        emit();
+        return { ok: false, retained: activeRetainedLabels, ...(unconfirmedLabels.length ? { unconfirmed: true } : {}), failed };
+      }
+      const owned = [...jobs];
+      s.notice = { tone: "done", text: `${person.name} no longer has access.${owned.length ? ` ${owned.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${owned.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
+      emit();
+      return { ok: true };
+    },
     setUp: (businessId) => change(businessId, "setup", async (s) => {
       await ask("setup_customer_access", { businessId });
       s.notice = { tone: "done", text: "Company sign-in is ready. Invite its first Admin." };
@@ -34943,14 +35037,26 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
     const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
     const tools = companyMemberTools(state.access, person.userId);
-    const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
+    const signInEmails = Array.isArray(person.emails) && person.emails.length ? person.emails : [person.email].filter(Boolean);
+    const activeSignIns = Array.isArray(person.memberships) && person.memberships.length
+      ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
+      : [];
+    const removeTargetText = activeSignIns.length > 1
+      ? `${activeSignIns.map((m) => m.email || m.id).join(" and ")} (${activeSignIns.length} sign-ins)`
+      : (person.name === person.email ? "They" : person.email);
+    const remove = async () => {
+      const result = await store.remove(businessId, person);
+      if (result.ok || result.unconfirmed || (Array.isArray(result.retained) && result.retained.length)) {
+        open({}, { keepNotice: true });
+      }
+    };
     const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: face(person.name),
         title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
         status: roleChip(person.role, person.roleName),
-        detail: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · "),
+        detail: [signInEmails.length > 1 ? signInEmails.join(", ") : (person.name === person.email ? null : person.email), person.jobTitle, person.seen].filter(Boolean).join(" · "),
       }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
         !person.editable || person.onlyAdmin
@@ -34979,7 +35085,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
         h(ui.Actions, null, small("Change tools and data", () => open({ person: person.id, view: "tools" })))),
       !person.editable || person.onlyAdmin ? null : removing
-        ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${person.name === person.email ? "They" : `${person.email}`} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
+        ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${removeTargetText} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
             loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
         : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
   }

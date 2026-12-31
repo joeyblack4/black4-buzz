@@ -111,3 +111,37 @@ status. The check cannot withdraw a call already sent or control later
 invitations, saved outputs or the destination of a manually shared reply.
 Never log message bodies, credential headers or the session reference URL.
 Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.
+
+## Host-verified asker proof for shared and staff agents (2h)
+
+For verified shared business-seat, team-bound, and staff agents running Claude
+(`claude-agent-acp`, Host 1), Codex (`codex-acp` via `BUZZ_ACP_LAUNCH_PREFIX`,
+Host 2), Antigravity (`agy acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 3), Grok
+(`grok agent --always-approve stdio` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 4),
+Goose (`goose acp` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 5), or Qwen Code
+(`qwen --acp --approval-mode yolo` via `BUZZ_ACP_LAUNCH_PREFIX`, Host 6)
+without a `$ROOT/private-turns/<agent>.json` personal-tool policy, `agentctl`
+automatically runs `private-turn.mjs` in `"asker"` mode:
+
+- At start, `agentctl` verifies via `whoami.signedAgent` that the agent is a
+  shared seat (`seat: true`), team binding (`binding.worksFor === "team"`), or
+  staff agent (`kind === "staff"`), and never a delegated personal agent
+  (`delegatedPersonal: true` or `binding.delegated: true`). If `whoami` cannot
+  confirm this, the host fails closed with `BUZZ_ASKER_STRIP_MODEL_META=1` so
+  nothing gets wider than today.
+- For `codex-acp` (and other legacy-protocol adapters that receive standing
+  context inline instead of `session/new` `systemPrompt`), `private-turn.mjs`
+  accepts pinned `buzz-acp 0.5.30` ordered standing sections (`<base>`,
+  `<agent-instructions>`, `<team-instructions>`, `<core-memory>`,
+  `<huddle-instructions>`, `<channel-canvas>`) on turn 1 of a session only,
+  and never searches them for triggers.
+- On each single non-overlapping channel `@mention`, thread reply `@mention`,
+  or allowed DM turn from a sender in the agent's Platform Control audience,
+  `black4-agent-mcp` fetches the signed kind-9 event from `BUZZ_RELAY_URL` with
+  `consistency: "strong"`, verifies its Schnorr signature, freshness, channel
+  tag, and mention, re-checks that the turn was not cancelled or steered while
+  the query was in flight, and attaches `_meta["ai.black4/asker"]` before
+  signing the request.
+- Scheduled runs, heartbeats, watches, overlapping/steered/cancelled turns,
+  other harnesses not yet enabled, and unreachable relays supply no proof and
+  strip any model-supplied `_meta["ai.black4/asker"]`.

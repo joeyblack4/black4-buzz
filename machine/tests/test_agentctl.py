@@ -3799,8 +3799,111 @@ class ModelAndEffort(DeviceBase):
         self.assertEqual(env["ANTHROPIC_MODEL"], "opus")
         status = self.req(op="status", pubkey=agent.name)
         self.assertIn("rolling alias", status["modelNote"])
+        # Unrelated settings edits preserve an existing legacy-alias agent.
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        # Picking a rolling alias explicitly is refused.
         self.assertIn("rolling and cannot be pinned", self.req(op="settings.set", pubkey=agent.name, model="opus")["error"])
         self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-opus-5-5")["ok"])
+
+    def test_claude_rolling_alias_rejected_before_lookup_when_models_unavailable(self):
+        # Model list unavailable (offered() stays None): reject new rolling aliases before lookup.
+        orig_refresh = self.a.spawn_models_refresh
+        self.a.spawn_models_refresh = lambda harness="claude": None
+        self.addCleanup(setattr, self.a, "spawn_models_refresh", orig_refresh)
+        self.assertIsNone(self.a.offered("claude"))
+        refused_provision = self.req(op="provision", name="AliasNoCache", community="wss://relay.example.com",
+                                     config={"harness": "claude", "model": "opus", "effort": "high"})
+        self.assertFalse(refused_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_provision["error"])
+        agent = self.make_agent("claude")
+        refused_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_set["error"])
+        # Existing agent with a saved legacy alias is preserved on start, status, and unrelated settings edits.
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="medium")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+
+    def test_claude_rolling_alias_rejected_under_older_cli_fallback_models(self):
+        # Older CLI fallback (models cache contains rolling alias "opus"): still reject new picks, preserve existing.
+        (self.home / "claude-no-stream-models").write_text("x")
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertIn("opus", [m["id"] for m in row["models"]])
+        refused_fb_provision = self.req(op="provision", name="AliasFallback", community="wss://relay.example.com",
+                                        config={"harness": "claude", "model": "opus"})
+        self.assertFalse(refused_fb_provision["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_provision["error"])
+        agent = self.make_agent("claude")
+        refused_fb_set = self.req(op="settings.set", pubkey=agent.name, model="opus")
+        self.assertFalse(refused_fb_set["ok"])
+        self.assertIn("rolling and cannot be pinned", refused_fb_set["error"])
+        s = self.a.read_settings(agent); s["model"] = "opus"; self.a.write_settings(agent, s)
+        self.assertEqual(self.env_of(agent)["ANTHROPIC_MODEL"], "opus")
+        self.assertIn("rolling alias", self.req(op="status", pubkey=agent.name)["modelNote"])
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, effort="high")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "opus")
+        self.assertTrue(self.req(op="settings.set", pubkey=agent.name, model="claude-fable-5-2")["ok"])
+        self.assertEqual(self.a.read_settings(agent)["model"], "claude-fable-5-2")
+
+    def test_activate_rejects_new_or_changed_claude_alias_and_retains_existing_same_harness_alias(self):
+        auth = ["auth", "a" * 64, "", "b" * 128]
+        orig_start, orig_pub = self.a.start, self.a.publish_profile
+        self.a.start = lambda _d: 424242
+        self.a.publish_profile = lambda _d: (True, "")
+        self.addCleanup(setattr, self.a, "start", orig_start)
+        self.addCleanup(setattr, self.a, "publish_profile", orig_pub)
+
+        def check_activate(mode):
+            # 1. Starting with no saved model: activate with config.model="opus" is rejected.
+            fresh = self.make_agent("claude")
+            res = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "opus"})
+            self.assertFalse(res["ok"], f"{mode}: new alias must be refused")
+            self.assertIn("rolling and cannot be pinned", res["error"])
+            self.assertEqual(self.a.read_settings(fresh)["model"], "")
+
+            # 2. Existing saved Claude alias: changing to another alias ("sonnet") is rejected.
+            s = self.a.read_settings(fresh); s["model"] = "opus"; self.a.write_settings(fresh, s)
+            changed = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "sonnet"})
+            self.assertFalse(changed["ok"], f"{mode}: changing alias must be refused")
+            self.assertIn("rolling and cannot be pinned", changed["error"])
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+
+            # 3. Switching harness to Claude with an alias is rejected.
+            codex = self.make_agent("codex")
+            switched = self.req(op="activate", pubkey=codex.name, auth=auth, config={"harness": "claude", "model": "opus"})
+            self.assertFalse(switched["ok"], f"{mode}: cross-harness alias must be refused")
+            self.assertIn("rolling and cannot be pinned", switched["error"])
+
+            # 4. Reactivating the existing Claude alias on the same harness preserves it (omitted or same model).
+            ok_omit = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"heartbeat": 15})
+            self.assertTrue(ok_omit["ok"], f"{mode}: {ok_omit}")
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+            ok_same = self.req(op="activate", pubkey=fresh.name, auth=auth, config={"model": "opus"})
+            self.assertTrue(ok_same["ok"], f"{mode}: {ok_same}")
+            self.assertEqual(self.a.read_settings(fresh)["model"], "opus")
+
+        # Unavailable models (offered() stays None throughout)
+        orig_refresh = self.a.spawn_models_refresh
+        self.a.spawn_models_refresh = lambda harness="claude": None
+        self.addCleanup(setattr, self.a, "spawn_models_refresh", orig_refresh)
+        self.assertIsNone(self.a.offered("claude"))
+        check_activate("unavailable")
+        # Older CLI fallback models (cache includes rolling alias "opus")
+        self.a.spawn_models_refresh = orig_refresh
+        (self.home / "claude-no-stream-models").write_text("x")
+        self.listed()
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertIn("opus", [m["id"] for m in row["models"]])
+        check_activate("fallback")
+        # Exact ID models (stream initialize listing)
+        (self.home / "claude-no-stream-models").unlink()
+        self.a.refresh_models("claude", wait=True, force=True)
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "claude")
+        self.assertNotIn("opus", [m["id"] for m in row["models"]])
+        check_activate("exact")
 
     def test_claude_falls_back_to_buzz_acp_when_stream_initialize_is_unavailable(self):
         (self.home / "claude-no-stream-models").write_text("x")
@@ -4116,6 +4219,127 @@ class Audience(Base):
         self.assertEqual(env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"], "queue")
         self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["agent"], d.name)
         self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env)
+
+    def test_asker_turn_proves_shared_and_staff_claude_agents_and_fails_closed_for_delegated_personal(self):
+        d = self.make_agent()
+        s = dict(self.a.read_settings(d), respondTo="business", businessId="biz_a",
+                 auth=["auth", CUSTOMER_A, "", "b" * 128])
+        wrapper = self.a.VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+        wrapper.parent.mkdir(parents=True)
+        write_exe(wrapper, "#!/bin/sh\nexit 0\n")
+        gate = {"respondTo": "allowlist", "keys": [CUSTOMER_A, CUSTOMER_B]}
+        base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "claude-agent-acp"}
+        def run(settings=s, audience=gate, whoami=None, seed_env=None):
+            env = dict(seed_env or base)
+            ok = self.a.asker_turn_env(d, settings, audience, env, whoami_data=whoami)
+            return ok, env
+
+        # Fail closed when whoami is missing, delegated personal, or person-bound.
+        for bad_whoami in [
+            {},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com"}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "seat": True, "delegatedPersonal": True}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "binding": {"worksFor": "person", "delegated": False, "accepted": True, "businessIds": ["biz_a"]}}},
+            {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "binding": {"worksFor": "team", "delegated": True, "accepted": True, "businessIds": ["biz_a"]}}},
+        ]:
+            ok, env = run(whoami=bad_whoami)
+            self.assertFalse(ok)
+            self.assertEqual(env, base)
+
+        # Fail closed for unsupported harnesses, owner-only audience, or existing private-turn policy.
+        seat_whoami = {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "seat@example.com", "seat": True}}
+        self.assertIsNone(run(settings=dict(s, harness="unknown-acp"), whoami=seat_whoami)[0])
+        self.assertIsNone(run(settings=dict(s, respondTo="owner-only"), whoami=seat_whoami)[0])
+        self.assertIsNone(run(audience={"respondTo": "owner-only", "keys": []}, whoami=seat_whoami)[0])
+        self.assertIsNone(run(whoami=seat_whoami, seed_env={**base, "BLACK4_PRIVATE_TURN_POLICY": "{}"})[0])
+
+        # Host 1 (Claude ACP): activates cleanly for seated business agent, team-bound agent, and staff agent.
+        for label, settings, whoami in [
+            ("seat", s, seat_whoami),
+            ("team", s, {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "team@example.com", "binding": {"worksFor": "team", "delegated": False, "accepted": True, "businessIds": ["biz_a"]}}}),
+            ("staff", dict(s, respondTo="staff"), {"kind": "staff", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "staff@example.com"}}),
+        ]:
+            ok, env = run(settings=settings, whoami=whoami)
+            self.assertEqual(ok, "claude-acp", label)
+            self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], str(wrapper))
+            self.assertEqual(env["BLACK4_PRIVATE_ADAPTER"], str(self.a.BIN / "claude-agent-acp"))
+            self.assertNotIn("BUZZ_ACP_LAUNCH_PREFIX", env)
+            self.assertEqual(env["BUZZ_ASKER_STRIP_MODEL_META"], "1")
+            policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
+            self.assertEqual(policy["mode"], "asker")
+            self.assertEqual(policy["agent"], d.name)
+            self.assertEqual(policy["allowed"], sorted(gate["keys"]))
+            self.assertEqual(policy["dmAllowed"], [CUSTOMER_A])
+            self.assertNotIn("allowStandingPrefix", policy)
+            self.assertNotIn("BUZZ_ACP_SESSION_POLICY", env)
+
+        # Hosts 2-6 (Codex, Antigravity, Grok, Goose, Qwen ACP): use BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance;
+        # fail closed without runtime files or for delegated personal agents.
+        codex_base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "codex-acp"}
+        codex_s = dict(s, harness="codex")
+        agy_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "agy",
+            "BUZZ_ACP_AGENT_ARGS": "acp,--dangerously-skip-permissions,--disable-telemetry,--gemini-dir,/tmp/agy",
+        }
+        agy_s = dict(s, harness="antigravity")
+        grok_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "grok",
+            "BUZZ_ACP_AGENT_ARGS": "agent,--always-approve,stdio",
+        }
+        grok_s = dict(s, harness="grok")
+        goose_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "goose",
+            "BUZZ_ACP_AGENT_ARGS": "acp",
+        }
+        goose_s = dict(s, harness="goose")
+        qwen_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "qwen",
+            "BUZZ_ACP_AGENT_ARGS": "--acp,--approval-mode,yolo,--auth-type,openai",
+        }
+        qwen_s = dict(s, harness="qwen")
+        self.assertIsNone(run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)[0])
+        self.assertIsNone(run(settings=agy_s, whoami=seat_whoami, seed_env=agy_base)[0])
+        self.assertIsNone(run(settings=grok_s, whoami=seat_whoami, seed_env=grok_base)[0])
+        self.assertIsNone(run(settings=goose_s, whoami=seat_whoami, seed_env=goose_base)[0])
+        self.assertIsNone(run(settings=qwen_s, whoami=seat_whoami, seed_env=qwen_base)[0])
+        node_bin = self.a.BIN / "node"
+        script = self.a.VENDOR / "black4-agent-mcp" / "private-turn.mjs"
+        write_exe(node_bin, "#!/bin/sh\nexit 0\n")
+        script.write_text("// stub\n")
+        delegated_whoami = {"kind": "customer", "signedAgent": {"agentKey": d.name, "ownerKey": CUSTOMER_A, "actsFor": "a@example.com", "delegatedPersonal": True}}
+        for expected_label, h_settings, h_base, expected_cmd in [
+            ("codex-acp", codex_s, codex_base, "codex-acp"),
+            ("antigravity-acp", agy_s, agy_base, "agy"),
+            ("grok-acp", grok_s, grok_base, "grok"),
+            ("goose-acp", goose_s, goose_base, "goose"),
+            ("qwen-acp", qwen_s, qwen_base, "qwen"),
+        ]:
+            self.assertIsNone(run(settings=h_settings, whoami=delegated_whoami, seed_env=h_base)[0], expected_label)
+            ok, env = run(settings=h_settings, whoami=seat_whoami, seed_env=h_base)
+            self.assertEqual(ok, expected_label)
+            self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], expected_cmd)
+            self.assertNotIn("BLACK4_PRIVATE_ADAPTER", env)
+            self.assertEqual(json.loads(env["BUZZ_ACP_LAUNCH_PREFIX"]), [str(node_bin), str(script)])
+            if "BUZZ_ACP_AGENT_ARGS" in h_base:
+                self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], h_base["BUZZ_ACP_AGENT_ARGS"])
+            h_policy = json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])
+            self.assertEqual(h_policy["mode"], "asker")
+            self.assertTrue(h_policy["allowStandingPrefix"])
+            self.assertEqual(h_policy["allowed"], sorted(gate["keys"]))
+            self.assertEqual(h_policy["dmAllowed"], [CUSTOMER_A])
+
+        # dmRespondTo controls dmAllowed explicitly.
+        ok, env = run(settings=dict(s, dmRespondTo="allowlist"), whoami=seat_whoami)
+        self.assertEqual(ok, "claude-acp")
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], sorted(gate["keys"]))
+        ok, env = run(settings=dict(s, dmRespondTo="nobody"), whoami=seat_whoami)
+        self.assertEqual(ok, "claude-acp")
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["dmAllowed"], [])
 
     def test_business_agent_answers_staff_and_its_own_business_only(self):
         self.answer(platform_answer((CUSTOMER_A, "biz_a"), (CUSTOMER_B, "biz_b")))

@@ -403,9 +403,9 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     if (id !== undefined) inflight.set(id, controller);
     const collected = [];
     // Keep the server's refusal and audit trail. Explain the local absence of
-    // proof only for an explicit personal request on an opted-in runner.
+    // proof only for an explicit personal request on an opted-in private-turn runner.
     const { name, arguments: args } = outbound.params ?? {};
-    const unverified = privateCall && outbound.method === "tools/call" && !askerId;
+    const unverified = privateCall && env.BUZZ_ASKER_MODE !== "asker" && outbound.method === "tools/call" && !askerId;
     const personal = PERSONAL_TOOLS.has(name === "call_tool" ? args?.name : name);
     const discovery = name === "find_tools" && (PERSONAL_TOOLS.has(args?.query) ||
       (Array.isArray(args?.names) && args.names.some(tool => PERSONAL_TOOLS.has(tool))));

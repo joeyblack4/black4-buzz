@@ -686,13 +686,14 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
   let unsupportedUntil = 0;
 
   // `optional`: an address an older Black 4 may lack while it has the others, so its 404 says nothing about them.
-  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false } = {}) => {
-    if (typeof request !== "function" || !session || now() < unsupportedUntil) return null;
+  // `force`: bypasses any cached ETag and 404 backoff (e.g. explicit user-initiated bootstrap retry).
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false, force = false } = {}) => {
+    if (typeof request !== "function" || !session || (!force && now() < unsupportedUntil)) return null;
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
       throw Object.assign(new Error(error.message), { code: error?.code === "offline" ? "offline" : "signin" });
     }
-    const cached = cache.get(path);
+    const cached = force ? null : cache.get(path);
     const headers = {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,
@@ -703,7 +704,7 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
       throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional });
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional, force });
     if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
     if (response.status === 404) { if (!optional) unsupportedUntil = now() + BACKOFF_MS; return null; }
     if (response.status === 304 && cached) return { data: cached.data, notModified: true };
@@ -712,6 +713,7 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
       try { parsed = JSON.parse(response.body || "{}"); } catch {}
       throw Object.assign(new Error(parsed?.error || `Black 4 answered HTTP ${response.status}.`), { code: parsed?.code || `http_${response.status}`, status: response.status });
     }
+    if (force) unsupportedUntil = 0;
     const data = JSON.parse(response.body || "null");
     const etag = headerOf(response, "etag");
     if (etag) {
@@ -2336,7 +2338,7 @@ export function apply(ctx) {
       let bootstrapped = false;
       let outdated = false;
       try {
-        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
+        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS, force: true });
         if (boot?.data && typeof boot.data === "object") {
           const me = boot.data.viewer?.data ?? boot.data.viewer;
           if (me && typeof me === "object") {
@@ -2419,6 +2421,44 @@ export function apply(ctx) {
     generation += 1;
     starting = false;
     start();
+  };
+
+  // Retries bootstrap in place when initial bootstrap failed after connect
+  // (leaving a connected account without server screens) without tearing down
+  // active MCP tools or sessions; falls back to reconnect() if disconnected.
+  let bootRetrying = null;
+  const retryBootstrap = () => {
+    if (stopped) return Promise.resolve(false);
+    if (state.status !== "connected") {
+      reconnect();
+      return Promise.resolve(false);
+    }
+    if (bootRetrying) return bootRetrying;
+    const attempt = generation;
+    const run = (async () => {
+      try {
+        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS, force: true });
+        if (attempt !== generation || stopped || state.status !== "connected") return false;
+        if (!boot?.data || typeof boot.data !== "object") return false;
+        const me = boot.data.viewer?.data ?? boot.data.viewer;
+        if (!me || typeof me !== "object") return false;
+        const nextAccount = accountFromViewer(me, boot.data.screens);
+        const businessesAnswer = boot.data.businesses?.data ?? boot.data.businesses;
+        const rows = businessesAnswer?.businesses;
+        if (Array.isArray(rows)) seedListBusinesses(attempt, businessesAnswer);
+        if (boot.data.reviewQueue?.kind === "black4_review_queue") noteQueue(boot.data.reviewQueue);
+        update({
+          account: nextAccount,
+          outdated: coreOutdated(boot.data.plugin),
+          ...(Array.isArray(rows) ? { businesses: rows } : {}),
+        });
+        return hasServerScreens(nextAccount);
+      } catch {
+        return false;
+      }
+    })().finally(() => { if (bootRetrying === run) bootRetrying = null; });
+    bootRetrying = run;
+    return run;
   };
 
   /** Settings → Black 4 → Sign in: the device sign-in, then connect and link. */
@@ -2803,7 +2843,7 @@ export function apply(ctx) {
         // A key removed on the You screen may be this Buzz's own: Settings says so at once.
         keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
-        sections, lookup: reflected, account, call, reconnect: () => reconnect(),
+        sections, lookup: reflected, account, call, reconnect: () => reconnect(), retryBootstrap: () => retryBootstrap(),
         // Whoever posted a question from Google hears the person's answer, on this computer or on a Black 4 machine.
         hosted: teams, reportWake: (error) => console.warn("[black4]", String(error?.message ?? error).slice(0, 200)),
         bridgeStatus: () => state.status,
@@ -38351,7 +38391,7 @@ export function workspaceBusinesses(rows, account, origin) {
 const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
 
 /** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
-export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, retryScreens = renew, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -38386,10 +38426,28 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person) && Object.keys(person.screens).some(id => workspaceCanSee(person, id));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    const missingScreens = Boolean(person) && !hasServerScreens(person);
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(biz => workspaceCanSee(person, biz));
+    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [] };
     emit();
-    if (!member) return;
+    if (!member) {
+      if (force && missingScreens) {
+        state = { ...state, retrying: true };
+        emit();
+        const done = () => {
+          if (id === epoch && !stopped && state.retrying) {
+            state = { ...state, retrying: false };
+            emit();
+          }
+        };
+        try {
+          void Promise.resolve(retryScreens()).then(done, done);
+        } catch {
+          done();
+        }
+      }
+      return;
+    }
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
@@ -38605,7 +38663,7 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect, retryScreens: options.retryBootstrap ?? options.reconnect,
     busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
@@ -38616,7 +38674,7 @@ export function installWorkspace(ctx, options) {
     const name = business?.name?.trim();
     return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
-  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
+  const workspaceHeading = s => limited(s) || s.missingScreens ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -38987,7 +39045,7 @@ export function installWorkspace(ctx, options) {
   function Card({ Row, target: conversation, open }) {
     const s = useScope();
     const rosterReady = () => {
-      if (!s.account || (!s.current && !limited(s))) return false;
+      if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
       if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
@@ -39001,13 +39059,20 @@ export function installWorkspace(ctx, options) {
       const union = screenUnionViews(s.account);
       return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
+    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
+      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
+      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
+    // Missing server screens (e.g. bootstrap failed transiently after connect): keep
+    // access closed and offer a single entry to the Workspace retry screen.
+    if (s.missingScreens) {
+      return h(React.Fragment, null,
+        h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
+        pageRow("guide", "How it works", "list"));
+    }
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
     if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
       choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
-    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
-      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
-      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
       limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
@@ -39182,7 +39247,7 @@ export function installWorkspace(ctx, options) {
       : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
@@ -39229,7 +39294,8 @@ export function installWorkspace(ctx, options) {
       }
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
-      h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
+      h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })
+        : s.missingScreens ? h(ui.Failure, { message: "Could not load your Black 4 screens.", retry: scope.reload })
         : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })
         : s.choices.length ? h(BusinessPicker, { s })
         : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
@@ -39402,7 +39468,7 @@ export function installWorkspace(ctx, options) {
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
-      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = choice?.name || (s.missingScreens ? "Screens unavailable" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

@@ -249,7 +249,7 @@ export function workspaceBusinesses(rows, account, origin) {
 const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
 
 /** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
-export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, retryScreens = renew, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -284,10 +284,28 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person) && Object.keys(person.screens).some(id => workspaceCanSee(person, id));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    const missingScreens = Boolean(person) && !hasServerScreens(person);
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(biz => workspaceCanSee(person, biz));
+    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [] };
     emit();
-    if (!member) return;
+    if (!member) {
+      if (force && missingScreens) {
+        state = { ...state, retrying: true };
+        emit();
+        const done = () => {
+          if (id === epoch && !stopped && state.retrying) {
+            state = { ...state, retrying: false };
+            emit();
+          }
+        };
+        try {
+          void Promise.resolve(retryScreens()).then(done, done);
+        } catch {
+          done();
+        }
+      }
+      return;
+    }
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
@@ -503,7 +521,7 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect, retryScreens: options.retryBootstrap ?? options.reconnect,
     busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
@@ -514,7 +532,7 @@ export function installWorkspace(ctx, options) {
     const name = business?.name?.trim();
     return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
-  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
+  const workspaceHeading = s => limited(s) || s.missingScreens ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -885,7 +903,7 @@ export function installWorkspace(ctx, options) {
   function Card({ Row, target: conversation, open }) {
     const s = useScope();
     const rosterReady = () => {
-      if (!s.account || (!s.current && !limited(s))) return false;
+      if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
       if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
@@ -899,13 +917,20 @@ export function installWorkspace(ctx, options) {
       const union = screenUnionViews(s.account);
       return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
+    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
+      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
+      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
+    // Missing server screens (e.g. bootstrap failed transiently after connect): keep
+    // access closed and offer a single entry to the Workspace retry screen.
+    if (s.missingScreens) {
+      return h(React.Fragment, null,
+        h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
+        pageRow("guide", "How it works", "list"));
+    }
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
     if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
       choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
-    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
-      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
-      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
       limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
@@ -1080,7 +1105,7 @@ export function installWorkspace(ctx, options) {
       : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
@@ -1127,7 +1152,8 @@ export function installWorkspace(ctx, options) {
       }
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
-      h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
+      h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })
+        : s.missingScreens ? h(ui.Failure, { message: "Could not load your Black 4 screens.", retry: scope.reload })
         : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })
         : s.choices.length ? h(BusinessPicker, { s })
         : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
@@ -1300,7 +1326,7 @@ export function installWorkspace(ctx, options) {
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
-      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = choice?.name || (s.missingScreens ? "Screens unavailable" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

@@ -2321,3 +2321,96 @@ test("a collapsed group preview keeps its individual Undo available", async (t) 
   await pass(t);
   assert.deepEqual(g.sent(), []);
 });
+
+test("waiting reviews search narrows To decide and Not finished, clears picks, and offers Clear search", async (t) => {
+  const a = await app(t, {
+    stateful: true,
+    queue: (value) => ({
+      ...value,
+      total: 40,
+      listed: 3,
+      truncated: true,
+      blocked: [{ decisionId: "d_blocked", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", title: "Publish spring banner", waitingOn: "Storefront helper", age: "2d" }],
+      blockedTotal: 1,
+    }),
+  });
+  const draw = () => a.page();
+  let view = await settled(draw);
+  const searchInput = (tree) => a.find(tree, (node) => node.type === "input" && node.props?.type === "search" && node.props?.["aria-label"] === "Search waiting reviews");
+  assert.ok(searchInput(view), "search field appears above the waiting list");
+  // Pick a decision, then search: selection clears so hidden items are never approved by mistake.
+  const box = a.find(view, (node) => node.props?.role === "checkbox" && /Change hero/.test(node.props["aria-label"] ?? ""));
+  assert.ok(box);
+  box.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  view = await settled(draw);
+  assert.ok(a.button(view, "Approve 1"));
+  searchInput(view).props.onChange({ target: { value: "price" } });
+  view = await settled(draw);
+  assert.equal(a.button(view, "Approve 1"), null, "searching clears ticked selections");
+  assert.match(a.label(view), /Change price/);
+  assert.doesNotMatch(a.label(view), /Change hero/);
+  assert.match(a.label(view), /Searching the first 3 of 40 waiting decisions\./);
+  // Empty search state offers Clear search.
+  searchInput(view).props.onChange({ target: { value: "no-such-review" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "no-such-review"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Change hero.*Change price/);
+  // Follow-up ("Not finished") list also responds to the same search field.
+  a.button(view, /Not finished/).props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+  searchInput(view).props.onChange({ target: { value: "elsewhere" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "elsewhere"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+});
+
+test("copying a review link copies the canonical URL in both the full item and inline card, and handles clipboard errors", async (t) => {
+  const prevClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, "clipboard");
+  const copied = [];
+  let failCopy = false;
+  Object.defineProperty(globalThis.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (value) => {
+        if (failCopy) throw new Error("denied");
+        copied.push(value);
+      },
+    },
+  });
+  t.after(() => {
+    if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
+    else delete globalThis.navigator.clipboard;
+  });
+  const a = await app(t, { stateful: true });
+  clock(t);
+  // Full Reviews item header Copy review link button.
+  const drawPage = () => a.page();
+  let view = await settled(drawPage);
+  const copyBtn = a.button(view, "Copy review link");
+  assert.ok(copyBtn, "full review item offers Copy review link");
+  await copyBtn.props.onClick();
+  view = await settled(drawPage);
+  assert.deepEqual(copied, ["https://app.black4.ai/r/rv_bakery?v=1&item=hero"]);
+  assert.ok(a.button(view, "Review link copied"), "button confirms copy");
+  t.mock.timers.tick(2100);
+  view = await settled(drawPage);
+  assert.ok(a.button(view, "Copy review link"), "label resets after 2 seconds");
+  // Inline review card Copy review link button.
+  const drawCard = await cards(a, LINK);
+  const inlineBtn = a.button(drawCard(), "Copy review link");
+  assert.ok(inlineBtn, "inline review card offers Copy review link");
+  await inlineBtn.props.onClick();
+  assert.equal(copied.at(-1), "https://app.black4.ai/r/rv_bakery?v=1&item=hero");
+  // Clipboard failure does not claim copied or throw.
+  failCopy = true;
+  const before = copied.length;
+  await a.button(await settled(drawPage), "Copy review link").props.onClick();
+  view = await settled(drawPage);
+  assert.equal(copied.length, before);
+  assert.ok(a.button(view, "Copy review link"), "failed copy does not show copied confirmation");
+});

@@ -74,20 +74,21 @@ test("customer and search terms combine across names, jobs, states and versions"
   assert.deepEqual(matchingChanges(rows, { query: "" }), rows);
 });
 
-test("a no ends this version and links to the person and time of the refusal", () => {
+test("rejection is final and retrying requires a new Review", () => {
   const row = change("discount-2");
-  assert.equal(row.status.label, "Declined");
+  assert.equal(row.status.label, "Rejected");
   assert.equal(row.approval, null);
-  assert.match(row.outcome, /Nothing was sent.*final/);
+  assert.equal(row.outcome, "Nothing was sent. This decision is final. Trying again needs a new Review.");
   assert.deepEqual([row.review.id, row.revision, row.review.role, row.review.person, row.review.time],
-    ["tote-offer", "Version 2", "Declined by", "Mina Reed", "8:20 AM"]);
+    ["tote-offer", "Version 2", "Rejected by", "Mina Reed", "8:20 AM"]);
   assert.equal(row.review.approved, false);
-  assert.equal(adaptChange({ ...record("discount-2"), version: 3 }).review, null);
+  assert.equal(adaptChange({ ...record("discount-2"), reviewId: "new-offer" }).review, null);
 });
 
 test("change this opens the Review and leaves the next version with the agent", () => {
   const row = change("delivery-3");
-  assert.equal(row.status.label, "Changes requested");
+  assert.deepEqual(row.status, { label: "Changes asked", tone: "moving" });
+  assert.equal(row.review.tone, "moving");
   assert.equal(row.approval, null);
   assert.match(row.outcome, /June Bell asked for changes.*Nothing was sent.*Scout.*next version/);
   assert.deepEqual([row.review.id, row.revision, row.review.person, row.review.time],

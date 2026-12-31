@@ -7,10 +7,10 @@ function reviewFor(decision, reviewId, agent) {
     case "yes":
       return { ...details, label: "Approved", role: "Approved by", tone: "good", approved: true };
     case "no":
-      return { ...details, label: "Declined", role: "Declined by", tone: "off", approved: false,
-        outcome: "Nothing was sent. This decision is final for this version." };
+      return { ...details, label: "Rejected", role: "Rejected by", tone: "off", approved: false,
+        outcome: "Nothing was sent. This decision is final. Trying again needs a new Review." };
     case "change this":
-      return { ...details, label: "Changes requested", role: "Reviewer", tone: "attention", approved: false,
+      return { ...details, label: "Changes asked", role: "Reviewer", tone: "moving", approved: false,
         outcome: decision.person + " asked for changes. Nothing was sent. " +
           (agent || "The agent") + " needs to prepare the next version." };
     default:

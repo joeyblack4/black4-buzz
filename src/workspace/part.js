@@ -14,36 +14,86 @@ function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
 
-// Only claim canonical business links. Query parameters can identify an item,
-// never supply its title, content, visibility or an editing action.
+// Only claim canonical business links and verified legacy bookmarks. Query parameters
+// can identify an item, never supply its title, content, visibility or an editing action.
 export function workspaceChatTarget(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.origin !== BLACK4_PANEL_ORIGIN || url.username || url.password || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, "") || "/";
   const keys = [...url.searchParams.keys()].sort().join(",");
   const valid = ref => !!ref && ref.trim() === ref && ref.length <= 1024 && !/[\\\x00-\x1f\x7f\uFFFD]/.test(ref);
+  const validBiz = ref => valid(ref) && !ref.includes("/");
+  const singleBizQuery = () => {
+    if (keys !== "businessId" && keys !== "business") return null;
+    const business = url.searchParams.get(keys);
+    return validBiz(business) ? business : null;
+  };
   const context = contextUrlParse(url.href);
-  if (context && /^\/businesses\/[^/]+\/context$/.test(url.pathname)) {
+  if (context && /^\/businesses\/[^/]+\/(?:context|brain)$/.test(path)) {
     const business = context.businessId;
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "context", business };
     const doc = url.searchParams.get("doc");
     return keys === "doc" && valid(doc) ? { tab: "context", business, doc } : null;
   }
-  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap\/?$/.exec(url.pathname);
+  if (context && path === "/context") {
+    const bizKey = url.searchParams.has("business") ? "business" : url.searchParams.has("businessId") ? "businessId" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "context", business };
+    const doc = url.searchParams.get("doc");
+    const expected = [bizKey, "doc"].sort().join(",");
+    return keys === expected && valid(doc) ? { tab: "context", business, doc } : null;
+  }
+  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
     try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "jobs", business };
     const item = url.searchParams.get("item");
     return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
   }
-  if (url.searchParams.size !== 2) return null;
+  const settings = /^\/businesses\/([^/]+)\/settings$/.exec(path);
+  if (settings) {
+    let business;
+    try { business = decodeURIComponent(settings[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "company", business } : null;
+  }
+  if (path === "/integrations") {
+    const bizKey = url.searchParams.has("businessId") ? "businessId" : url.searchParams.has("business") ? "business" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "tools", business };
+    const tool = url.searchParams.get("connection");
+    const expected = [bizKey, "connection"].sort().join(",");
+    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+  }
+  if (path === "/data" || path === "/data/sources") {
+    const business = singleBizQuery();
+    return business ? { tab: "data", business } : null;
+  }
   const work = workMatchUrl(url.href);
-  if (keys !== "item,zoom" || !valid(work?.businessId) || work.businessId.includes("/")) return null;
-  if (!valid(work.params.job ?? work.params.goal)) return null;
-  return { tab: work.tab, business: work.businessId, ...work.params };
+  if (!work || !validBiz(work.businessId)) return null;
+  if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (work.params.job && !valid(work.params.job)) return null;
+    return { tab: work.tab, business, ...work.params };
+  }
+  if (/^\/businesses\/[^/]+\/skills$/.test(path)) {
+    return !url.search ? { tab: "jobs", business: work.businessId, view: "skills" } : null;
+  }
+  if (keys === "zoom" && !work.params.job && !work.params.goal) {
+    return { tab: work.tab, business: work.businessId };
+  }
+  if (keys === "item,zoom" && valid(work.params.job ?? work.params.goal)) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  return null;
 }
 
 // Resolve thread destinations only from the signed-in business directory.
@@ -1213,11 +1263,15 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { context: "Context", home: "Goal", jobs: "Job" };
+    const labels = { context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
+      : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
+      : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
     ctx.conversation.registerLink?.({ ...reference,
-      component: ({ url }) => h(ui.LinkChip, { label: labels[workspaceChatTarget(url)?.tab] ?? "Black 4" }) });
+      component: ({ url }) => h(ui.LinkChip, { label: linkLabel(workspaceChatTarget(url)) }) });
     const openCard = (url, open) => {
       // The host's default opener reuses the thread's own tab in Activity.
       // Use it only when there is no conversation to put beside the card.
@@ -1280,7 +1334,7 @@ export function installWorkspace(ctx, options) {
         } else void load();
         return () => { active = false; observer?.disconnect(); };
       }, [s, choice, url, viewer, title]);
-      return h("span", { ref: marker }, title || labels[ref.tab]);
+      return h("span", { ref: marker }, title || linkLabel(ref));
     }
     // Buzz clips link previews to a fixed rail. Its SmallCard reserves one
     // line each for title and caption, even while a document is loading.
@@ -1320,13 +1374,14 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
+      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      if (hasRichCard && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
       const choice = s.choices.find(b => b.businessId === ref.business);
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
-      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
+      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
       const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {

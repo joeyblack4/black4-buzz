@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { drawn } from "./drawn.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "b4-6d-write-"));
 const copy = join(temp, "plugin.mjs");
@@ -258,4 +259,168 @@ test("6d: viewers without context:edit never see New document and cannot open cr
   const text = collectText(tree);
   assert.doesNotMatch(text, /New document/);
   assert.doesNotMatch(text, /Create document/);
+});
+
+test("6d: wide screen keeps unsaved draft open and asks to save or cancel before switching rows or starting New document", async () => {
+  const docs = new Map([
+    ["context/returns.md", {
+      id: "doc-existing",
+      businessId: "meadow",
+      path: "context/returns.md",
+      title: "Returns policy",
+      body: "Original returns body.",
+      revision: 1,
+      audience: "customer",
+      contextMetadata: { group: "Operations & rules" },
+      updatedAt: "2026-12-31T09:50:00Z",
+    }],
+  ]);
+  let saveCalls = 0;
+  const store = contextStore(async (name, args) => {
+    if (name === "list_businesses") return { businesses: [{ businessId: "meadow", name: "Meadow" }] };
+    if (name === "get_business_context") return { businessId: "meadow", documents: [...docs.values()] };
+    if (name === "get_context_document") return docs.get(args.path);
+    if (name === "get_context_history") return { revisions: [] };
+    if (name === "save_context_document") {
+      saveCalls += 1;
+      const existing = docs.get(args.path);
+      const saved = {
+        id: existing?.id ?? "doc-new",
+        businessId: args.businessId,
+        path: args.path,
+        title: args.title ?? existing?.title ?? args.path,
+        body: args.body,
+        revision: (existing?.revision ?? 0) + 1,
+        audience: args.audience ?? "customer",
+        contextMetadata: args.contextMetadata ?? {},
+        updatedAt: "2026-12-31T10:00:00Z",
+      };
+      docs.set(saved.path, saved);
+      return saved;
+    }
+    return {};
+  });
+  await store.loadBusinesses();
+  await store.loadBusiness("meadow");
+
+  const withReducer = (r) => ({
+    ...r,
+    useReducer: (fn, init) => {
+      const [v, set] = r.useState(init);
+      return [v, (a) => set((prev) => fn(prev, a))];
+    },
+  });
+  const screen = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false },
+  );
+  await screen.text();
+
+  // 1. Create mode: type title + body, then try clicking another document row -> draft stays open with warning
+  await screen.click("New document");
+  await screen.type("Title", "Shipping SLA");
+  await screen.type("Document content", "Ships within 24 hours.");
+  const clickRow = async (label) => {
+    const nodes = await screen.settle();
+    const row = nodes.find((n) => n.type === "button" && JSON.stringify(n).includes(label));
+    assert.ok(row, `row containing ${label}`);
+    await row.props.onClick({ stopPropagation() {} });
+  };
+  await clickRow("Returns policy");
+  const afterRowClick = await screen.text();
+  assert.match(afterRowClick, /Unsaved draft/);
+  assert.match(afterRowClick, /Save or cancel your draft before opening another document/);
+  assert.equal(saveCalls, 0, "no saves occurred when attempting to switch away from unsaved draft");
+  const nodesAfter = await screen.settle();
+  const titleBox = nodesAfter.find((n) => n.type === "input" && n.props?.value === "Shipping SLA");
+  const bodyBox = nodesAfter.find((n) => n.type === "textarea" && n.props?.value === "Ships within 24 hours.");
+  assert.ok(titleBox && bodyBox, "draft title and body remain intact inside the open editor");
+
+  // 2. Cancel explicitly closes create draft and allows opening Returns policy
+  await screen.click("Cancel");
+  await clickRow("Returns policy");
+  assert.match(await screen.text(), /Original returns body\./);
+
+  // 3. Edit mode: edit an existing doc, then click New document -> edit draft stays open with warning
+  await screen.click("Edit document");
+  await screen.type("Document content", "Edited returns body.");
+  await screen.click("New document");
+  const afterNewClick = await screen.text();
+  assert.match(afterNewClick, /Unsaved draft/);
+  assert.match(afterNewClick, /Save or cancel your draft before starting a new document/);
+  assert.equal(saveCalls, 0, "no saves occurred when New document was blocked by unsaved edit");
+  const editNodes = await screen.settle();
+  assert.ok(editNodes.find((n) => n.type === "textarea" && n.props?.value === "Edited returns body."), "unsaved edit remains intact");
+});
+
+test("6d: creating a doc then editing and saving rev 2 updates Saved notice to rev 2 and clears if revision drifts", async () => {
+  const docs = new Map();
+  const store = contextStore(async (name, args) => {
+    if (name === "list_businesses") return { businesses: [{ businessId: "meadow", name: "Meadow" }] };
+    if (name === "get_business_context") return { businessId: "meadow", documents: [...docs.values()] };
+    if (name === "get_context_document") return docs.get(args.path);
+    if (name === "get_context_history") return { revisions: [] };
+    if (name === "save_context_document") {
+      const existing = docs.get(args.path);
+      const saved = {
+        id: existing?.id ?? "doc-1",
+        businessId: args.businessId,
+        path: args.path,
+        title: args.title ?? existing?.title ?? args.path,
+        body: args.body,
+        revision: (existing?.revision ?? 0) + 1,
+        audience: args.audience ?? "customer",
+        contextMetadata: args.contextMetadata ?? existing?.contextMetadata ?? { group: "Additional context" },
+        updatedAt: "2026-12-31T10:02:00Z",
+      };
+      docs.set(saved.path, saved);
+      return saved;
+    }
+    return {};
+  });
+  await store.loadBusinesses();
+  await store.loadBusiness("meadow");
+
+  const withReducer = (r) => ({
+    ...r,
+    useReducer: (fn, init) => {
+      const [v, set] = r.useState(init);
+      return [v, (a) => set((prev) => fn(prev, a))];
+    },
+  });
+  const screen = drawn(
+    (react) => contextScreens(withReducer(react), store, { staff: false, canEdit: true, businessName: "Meadow" }).ContextWorkspace,
+    { businessId: "meadow", compact: false },
+  );
+  await screen.text();
+
+  // Create rev 1
+  await screen.click("New document");
+  await screen.type("Title", "Brand voice");
+  await screen.type("Document content", "First revision text.");
+  await screen.click("Create document");
+  const rev1Text = await screen.text();
+  assert.match(rev1Text, /First revision text\./);
+  assert.match(rev1Text, /Saved rev 1 to Meadow Context/);
+
+  // Edit and save rev 2 without leaving the page
+  await screen.click("Edit document");
+  await screen.type("Document content", "Second revision text.");
+  await screen.click("Save changes");
+  const rev2Text = await screen.text();
+  assert.match(rev2Text, /Second revision text\./);
+  assert.match(rev2Text, /Saved rev 2 to Meadow Context/);
+  assert.doesNotMatch(rev2Text, /Saved rev 1/);
+
+  // If the displayed revision later advances externally (rev 3), the stale rev 2 notice clears
+  docs.set("context/brand-voice.md", {
+    ...docs.get("context/brand-voice.md"),
+    body: "Third revision text.",
+    revision: 3,
+  });
+  await store.loadDocument("meadow", "context/brand-voice.md", { force: true });
+  const rev3Text = await screen.text();
+  assert.match(rev3Text, /Third revision text\./);
+  assert.doesNotMatch(rev3Text, /Saved rev 2/);
+  assert.doesNotMatch(rev3Text, /Saved rev 1/);
 });

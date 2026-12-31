@@ -25924,6 +25924,8 @@ function contextScreens(React, store, helpers = {}) {
     onCancel,
     onReloadLatest,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
   }) {
     const isCreate = !existingDoc;
     const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
@@ -26116,6 +26118,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const formBody = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         conflict
           ? h(ui.Notice, { title: "This document changed while you were editing" },
               h(ui.Stack, { gap: 2 },
@@ -26308,8 +26318,11 @@ function contextScreens(React, store, helpers = {}) {
     openTab,
     openExternal,
     onArchived,
+    onDocSaved,
     onEditRequested,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
     editRequestTick = 0,
     session,
   }) {
@@ -26373,15 +26386,24 @@ function contextScreens(React, store, helpers = {}) {
         businessId,
         existingDoc: doc,
         onUnsaved,
+        leaveWarning,
+        onDismissLeaveWarning,
         compact,
         onSaved: (saved) => {
           setEditing(false);
-          if (saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
+          onDocSaved?.(saved);
+          if (!onDocSaved && saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
         },
-        onCancel: () => setEditing(false),
+        onCancel: () => {
+          setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
+        },
         onReloadLatest: async () => {
           await store.loadDocument(businessId, doc.path, { force: true }).catch(() => {});
           setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
         },
       });
     }
@@ -26851,6 +26873,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const body = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { gap: 3 },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         copyStatus ? h(ui.QuietLine, { glyph: "link" }, copyStatus) : null,
         savedTo && tab === "document" && !archiving ? h(ui.QuietLine, { glyph: "circleCheck" }, savedTo) : null,
         archiving
@@ -27216,7 +27246,11 @@ function contextScreens(React, store, helpers = {}) {
     const [search, setSearch] = React.useState("");
     const [listCollapsed, setListCollapsed] = React.useState(false);
     const [editingDoc, setEditingDoc] = React.useState(false);
+    const [leaveWarning, setLeaveWarning] = React.useState(null);
     const [editRequestTick, setEditRequestTick] = React.useState(0);
+    React.useEffect(() => {
+      if (!editingDoc) setLeaveWarning(null);
+    }, [editingDoc]);
 
     React.useEffect(() => {
       if (!embedded || !requestedBusinessId) void store.loadBusinesses().catch(() => {});
@@ -27278,23 +27312,50 @@ function contextScreens(React, store, helpers = {}) {
       });
     }, [businessId], () => store.changed?.(businessId));
 
+    const guardUnsaved = (actionLabel, proceed) => {
+      if (editingDoc) {
+        setLeaveWarning(`Save or cancel your draft before ${actionLabel}.`);
+        return;
+      }
+      setLeaveWarning(null);
+      proceed();
+    };
+
     const switchBusiness = (nextId) => {
-      setSelectedBusinessId(nextId);
-      store.rememberBusiness(nextId);
-      setSelectedPath(null);
-      setSourceOpen(false);
-      setCreating(false);
+      if (nextId === selectedBusinessId) return;
+      guardUnsaved("switching businesses", () => {
+        setSelectedBusinessId(nextId);
+        store.rememberBusiness(nextId);
+        setSelectedPath(null);
+        setSourceOpen(false);
+        setCreating(false);
+      });
     };
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      setCreating(false);
-      setSourceOpen(true);
+      guardUnsaved("linking a folder", () => {
+        setCreating(false);
+        setSourceOpen(true);
+      });
     };
     const openCreate = () => {
       if (!canEdit) return;
-      setSourceOpen(false);
-      setCreating(true);
+      guardUnsaved("starting a new document", () => {
+        setSourceOpen(false);
+        setCreating(true);
+      });
+    };
+    const handleDocSaved = (saved) => {
+      const savedPath = saved?.path ?? null;
+      setCreating(false);
+      setEditingDoc(false);
+      setLeaveWarning(null);
+      if (savedPath) {
+        setLastSave({ path: savedPath, group: contextDocGroup(saved), revision: saved?.revision ?? null });
+        setSelectedPath(savedPath);
+        if (saved?.body == null) void store.loadDocument(businessId, savedPath, { force: true }).catch(() => {});
+      }
     };
 
     const refreshAll = () => {
@@ -27339,7 +27400,7 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setSourceOpen(false); setCreating(false); setSelectedPath(docPath); },
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
       openTab,
       showRecent: !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
       openExternal,
@@ -27369,23 +27430,22 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
+    const shownDoc = selectedPath ? store.docState(businessId, selectedPath)?.doc : null;
+    const savedNoticeMatches = Boolean(
+      lastSave
+      && lastSave.path === selectedPath
+      && (!lastSave.revision || !shownDoc?.revision || shownDoc.revision === lastSave.revision),
+    );
     const detailNode = creating && canEdit
       ? h(ContextDocEditor, {
           key: `create:${businessId}`,
           businessId,
           compact,
-          onSaved: (saved) => {
-            const savedPath = saved?.path ?? null;
-            setCreating(false);
-            setEditingDoc(false);
-            if (savedPath) {
-              setLastSave({ path: savedPath, group: contextDocGroup(saved), revision: saved?.revision ?? null });
-              setSelectedPath(savedPath);
-              if (saved?.body == null) void store.loadDocument(businessId, savedPath, { force: true }).catch(() => {});
-            }
-          },
-          onCancel: () => { setCreating(false); setEditingDoc(false); },
+          onSaved: handleDocSaved,
+          onCancel: () => { setCreating(false); setEditingDoc(false); setLeaveWarning(null); },
           onUnsaved: setEditingDoc,
+          leaveWarning,
+          onDismissLeaveWarning: () => setLeaveWarning(null),
         })
       : sourceOpen && ContextSourceView
       ? h(ContextSourceView, {
@@ -27402,17 +27462,20 @@ function contextScreens(React, store, helpers = {}) {
             key: `doc:${businessId}:${selectedPath}`,
             businessId,
             path: selectedPath,
-            savedTo: lastSave?.path === selectedPath
+            savedTo: savedNoticeMatches
               ? `Saved${lastSave.revision ? ` rev ${lastSave.revision}` : ""} to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
             compact,
             onBack: compact ? () => setSelectedPath(null) : null,
-            onOpenDoc: (nextPath) => { setSelectedPath(nextPath); },
+            onOpenDoc: (nextPath) => guardUnsaved("opening another document", () => { setSelectedPath(nextPath); }),
             onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
             onCopyLink,
             openTab,
             openExternal,
             onArchived: () => setSelectedPath(null),
+            onDocSaved: handleDocSaved,
             onUnsaved: setEditingDoc,
+            leaveWarning,
+            onDismissLeaveWarning: () => setLeaveWarning(null),
             editRequestTick,
             session,
           })

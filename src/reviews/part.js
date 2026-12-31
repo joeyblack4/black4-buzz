@@ -102,8 +102,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     ...(bridge.wakeTiming ?? {}),
   });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
-  const closing = () => waker.flush();
+  const closing = () => { store.flush(); waker.flush(); };
   globalThis.window?.addEventListener?.("pagehide", closing);
+  // The server takes a dozen requests at once. In a browser tab, with more decisions than that still here, the browser asks before it closes.
+  const leaving = (event) => { if (store.unsent() > 10 && inBrowserTab(relayNow()?.origin)) event.preventDefault(); };
+  globalThis.window?.addEventListener?.("beforeunload", leaving);
   // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
   const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
@@ -410,9 +413,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   // a standalone review into a different business or put its contents in a URL.
   function useReviewRoute(registerCommands, businessId, entry, lane, editing) {
     React.useEffect(() => {
-      if (!registerCommands || !businessId) return;
+      if (!registerCommands) return;
       const params = lane === "decide" ? {} : { lane };
-      if (entry?.businessId === businessId && entry.assetId) {
+      if (entry?.assetId && (!businessId || entry.businessId === businessId)) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
       }
@@ -1089,6 +1092,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       offDecided();
       for (const off of offPast) off();
       globalThis.window?.removeEventListener?.("pagehide", closing);
+      globalThis.window?.removeEventListener?.("beforeunload", leaving);
       waker.dispose();
       store.dispose();
       viewListeners.clear();

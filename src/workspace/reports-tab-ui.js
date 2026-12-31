@@ -147,7 +147,7 @@ function reportsScreens(React, store, helpers = {}) {
         !workState ? h(ui.PanelBody, null, h(ui.Stack, { gap: 3 }, headingBlock, h(ui.Skeleton, { layout: "item" })))
           : preview ? h(React.Fragment, null,
               h(ui.Toolbar, null, headingBlock),
-              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report" })))
+              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report", type: workState.type })))
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,

@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as core from "../../plugins/black4/plugin.js";
 import { addressOf, placeOf } from "../address.js";
-import { startCore } from "../host.js";
+import { leave, startCore } from "../host.js";
 
 const API = "https://api.black4.ai", json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 /** Core started on this page, with every request it makes. `answer` stands in for app.black4.ai. */
-async function started(answer = () => json({}, 401)) {
+async function started(answer = () => json({}, 401), more = {}) {
   const asked = [];
   globalThis.fetch = async (url, init = {}) => { asked.push({ url: String(url), ...init }); return answer(String(url), init); };
   let ctx;
-  const { pages, menu } = await startCore({ ...core, apply: given => { ctx = given; core.apply(given); } }, { go: () => {} });
-  return { asked, ctx, pages, menu };
+  const made = await startCore({ ...core, apply: given => { ctx = given; core.apply(given); } }, { go: () => {}, ...more });
+  return { asked, ctx, ...made };
 }
 
 test("Core starts on this page with its screens and its menu, and without what only Buzz has", async () => {
@@ -48,6 +48,37 @@ test("only Black 4's own previews are framed, without the page's rights", async 
   assert.doesNotMatch(frame.props.sandbox, /top-navigation/);
 });
 
+test("a PDF gets the browser's own reader, and nothing else leaves the sandbox", async () => {
+  const { View } = (await started()).ctx.browser, url = "https://review.black4.ai/v/1", file = contentType => View({ url, contentType, label: "The menu" });
+  assert.deepEqual([file("application/pdf").props.sandbox, file("application/pdf").props.title], [undefined, "The menu"]);
+  for (const type of ["text/html; charset=utf-8", "text/html;x=application/pdf", "application/pdfx", "image/svg+xml", null, undefined]) assert.notEqual(file(type).props.sandbox, undefined, String(type));
+});
+
+test("a decision sent while the tab closes outlives the page, without asking about the sign-in first", async (t) => {
+  const { ctx, asked } = await started(() => json({}));
+  t.after(() => leave(false));
+  leave(true); asked.length = 0;
+  assert.equal((await ctx.host.request({ url: "https://any.authkit.app/oauth2/token", method: "POST", body: "grant_type=refresh_token" })).status, 200);
+  await ctx.host.request({ url: `${API}/mcp`, method: "POST", body: "{}" });
+  assert.deepEqual(asked.map(({ url, keepalive }) => [url, keepalive]), [["/mcp", true]]);
+});
+
+test("Core's keys work on the Reviews screen, and never while the person types", async (t) => {
+  let tab = "reviews", asking = null;
+  globalThis.document = { querySelector: () => asking, activeElement: null, addEventListener() {}, removeEventListener() {} };
+  t.after(() => { delete globalThis.document; });
+  const { ctx, press } = await started(undefined, { entry: () => ({ id: "1", target: { kind: "page", pluginId: "ai.black4", pageId: "workspace", route: { params: { tab } } } }) });
+  let ran = 0;
+  const onReviews = () => ctx.reflect.get("navigation").snapshot().entry.target.route.params.tab === "reviews";
+  ctx.reflect.get("shortcuts").register({ id: "test", binding: [{ key: "q" }, { key: "ArrowDown" }], when: onReviews, run: () => { ran += 1; } });
+  const hit = (more = {}) => { const was = ran; let stopped = false; press({ key: "q", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, target: {}, preventDefault: () => { stopped = true; }, ...more }); return [ran - was, stopped]; };
+  assert.deepEqual([hit(), hit({ key: "Q" }), hit({ key: "ArrowDown" })], [[1, true], [1, true], [1, true]]);
+  assert.deepEqual(hit({ repeat: true }), [0, true], "a held key acts once");
+  for (const other of [{ key: "x" }, { metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { defaultPrevented: true }, { target: { closest: () => ({}) } }]) assert.deepEqual(hit(other), [0, false], JSON.stringify(other));
+  asking = {}; assert.deepEqual(hit(), [0, false], "a question on screen comes first");
+  asking = null; tab = "jobs"; assert.deepEqual(hit(), [0, false], "another screen has other keys");
+});
+
 test("old website addresses open the screen that took their place", async () => {
   const { pages } = await started(), opens = pages.get("workspace").route.validate;
   const at = (path, base = "/next/") => placeOf(core, new URL(`https://app.black4.ai${base}${path}`), { base, opens });
@@ -55,6 +86,7 @@ test("old website addresses open the screen that took their place", async () => 
   for (const [path, place] of [
     ["", { tab: "jobs" }],
     ["r/rv_abc-1", { tab: "reviews", asset: "rv_abc-1" }],
+    ["r/rv_abc-1?item=hero%20image&v=2", { tab: "reviews", asset: "rv_abc-1", item: "hero image" }],
     ["integrations?businessId=business-shop", { tab: "tools", ...shop }],
     ["integrations", { tab: "tools" }],
     ["businesses/business-shop/context", { tab: "context", ...shop }],

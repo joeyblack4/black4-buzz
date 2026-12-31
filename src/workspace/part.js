@@ -609,6 +609,8 @@ export function installWorkspace(ctx, options) {
   const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
+  /** In a browser tab the address follows what is open on a screen (browser/main.js). Buzz keeps its own, so it has no `showing`. */
+  const follow = (tab, screen, more) => { if (screen?.getParams) lookup("navigation")?.showing?.(target(tab, { ...screen.getParams(), ...more })); };
   const navigate = destination => lookup("navigation")?.open?.(destination);
   // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
   const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
@@ -1114,7 +1116,8 @@ export function installWorkspace(ctx, options) {
     const registerCommands = React.useCallback(value => {
       commands.current = value;
       sidebar.setEditing(commands, value?.editing);
-    }, [sidebar]);
+      if (!compact) follow(tab, value, { business: businessId });
+    }, [sidebar, tab, businessId]);
     const warning = () => sidebar.warn(commands);
     const notice = React.useSyncExternalStore(sidebar.subscribe, warning, warning)
       ? h(ui.Toolbar, null, ui.Alert("Save or cancel your changes before switching.")) : null;
@@ -1292,7 +1295,7 @@ export function installWorkspace(ctx, options) {
     const everywhere = inBrowserTab(s.origin) && s.choices.length && ["reviews", "reports"].includes(params.tab) ? ctx.pages.snapshot().find(p => p.id === params.tab) : undefined;
     if (everywhere) {
       const { tab: _tab, ...rest } = params;
-      return h(everywhere.component, { route: { version: 1, params: rest }, navigation });
+      return h(everywhere.component, { route: { version: 1, params: rest }, navigation, registerCommands: value => follow(params.tab, value) });
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
       h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })

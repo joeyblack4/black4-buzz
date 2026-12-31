@@ -6957,7 +6957,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * report those arrows look like "next report" and do nothing, so the bar is
    * hidden while the page shown is the one given. It comes back when a link leads
    * to another page (Back is needed then) or when the page fails (Reload retries). */
-  const LivePage = ({ View, url, label }) => {
+  const LivePage = ({ View, url, label, type }) => {
     const id = `b4-live-${React.useId()}`;
     let home = url;
     try { home = new URL(url).href; } catch {}
@@ -6969,7 +6969,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
     return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
       h("style", null, `${rule} { display: none; }`),
-      h(View, { key: url, url, storage: "black4-review-work", label }));
+      // Buzz shows any file by itself. A browser tab has to know what it is (browser/README.md).
+      h(View, { key: url, url, storage: "black4-review-work", label, contentType: type }));
   };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
@@ -10505,6 +10506,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     setReceipt(id, receipt);
     return receipt;
   };
+  /** Buzz or the browser tab is closing: whatever still waits goes now, or it would be lost without a word. */
+  const flush = () => {
+    for (const [id, timer] of timers) { clearTimer(timer); waiting.push(id); }
+    timers.clear();
+    while (waiting.length && !disposed) void send(waiting.shift());
+  };
   /** Stops a decision still in its Undo window: nothing was sent. */
   const undo = (id) => {
     if (receipts.get(id)?.state !== "pending") return false;
@@ -10534,7 +10541,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -10572,7 +10579,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** What kind of file such a link is ("text/html", "application/pdf"), or undefined. */
+    previewType: (businessId, assetId, key, which = "after") => previews.get(reviewItemId(businessId, assetId, key))?.[which]?.contentType,
     receipt: (id) => receipts.get(id) ?? null,
+    /** How many decisions haven't left yet. */
+    unsent: () => timers.size + waiting.length,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
     reset() {
@@ -10934,7 +10945,7 @@ function reviewScreens(React, store, bridge) {
       if (!view.link && !picture && !toolbar) return Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.");
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: view.label, toolbar, fit: live, onFull, live: !!view.link, tall: picture && height.of === picture ? height.tall : null },
-        view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label }))
+        view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label, type: store.previewType(...at, shown) }))
           : image ?? Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
     /** An image, large, with Now / After when there is a before. */
@@ -13001,8 +13012,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     ...(bridge.wakeTiming ?? {}),
   });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
-  const closing = () => waker.flush();
+  const closing = () => { store.flush(); waker.flush(); };
   globalThis.window?.addEventListener?.("pagehide", closing);
+  // The server takes a dozen requests at once. In a browser tab, with more decisions than that still here, the browser asks before it closes.
+  const leaving = (event) => { if (store.unsent() > 10 && inBrowserTab(relayNow()?.origin)) event.preventDefault(); };
+  globalThis.window?.addEventListener?.("beforeunload", leaving);
   // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
   const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
@@ -13309,9 +13323,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   // a standalone review into a different business or put its contents in a URL.
   function useReviewRoute(registerCommands, businessId, entry, lane, editing) {
     React.useEffect(() => {
-      if (!registerCommands || !businessId) return;
+      if (!registerCommands) return;
       const params = lane === "decide" ? {} : { lane };
-      if (entry?.businessId === businessId && entry.assetId) {
+      if (entry?.assetId && (!businessId || entry.businessId === businessId)) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
       }
@@ -13988,6 +14002,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       offDecided();
       for (const off of offPast) off();
       globalThis.window?.removeEventListener?.("pagehide", closing);
+      globalThis.window?.removeEventListener?.("beforeunload", leaving);
       waker.dispose();
       store.dispose();
       viewListeners.clear();
@@ -24794,7 +24809,7 @@ function jobsScreens(React, store, helpers = {}) {
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
       });
       return () => registerCommands(null);
-    }, [registerCommands, view, routeParamsFor, editing]);
+    }, [registerCommands, view, routeParamsFor, editing, jobId, filter]);
 
     // Query only the selected business and only when opening Jobs from a
     // thread. Summaries carry a count, but only the detail has all roots.
@@ -29324,12 +29339,13 @@ function reportsStore(call, { sync, changes = null } = {}) {
     if (!item || (report.latestVersion && item.version < report.latestVersion)) {
       throw new Error("This version is unavailable. Refresh Reports to get the latest version.");
     }
-    const preview = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key]?.url;
+    const { url: preview, contentType: type } = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key] ?? {};
     const show = item.card?.show;
     const text = (show?.type === "text" && show.after) || item.brief?.after;
     const takeaway = reportsTakeaway(report) || (typeof item.takeaway === "string" ? item.takeaway.replace(/\s+/g, " ").trim() : "");
     return {
       url: typeof preview === "string" && /^https:\/\//.test(preview) ? preview : null,
+      ...(typeof type === "string" ? { type } : {}),
       text: typeof text === "string" ? text.trim() : "",
       takeaway: takeaway || "",
     };
@@ -29595,7 +29611,7 @@ function reportsScreens(React, store, helpers = {}) {
         !workState ? h(ui.PanelBody, null, h(ui.Stack, { gap: 3 }, headingBlock, h(ui.Skeleton, { layout: "item" })))
           : preview ? h(React.Fragment, null,
               h(ui.Toolbar, null, headingBlock),
-              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report" })))
+              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report", type: workState.type })))
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,
@@ -40585,6 +40601,8 @@ export function installWorkspace(ctx, options) {
   const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
+  /** In a browser tab the address follows what is open on a screen (browser/main.js). Buzz keeps its own, so it has no `showing`. */
+  const follow = (tab, screen, more) => { if (screen?.getParams) lookup("navigation")?.showing?.(target(tab, { ...screen.getParams(), ...more })); };
   const navigate = destination => lookup("navigation")?.open?.(destination);
   // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
   const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
@@ -41090,7 +41108,8 @@ export function installWorkspace(ctx, options) {
     const registerCommands = React.useCallback(value => {
       commands.current = value;
       sidebar.setEditing(commands, value?.editing);
-    }, [sidebar]);
+      if (!compact) follow(tab, value, { business: businessId });
+    }, [sidebar, tab, businessId]);
     const warning = () => sidebar.warn(commands);
     const notice = React.useSyncExternalStore(sidebar.subscribe, warning, warning)
       ? h(ui.Toolbar, null, ui.Alert("Save or cancel your changes before switching.")) : null;
@@ -41268,7 +41287,7 @@ export function installWorkspace(ctx, options) {
     const everywhere = inBrowserTab(s.origin) && s.choices.length && ["reviews", "reports"].includes(params.tab) ? ctx.pages.snapshot().find(p => p.id === params.tab) : undefined;
     if (everywhere) {
       const { tab: _tab, ...rest } = params;
-      return h(everywhere.component, { route: { version: 1, params: rest }, navigation });
+      return h(everywhere.component, { route: { version: 1, params: rest }, navigation, registerCommands: value => follow(params.tab, value) });
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
       h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })

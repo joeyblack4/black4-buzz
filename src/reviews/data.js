@@ -1782,6 +1782,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     setReceipt(id, receipt);
     return receipt;
   };
+  /** Buzz or the browser tab is closing: whatever still waits goes now, or it would be lost without a word. */
+  const flush = () => {
+    for (const [id, timer] of timers) { clearTimer(timer); waiting.push(id); }
+    timers.clear();
+    while (waiting.length && !disposed) void send(waiting.shift());
+  };
   /** Stops a decision still in its Undo window: nothing was sent. */
   const undo = (id) => {
     if (receipts.get(id)?.state !== "pending") return false;
@@ -1811,7 +1817,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -1849,7 +1855,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** What kind of file such a link is ("text/html", "application/pdf"), or undefined. */
+    previewType: (businessId, assetId, key, which = "after") => previews.get(reviewItemId(businessId, assetId, key))?.[which]?.contentType,
     receipt: (id) => receipts.get(id) ?? null,
+    /** How many decisions haven't left yet. */
+    unsent: () => timers.size + waiting.length,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
     reset() {

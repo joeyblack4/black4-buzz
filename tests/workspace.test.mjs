@@ -790,7 +790,7 @@ test("a customer who lands on a screen that isn't theirs is told who has it, and
 test("in a browser tab the address says which business it is, and a review's own link needs none", async () => {
   const both = { kind: "customer", businesses: [], screens: screensFor(["alpine", "brook"], CUSTOMER_VIEWS) }, site = "https://app.black4.ai";
   const effects = [], opened = [], cards = [], every = { id: "reviews", component() {} };
-  const nav = { open(target) { opened.push(target.route.params); return { status: "opened" }; }, snapshot: () => ({}), subscribe: () => () => {} };
+  const showed = [], nav = { showing(target) { showed.push(target.route.params); }, open(target) { opened.push(target.route.params); return { status: "opened" }; }, snapshot: () => ({}), subscribe: () => () => {} };
   let page;
   const ctx = { relay: { origin: site, snapshot: () => ({ origin: site }) },
     react: { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: "fragment", useRef: v => ({ current: v }), useState: v => [v, () => {}], useReducer: () => [0, () => {}],
@@ -806,6 +806,9 @@ test("in a browser tab the address says which business it is, and a review's own
   assert.equal(review.type, every.component);
   assert.deepEqual(review.props.route, { version: 1, params: { asset: "rv_1" } });
   assert.equal(scope.snapshot().current, null, "a review's link picks no business");
+  review.props.registerCommands({ getParams: () => ({ asset: "rv_2", item: "hero" }) });
+  review.props.registerCommands(null);
+  assert.deepEqual(showed.splice(0), [{ tab: "reviews", asset: "rv_2", item: "hero" }], "the address follows what is open");
 
   draw({ tab: "jobs", business: "cove" });
   assert.equal(scope.snapshot().current, null, "a business that isn't theirs is never chosen");
@@ -813,6 +816,11 @@ test("in a browser tab the address says which business it is, and a review's own
   assert.equal(scope.snapshot().current, a);
   draw({ tab: "jobs", business: "brook" });
   assert.equal(scope.snapshot().current, b, "another address is another business");
+  for (const compact of [false, true]) {
+    const node = page.component({ route: { params: { tab: "home", business: "brook" } }, compact });
+    node.type(node.props).children[0].props.registerCommands({ getParams: () => ({ goal: "g1" }) });
+  }
+  assert.deepEqual(showed, [{ tab: "home", goal: "g1", business: "brook" }], "a page has an address, a panel beside a chat has none");
 
   const find = (node, label) => !node || typeof node !== "object" ? undefined : Array.isArray(node) ? node.map(n => find(n, label)).find(Boolean)
     : node.props?.label === label ? node : typeof node.type === "function" && /^(BusinessPicker|BusinessRows)$/.test(node.type.name) ? find(node.type(node.props), label) : find(node.children, label);

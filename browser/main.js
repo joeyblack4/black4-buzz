@@ -3,7 +3,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { addressOf, placeOf } from "./address.js";
-import { readSession, signOut, startCore } from "./host.js";
+import { leave, readSession, signOut, startCore } from "./host.js";
 
 const h = React.createElement;
 const BASE = new URL(".", import.meta.url).pathname; // where this page is served: "/next/", or "/"
@@ -35,7 +35,8 @@ async function start() {
   if (!session) return note("Black 4", "Sign in with your work email to see your business.", "Sign in", () => signIn());
 
   const core = await import(new URL("core.js", import.meta.url).href);
-  let entry = 0, params = {};
+  let visit = 0, params = {}, touched = false;
+  const route = () => ({ version: 1, params }), entry = () => ({ id: String(visit), target: { version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace", route: route() } });
   /** Core also has pages of their own for these; here they are tabs of the workspace. */
   const ALONE = { "how-agents-work": "guide", reviews: "reviews", reports: "reports" };
   const go = target => {
@@ -44,7 +45,19 @@ async function start() {
     history.pushState(null, "", addressOf(params, BASE));
     show();
   };
-  const { pages, menu } = await startCore(core, { go });
+  /** The address follows what is open, so a reload or a bookmark comes back to it. Back undoes what the person opened from a list, not what the screen opened by itself. */
+  const showing = target => {
+    const next = addressOf(target.route.params, BASE);
+    if (next === location.pathname + location.search) return;
+    const was = here(), opened = Object.keys(target.route.params).some(key => !(key in was));
+    history[touched && opened ? "pushState" : "replaceState"](null, "", next);
+    touched = false;
+  };
+  for (const act of ["click", "keydown"]) addEventListener(act, () => { touched = true; }, true);
+  // Before Core's own, so a decision it sends while the tab closes still arrives.
+  addEventListener("pagehide", () => leave(true), true); addEventListener("pageshow", () => leave(false));
+  const { pages, menu, press } = await startCore(core, { go, entry, showing });
+  addEventListener("keydown", press);
   const Row = ({ label, icon, destination }) => h("button", { type: "button", "data-buzz-ui": "", className: "navigation-item", "data-variant": "row", onClick: () => go(destination) },
     icon, h("span", { className: "navigation-item-label" }, label));
   const workspace = pages.get("workspace"), here = () => placeOf(core, new URL(location.href), { base: BASE, opens: workspace.route.validate });
@@ -53,7 +66,6 @@ async function start() {
   const draw = () => {
     // The guide is a page of its own in Buzz, with its own heading.
     const Screen = params.tab === "guide" ? pages.get("how-agents-work").component : workspace.component;
-    const route = { version: 1, params }, target = { version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace", route };
     root.render(h("div", { className: "site", "data-menu": open ? "" : undefined },
       h("header", { className: "site-top" }, h("h1", null, menu.card?.title ?? "Black 4"),
         h("button", { type: "button", "aria-expanded": open, onClick: toggle }, open ? "Close" : "Menu")),
@@ -61,9 +73,9 @@ async function start() {
         menu.card ? h(menu.card.component, { Row, selected: params.tab }) : null,
         h("footer", null, h("span", { title: session.email }, session.email), h("button", { type: "button", onClick: signOut }, "Sign out"))),
       h("div", { className: "site-screen" },
-        h(Page, { key: `${params.tab} ${params.business}` }, h(Screen, { route, navigation: { target, entryId: String(entry) } })))));
+        h(Page, { key: `${params.tab} ${params.business}` }, h(Screen, { route: route(), navigation: { target: entry().target, entryId: entry().id } })))));
   };
-  const show = () => { entry += 1; open = false; draw(); };
+  const show = () => { visit += 1; open = touched = false; draw(); };
   menu.changed = draw;
   addEventListener("popstate", () => { params = here(); show(); });
   // A link to one of Core's own places opens here, not in another tab.

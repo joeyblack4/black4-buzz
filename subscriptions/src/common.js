@@ -1588,7 +1588,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * report those arrows look like "next report" and do nothing, so the bar is
    * hidden while the page shown is the one given. It comes back when a link leads
    * to another page (Back is needed then) or when the page fails (Reload retries). */
-  const LivePage = ({ View, url, label }) => {
+  const LivePage = ({ View, url, label, type }) => {
     const id = `b4-live-${React.useId()}`;
     let home = url;
     try { home = new URL(url).href; } catch {}
@@ -1600,7 +1600,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
     return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
       h("style", null, `${rule} { display: none; }`),
-      h(View, { key: url, url, storage: "black4-review-work", label }));
+      // Buzz shows any file by itself. A browser tab has to know what it is (browser/README.md).
+      h(View, { key: url, url, storage: "black4-review-work", label, contentType: type }));
   };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from

@@ -1766,7 +1766,7 @@ function jobsScreens(React, store, helpers = {}) {
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
       });
       return () => registerCommands(null);
-    }, [registerCommands, view, routeParamsFor, editing]);
+    }, [registerCommands, view, routeParamsFor, editing, jobId, filter]);
 
     // Query only the selected business and only when opening Jobs from a
     // thread. Summaries carry a count, but only the detail has all roots.

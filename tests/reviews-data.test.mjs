@@ -99,6 +99,21 @@ test("open_review's tokens stay inside: the data it returns has no _meta, no tok
   assert.doesNotMatch(JSON.stringify(store.receipts()), /b4rd_/);
 });
 
+test("closing the window sends every decision still waiting for Undo, once, and an undone one stays unsent", async () => {
+  const { store, calls, advance } = data();
+  const review = await store.open({ assetId: "rv_bakery", businessId: "business-crumb" }), [hero, price] = review.items;
+  store.undo(store.propose({ review, item: price, verdict: "approved" }).id);
+  const { id } = store.propose({ review, item: hero, verdict: "approved" });
+  assert.equal(store.unsent(), 1);
+  store.flush();
+  assert.equal(store.unsent(), 0);
+  await advance(0);
+  store.flush();
+  await advance(20_000);
+  assert.deepEqual(decideCalls(calls).map(({ args }) => [args.itemKey, args.verdict]), [["hero", "approved"]]);
+  assert.equal(store.receipt(id).state, "saved");
+});
+
 test("a decision waits for Undo; Undo sends nothing; then it is sent once with its own token", async () => {
   const { store, calls, advance } = data();
   const review = await store.open({ assetId: "rv_bakery", businessId: "business-crumb" });

@@ -672,6 +672,23 @@ test("a message's decisions are decided together in the chat: nothing ticked at 
   assert.equal(g.number(2).props.disabled, true); assert.match(g.number(2).props["aria-label"], /^2: Change the price\?, Approved by/);
 });
 
+test("closing the window sends the decisions that still wait for Undo, and a browser tab with many asks first", async (t) => {
+  const heard = {}, had = globalThis.window;
+  globalThis.window = { addEventListener: (name, run) => { heard[name] = run; }, removeEventListener: (name) => { delete heard[name]; } };
+  t.after(() => { if (had === undefined) delete globalThis.window; else globalThis.window = had; });
+  let origin = "https://app.black4.ai";
+  const asks = (at) => { let stopped = false; origin = at; heard.beforeunload({ preventDefault: () => { stopped = true; } }); return stopped; };
+  const g = await group(t, { keys: ["hero", "price", ...Array.from({ length: 10 }, (_, i) => `line${i}`)], relay: { snapshot: () => ({ status: "ready", origin }), subscribe: () => () => {} } }), { a, draw } = g;
+  clock(t);
+  assert.equal(asks("https://app.black4.ai"), false, "nothing waits");
+  a.button(draw(), "Select all").props.onClick(); a.button(draw(), "Approve 12").props.onClick(); for (let i = 0; i < 6; i += 1) await settle();
+  assert.deepEqual([asks("https://crumb.communities.example"), asks("https://app.black4.ai")], [false, true]);
+  assert.equal(g.sent().length, 0);
+  heard.pagehide(); for (let i = 0; i < 12; i += 1) await settle();
+  assert.equal(g.sent().length, 12);
+  assert.equal(asks("https://app.black4.ai"), false, "they have left");
+});
+
 test("Select all in chat ticks every box, names the ones with money, risk or no stated stake, and leaves out open problems", async (t) => {
   const g = await group(t, { keys: ["hero", "price", "risk", "spend", "bare", "stuck", "lost"], problems: { sw_ok: [], sw_bad: ["The payment provider refuses saved cards."], sw_gone: null }, set: (by) => {
     by.price.card.stake = { kind: "money", text: "About $400." }; by.risk.card.stake = { kind: "risk", text: "Customers may be charged twice." }; by.spend.card.affects = "spend"; delete by.bare.card.stake;

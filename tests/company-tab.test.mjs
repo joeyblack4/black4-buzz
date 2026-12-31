@@ -960,3 +960,70 @@ test("Person with multiple sign-ins binds tools, role, job title, Business Map, 
     ],
   );
 });
+
+test("Person clears pending Role and Remove confirmations when the membership list refreshes", async () => {
+  // 1. Role confirmation on sign-in 2 clears when a job-title save refreshes the list and sign-in 2 disappears (never demoting sign-in 1).
+  let roleList = [
+    member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
+    member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-admin", jobTitle: "Owner" }),
+    member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate", jobTitle: "Ops" }),
+  ];
+  const roleScreen = draw(
+    { manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: () => access({ memberships: roleList }),
+      get_person_access: ({ person }) => samplePersonAccess({
+        person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: person === "user_pat_1" ? "business-admin" : "business-teammate", name: person === "user_pat_1" ? "Admin" : "Teammate" } },
+      }),
+      set_customer_role: (args) => {
+        if ("jobTitle" in args) roleList = roleList.filter((m) => m.id !== "om_pat_2");
+        return {};
+      },
+    },
+    { person: "om_pat_1" },
+  );
+  await roleScreen.click("pat.alt@larkfield.example");
+  await roleScreen.pick("Viewer");
+  assert.match(await roleScreen.text(), /Make Pat Doe a Viewer\?.*Sign-in: pat\.alt@larkfield\.example\./);
+  await roleScreen.type("Job title", " Lead ");
+  await roleScreen.click("Save job title");
+  const afterDrop = await roleScreen.text();
+  assert.doesNotMatch(afterDrop, /Make Pat Doe a Viewer\?/, "role confirmation clears when membership list refreshes");
+  await assert.rejects(roleScreen.click("Make a Viewer"), /a Make a Viewer button/);
+  assert.deepEqual(writes(roleScreen), [
+    ["set_customer_role", { businessId: "larkfield", membershipId: "om_pat_2", jobTitle: "Lead" }],
+  ]);
+
+  // 2. Remove confirmation armed for 2 sign-ins clears when refresh adds a 3rd sign-in, requiring a fresh selection.
+  let removeList = [
+    member("admin", { id: "om_admin", workosUserId: "user_admin", email: "admin@larkfield.example", roleSlug: "business-admin" }),
+    member("pat_1", { id: "om_pat_1", workosUserId: "user_pat_1", personId: "per_pat", email: "pat@larkfield.example", name: "Pat Doe", roleSlug: "business-reviewer" }),
+    member("pat_2", { id: "om_pat_2", workosUserId: "user_pat_2", personId: "per_pat", email: "pat.alt@larkfield.example", name: "Pat Doe", roleSlug: "business-teammate" }),
+  ];
+  const removeScreen = draw(
+    { manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" },
+    {
+      list_customer_access: () => access({ memberships: removeList }),
+      get_person_access: ({ person }) => samplePersonAccess({
+        person: { id: person, name: "Pat Doe", email: "pat@larkfield.example", status: "active", role: { slug: "business-reviewer", name: "Reviewer" } },
+      }),
+      revoke_customer_access: {},
+    },
+    { person: "om_pat_1" },
+  );
+  await removeScreen.click("Remove from company");
+  assert.match(await removeScreen.text(), /pat@larkfield\.example and pat\.alt@larkfield\.example \(2 sign-ins\)/);
+  // Membership list refreshes with a 3rd sign-in before the Admin clicks Remove.
+  removeList = [
+    ...removeList,
+    member("pat_3", { id: "om_pat_3", workosUserId: "user_pat_3", personId: "per_pat", email: "pat.third@larkfield.example", name: "Pat Doe", roleSlug: "business-viewer" }),
+  ];
+  await removeScreen.store.load("larkfield");
+  const afterRefresh = await removeScreen.text();
+  assert.doesNotMatch(afterRefresh, /Remove Pat Doe from Larkfield\?/, "remove confirmation clears on list refresh");
+  await assert.rejects(removeScreen.click("Remove"), /a Remove button/);
+  assert.deepEqual(writes(removeScreen), []);
+  // Re-opening Remove now explicitly shows all 3 sign-ins before any revocation is sent.
+  await removeScreen.click("Remove from company");
+  assert.match(await removeScreen.text(), /pat@larkfield\.example and pat\.alt@larkfield\.example and pat\.third@larkfield\.example \(3 sign-ins\)/);
+});

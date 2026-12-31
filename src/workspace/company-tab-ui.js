@@ -261,12 +261,13 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   }
 
   function Person({ businessId, state, person, initialSignIn = null, open, onDraft }) {
-    const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
+    const [rolePick, setRolePick] = React.useState(null), [removePick, setRemovePick] = React.useState(null);
     const busy = !!state.busy;
     const signInEmails = Array.isArray(person.emails) && person.emails.length ? person.emails : [person.email].filter(Boolean);
     const activeSignIns = Array.isArray(person.memberships) && person.memberships.length
       ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
       : [];
+    const activeRemoveIds = activeSignIns.map((m) => m.id);
     const inspectableSignIns = (Array.isArray(person.memberships) ? person.memberships : [])
       .filter((m) => m?.userId)
       .filter((m, idx, arr) => arr.findIndex((other) => other.userId === m.userId) === idx);
@@ -275,26 +276,65 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const [selectedUserId, setSelectedUserId] = React.useState(defaultInspectUserId);
     const inspectUserId = inspectableSignIns.some((m) => m.userId === selectedUserId) ? selectedUserId : defaultInspectUserId;
     const inspected = companyPersonForSignIn(person, inspectUserId);
-    const next = role && role !== inspected.role ? companyRole(role) : null;
+    const epoch = state.personAccessEpoch;
+    const activeRolePick = rolePick
+      && rolePick.epoch === epoch
+      && rolePick.membershipId === inspected.id
+      && rolePick.userId === inspectUserId
+      && rolePick.role !== inspected.role
+      ? rolePick
+      : null;
+    const next = activeRolePick ? companyRole(activeRolePick.role) : null;
+    const removing = Boolean(
+      removePick
+      && removePick.epoch === epoch
+      && removePick.memberIds.length === activeRemoveIds.length
+      && removePick.memberIds.every((id, idx) => id === activeRemoveIds[idx]),
+    );
     const tools = companyMemberTools(state.access, inspected.userId);
     const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
     const showLegacyTools = !inspected.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
     React.useEffect(() => {
+      setRolePick(null);
+      setRemovePick(null);
+    }, [businessId, epoch]);
+    React.useEffect(() => {
       if (inspectUserId) void store.loadPersonAccess(businessId, inspectUserId, { force: true });
-    }, [businessId, inspectUserId, state.personAccessEpoch]);
+    }, [businessId, inspectUserId, epoch]);
     const removeTargetText = activeSignIns.length > 1
       ? `${activeSignIns.map((m) => m.email || m.id).join(" and ")} (${activeSignIns.length} sign-ins)`
       : (person.name === person.email ? "They" : person.email);
+    const confirmRole = async () => {
+      if (!activeRolePick || store.stateOf(businessId).personAccessEpoch !== activeRolePick.epoch || activeRolePick.membershipId !== inspected.id) {
+        setRolePick(null);
+        return;
+      }
+      if ((await store.setRole(businessId, inspected, next.id)).ok) setRolePick(null);
+    };
     const remove = async () => {
+      if (!removePick || store.stateOf(businessId).personAccessEpoch !== removePick.epoch) {
+        setRemovePick(null);
+        return;
+      }
       const result = await store.remove(businessId, person);
       if (result.ok || result.unconfirmed || (Array.isArray(result.retained) && result.retained.length)) {
         open({}, { keepNotice: true });
       }
     };
-    const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
+    const clearPrompts = () => { store.dismiss(businessId); setRolePick(null); setRemovePick(null); };
+    const armRole = (nextRole) => {
+      store.dismiss(businessId);
+      setRemovePick(null);
+      setRolePick(nextRole ? { role: nextRole, membershipId: inspected.id, userId: inspectUserId, epoch } : null);
+    };
+    const armRemove = () => {
+      store.dismiss(businessId);
+      setRolePick(null);
+      setRemovePick({ memberIds: activeRemoveIds, epoch });
+    };
     const switchSignIn = (nextUserId) => {
       if (nextUserId === inspectUserId) return;
-      fresh(null, false);
+      clearPrompts();
       setSelectedUserId(nextUserId);
     };
     return h(ui.Stack, { gap: 4 },
@@ -316,10 +356,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: inspectableSignIns.length > 1 ? `For ${inspected.email}.` : undefined }),
         !inspected.editable || inspected.onlyAdmin
           ? ui.Paragraph(`${inspected.roleName}. ${companyRole(inspected.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : inspected.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
-          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: role ?? inspected.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
-              onChange: (id) => fresh(id, false) }),
+          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: activeRolePick?.role ?? inspected.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
+              onChange: (id) => armRole(id) }),
         next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [inspectableSignIns.length > 1 ? `Sign-in: ${inspected.email}.` : null, `They're ${companyRole(inspected.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
-          yes: `Make ${next.a}`, state, loading: state.busy === `role:${inspected.id}`, onYes: async () => { if ((await store.setRole(businessId, inspected, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
+          yes: `Make ${next.a}`, state, loading: state.busy === `role:${inspected.id}`, onYes: confirmRole, onNo: clearPrompts }) : null),
       !inspected.editable ? null : h(JobTitle, { key: `${inspected.id}:${inspected.jobTitle ?? ""}`, businessId, state, person: inspected, onDraft }),
       inspected.leaving ? null : h(ui.Group, null,
         inspected.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: inspectableSignIns.length > 1 ? `Access for ${inspected.email} at this business only.` : "Access for this business only.",
@@ -339,10 +379,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
         h(ui.Actions, null, small("Change tools and data", () => open({ person: inspected.id, view: "tools" })))),
+      next || removing ? null : h(Problem, { state }),
       !person.editable || person.onlyAdmin ? null : removing
         ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${removeTargetText} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
-            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
-        : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
+            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: clearPrompts })
+        : h(ui.Actions, null, small("Remove from company", armRemove, { variant: "ghost", disabled: busy })));
   }
 
   function Invitation({ businessId, state, invitation, open }) {

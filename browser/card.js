@@ -11,7 +11,8 @@ import { cardCalls, dataOf } from "./card-calls.js";
 import { startCore } from "./host.js";
 
 const h = React.createElement, APP = "https://app.black4.ai", ANSWER_MS = 15_000, CALL_MS = 60_000;
-document.head.append(Object.assign(document.createElement("style"), { textContent: style }));
+// The page starts with the styles of the release it was saved from. These are this release's.
+(document.getElementById("card-style") ?? document.head.appendChild(document.createElement("style"))).textContent = style;
 const root = createRoot(document.getElementById("root")), app = window.parent;
 const note = (title, text) => root.render(h("main", { className: "note", role: "status" }, h("h1", null, title), text ? h("p", null, text) : null));
 

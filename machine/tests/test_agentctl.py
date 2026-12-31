@@ -4171,7 +4171,7 @@ class Audience(Base):
             self.assertNotIn("allowStandingPrefix", policy)
             self.assertNotIn("BUZZ_ACP_SESSION_POLICY", env)
 
-        # Hosts 2-4 (Codex, Antigravity, Grok ACP): use BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance;
+        # Hosts 2-5 (Codex, Antigravity, Grok, Goose ACP): use BUZZ_ACP_LAUNCH_PREFIX and turn-1 standing-prefix allowance;
         # fail closed without runtime files or for delegated personal agents.
         codex_base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "codex-acp"}
         codex_s = dict(s, harness="codex")
@@ -4187,9 +4187,16 @@ class Audience(Base):
             "BUZZ_ACP_AGENT_ARGS": "agent,--always-approve,stdio",
         }
         grok_s = dict(s, harness="grok")
+        goose_base = {
+            "BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP),
+            "BUZZ_ACP_AGENT_COMMAND": "goose",
+            "BUZZ_ACP_AGENT_ARGS": "acp",
+        }
+        goose_s = dict(s, harness="goose")
         self.assertIsNone(run(settings=codex_s, whoami=seat_whoami, seed_env=codex_base)[0])
         self.assertIsNone(run(settings=agy_s, whoami=seat_whoami, seed_env=agy_base)[0])
         self.assertIsNone(run(settings=grok_s, whoami=seat_whoami, seed_env=grok_base)[0])
+        self.assertIsNone(run(settings=goose_s, whoami=seat_whoami, seed_env=goose_base)[0])
         node_bin = self.a.BIN / "node"
         script = self.a.VENDOR / "black4-agent-mcp" / "private-turn.mjs"
         write_exe(node_bin, "#!/bin/sh\nexit 0\n")
@@ -4199,6 +4206,7 @@ class Audience(Base):
             ("codex-acp", codex_s, codex_base, "codex-acp"),
             ("antigravity-acp", agy_s, agy_base, "agy"),
             ("grok-acp", grok_s, grok_base, "grok"),
+            ("goose-acp", goose_s, goose_base, "goose"),
         ]:
             self.assertIsNone(run(settings=h_settings, whoami=delegated_whoami, seed_env=h_base)[0], expected_label)
             ok, env = run(settings=h_settings, whoami=seat_whoami, seed_env=h_base)

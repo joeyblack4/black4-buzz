@@ -6,9 +6,13 @@ const site = "https://app.black4.ai";
 const meadow = { businessId: "meadow", name: "Meadow", buzzCommunity: { communityId: "wss://meadow.example.test" } };
 const larkfield = { businessId: "larkfield", name: "Larkfield", buzzCommunity: { communityId: "wss://larkfield.example.test" } };
 
-async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss://meadow.example.test" } = {}) {
-  const panels = new Map(), pages = new Map(), links = [], previews = [];
+async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss://meadow.example.test", account = { kind: "staff" }, opened = [], navTarget = null } = {}) {
+  const panels = new Map(), pages = new Map(), links = [], previews = [], effects = [];
   const SmallCard = ({ children, ...props }) => ({ type: SmallCard, props, children });
+  const nav = {
+    snapshot: () => (navTarget ? { entry: { target: navTarget } } : null),
+    open: (dest) => { opened.push(dest); return { status: "opened" }; },
+  };
   const ctx = {
     relay: { snapshot: () => ({ origin, viewer: "v".repeat(64) }) },
     reflect: { get: () => null },
@@ -16,7 +20,7 @@ async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss:/
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
       useSyncExternalStore: (_, read) => read(),
       useState: (value) => [typeof value === "function" ? value() : value, () => {}],
-      useEffect: () => {},
+      useEffect: (fn) => { effects.push(fn); },
       useReducer: () => [0, () => {}],
       useRef: (current) => ({ current }),
     },
@@ -29,11 +33,11 @@ async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss:/
     },
     effect() {},
   };
-  const staffAccount = { kind: "staff" };
+  const stableAccount = account;
   const scope = installWorkspace(ctx, {
-    account: () => staffAccount,
+    account: () => stableAccount,
     listen: () => () => {},
-    lookup: () => null,
+    lookup: (key) => (key === "navigation" ? nav : null),
     sections: { registerCard() {} },
     call: async (name) => {
       if (name === "list_businesses") return { businesses };
@@ -41,7 +45,7 @@ async function bootWorkspace({ businesses = [meadow, larkfield], origin = "wss:/
     },
   });
   await new Promise((done) => setImmediate(done));
-  return { scope, panel: panels.get("workspace"), page: pages.get("workspace"), links, previews, SmallCard };
+  return { scope, panel: panels.get("workspace"), page: pages.get("workspace"), links, previews, SmallCard, opened, effects };
 }
 
 test("8b: legacy bookmarks route to matching Buzz workspace screens in both side panel and full page", async () => {
@@ -106,12 +110,12 @@ test("8b: legacy bookmarks route to matching Buzz workspace screens in both side
       assert.equal(reviewUrl(url), url, `${path} must preserve exact Reviews URL`);
     }
 
-    // Deliberately left on the web or deferred until replacement / cross-business lookup exists.
+    // Deliberately left on the web or deferred until replacement exists.
     const stayedWeb = [
       "/w/meadow",
       "/businesses/meadow/context/brand",
       "/businesses/meadow/context/brand/colors",
-      "/standing-work/sw_42",
+      "/standing-work",
       "/data/datasets/reporting/sales?businessId=meadow",
       "/businesses/meadow",
     ];
@@ -123,6 +127,125 @@ test("8b: legacy bookmarks route to matching Buzz workspace screens in both side
     }
   } finally {
     scope.dispose();
+  }
+});
+
+test("8b: /standing-work/:id without a business uses the sole business or shows a picker keeping the job in the link", async () => {
+  const bareUrl = site + "/standing-work/sw_42";
+  assert.deepEqual(workspaceChatTarget(bareUrl), { tab: "jobs", job: "sw_42" });
+  assert.deepEqual(workspaceChatTarget(bareUrl + "/"), { tab: "jobs", job: "sw_42" });
+  assert.equal(workspaceChatTarget(site + "/standing-work/sw_42?evil=1"), null);
+  assert.equal(workspaceChatTarget(site + "/standing-work/a%2Fb"), null);
+
+  // 1. Exactly one business (mapped community): opens the job in that business directly without guessing.
+  const sole = await bootWorkspace({
+    businesses: [meadow],
+    origin: "wss://meadow.example.test",
+    account: { kind: "customer", businesses: [{ businessId: "meadow", name: "Meadow", status: "active" }] },
+  });
+  try {
+    assert.equal(sole.panel.matches(bareUrl), true);
+    const side = sole.panel.component({ target: bareUrl });
+    const rendered = side.type(side.props);
+    assert.deepEqual(rendered.props.params, { tab: "jobs", business: "meadow", job: "sw_42" });
+    const full = sole.page.component({ route: side.props.navigation.target.route });
+    assert.deepEqual(full.props.params, { tab: "jobs", business: "meadow", job: "sw_42" });
+  } finally {
+    sole.scope.dispose();
+  }
+
+  // 2. Exactly one business (unmapped community): auto-selects the sole business and opens the job there.
+  const unboundSole = { businessId: "meadow", name: "Meadow", status: "active" };
+  const unmapped = await bootWorkspace({
+    businesses: [unboundSole],
+    origin: "wss://unmapped.example.test",
+    account: { kind: "customer", businesses: [unboundSole] },
+  });
+  try {
+    const side = unmapped.panel.component({ target: bareUrl });
+    side.type(side.props);
+    assert.equal(unmapped.effects.length > 0, true);
+    for (const fn of unmapped.effects.splice(0)) fn();
+    assert.equal(unmapped.scope.snapshot().current?.businessId, "meadow");
+    const after = side.type(side.props);
+    assert.deepEqual(after.props.params, { tab: "jobs", business: "meadow", job: "sw_42" });
+  } finally {
+    unmapped.scope.dispose();
+  }
+
+  // 3. Multiple businesses in a shared community (even when current is set to Black 4):
+  //    never guesses; shows the business picker and keeps job=sw_42 in the opened link.
+  const own = { businessId: "business-black4", name: "Black 4", status: "active" };
+  const sharedMeadow = { businessId: "meadow", name: "Meadow", status: "active" };
+  const sharedLarkfield = { businessId: "larkfield", name: "Larkfield", status: "active" };
+  const opened = [];
+  const navTarget = { kind: "conversation", channelId: "chan_1", scope: { viewer: "v".repeat(64), communityOrigin: "wss://black4.communities.buzz.xyz" } };
+  const multi = await bootWorkspace({
+    businesses: [own, sharedMeadow, sharedLarkfield],
+    origin: "wss://black4.communities.buzz.xyz",
+    opened,
+    navTarget,
+  });
+  try {
+    assert.equal(multi.scope.snapshot().current?.businessId, "business-black4");
+    const side = multi.panel.component({ target: bareUrl });
+    const prompt = side.type(side.props);
+    assert.equal(prompt.props.title, "Choose a business for this job");
+    const popup = prompt.props.action;
+    assert.deepEqual(popup.props.options.map((o) => o.id), ["business-black4", "larkfield", "meadow"]);
+    popup.props.onChange("larkfield");
+    assert.equal(multi.scope.snapshot().current?.businessId, "larkfield");
+    assert.equal(opened.length, 1);
+    const panelTargetUrl = new URL(opened[0].detail.target);
+    assert.equal(panelTargetUrl.pathname, "/buzz-workspace");
+    assert.equal(panelTargetUrl.searchParams.get("tab"), "jobs");
+    assert.equal(panelTargetUrl.searchParams.get("business"), "larkfield");
+    assert.equal(panelTargetUrl.searchParams.get("job"), "sw_42");
+
+    // Full-page route also prompts and keeps job=sw_42 when a business is picked.
+    const fullOpened = [];
+    const multiFull = await bootWorkspace({
+      businesses: [own, sharedMeadow, sharedLarkfield],
+      origin: "wss://black4.communities.buzz.xyz",
+      opened: fullOpened,
+    });
+    try {
+      const fullPrompt = multiFull.page.component({ route: { version: 1, params: { tab: "jobs", job: "sw_42" } } });
+      assert.equal(fullPrompt.props.title, "Choose a business for this job");
+      fullPrompt.props.action.props.onChange("meadow");
+      assert.equal(multiFull.scope.snapshot().current?.businessId, "meadow");
+      assert.deepEqual(fullOpened[0].route.params, { tab: "jobs", business: "meadow", job: "sw_42" });
+    } finally {
+      multiFull.scope.dispose();
+    }
+
+    // Link chip and preview card render safely without guessing or crashing.
+    const bizLink = multi.links.find((l) => l.id === "business-item");
+    const bizPreview = multi.previews.find((p) => p.id === "business-item");
+    assert.equal(bizLink.matches(bareUrl), true);
+    assert.equal(bizLink.component({ url: bareUrl }).props.label, "Job");
+    assert.equal(bizPreview.matches(bareUrl), true);
+    const card = bizPreview.component({ url: bareUrl, open: () => true, dismiss: () => {} });
+    assert.equal(card.props.caption, "Choose a business to open");
+  } finally {
+    multi.scope.dispose();
+  }
+
+  // 4. Multiple businesses total, currently inside a single-business community:
+  //    never guesses Meadow silently; asks before opening sw_42 in Meadow.
+  const openedDedicated = [];
+  const dedicated = await bootWorkspace({
+    businesses: [meadow, larkfield],
+    origin: "wss://meadow.example.test",
+    opened: openedDedicated,
+  });
+  try {
+    const side = dedicated.panel.component({ target: bareUrl });
+    const prompt = side.type(side.props);
+    assert.equal(prompt.props.title, "Choose a business for this job");
+    assert.equal(prompt.props.action.children[0], "Open in Meadow");
+  } finally {
+    dedicated.scope.dispose();
   }
 });
 

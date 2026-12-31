@@ -76,6 +76,12 @@ export function workspaceChatTarget(value) {
     const business = singleBizQuery();
     return business ? { tab: "data", business } : null;
   }
+  const bareStandingJob = /^\/standing-work\/([^/]+)$/.exec(path);
+  if (bareStandingJob && !url.search) {
+    let job;
+    try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
+    return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
+  }
   const work = workMatchUrl(url.href);
   if (!work || !validBiz(work.businessId)) return null;
   if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
@@ -365,17 +371,18 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     const member = hasServerScreens(person)
       ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
       : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [], all: [] };
     emit();
     if (!member) return;
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      const all = rows.filter(b => b?.businessId && b.status !== "retired" && workspaceCanSee(person, b.businessId));
       if (opening && opening.origin !== selected) settle(false);
       const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
       if (made) selection.current = made;
-      state = { ...state, ...selection, loading: false };
+      state = { ...state, ...selection, all, loading: false };
       emit();
       if (made) settle(true); else later();
     }).catch(() => {
@@ -842,9 +849,12 @@ export function installWorkspace(ctx, options) {
         // An intentional picker change leaves the linked item for the new
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
-        if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
-          void launch(next, linked.tab, visit);
+        if (visit?.kind === "conversation" && linked && next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+          if (!linked.business && linked.job) {
+            void beside(visit, { ...linked, business: id });
+          } else if (linked.business === s.current?.businessId) {
+            void launch(next, linked.tab, visit);
+          }
         }
       } });
   }
@@ -1155,6 +1165,62 @@ export function installWorkspace(ctx, options) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = asked.tab === "team" ? { ...asked, tab: "tools" }
       : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
+    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
+    const inCommunity = s.choices.length ? s.choices : (s.current ? [s.current] : []);
+    const allOpenable = (Array.isArray(s.all) && s.all.length ? s.all : inCommunity).filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const hereOpenable = inCommunity.filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const soleBusiness = needsBusiness && s.account && !s.loading && !s.error && allOpenable.length === 1 ? allOpenable[0] : null;
+    const autoSole = soleBusiness && !s.current && hereOpenable.some(b => b.businessId === soleBusiness.businessId) ? soleBusiness : null;
+    React.useEffect?.(() => {
+      if (autoSole) scope.choose(s, autoSole);
+    }, [s, autoSole]);
+    const openJobIn = choice => {
+      if (!choice || !scope.valid(s) || editing(s)) return;
+      const nextParams = { ...params, business: choice.businessId };
+      if (s.current?.businessId !== choice.businessId) scope.choose(s, choice);
+      const dest = target(params.tab, nextParams);
+      if (compact) {
+        void Promise.resolve(beside(nav?.snapshot?.()?.entry?.target, nextParams)).then(ok => {
+          if (!ok && scope.valid(scope.snapshot())) void navigate(dest);
+        });
+      } else {
+        void navigate(dest);
+      }
+    };
+    if (needsBusiness && s.account && !s.loading && !s.error) {
+      if (soleBusiness) {
+        if (s.current?.businessId === soleBusiness.businessId) {
+          const resolved = { ...params, business: soleBusiness.businessId };
+          const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
+          return options.outdated?.()
+            ? h(React.Fragment, null,
+                h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+                content)
+            : content;
+        }
+        return autoSole
+          ? h(ui.EmptyState, { title: "Open this job in " + businessName(autoSole), frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => openJobIn(autoSole) }, "Open in " + businessName(autoSole)) })
+          : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      if (!hereOpenable.length) {
+        return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+      }
+      const pickerAction = hereOpenable.length === 1
+        ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
+        : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
+            title: "Select business", value: "", placeholder: "Select business",
+            options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+            onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
+      return h(ui.EmptyState, {
+        title: "Choose a business for this job",
+        description: hereOpenable.length === 1
+          ? "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community."
+          : "This link doesn’t name a business. Pick one to open the job there.",
+        frame: "none",
+        action: pickerAction,
+      });
+    }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
@@ -1375,14 +1441,15 @@ export function installWorkspace(ctx, options) {
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
       const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
-      if (hasRichCard && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
+      if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
-      const choice = s.choices.find(b => b.businessId === ref.business);
+      const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
+      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
-      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = choice?.name || sole?.name || (!ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

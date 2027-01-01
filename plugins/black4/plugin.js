@@ -24019,28 +24019,33 @@ function jobAgentControls(React) {
     const picker = open && mayAssign
       ? h(ui.Stack, { gap: 3 },
           pickable.length > 0
-            ? h(ui.ListGroup, { label: "Available agents" },
-                ...pickable.map((item) => {
-                  const isCurrent = item.id === currentId;
-                  const isBusy = saving && savingId === item.id;
-                  return h(ui.SelectRow, {
-                    key: item.id,
-                    title: item.name,
-                    subtitle: isBusy ? "Assigning…" : jobAgentRoleLabel(item.worksFor),
-                    status: isCurrent ? { label: "Current", tone: "good" } : undefined,
-                    onOpen: saving || disabled || isCurrent ? undefined : () => void choose(item.id),
-                  });
-                }))
+            ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Available agents" }),
+                h(ui.ListGroup, null,
+                  ...pickable.map((item) => {
+                    const isCurrent = item.id === currentId;
+                    const isBusy = saving && savingId === item.id;
+                    return h(ui.SelectRow, {
+                      key: item.id,
+                      title: item.name,
+                      subtitle: isBusy ? "Assigning…" : jobAgentRoleLabel(item.worksFor),
+                      status: isCurrent ? { label: "Current", tone: "good" } : undefined,
+                      onOpen: saving || disabled || isCurrent ? undefined : () => void choose(item.id),
+                    });
+                  })))
             : h(ui.Notice, { title: "No agent can take this job right now" },
                 ui.Line("Turn on or add an eligible agent for this business first.")),
           unavailable.length > 0
-            ? h(ui.ListGroup, { label: "Can't take this job" },
-                ...unavailable.map((item) => h(ui.Row, {
-                  key: item.id,
-                  title: item.name,
-                  description: item.why || "Can't take this job right now.",
-                  trailing: ui.Caption(jobAgentRoleLabel(item.worksFor)),
-                })))
+            ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Can't take this job" }),
+                // Rows nobody can press belong in the card, not in the list: its items are the rows you pick from.
+                h(ui.Group, null,
+                  ...unavailable.map((item) => h(ui.Row, {
+                    key: item.id,
+                    title: item.name,
+                    description: item.why || "Can't take this job right now.",
+                    trailing: ui.Caption(jobAgentRoleLabel(item.worksFor)),
+                  }))))
             : null,
           h(ui.Actions, null,
             currentId

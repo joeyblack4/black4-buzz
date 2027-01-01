@@ -96,6 +96,25 @@ test("4e.1: JobAgentControl works standalone (ready unchanged for #473) with pic
   assert.deepEqual(calls, [{ agentId: SCOUT, expectedAgentId: null }]);
 });
 
+test("4e.1: the list holds only agents you can pick; the others stand in a card below, under a heading of the same kind", async () => {
+  const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
+    agent: { id: null, name: null, needs: "Needs an agent" },
+    choice: sampleChoice(),
+    onAssign: async () => ({ status: "changed" }),
+  });
+  await view.click("Choose an agent");
+  const nodes = await view.settle();
+  const titles = (node) => [node.props.children].flat(9).filter(Boolean).map((row) => row.props?.title);
+
+  const lists = nodes.filter((n) => n.type === "ul");
+  assert.equal(lists.length, 1);
+  assert.deepEqual(titles(lists[0]), ["Scout"]);
+  const cards = nodes.filter((n) => n.props?.className === "buzz-settings-group");
+  assert.deepEqual(cards.map(titles), [["Twin", "Black 4 Ops"]]);
+  const headings = nodes.filter((n) => n.props?.className === "buzz-content-header-title").map((n) => [n.props.children].flat(9).join(""));
+  assert.deepEqual(headings, ["Available agents", "Can't take this job"]);
+});
+
 test("4e.1: read-only viewer (mayAssign: false) never sees Choose or Change controls", async () => {
   const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
     agent: { id: null, name: null, needs: "Needs an agent" },

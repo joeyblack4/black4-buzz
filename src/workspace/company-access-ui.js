@@ -151,14 +151,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function TimezoneView({ businessId, state, open }) {
     const zoneId = React.useId();
-    const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
+    const [zone, setZone] = React.useState(state.timezone || "");
+    const [dirty, setDirty] = React.useState(false);
     const busy = state.busy === "timezone";
-    const problem = accessTimezoneProblem(zone);
+    React.useEffect(() => {
+      if (!dirty) setZone(state.timezone || "");
+    }, [state.timezone, dirty]);
+    const trimmed = String(zone ?? "").trim();
+    const problem = trimmed ? accessTimezoneProblem(zone) : "";
     const presetIds = new Set(ACCESS_COMMON_TIMEZONES.map((z) => z.id));
+    const editZone = (next) => { setDirty(true); setZone(next); };
 
     const save = async () => {
-      if (problem) return;
-      const res = await store.saveTimezone(businessId, zone);
+      if (!trimmed || problem) return;
+      const res = await store.saveTimezone(businessId, trimmed);
       if (res.ok) open({ section: "access" }, { keepNotice: true });
     };
 
@@ -174,20 +180,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           trailing: h(ui.Pill, {
             label: "Common timezone",
             value: presetIds.has(zone) ? zone : "",
-            placeholder: "Custom",
+            placeholder: trimmed ? "Custom" : "Choose a timezone",
             options: ACCESS_COMMON_TIMEZONES,
-            onChange: setZone,
+            onChange: editZone,
           }),
         }),
         h(ui.Row, {
           title: "IANA timezone name",
           description: "Exact zone such as America/Los_Angeles or Europe/London.",
           controlId: zoneId,
-          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => editZone(e.target.value) }),
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
-        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
         small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
   }
 
@@ -267,7 +273,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
-    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,

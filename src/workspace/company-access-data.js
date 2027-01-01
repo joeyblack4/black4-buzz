@@ -23,6 +23,8 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         logLoaded: false,
         logError: null,
         timezone: null,
+        timezoneKnown: false,
+        timezoneSavedInSession: false,
         exportRecord: null,
         exportError: null,
         busy: null,
@@ -48,6 +50,14 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (read !== s.reading) return;
       s.access = value;
       s.accessError = null;
+      if (value && Object.prototype.hasOwnProperty.call(value, "reportingTimezone")) {
+        const saved = typeof value.reportingTimezone === "string" ? value.reportingTimezone.trim() : "";
+        s.timezone = saved || null;
+        s.timezoneKnown = true;
+      } else if (!s.timezoneSavedInSession) {
+        s.timezone = null;
+        s.timezoneKnown = false;
+      }
       age.seen(businessId);
     } catch (err) {
       if (read !== s.reading) return;
@@ -126,6 +136,8 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     try {
       const res = await ask("set_reporting_timezone", { businessId, timezone: String(timezone).trim() });
       s.timezone = res?.timezone ?? String(timezone).trim();
+      s.timezoneKnown = true;
+      s.timezoneSavedInSession = true;
       s.notice = { tone: "done", text: `Reporting timezone set to ${s.timezone}.` };
       return { ok: true };
     } catch (err) {

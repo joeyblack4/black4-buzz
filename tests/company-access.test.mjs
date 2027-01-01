@@ -349,3 +349,77 @@ test("companyAccessStore loadLog ignores stale out-of-order person filter respon
   assert.equal(store.stateOf("alpine").logPerson, "u2");
 });
 
+test("companyAccessStore and TimezoneView show saved reportingTimezone, leave unknown empty with Save disabled, and stay compatible with older servers", async () => {
+  const collect = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) { node.forEach((n) => collect(n, out)); return out; }
+    out.push(node);
+    if (node.props?.children) collect(node.props.children, out);
+    if (Array.isArray(node.children)) node.children.forEach((n) => collect(n, out));
+    return out;
+  };
+  const inspectTimezoneView = (store, businessId = "alpine") => {
+    const react = makeReact();
+    const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
+    react.reset();
+    const tree = renderTree(screen.View({ businessId, place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} }));
+    const nodes = collect(tree);
+    const input = nodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
+    const saveBtn = nodes.find((n) => n.type === "button" && textOf(n).includes("Save timezone"));
+    return { tree, text: textOf(tree), input, saveBtn, overview: (() => {
+      react.reset();
+      return textOf(renderTree(screen.View({ businessId, place: { section: "access" }, open: () => {}, onDraft: () => {} })));
+    })() };
+  };
+
+  // 1. New server returns saved reportingTimezone -> loaded into store, shown on Overview and prefilled in TimezoneView.
+  const savedStore = companyAccessStore(async (name) => {
+    if (name === "list_customer_access") return { businessId: "alpine", memberships: [], invitations: [], reportingTimezone: "America/New_York" };
+    return {};
+  });
+  await savedStore.load("alpine");
+  assert.equal(savedStore.stateOf("alpine").timezone, "America/New_York");
+  assert.equal(savedStore.stateOf("alpine").timezoneKnown, true);
+  const savedView = inspectTimezoneView(savedStore);
+  assert.match(savedView.overview, /Current: America\/New_York/);
+  assert.equal(savedView.input?.props.value, "America/New_York");
+  assert.equal(savedView.saveBtn?.props.disabled, false);
+
+  // 2. New server returns reportingTimezone: null (unset) -> empty field, Save disabled, no fake Los Angeles default.
+  const unsetStore = companyAccessStore(async (name) => {
+    if (name === "list_customer_access") return { businessId: "alpine", memberships: [], invitations: [], reportingTimezone: null };
+    return {};
+  });
+  await unsetStore.load("alpine");
+  assert.equal(unsetStore.stateOf("alpine").timezone, null);
+  assert.equal(unsetStore.stateOf("alpine").timezoneKnown, true);
+  const unsetView = inspectTimezoneView(unsetStore);
+  assert.doesNotMatch(unsetView.overview, /America\/Los_Angeles/);
+  assert.equal(unsetView.input?.props.value, "");
+  assert.equal(unsetView.saveBtn?.props.disabled, true);
+  assert.doesNotMatch(unsetView.text, /Choose or enter a timezone/);
+
+  // 3. Today's older server (or unreachable warehouse) omits reportingTimezone -> empty field, Save disabled, and saving in-session still works.
+  let savedCalls = 0;
+  const legacyStore = companyAccessStore(async (name, args) => {
+    if (name === "list_customer_access") return { businessId: "alpine", memberships: [], invitations: [] };
+    if (name === "set_reporting_timezone") { savedCalls += 1; return { businessId: "alpine", timezone: args.timezone, previous: null }; }
+    return {};
+  });
+  await legacyStore.load("alpine");
+  assert.equal(legacyStore.stateOf("alpine").timezone, null);
+  assert.equal(legacyStore.stateOf("alpine").timezoneKnown, false);
+  const legacyView = inspectTimezoneView(legacyStore);
+  assert.equal(legacyView.input?.props.value, "");
+  assert.equal(legacyView.saveBtn?.props.disabled, true);
+  await legacyView.saveBtn?.props.onClick?.({ preventDefault() {} });
+  assert.equal(savedCalls, 0, "clicking Save while empty never calls set_reporting_timezone");
+
+  const res = await legacyStore.saveTimezone("alpine", "Europe/London");
+  assert.equal(res.ok, true);
+  assert.equal(legacyStore.stateOf("alpine").timezone, "Europe/London");
+  // Reloading against an older server that omits reportingTimezone preserves the in-session save instead of wiping it.
+  await legacyStore.load("alpine", { force: true });
+  assert.equal(legacyStore.stateOf("alpine").timezone, "Europe/London");
+});
+

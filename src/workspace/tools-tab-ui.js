@@ -777,7 +777,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 header: (connection || card)
                   ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
                   : undefined,
-              }, h(ui.PanelBody, { narrow: true }, detailBody));
+              }, h(ui.PanelBody, { narrow: true },
+                narrow
+                  ? h(ui.Stack, { gap: 4 },
+                      h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
+                      detailBody)
+                  : detailBody));
             },
           })));
     }

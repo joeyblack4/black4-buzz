@@ -21082,6 +21082,12 @@ function workAgentDirectory(ctx) {
       const hits = list().filter((agent) => agent?.pubkey && String(agent.name ?? "").trim().toLowerCase() === wanted);
       return hits.length === 1 ? { pubkey: hits[0].pubkey, name: hits[0].name, picture: hits[0].picture ?? null } : null;
     },
+    findByPubkey(pubkey) {
+      const wanted = String(pubkey ?? "").trim().toLowerCase();
+      if (!wanted) return null;
+      const hit = list().find((agent) => typeof agent?.pubkey === "string" && agent.pubkey.trim().toLowerCase() === wanted);
+      return hit ? { pubkey: hit.pubkey, name: hit.name, picture: hit.picture ?? null } : null;
+    },
     /** Opens Buzz's own agent profile; false when this Buzz can't. */
     open(pubkey) {
       let nav;
@@ -23169,12 +23175,19 @@ function jobAgentControls(React) {
     onAssign = null,
     onRefresh = null,
     onOpenAgent = null,
+    error: controlledError = null,
+    onError = null,
     disabled = false,
   }) {
     const [open, setOpen] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
     const [savingId, setSavingId] = React.useState(null);
-    const [error, setError] = React.useState("");
+    const [localError, setLocalError] = React.useState("");
+    const activeError = typeof onError === "function" ? (controlledError || "") : localError;
+    const setActiveError = (next) => {
+      if (typeof onError === "function") onError(next || "");
+      else setLocalError(next || "");
+    };
 
     const currentId = agent?.id ?? null;
     const currentName = agent?.name ?? null;
@@ -23184,25 +23197,20 @@ function jobAgentControls(React) {
     const pickable = candidates.filter((item) => item?.can === true && typeof item.id === "string" && item.id);
     const unavailable = candidates.filter((item) => item && item.can === false && typeof item.name === "string");
 
-    React.useEffect(() => {
-      // Clear stale refusal message once fresh server state changes the assigned agent.
-      setError("");
-    }, [currentId]);
-
     const choose = async (nextAgentId) => {
       if (!mayAssign || saving || disabled) return;
       setSaving(true);
       setSavingId(nextAgentId === null ? "__none__" : nextAgentId);
-      setError("");
+      setActiveError("");
       try {
         const res = await onAssign(nextAgentId, currentId);
         if (res?.status === "refused") {
-          setError(jobAgentAssignError(res));
+          setActiveError(jobAgentAssignError(res));
           return;
         }
         setOpen(false);
       } catch (err) {
-        setError(jobAgentAssignError(err));
+        setActiveError(jobAgentAssignError(err));
       } finally {
         setSaving(false);
         setSavingId(null);
@@ -23227,7 +23235,7 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: open ? "outline" : "prominent",
                     disabled: disabled || saving,
-                    onClick: () => { setError(""); setOpen((was) => !was); },
+                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
                   }, toggleLabel))
               : null))
       : h(ui.Group, null,
@@ -23245,27 +23253,34 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: "outline",
                     disabled: disabled || saving,
-                    onClick: () => { setError(""); setOpen((was) => !was); },
+                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
                   }, toggleLabel)
                 : null),
           }));
 
+    const refusal = activeError
+      ? h(ui.Notice, { title: "Couldn't change agent" },
+          h(ui.Stack, { gap: 2 },
+            ui.Line(activeError),
+            h(ui.Actions, null,
+              onRefresh
+                ? h(ui.Button, {
+                    size: "sm",
+                    variant: "outline",
+                    disabled: saving,
+                    onClick: () => { setActiveError(""); onRefresh(); },
+                  }, "Refresh")
+                : null,
+              h(ui.Button, {
+                size: "sm",
+                variant: "ghost",
+                disabled: saving,
+                onClick: () => setActiveError(""),
+              }, "Dismiss"))))
+      : null;
+
     const picker = open && mayAssign
       ? h(ui.Stack, { gap: 3 },
-          error
-            ? h(ui.Notice, { title: "Couldn't change agent" },
-                h(ui.Stack, { gap: 2 },
-                  ui.Line(error),
-                  onRefresh
-                    ? h(ui.Actions, null,
-                        h(ui.Button, {
-                          size: "sm",
-                          variant: "outline",
-                          disabled: saving,
-                          onClick: () => { setError(""); onRefresh(); },
-                        }, "Refresh"))
-                    : null))
-            : null,
           pickable.length > 0
             ? h(ui.ListGroup, { label: "Available agents" },
                 ...pickable.map((item) => {
@@ -23304,12 +23319,12 @@ function jobAgentControls(React) {
               size: "sm",
               variant: "ghost",
               disabled: saving,
-              onClick: () => { setError(""); setOpen(false); },
+              onClick: () => { setActiveError(""); setOpen(false); },
             }, "Cancel")))
       : null;
 
-    if (!agent && !mayAssign) return null;
-    return h(ui.Stack, { gap: 3 }, summary, picker);
+    if (!agent && !mayAssign && !refusal) return null;
+    return h(ui.Stack, { gap: 3 }, summary, refusal, picker);
   }
 
   return { JobAgentControl };
@@ -23948,6 +23963,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
+    const [agentNotice, setAgentNotice] = React.useState(null); // { scope: `${businessId}|${jobId}`, message }
     useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
@@ -24587,11 +24603,15 @@ function jobsScreens(React, store, helpers = {}) {
     const assignedAgent = jobAgentState(full ?? job, businessId);
     const agentChoice = fullState.data?.agentChoice ?? null;
     const needsAgentNow = assignedAgent?.needs === "Needs an agent";
-    const assignedBuzzAgent = assignedAgent?.name ? agents.find(assignedAgent.name) : null;
-    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign)
+    const agentScope = `${businessId}|${jobId}`;
+    const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
+    const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
+    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
       ? h(JobAgentControl, {
           agent: assignedAgent,
           choice: agentChoice,
+          error: activeAgentError,
+          onError: (msg) => setAgentNotice(msg ? { scope: agentScope, message: msg } : null),
           onAssign: typeof store.setJobAgent === "function"
             ? (nextAgentId, expectedAgentId) => store.setJobAgent(businessId, jobId, nextAgentId, expectedAgentId)
             : null,

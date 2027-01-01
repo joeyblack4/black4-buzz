@@ -423,6 +423,12 @@ function workAgentDirectory(ctx) {
       const hits = list().filter((agent) => agent?.pubkey && String(agent.name ?? "").trim().toLowerCase() === wanted);
       return hits.length === 1 ? { pubkey: hits[0].pubkey, name: hits[0].name, picture: hits[0].picture ?? null } : null;
     },
+    findByPubkey(pubkey) {
+      const wanted = String(pubkey ?? "").trim().toLowerCase();
+      if (!wanted) return null;
+      const hit = list().find((agent) => typeof agent?.pubkey === "string" && agent.pubkey.trim().toLowerCase() === wanted);
+      return hit ? { pubkey: hit.pubkey, name: hit.name, picture: hit.picture ?? null } : null;
+    },
     /** Opens Buzz's own agent profile; false when this Buzz can't. */
     open(pubkey) {
       let nav;

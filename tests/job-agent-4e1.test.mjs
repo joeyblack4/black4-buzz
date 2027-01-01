@@ -12,9 +12,9 @@ import { drawn } from "./drawn.mjs";
 const copy = join(mkdtempSync(join(tmpdir(), "job-agent-4e1-")), "plugin.mjs");
 writeFileSync(
   copy,
-  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, jobsScreens, jobAgentControls };`,
+  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, workAgentDirectory, jobsScreens, jobAgentControls };`,
 );
-const { workStore, jobsScreens, jobAgentControls, jobAgentState, jobNeedsAgent, jobAgentAssignError, workspaceCall } = await import(pathToFileURL(copy));
+const { workStore, workAgentDirectory, jobsScreens, jobAgentControls, jobAgentState, jobNeedsAgent, jobAgentAssignError, workspaceCall } = await import(pathToFileURL(copy));
 
 const SCOUT = "a".repeat(64);
 const TWIN = "b".repeat(64);
@@ -234,4 +234,158 @@ test("4e.1: workspaceCall scopes assign_owner to the active business and a singl
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01", "sw_other"], businessId: "biz_alder" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01"], reviewIds: ["rv_1"], businessId: "biz_alder" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { person: "me", jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+});
+
+test("4e.1: job_agent_changed keeps its explanation and Refresh button through store refresh for both unassigned->assigned and assigned->reassigned transitions in panel and page", async () => {
+  const ALEX = "d".repeat(64);
+  for (const compact of [true, false]) {
+    for (const startAssigned of [false, true]) {
+      let current = startAssigned
+        ? { id: SCOUT, name: "Scout", needs: null }
+        : { id: null, name: null, needs: "Needs an agent" };
+      let getJobCalls = 0;
+      const store = workStore(async (name, args) => {
+        if (name === "get_goals_and_jobs") {
+          return {
+            businessId: args.businessId,
+            goals: [],
+            unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check", status: "active", health: "healthy", kind: "recurring", agent: current, skills: [], goalPaths: [], lastResult: null }],
+            gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+          };
+        }
+        if (name === "get_standing_work") {
+          getJobCalls += 1;
+          return {
+            job: sampleJob({ businessAgents: { biz_alder: current } }),
+            agentChoice: sampleChoice({
+              agents: [
+                { id: SCOUT, name: "Scout", worksFor: "everyone", can: true, why: null },
+                { id: ALEX, name: "Alex", worksFor: "everyone", can: true, why: null },
+                { id: TWIN, name: "Twin", worksFor: "everyone", can: true, why: null },
+              ],
+            }),
+            reach: [],
+            runs: [],
+            models: [],
+            threads: [],
+            updates: [],
+            links: [],
+          };
+        }
+        if (name === "assign_owner") {
+          // Another person already assigned Alex; store refreshes before returning refusal.
+          current = { id: ALEX, name: "Alex", needs: null };
+          return {
+            changed: 0,
+            unchanged: 0,
+            refused: 1,
+            results: [{
+              kind: "job",
+              id: "sw_weekly01",
+              status: "refused",
+              code: "job_agent_changed",
+              reason: "Someone else just assigned this job to Alex. Refresh before changing it.",
+            }],
+          };
+        }
+        return {};
+      });
+
+      await store.loadGoals("biz_alder", { force: true });
+      await store.loadJob("biz_alder", "sw_weekly01", { force: true });
+
+      const view = drawn((React) => jobsScreens(React, store).JobDetail, {
+        businessId: "biz_alder",
+        jobId: "sw_weekly01",
+        compact,
+        onBack: () => {},
+      });
+
+      await view.click(startAssigned ? "Change agent" : "Choose an agent");
+      const targetName = startAssigned ? "Twin" : "Scout";
+      const nodes = await view.settle();
+      const targetRow = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row" && JSON.stringify(n.props?.children ?? "").includes(targetName));
+      assert.ok(targetRow, `${targetName} row renders (compact=${compact}, startAssigned=${startAssigned})`);
+      targetRow.props.onClick();
+
+      const afterConflict = await view.text();
+      assert.match(afterConflict, /Alex/, `refreshed agent Alex is shown (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Couldn't change agent/, `refusal title stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Someone else just assigned this job to Alex\. Refresh before changing it\./, `refusal reason stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Refresh/, `Refresh button stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+
+      const callsBeforeRefresh = getJobCalls;
+      await view.click("Refresh");
+      const afterRefresh = await view.text();
+      assert.ok(getJobCalls > callsBeforeRefresh, "Refresh reloads the job");
+      assert.doesNotMatch(afterRefresh, /Couldn't change agent/, "Refresh clears the stale refusal");
+    }
+  }
+});
+
+test("4e.1: Open looks up the assigned agent strictly by public key and hides Open when only another agent shares the name", async () => {
+  const IMPOSTOR = "f".repeat(64);
+  const opened = [];
+  const makeDir = (agentsList) => workAgentDirectory({
+    agents: { snapshot: () => ({ agents: agentsList }), subscribe: () => () => {} },
+    navigation: { open: (target) => { opened.push(target); } },
+  });
+
+  const makeStore = () => workStore(async (name, args) => {
+    if (name === "get_goals_and_jobs") {
+      return {
+        businessId: args.businessId,
+        goals: [],
+        unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check", status: "active", health: "healthy", kind: "recurring", agent: { id: SCOUT, name: "Scout", needs: null }, skills: [], goalPaths: [], lastResult: null }],
+        gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+      };
+    }
+    if (name === "get_standing_work") {
+      return {
+        job: sampleJob({ businessAgents: { biz_alder: { id: SCOUT, name: "Scout", needs: null } } }),
+        agentChoice: sampleChoice(),
+        reach: [],
+        runs: [],
+        models: [],
+        threads: [],
+        updates: [],
+        links: [],
+      };
+    }
+    return {};
+  });
+
+  // 1. Directory only has a different agent who happens to share the name "Scout": Open MUST be hidden.
+  const storeNoMatch = makeStore();
+  await storeNoMatch.loadGoals("biz_alder", { force: true });
+  await storeNoMatch.loadJob("biz_alder", "sw_weekly01", { force: true });
+  const dirNoMatch = makeDir([{ pubkey: IMPOSTOR, name: "Scout" }]);
+  assert.equal(dirNoMatch.findByPubkey(SCOUT), null);
+
+  const viewHidden = drawn((React) => jobsScreens(React, storeNoMatch, { agents: dirNoMatch }).JobDetail, {
+    businessId: "biz_alder",
+    jobId: "sw_weekly01",
+    compact: true,
+    onBack: () => {},
+  });
+  const hiddenText = await viewHidden.text();
+  assert.match(hiddenText, /Scout/);
+  assert.doesNotMatch(hiddenText, /\bOpen\b/, "Open is hidden when no directory agent matches the assigned public key");
+
+  // 2. Directory has BOTH the assigned pubkey and a same-name impostor: Open shows and opens the exact assigned pubkey.
+  const storeMatch = makeStore();
+  await storeMatch.loadGoals("biz_alder", { force: true });
+  await storeMatch.loadJob("biz_alder", "sw_weekly01", { force: true });
+  const dirMatch = makeDir([{ pubkey: IMPOSTOR, name: "Scout" }, { pubkey: SCOUT, name: "Scout" }]);
+  assert.equal(dirMatch.findByPubkey(SCOUT)?.pubkey, SCOUT);
+
+  const viewShown = drawn((React) => jobsScreens(React, storeMatch, { agents: dirMatch }).JobDetail, {
+    businessId: "biz_alder",
+    jobId: "sw_weekly01",
+    compact: true,
+    onBack: () => {},
+  });
+  await viewShown.click("Open");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0]?.route?.params?.agent, SCOUT, "Open navigates to the assigned agent's exact public key");
 });

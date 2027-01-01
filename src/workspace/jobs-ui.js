@@ -631,6 +631,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
+    const [agentNotice, setAgentNotice] = React.useState(null); // { scope: `${businessId}|${jobId}`, message }
     useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
@@ -1270,11 +1271,15 @@ function jobsScreens(React, store, helpers = {}) {
     const assignedAgent = jobAgentState(full ?? job, businessId);
     const agentChoice = fullState.data?.agentChoice ?? null;
     const needsAgentNow = assignedAgent?.needs === "Needs an agent";
-    const assignedBuzzAgent = assignedAgent?.name ? agents.find(assignedAgent.name) : null;
-    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign)
+    const agentScope = `${businessId}|${jobId}`;
+    const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
+    const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
+    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
       ? h(JobAgentControl, {
           agent: assignedAgent,
           choice: agentChoice,
+          error: activeAgentError,
+          onError: (msg) => setAgentNotice(msg ? { scope: agentScope, message: msg } : null),
           onAssign: typeof store.setJobAgent === "function"
             ? (nextAgentId, expectedAgentId) => store.setJobAgent(businessId, jobId, nextAgentId, expectedAgentId)
             : null,

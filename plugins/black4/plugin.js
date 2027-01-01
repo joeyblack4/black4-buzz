@@ -27509,8 +27509,8 @@ function contextPhotoDate(iso) {
 function contextPhotoCleanTitle(raw, maxLen = 80) {
   const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
   if (!firstLine) return "";
-  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
-  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+  const withoutTags = firstLine.replace(/(?:\s*#(?=[^\s#]*\p{L})[^\s#]+)+$/gu, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#(?=[^\s#]*\p{L})[^\s#]+\s*)+$/u.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
     return "";
   }
   if (withoutTags.length <= maxLen) return withoutTags;
@@ -33620,7 +33620,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 header: (connection || card)
                   ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
                   : undefined,
-              }, h(ui.PanelBody, { narrow: true }, detailBody));
+              }, h(ui.PanelBody, { narrow: true },
+                narrow
+                  ? h(ui.Stack, { gap: 4 },
+                      h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
+                      detailBody)
+                  : detailBody));
             },
           })));
     }
@@ -38271,6 +38276,10 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         logLoaded: false,
         logError: null,
         timezone: null,
+        timezoneKnown: false,
+        timezoneServerConfirmed: false,
+        timezoneSavedInSession: false,
+        timezoneVersion: 0,
         exportRecord: null,
         exportError: null,
         busy: null,
@@ -38289,6 +38298,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     const s = stateOf(businessId);
     if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
+    const tzVersionAtStart = s.timezoneVersion;
     s.accessError = null;
     emit();
     try {
@@ -38296,6 +38306,21 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (read !== s.reading) return;
       s.access = value;
       s.accessError = null;
+      const hasTimezone = Boolean(value && Object.prototype.hasOwnProperty.call(value, "reportingTimezone"));
+      if (hasTimezone) {
+        s.timezoneServerConfirmed = true;
+        s.timezoneSavedInSession = false;
+      }
+      if (tzVersionAtStart === s.timezoneVersion) {
+        if (hasTimezone) {
+          const saved = typeof value.reportingTimezone === "string" ? value.reportingTimezone.trim() : "";
+          s.timezone = saved || null;
+          s.timezoneKnown = true;
+        } else if (s.timezoneServerConfirmed || !s.timezoneSavedInSession) {
+          s.timezone = null;
+          s.timezoneKnown = false;
+        }
+      }
       age.seen(businessId);
     } catch (err) {
       if (read !== s.reading) return;
@@ -38373,7 +38398,10 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     emit();
     try {
       const res = await ask("set_reporting_timezone", { businessId, timezone: String(timezone).trim() });
+      s.timezoneVersion += 1;
       s.timezone = res?.timezone ?? String(timezone).trim();
+      s.timezoneKnown = true;
+      s.timezoneSavedInSession = !s.timezoneServerConfirmed;
       s.notice = { tone: "done", text: `Reporting timezone set to ${s.timezone}.` };
       return { ok: true };
     } catch (err) {
@@ -38581,15 +38609,24 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function TimezoneView({ businessId, state, open }) {
     const zoneId = React.useId();
-    const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
+    const [zone, setZone] = React.useState(state.timezone || "");
+    const [dirty, setDirty] = React.useState(false);
     const busy = state.busy === "timezone";
-    const problem = accessTimezoneProblem(zone);
+    React.useEffect(() => {
+      if (!dirty) setZone(state.timezone || "");
+    }, [state.timezone, dirty]);
+    const trimmed = String(zone ?? "").trim();
+    const problem = trimmed ? accessTimezoneProblem(zone) : "";
     const presetIds = new Set(ACCESS_COMMON_TIMEZONES.map((z) => z.id));
+    const editZone = (next) => { setDirty(true); setZone(next); };
 
     const save = async () => {
-      if (problem) return;
-      const res = await store.saveTimezone(businessId, zone);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
+      if (!trimmed || problem) return;
+      const res = await store.saveTimezone(businessId, trimmed);
+      if (res.ok) {
+        setDirty(false);
+        open({ section: "access" }, { keepNotice: true });
+      }
     };
 
     return h(ui.Stack, { gap: 4 },
@@ -38604,20 +38641,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           trailing: h(ui.Pill, {
             label: "Common timezone",
             value: presetIds.has(zone) ? zone : "",
-            placeholder: "Custom",
+            placeholder: trimmed ? "Custom" : "Choose a timezone",
             options: ACCESS_COMMON_TIMEZONES,
-            onChange: setZone,
+            onChange: editZone,
           }),
         }),
         h(ui.Row, {
           title: "IANA timezone name",
           description: "Exact zone such as America/Los_Angeles or Europe/London.",
           controlId: zoneId,
-          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => editZone(e.target.value) }),
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
-        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
         small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
   }
 
@@ -38697,7 +38734,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
-    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,

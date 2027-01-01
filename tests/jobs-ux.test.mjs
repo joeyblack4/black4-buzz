@@ -20,7 +20,7 @@ test("a filter remembered from an earlier version never hides jobs", () => {
   assert.deepEqual(jobsFilterFrom(null), { type: "all" });
   assert.deepEqual(jobsFilterFrom({ filter: "attention" }), { type: "all" });
   assert.deepEqual(jobsFilterFrom({ filter: "projects" }), { type: "projects" });
-  assert.deepEqual(jobsFilterFrom({ type: "recurring", state: "paused" }), { type: "recurring" }, "a status filter has no control any more, so it can't apply unseen");
+  assert.deepEqual(jobsFilterFrom({ type: "recurring", state: "paused" }), { type: "recurring" }, "status belongs only to this visit");
   assert.deepEqual(jobsFilterFrom({ type: "nonsense", state: 4 }), { type: "all" });
   assert.deepEqual(jobsFilterFrom({ type: "projects", whose: "mine" }), { type: "projects", whose: "mine" });
   assert.deepEqual(jobsFilterFrom({ whose: "all" }), { type: "all", whose: "all" });
@@ -39,7 +39,7 @@ test("a note's line is plain words; `more` says when there is something left to 
 });
 
 // The Jobs screen over a store that already has its answers. `draw` renders it whole, keeping each component's state.
-function screen(jobs, { details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}`, helpers = {} } = {}) {
+function screen(jobs, { jobState, details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}`, helpers = {} } = {}) {
   const slots = new Map();
   let slot = null, at = 0;
   const cell = (first) => { const mine = slot, i = at++; if (!mine.has(i)) mine.set(i, first()); return [mine, i]; };
@@ -66,7 +66,7 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
     try { drawn = node.type(node.props); } finally { [slot, at] = held; }
     return expand(drawn, key);
   };
-  const draw = () => expand(h(JobsView, { businessId, params, compact, openTab() {} }), "root");
+  const draw = () => expand(h(JobsView, { businessId, jobState, params, compact, openTab() {} }), "root");
   return { draw, opened, // Opening a review drops these screens, and Back builds them again, as part.js does.
     leave: () => { slots.clear(); JobsView = build(); } };
 }
@@ -448,4 +448,81 @@ test("a saved next step says what happens now and who it waits on; whatever was 
   assert.match(page({ nextStep: step("Pick the cover photo.", "Robin") }), /Waiting on Robin Pick the cover photo/);
   assert.match(page({ nextStep: step("Draft the titles.") }), /Next step Draft the titles/);
   assert.doesNotMatch(page({ status: "done", health: "done", nextStep: step("Draft the titles.") }), /Next step/);
+});
+
+// Jobs beside a conversation and on the page use the same business-scoped rows.
+const field = (node, label) => {
+  if (Array.isArray(node)) return node.map(child => field(child, label)).find(Boolean);
+  if (!node || typeof node !== "object") return null;
+  if (node.props["aria-label"] === label && node.props.onChange) return node;
+  return field(node.children, label);
+};
+const changeField = (view, label, value) => field(view.draw(), label).props.onChange({ target: { value } });
+
+for (const compact of [true, false]) {
+  const place = compact ? "beside chat" : "full page";
+  test(`${place}: search a large list by owner and agent and narrow it to work that needs someone`, () => {
+    const jobs = Array.from({ length: 200 }, (_, i) => job(String(i), "recurring", {
+      name: `Check pages ${i}`,
+      assigneeUserId: i % 2 ? "sam" : "jo",
+      assigneeName: i % 2 ? "Sam Lee" : "Jo Rae",
+      agent: i < 2 ? { needs: "Needs an agent" } : { name: "Storefront Ops" },
+    }));
+    const view = screen(jobs, { compact });
+    assert.match(words(view.draw()), /Needs attention 2 Check pages 0 Needs an agent/);
+    changeField(view, "Owner", "sam");
+    changeField(view, "Job status", "attention");
+    assert.match(words(view.draw()), /Check pages 1 Needs an agent/);
+    assert.doesNotMatch(words(view.draw()), /Check pages (0|3|19)/);
+    changeField(view, "Search jobs", "Ops Lee");
+    assert.match(words(view.draw()), /No matching jobs/);
+    press(view.draw(), "Clear filters");
+    changeField(view, "Search jobs", "Ops Lee");
+    assert.match(words(view.draw()), /Check pages 199/);
+    assert.doesNotMatch(words(view.draw()), /Check pages (198|0)\b/);
+  });
+  test(`${place}: only name a different worker and keep one finish time on the latest result`, () => {
+    for (const agent of ["Storefront Ops", "Sam"]) {
+      const run = { id: "r", state: "succeeded", summary: "Checked 214 pages.", finishedAt: "2026-12-13T00:00:00Z", agent };
+      const a = job("a", "recurring", { agent: { name: "Storefront Ops", id: "a".repeat(64) }, lastRun: run });
+      const updates = [{ id: "later", kind: "moving", body: "Checked the report.", agent: "Lee", createdAt: "2026-12-14T00:00:00Z" }];
+      const view = screen([a], { compact, params: { job: a.id }, details: { a: { job: a, runs: [run], updates } } });
+      const content = words(view.draw());
+      assert.match(content, /Last finished .*Latest result Checked 214 pages/);
+      assert.doesNotMatch(content, /Latest work|Nothing to open yet|Checked 214 pages. Finished/);
+      if (agent === "Sam") assert.match(content, /Done by Sam/);
+      else assert.doesNotMatch(content, /Done by/);
+    }
+  });
+  test(`${place}: put the approver and agent above the schedule, leading with the blocker if needed`, () => {
+    for (const needs of [null, "Needs an agent"]) {
+      const businessId = `biz-order-${compact}-${!!needs}`;
+      const a = job("a", "recurring", {
+        businessApprovers: { [businessId]: { kind: "person", id: "sam", name: "Sam Lee", can: true } },
+        agent: needs ? { needs } : { name: "Storefront Ops", id: "a".repeat(64) },
+      });
+      const view = screen([a], { compact, businessId, params: { job: a.id }, details: { a: { job: a, runs: [] } } });
+      assert.match(words(view.draw()), needs ? /No active agent.*Who approves.*Sam Lee.*Schedule/ : /Who approves.*Sam Lee.*Agent Storefront Ops.*Last finished/);
+    }
+  });
+}
+
+test("Back restores the filtered panel and selection across a remount, only for this visit", () => {
+  const jobs = Array.from({ length: 6 }, (_, i) => job(String(i), "recurring", {
+    assigneeName: i % 2 ? "Pat" : "Lee", health: i < 4 ? "late" : "on_time",
+  }));
+  const jobState = { list: { top: 0 } };
+  const view = screen(jobs, { jobState, details: { 1: { job: jobs[1], runs: [] } } });
+  changeField(view, "Owner", "Pat");
+  changeField(view, "Job status", "attention");
+  changeField(view, "Search jobs", "Job");
+  press(view.draw(), "Job 1");
+  press(view.draw(), "All jobs");
+  view.leave();
+  const list = view.draw();
+  assert.equal(field(list, "Search jobs").props.value, "Job");
+  assert.match(words(list), /Job 3/);
+  assert.doesNotMatch(words(list), /Job [0245]/);
+  assert.equal(buttons(list).find(row => words(row).startsWith("Job 1")).props["aria-current"], "true");
+  assert.equal(field(screen(jobs).draw(), "Search jobs").props.value, "");
 });

@@ -27,8 +27,8 @@ test("a job's state: what is wrong wins, and an unknown state is never drawn as 
 
 test("a list's counts: each job under way once, what needs a person first, nothing for what's at rest", () => {
   const jobs = [job(), job({ health: "late" }), job({ health: "failing" }), job({ kind: "project" }), job({ health: "running" }), job({ health: "never_run" }), job({ status: "paused", health: "paused" }), job({ kind: "project", status: "done", health: "done" })];
-  assert.deepEqual(jobsStanding(jobs).map((item) => [item.count, item.label]), [[2, "need a look"], [2, "active"], [1, "on time"], [1, "not run yet"]]);
-  assert.equal(jobsStanding([job({ health: "late" })])[0].label, "needs a look");
+  assert.deepEqual(jobsStanding(jobs).map((item) => [item.count, item.label]), [[2, "need attention"], [2, "active"], [1, "on time"], [1, "not run yet"]]);
+  assert.equal(jobsStanding([job({ health: "late" })])[0].label, "needs attention");
 });
 
 test("a goal's card says how its jobs stand, never that the goal is being met", () => {

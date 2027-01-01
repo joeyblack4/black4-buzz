@@ -450,7 +450,7 @@ function reviewScreens(React, store, bridge) {
     const sendBack = [h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject")];
     if (onlyBack) {
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, hideDecidedStatus ? null : Strong(reviewState(item, receipt).text), item.approveWhy ? Line(plain(item.approveWhy, 300)) : null, shelfLine, shelfError) },
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, hideDecidedStatus ? null : Strong(reviewState(item, receipt).text), item.approveWhy ? Line(plain(item.approveWhy, 300)) : null, shelfLine, shelfError), roomy: !!item.approveWhy },
         ...sendBack,
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         shelfButton);

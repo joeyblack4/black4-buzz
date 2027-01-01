@@ -393,8 +393,14 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       const left = await outbox.recovery(recovery.key);
       if (left && left.event.id !== sending.eventId) {
         if (left.delivery === "accepted" || left.delivery === "seen") await outbox.acknowledge(left.event.id);
-        else { sending = { ...sending, text: left.event.content, draft: null, eventId: left.event.id }; throw new Error("An earlier message to this thread hasn't gone through. Retry sends that one."); }
+        else {
+          if (message.kind === "tell-job-agent") throw new Error("An earlier message to this conversation is still pending. Try again after it goes through.");
+          sending = { ...sending, text: left.event.content, draft: null, eventId: left.event.id };
+          throw new Error("An earlier message to this thread hasn't gone through. Retry sends that one.");
+        }
       }
+      // A recovery read can outlast the scope in which the person pressed Send.
+      if (postable(message.thread, here) !== session) throw new Error("The Buzz connection changed. Try again.");
       if (!sending.eventId) sending.eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people), recovery);
       else if (["failed", "unknown"].includes(heldIn(session, sending.eventId)?.delivery)) outbox.retry(sending.eventId);
       await settled(session, sending.eventId, here);

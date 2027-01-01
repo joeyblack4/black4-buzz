@@ -252,17 +252,24 @@ def open_dir_nofollow(base_dir, rel_parts=()):
         raise
 
 
-def _set_posix_acl_fd(fd, ctrl_uid, is_dir, owner_perm=7, group_perm=7):
+def _set_posix_acl_fd(fd, ctrl_uid, is_dir, owner_perm=7, group_perm=7, raw_mode=None):
     """Grant the control user direct POSIX ACL access (and default ACL on dirs)
-    on an already-open fd, keeping OTHER at 0. This lets long-lived control
-    processes (like black4-door.service) access newly created agent rooms/work
-    dirs without needing supplementary group refresh, while keeping other
-    agents completely blocked."""
+    on an already-open fd, keeping OTHER at 0. For regular files, never grant
+    the control user more than the group already had so `0600` files (such as
+    SSH private keys) stay `0600` and are never widened to `0660`."""
     if sys.platform != "linux" or ctrl_uid is None:
         return
     owner_p = owner_perm & 7
     group_p = group_perm & 7
-    ctrl_p = 7 if is_dir else ((owner_p | 6) & 7)
+    if not is_dir and group_p == 0:
+        try:
+            os.removexattr(fd, "system.posix_acl_access")
+        except OSError:
+            pass
+        keep_mode = (raw_mode & 0o7770) if raw_mode is not None else (owner_p << 6)
+        os.fchmod(fd, keep_mode)
+        return
+    ctrl_p = 7 if is_dir else group_p
     mask_p = (ctrl_p | group_p) & 7
     header = struct.pack("=I", ACL_XATTR_VERSION)
     entries = [
@@ -396,6 +403,7 @@ def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
                     is_dir=False,
                     owner_perm=(fst.st_mode >> 6) & 7,
                     group_perm=(fst.st_mode >> 3) & 7,
+                    raw_mode=fst.st_mode & 0o7777,
                 )
         finally:
             os.close(ffd)

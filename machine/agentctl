@@ -8371,6 +8371,20 @@ def _write_agentctl_shim(old_root, new_root, new_runtime):
     return shim
 
 
+def _is_move_shim_only_bin_dir(bin_dir):
+    """True when `old_root/bin` contains only our move-root shim `agentctl`."""
+    bin_dir = Path(bin_dir)
+    if not bin_dir.is_dir() or bin_dir.is_symlink():
+        return False
+    items = list(bin_dir.iterdir())
+    if len(items) != 1 or items[0].name != "agentctl" or items[0].is_symlink() or not items[0].is_file():
+        return False
+    try:
+        return MOVE_SHIM_MARKER in items[0].read_text(errors="ignore")
+    except OSError:
+        return False
+
+
 def _remove_agentctl_shim(old_root):
     """Remove our move-root shim from `old_root/bin/agentctl` (and empty
     `old_root/bin`) so the real `bin/` can move back cleanly on --undo."""
@@ -8433,6 +8447,58 @@ def _is_reverted_journal_only_dir(run_dir):
     return isinstance(j, dict) and j.get("status") == "reverted"
 
 
+@contextlib.contextmanager
+def _acquire_self_update_lock(run_dir):
+    """Hold `run/self-update.lock` exclusively (non-blocking) during move-root
+    and undo so a concurrent self-update cannot write into moving folders."""
+    run_dir = Path(run_dir)
+    if not run_dir.is_dir():
+        yield
+        return
+    lock_path = run_dir / "self-update.lock"
+    existed = lock_path.exists()
+    lock = open(lock_path, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        fail("self-update is currently running; retry move-root after it finishes")
+    try:
+        yield
+    finally:
+        try:
+            if not existed:
+                for candidate in (lock_path, RUN / "self-update.lock"):
+                    try:
+                        if candidate.exists() and os.path.samefile(lock.fileno(), candidate):
+                            candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock.close()
+
+
+def _restart_agents_best_effort(keys):
+    """Restart each previously-running agent via `start_unless_running` so a
+    single failing agent never stops the rest or blocks final verification."""
+    restarted = []
+    failed = []
+    for key in keys:
+        d = AGENTS / key
+        if not d.is_dir():
+            continue
+        try:
+            start_unless_running(d)
+            restarted.append(key)
+        except Exception as exc:
+            failed.append({"pubkey": key, "error": str(exc)})
+    return restarted, failed
+
+
 def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=None,
               helper_config_path=None, verify=True, manage_services=True):
     """Idempotent, journaled move of accounts/, run/, agents/, config, runtime
@@ -8454,22 +8520,26 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
 
     global SELF
     existing = read_json(journal_new, None) or read_json(journal_old, None)
-    if (isinstance(existing, dict) and existing.get("status") == "done"
+    resuming = isinstance(existing, dict) and existing.get("status") in ("in_progress", "failed_verify")
+    if (not resuming and isinstance(existing, dict) and existing.get("status") == "done"
             and existing.get("newRoot") == str(new_root) and existing.get("newRuntime") == str(new_runtime)):
         set_root(HOME, str(new_root), str(new_runtime))
         if (BIN / "agentctl").is_file():
             SELF = BIN / "agentctl"
         return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
                 "browser": str(browser_to) if browser_to.exists() else None, "journal": str(journal_new)}
-    if old_root == new_root and RUNTIME == new_runtime:
+    if not resuming and old_root == new_root and RUNTIME == new_runtime:
         return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
                 "browser": str(browser_to) if browser_to.exists() else None}
 
-    resuming = isinstance(existing, dict) and existing.get("status") in ("in_progress", "failed_verify")
     if resuming:
         journal = existing
         old_root = Path(journal["oldRoot"])
         journal_old = old_root / "move-root.json"
+        if unit_dir is None and journal.get("unitDir"):
+            units_path = Path(journal["unitDir"])
+        if helper_config_path is None and journal.get("helperConfigPath"):
+            helper_cfg_path = _helper_config_file(journal["helperConfigPath"])
     else:
         # Clean up a leftover reverted-only journal dir from a prior --undo so a
         # fresh re-move doesn't treat its own reverted receipt as a collision.
@@ -8478,6 +8548,19 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
             try: (new_root / "run").rmdir()
             except OSError: pass
 
+    lock_run_dir = (new_root / "run") if (resuming and (new_root / "run").is_dir()) else (old_root / "run")
+    with _acquire_self_update_lock(lock_run_dir):
+        return _move_root_locked(
+            old_root, new_root, new_runtime, browser_from, browser_to,
+            units_path, helper_cfg_path, journal_new, journal_old,
+            resuming, existing if resuming else None, verify, manage_services,
+        )
+
+
+def _move_root_locked(old_root, new_root, new_runtime, browser_from, browser_to,
+                      units_path, helper_cfg_path, journal_new, journal_old,
+                      resuming, journal, verify, manage_services):
+    global SELF
     planned = []
     for name in MOVE_ROOT_DIRS:
         planned.append(("root_dir", old_root / name, new_root / name))
@@ -8492,6 +8575,8 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
     # alongside a source (never silently skip an existing target directory).
     for kind, src, dst in planned:
         if not (_path_exists_or_symlink(src) and _path_exists_or_symlink(dst)):
+            continue
+        if resuming and kind == "runtime_dir" and src.name == "bin" and _is_move_shim_only_bin_dir(src):
             continue
         if resuming and kind == "root_dir" and src.name == "run":
             for item in src.iterdir():
@@ -8576,6 +8661,8 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
                     if entry["src"] == str(src) and entry["dst"] == str(dst):
                         entry["moved"] = True
         elif src_here and dst_here:
+            if resuming and kind == "runtime_dir" and src.name == "bin" and _is_move_shim_only_bin_dir(src):
+                continue
             if resuming and kind == "root_dir" and src.name == "run":
                 for item in list(src.iterdir()):
                     if item.name == "move-root.json":
@@ -8661,15 +8748,12 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
     if (BIN / "agentctl").is_file():
         SELF = BIN / "agentctl"
 
-    # Restart agents that were running before the move.
-    restarted_agents = []
-    for key in list(journal.get("runningAgents") or []):
-        d_new = AGENTS / key
-        if d_new.is_dir():
-            start(d_new)
-            restarted_agents.append(key)
+    # Restart agents that were running before the move (try every agent; do not
+    # abort on one broken agent, and use start_unless_running against supervisor).
+    restarted_agents, failed_agents = _restart_agents_best_effort(list(journal.get("runningAgents") or []))
 
-    # Verify door /healthz and doctor health BEFORE marking status='done'.
+    # Verify door /health and doctor health BEFORE marking status='done'.
+    door_healthy = None
     if verify:
         verify_problems = []
         door_expected = (
@@ -8679,6 +8763,7 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         )
         if door_expected:
             door_ok, door_detail = _wait_door_health(new_root / "door.json", timeout=10.0)
+            door_healthy = door_ok
             if not door_ok:
                 verify_problems.append(f"door did not answer /health ({door_detail})")
         doc = doctor()
@@ -8687,12 +8772,18 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         if verify_problems:
             journal["status"] = "failed_verify"
             journal["verifyProblems"] = verify_problems
+            if failed_agents:
+                journal["failedAgents"] = failed_agents
             _save_move_journal(journal, journal_new, journal_old)
             fail("move-root verification failed: " + "; ".join(verify_problems))
 
     journal["status"] = "done"
     journal["completedAt"] = int(time.time())
     journal.pop("verifyProblems", None)
+    if failed_agents:
+        journal["failedAgents"] = failed_agents
+    else:
+        journal.pop("failedAgents", None)
     _save_move_journal(journal, journal_new, journal_old)
     return {
         "ok": True,
@@ -8703,6 +8794,8 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         "shim": str(shim),
         "rewrittenSymlinks": len(rewritten_links),
         "restartedAgents": restarted_agents,
+        "failedAgents": failed_agents,
+        **({} if door_healthy is None else {"doorHealthy": door_healthy}),
         "moved": moved,
         "journal": str(journal_new),
     }
@@ -8733,6 +8826,12 @@ def unmove_root(journal_path=None, helper_config_path=None, manage_services=True
     new_runtime = Path(journal["newRuntime"])
     helper_cfg_path = _helper_config_file(helper_config_path or journal.get("helperConfigPath"))
 
+    lock_run_dir = (new_root / "run") if (new_root / "run").is_dir() else (old_root / "run")
+    with _acquire_self_update_lock(lock_run_dir):
+        return _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_path, manage_services)
+
+
+def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_path, manage_services):
     # Stop supervisor, door, and any currently running agents before moving back.
     if manage_services and LINUX:
         for uname in ("black4-workforce.service", "black4-door.service"):
@@ -8800,12 +8899,7 @@ def unmove_root(journal_path=None, helper_config_path=None, manage_services=True
     if (BIN / "agentctl").is_file():
         SELF = BIN / "agentctl"
 
-    restarted_agents = []
-    for key in to_restart:
-        d_old = AGENTS / key
-        if d_old.is_dir():
-            start(d_old)
-            restarted_agents.append(key)
+    restarted_agents, failed_agents = _restart_agents_best_effort(to_restart)
 
     door_restored = None
     if manage_services and (old_root / "door.json").is_file() and (
@@ -8815,7 +8909,7 @@ def unmove_root(journal_path=None, helper_config_path=None, manage_services=True
         door_restored, _ = _wait_door_health(old_root / "door.json", timeout=5.0)
 
     return {"ok": True, "restoredRoot": str(old_root), "restored": restored,
-            "restartedAgents": restarted_agents,
+            "restartedAgents": restarted_agents, "failedAgents": failed_agents,
             **({} if door_restored is None else {"doorHealthy": door_restored})}
 
 

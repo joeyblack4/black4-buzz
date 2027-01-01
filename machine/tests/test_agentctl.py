@@ -7282,3 +7282,70 @@ elif verb == "kill":
         pid_back = self.a.running(self.a.AGENTS / d.name)
         self.assertTrue(pid_back and pid_back != pid_after)
         self.a.stop(self.a.AGENTS / d.name)
+
+    def test_move_root_resumes_failed_verify_even_via_shim_and_handles_failed_agents_and_update_lock(self):
+        self.a.agent_path = lambda: f"{self.a.BIN}:/usr/bin:/bin"
+        self.sign_in()
+        good = self.make_agent("claude")
+        self.a.start(good)
+        # Create a second "running" agent with broken settings ({}) that cannot start again.
+        bad_key = "b" * 64
+        bad_dir = self.a.AGENTS / bad_key
+        (bad_dir / "work").mkdir(parents=True)
+        (bad_dir / "settings.json").write_text("{}\n")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "buzz-acp"],
+                                   start_new_session=True)
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        (bad_dir / "pid").write_text(str(sleeper.pid))
+
+        target_root = self.home / "moved-resume-root"
+        target_runtime = self.home / "moved-resume-rt"
+        orig_doctor = self.a.doctor
+        orig_health = self.a._wait_door_health
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        self.addCleanup(setattr, self.a, "_wait_door_health", orig_health)
+
+        # 1. Self-update lock held must refuse move-root cleanly without touching anything.
+        self.a.private_dir(self.a.RUN)
+        lock_file = open(self.a.RUN / "self-update.lock", "a")
+        self.a.fcntl.flock(lock_file, self.a.fcntl.LOCK_EX | self.a.fcntl.LOCK_NB)
+        try:
+            with self.assertRaises(self.a.Fail) as lcm:
+                self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+            self.assertIn("self-update", str(lcm.exception))
+        finally:
+            self.a.fcntl.flock(lock_file, self.a.fcntl.LOCK_UN)
+            lock_file.close()
+
+        # 2. Failed verify (doctor unhealthy) leaves journal at failed_verify while ROOT == target_root
+        #    and shim exists in old_root/bin/agentctl.
+        self.a.doctor = lambda: {"healthy": False, "problems": ["door unreachable"]}
+        with self.assertRaises(self.a.Fail):
+            self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        j1 = json.loads((target_root / "run" / "move-root.json").read_text())
+        self.assertEqual(j1["status"], "failed_verify")
+        self.assertEqual(self.a.ROOT, target_root)
+
+        # 3. Retrying move-root while ROOT == target_root (simulating invocation via the shim)
+        #    MUST NOT return alreadyMoved; it must re-verify, restart surviving agents via
+        #    start_unless_running, list failedAgents without aborting, and mark status='done'.
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        res2 = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res2["ok"], res2)
+        self.assertFalse(res2.get("alreadyMoved"), "retry after failed_verify must not claim alreadyMoved")
+        self.assertIn(good.name, res2.get("restartedAgents") or [])
+        failed_keys = [f["pubkey"] for f in (res2.get("failedAgents") or [])]
+        self.assertIn(bad_key, failed_keys, res2)
+        j2 = json.loads((target_root / "run" / "move-root.json").read_text())
+        self.assertEqual(j2["status"], "done")
+
+        # 4. Third call now genuinely sees status='done' and returns alreadyMoved.
+        res3 = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res3["ok"] and res3.get("alreadyMoved"))
+
+        # 5. Undo also succeeds despite bad_key failing to start, restarts good, and lists failedAgents.
+        undo = self.a.unmove_root(manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        self.assertIn(good.name, undo.get("restartedAgents") or [])
+        self.assertIn(bad_key, [f["pubkey"] for f in (undo.get("failedAgents") or [])])
+        self.a.stop(self.a.AGENTS / good.name)

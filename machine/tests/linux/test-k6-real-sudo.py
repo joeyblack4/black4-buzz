@@ -192,6 +192,22 @@ def main():
         assert os.stat(victim_dir).st_uid == 0, "chown must never follow external symlink"
         assert (work_a.stat().st_mode & 0o7777) == 0o2770, "chown must preserve setgid 2770 on work"
 
+        # ---- 2b. SSH key (0600) stays 0600 + usable; executable script (0755) stays executable ----
+        print("2b. chown keeps 0600 SSH key usable and 0755 script executable")
+        key_file = work_a / "id_test"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key_file)])
+        os.chmod(key_file, 0o600)
+        script_file = work_a / "s.sh"
+        script_file.write_text("#!/bin/sh\necho script-ok\n")
+        os.chmod(script_file, 0o755)
+        run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "chown", KEY_A, "work"])
+        key_mode = os.lstat(key_file).st_mode & 0o777
+        assert key_mode == 0o600, f"SSH key mode widened to {oct(key_mode)}, expected 0o600"
+        pub_out = run(["/usr/bin/sudo", "-n", "-u", USER_A, "ssh-keygen", "-y", "-f", str(key_file)])
+        assert pub_out.stdout.startswith("ssh-ed25519 "), pub_out.stdout + pub_out.stderr
+        script_out = run(["/usr/bin/sudo", "-n", "-u", USER_A, str(script_file)])
+        assert script_out.stdout.strip() == "script-ok", script_out.stdout + script_out.stderr
+
         # ---- 3. Finding #3: hard links refused in chown ----
         print("3. chown refuses hard links")
         other_file = tmp_base / "other-secret"

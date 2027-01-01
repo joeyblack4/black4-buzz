@@ -10,9 +10,9 @@ import { drawn } from "./drawn.mjs";
 const copy = join(mkdtempSync(join(tmpdir(), "context-photos-")), "plugin.mjs");
 writeFileSync(
   copy,
-  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { contextStore, contextScreens, contextPhotosScreens, contextSafePhotoUrl };`,
+  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { contextStore, contextScreens, contextPhotosScreens, contextSafePhotoUrl, contextPhotoTitle, contextPhotoCleanTitle, contextPhotoHumanUpdater };`,
 );
-const { contextStore, contextScreens, contextPhotosScreens, contextSafePhotoUrl } = await import(pathToFileURL(copy));
+const { contextStore, contextScreens, contextPhotosScreens, contextSafePhotoUrl, contextPhotoTitle, contextPhotoCleanTitle, contextPhotoHumanUpdater } = await import(pathToFileURL(copy));
 
 const sampleSummary = {
   assetId: "ast_01",
@@ -544,4 +544,124 @@ test("6d.3: contextStore rejects search_assets and get_asset responses missing b
     asset: { ...sampleDetail, assetId: "ast_99" },
   }));
   await assert.rejects(() => wrongAssetIdGet.getAsset("meadowlark", "ast_01"), /different photo/i);
+});
+
+test("6d.3 polish: clean headings (never internal ids), row/detail heading match, first-line title without trailing hashtags, and no raw codes", async () => {
+  // 1. Multi-line Instagram post with trailing hashtags cuts cleanly on first line <= 80 chars.
+  const multiLinePost = "Santa is officially in town! #christmas #holiday #decor\nCome visit the square all weekend.\n#winter #shopping #local";
+  assert.equal(contextPhotoCleanTitle(multiLinePost), "Santa is officially in town!");
+  assert.equal(contextPhotoCleanTitle("#onlytags #christmas"), "");
+  assert.equal(contextPhotoCleanTitle("asset_image000000000005"), "");
+  const longLine = "Our new winter display at the downtown flagship storefront is ready for weekend visitors and holiday events";
+  const shortened = contextPhotoCleanTitle(longLine);
+  assert.ok(shortened.length <= 80 && shortened.endsWith("…"), `got: ${shortened}`);
+
+  // 2. Fallback order: row title > asset title > first occurrence title > caption > "Photo from <Source>" (never id).
+  assert.equal(
+    contextPhotoTitle({ assetId: "asset_image000000000005", kind: "image", caption: "", occurrences: [] }, { assetId: "asset_image000000000005", sources: ["instagram"] }),
+    "Photo from Instagram",
+  );
+  assert.equal(
+    contextPhotoTitle({ assetId: "asset_video000000000001", kind: "video", occurrences: [{ source: "instagram", title: "" }] }),
+    "Video from Instagram",
+  );
+  assert.equal(
+    contextPhotoTitle(
+      { assetId: "asset_image000000000007", kind: "image", caption: "Santa sits on a grey bench.", occurrences: [] },
+      { assetId: "asset_image000000000007", title: "Santa is officially in town.\n#christmas", sources: ["instagram"] },
+    ),
+    "Santa is officially in town.",
+  );
+  assert.equal(
+    contextPhotoTitle({ assetId: "asset_image000000000008", kind: "image", caption: "Fallback caption", occurrences: [{ source: "instagram", title: "First occurrence title #holiday" }] }),
+    "First occurrence title",
+  );
+
+  // 3. Machine updater names are hidden; human names stay.
+  assert.equal(contextPhotoHumanUpdater("agent:describer"), null);
+  assert.equal(contextPhotoHumanUpdater("system:sync"), null);
+  assert.equal(contextPhotoHumanUpdater("Pat Doe"), "Pat Doe");
+
+  // 4. End-to-end UI: rows omit raw key:value codes, detail heading matches pressed row, hides agent:describer, and shows source + date instead of raw numeric locator.
+  const prodLikeSummary = {
+    assetId: "asset_image000000000005",
+    kind: "image",
+    width: 1080,
+    height: 1350,
+    caption: "Santa sits on a grey bench in front of a lit pine tree.",
+    score: 88,
+    status: "keep",
+    clearedUses: ["social"],
+    sources: ["instagram"],
+    title: "Santa is officially in town. #christmas #holiday\nCome visit this weekend!\n#decor #lights",
+    firstPublishedAt: "2026-12-14T16:00:00Z",
+    tags: ["people:none", "quality:good", "scene:holiday"],
+    distance: null,
+    revision: 2,
+  };
+  const captionlessSummary = {
+    ...prodLikeSummary,
+    assetId: "asset_image000000000006",
+    title: "",
+    caption: "",
+  };
+  const prodLikeDetail = {
+    ...sampleDetail,
+    assetId: "asset_image000000000005",
+    title: undefined,
+    caption: "Santa sits on a grey bench in front of a lit pine tree.",
+    updatedAt: "2026-12-30T12:00:00Z",
+    updatedBy: "agent:describer",
+    occurrences: [
+      {
+        source: "instagram",
+        locator: "17900000000000000",
+        url: "https://instagram.example/p/abc123",
+        title: "Santa is officially in town. #christmas\nSecond line",
+        publishedAt: "2026-12-14T16:00:00Z",
+        details: {},
+        lastSeenAt: "2026-12-30T12:00:00Z",
+      },
+    ],
+  };
+
+  const calls = [];
+  const store = contextStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "search_assets") {
+      return { businessId: args.businessId, assets: [prodLikeSummary, captionlessSummary], total: 2, closest: false };
+    }
+    if (name === "get_asset") {
+      return { businessId: args.businessId, asset: prodLikeDetail };
+    }
+    return {};
+  });
+
+  const view = drawn((React) => contextPhotosScreens(React, store).ContextPhotosView, {
+    businessId: "meadowlark",
+    businessName: "Meadowlark",
+    onBack: () => {},
+    openExternal: () => {},
+  });
+
+  const listText = await view.text();
+  assert.match(listText, /Santa is officially in town\./);
+  assert.match(listText, /Photo from Instagram/);
+  assert.doesNotMatch(listText, /asset_image000000000006/, "never show internal asset id in list");
+  assert.doesNotMatch(listText, /#christmas|Come visit this weekend/, "strip multi-line post body and trailing hashtags from row title");
+  assert.doesNotMatch(listText, /people:none|quality:good/, "leave raw tag codes out of list rows");
+  assert.equal("thumbnails" in calls[0][1], false, "do not send thumbnails before server support is live");
+
+  const listNodes = await view.settle();
+  const rows = listNodes.filter((n) => n.type === "button" && n.props?.["data-variant"] === "row");
+  rows[0].props.onClick();
+
+  const detailText = await view.text();
+  const detailNodes = await view.settle();
+  const heading = detailNodes.find((n) => n.type === "h1" || n.type === "h2");
+  assert.ok(heading, "detail heading renders");
+  assert.match(JSON.stringify(heading.props?.children ?? ""), /Santa is officially in town\./, "detail heading matches pressed row");
+  assert.doesNotMatch(detailText, /agent:describer/, "hide machine updater name");
+  assert.doesNotMatch(detailText, /17900000000000000/, "never show raw numeric Instagram id under Where it appears");
+  assert.match(detailText, /Instagram · Dec 14, 2026/, "show source and date under Where it appears");
 });

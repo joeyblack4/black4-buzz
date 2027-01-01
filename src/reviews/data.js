@@ -378,11 +378,12 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
  * to rerun it. */
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
-  const serverText = typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
+  const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
+  const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
   if (serverText) return [serverText, who].filter(Boolean).join(" · ");
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
-  if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.status === "in_progress" || entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
 

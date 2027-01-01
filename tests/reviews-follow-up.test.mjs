@@ -12,12 +12,23 @@ const { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewStat
 const entry = (n, extra = {}) => ({ decisionId: `d${n}`, businessId: "biz_crumb", businessName: "Crumb & Co", assetId: `rv_${n}`, key: "main", title: `Change ${n}`, age: "2d", waitingOn: null, ...extra });
 
 test("the total is the server's, until a filter narrows what is listed", () => {
-  const queue = { blocked: [entry(1, { note: "ERR 409 gid" }), entry(2, { businessId: "biz_tea", attempt: "uncertain", waitingOn: "Tea agent" })], blockedTotal: 44, stalled: [entry(3, { waitingOn: "Menu agent" })], stalledTotal: 3 };
+  const queue = {
+    blocked: [entry(1, { note: "ERR 409 gid" }), entry(2, { businessId: "biz_tea", attempt: "uncertain", waitingOn: "Tea agent" })],
+    blockedTotal: 44,
+    stalled: [
+      entry(3, { waitingOn: "Menu agent" }),
+      entry(4, { status: "in_progress", changeState: "doing", resultText: "Work is under way. No result yet.", waitingOn: "Menu agent" }),
+      entry(5, { status: "in_progress", changeState: "unsure", resultText: "Nobody has reported whether it went out.", waitingOn: "Menu agent" }),
+    ],
+    stalledTotal: 5,
+  };
   const all = reviewFollowUps(queue);
-  assert.deepEqual([all.stuck.total, all.open.total, all.total], [44, 3, 47]);
+  assert.deepEqual([all.stuck.total, all.open.total, all.total], [44, 5, 49]);
   assert.equal(all.stuck.entries[1].why, "We're not sure it went out · Waiting on Tea agent");
+  assert.equal(all.open.entries[1].why, "Started, no report since · waiting on Menu agent", "stalled doing keeps Started, no report since rather than Work is under way");
+  assert.equal(all.open.entries[2].why, "Nobody has reported whether it went out. · waiting on Menu agent", "stalled unsure keeps the server sentence");
   const one = reviewFollowUps(queue, { businessId: "biz_crumb" });
-  assert.deepEqual([one.stuck.total, one.open.total], [1, 3], "a narrowed list counts what it shows");
+  assert.deepEqual([one.stuck.total, one.open.total], [1, 5], "a narrowed list counts what it shows");
   assert.doesNotMatch(all.stuck.entries.map((item) => item.why).join(), /409/, "no technical report in the list");
   assert.deepEqual(reviewFollowUps(null).total, 0);
   assert.deepEqual(reviewFollowUps({ blocked: [], stalled: [] }).total, 0);

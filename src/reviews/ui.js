@@ -344,13 +344,20 @@ function reviewScreens(React, store, bridge) {
       onUnsaved?.(true);
       return () => onUnsaved?.(false);
     }, [onUnsaved, unsaved]);
-    const decidedHere = receipt?.decision ?? item.decision;
+    const decidedHere = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
     const undoAttemptId = !hideDecidedStatus && typeof decidedHere?.undoAttemptId === "string" && decidedHere.undoAttemptId.trim()
       ? decidedHere.undoAttemptId.trim() : null;
+    const activeUndoRef = React.useRef(null);
+    activeUndoRef.current = { id, undoAttemptId };
+    React.useEffect(() => () => { activeUndoRef.current = null; }, []);
+    const checkedUndoRef = React.useRef(null);
     React.useEffect(() => {
       if (!undoAttemptId || !review?.businessId) return;
-      void store.checkUndo?.(review.businessId, undoAttemptId);
-    }, [review?.businessId, undoAttemptId]);
+      const targetKey = `${id}/${undoAttemptId}`;
+      const reopen = checkedUndoRef.current !== targetKey;
+      checkedUndoRef.current = targetKey;
+      void store.checkUndo?.(review.businessId, undoAttemptId, { force: reopen });
+    }, [review, review?.businessId, id, undoAttemptId]);
     useTicking(receipt?.state === "pending");
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
@@ -372,7 +379,7 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "retry", variant: "prominent", onClick: () => store.retry(id) }, `Try ${VERDICT_WORDS[receipt.verdict].toLowerCase()} again`),
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
-    const decision = receipt?.decision ?? item.decision;
+    const decision = decidedHere;
     const shelf = store.shelfStatus?.(review) ?? null;
     const canShelve = Boolean(store.canShelve?.(review));
     const shelfLine = review.shelved
@@ -400,8 +407,12 @@ function reviewScreens(React, store, bridge) {
       const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
       const startUndo = async () => {
         if (!undoAttemptId) return;
-        const created = await store.createUndo?.(review.businessId, undoAttemptId);
-        if (created?.ok && created.assetId) onOpenReview?.({ businessId: review.businessId, assetId: created.assetId, itemKey: created.itemKey });
+        const started = { id, businessId: review.businessId, undoAttemptId };
+        const created = await store.createUndo?.(started.businessId, started.undoAttemptId);
+        const current = activeUndoRef.current;
+        if (created?.ok && created.assetId && current?.id === started.id && current?.undoAttemptId === started.undoAttemptId) {
+          onOpenReview?.({ businessId: started.businessId, assetId: created.assetId, itemKey: created.itemKey });
+        }
       };
       const undoAction = undoAttemptId && (undoState?.state === "ready" || undoState?.state === "creating")
         ? h(Button, { key: "undo-change", variant: "outline", shape: "capsule", loading: undoState.state === "creating", disabled: undoState.state === "creating", onClick: () => void startUndo() }, "Undo this")
@@ -792,7 +803,7 @@ function reviewScreens(React, store, bridge) {
     const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
-    const decision = receipt?.decision ?? item.decision;
+    const decision = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
     const state = reviewState(item, receipt);
     const badgeText = isReport
       ? (canMark ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report") : "Report")

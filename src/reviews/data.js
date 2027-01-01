@@ -1255,7 +1255,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   })();
 
   /** Keeps a review's tokens and previews here and returns its data. */
-  const keep = (data, meta) => {
+  const keep = (data, meta, startedAt = now()) => {
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
     const mintedVoid = meta?.voidToken;
@@ -1280,11 +1280,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const searchCapture = shot(meta?.searchCaptures?.[item.key]);
       const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
       if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
-      // A decision the server now shows replaces a receipt still unsure of it.
+      // A decision the server now shows replaces a receipt still unsure of it, and updates a
+      // locally saved receipt once execution completes (e.g. changeState -> "done", undoAttemptId).
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
-      else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      else if (receipt && item.decision && ["saved", "unknown", "conflict"].includes(receipt.state)
+        && (!Number.isInteger(item.version) || !Number.isInteger(receipt.version) || item.version >= receipt.version)) {
+        receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      }
+      // Fresh review data invalidates any older cached undo availability check so reopen rechecks live.
+      const undoAttemptId = typeof item.decision?.undoAttemptId === "string" ? item.decision.undoAttemptId.trim() : "";
+      if (undoAttemptId) {
+        const uKey = undoKey(data.businessId, undoAttemptId);
+        const existingUndo = undoStates.get(uKey);
+        if (existingUndo && !["creating", "created"].includes(existingUndo.state) && (existingUndo.checkedAt ?? 0) < startedAt) {
+          undoStates.delete(uKey);
+        }
+      }
     }
     setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
@@ -1299,6 +1312,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       && (review.items ?? []).some((item) => Number.isInteger(item.version)
         && !(data.items ?? []).some((known) => known.key === item.key && known.version >= item.version))));
   const ask = async (args, again = true) => {
+    const startedAt = now();
     const { data, meta } = answer(await read("open_review", args));
     if (data?.kind !== "black4_review" || data.assetId !== args.assetId || (args.businessId && data.businessId !== args.businessId)) {
       throw new Error("The review Black 4 sent does not match this link.");
@@ -1310,7 +1324,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (again) return ask(args, false);
       throw Object.assign(new Error("A newer version arrived while this was loading. Try again to read it."), { code: "newer_version" });
     }
-    return keep(data, meta);
+    return keep(data, meta, startedAt);
   };
   /** Which business a review belongs to, without asking when it is known. */
   const businessOf = (locator) => locator.businessId || businesses.get(locator.assetId)
@@ -1364,7 +1378,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (disposed || !businessId || !attemptId) return null;
     const key = undoKey(businessId, attemptId);
     const existing = undoStates.get(key);
-    if (!force && existing && existing.state !== "failed") return existing;
+    if (existing && ["creating", "created"].includes(existing.state)) return existing;
+    if (!force && existing && existing.state !== "failed" && now() - (existing.checkedAt ?? 0) < REVIEW_FRESH_MS) return existing;
     if (undoFlights.has(key)) return undoFlights.get(key);
     const mine = epoch;
     const stale = () => mine !== epoch || disposed;
@@ -1374,13 +1389,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       try {
         const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
         if (stale()) return null;
+        const checkedAt = now();
         let next;
         if (data?.canUndo === true) {
-          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240) };
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), checkedAt };
         } else if (data?.code === "undo_disabled") {
-          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240) };
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), checkedAt };
         } else {
-          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now." };
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", checkedAt };
         }
         // Never overwrite an active creation or already-created undo Review with a late check.
         const current = undoStates.get(key);
@@ -1389,9 +1405,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         return undoStates.get(key);
       } catch (error) {
         if (stale()) return null;
+        const checkedAt = now();
         const next = error?.serverCode === "undo_disabled"
-          ? { state: "disabled", code: "undo_disabled", reason: "" }
-          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone." };
+          ? { state: "disabled", code: "undo_disabled", reason: "", checkedAt }
+          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone.", checkedAt };
         const current = undoStates.get(key);
         if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
         changed();

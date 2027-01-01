@@ -193,3 +193,210 @@ test("create_review_undo refusal displays cleanly and late check answers after r
   assert.equal(store.undoStatus(BUSINESS, "att_late"), null, "late check after reset() is ignored");
   store.dispose();
 });
+
+function drawReviewItem(store, props) {
+  return drawn((React) => {
+    const { ReviewItem } = reviewScreens(React, store, {
+      ui: buzzUi(React),
+      use: () => ({ status: "connected", account: { email: "sam@crumb.example" } }),
+    });
+    return (p) => React.createElement(ReviewItem, p);
+  }, props);
+}
+
+const openAnswer = (data, meta = {}) => ({
+  structuredContent: { data },
+  _meta: { "ai.black4/review-card": meta },
+  content: [{ type: "text", text: JSON.stringify({ data }) }],
+});
+
+for (const embedded of [false, true]) {
+  const mode = embedded ? "embedded" : "standalone";
+
+  test(`ReviewItem (${mode}): local approve then reopen after completion refreshes receipt and checks undo`, async () => {
+    let clock = 1_000_000;
+    let completed = false;
+    const called = [];
+    const store = reviewData(async (name, args) => {
+      called.push({ name, args });
+      if (name === "open_review") {
+        return openAnswer({
+          kind: "black4_review",
+          businessId: BUSINESS,
+          businessName: "Crumb & Hearth",
+          assetId: "rv_local_approve",
+          title: "Update product title",
+          version: 1,
+          decideIn: "card",
+          items: [{
+            key: "item1",
+            version: 1,
+            title: "Update product title",
+            workType: "storefront_content",
+            decidable: !completed,
+            status: completed ? "decided" : "pending",
+            decision: completed ? {
+              verdict: "approved",
+              reviewer: "Sam Rivera",
+              decidedAt: "2027-01-01T00:00:00.000Z",
+              executionStatus: "completed",
+              releaseOutcome: "went_live",
+              changeState: "done",
+              resultText: "Shopify confirmed this change.",
+              undoAttemptId: "att_after_approve",
+            } : null,
+          }],
+        }, completed ? {} : { decisionTokens: { item1: { token: "tok_1", version: 1, expiresAt: "2027-01-01T01:00:00.000Z" } } });
+      }
+      if (name === "decide_review_item") {
+        return answer({
+          decision: {
+            verdict: "approved",
+            reviewer: "Sam Rivera",
+            decidedAt: "2027-01-01T00:00:00.000Z",
+            executionStatus: "pending",
+            changeState: "waiting",
+          },
+        });
+      }
+      if (name === "check_review_undo") {
+        return answer({ canUndo: true, attemptId: args.attemptId, decisionId: "dec_1", actionId: "shopify:update_product", summary: "Put title back." });
+      }
+      return answer({});
+    }, { now: () => clock, undoMs: 1 });
+
+    const entry = { businessId: BUSINESS, assetId: "rv_local_approve", itemKey: "item1" };
+    const first = drawReviewItem(store, { entry, embedded });
+    await first.text();
+    await first.click("Approve");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await settle();
+    const pendingText = await first.text();
+    assert.doesNotMatch(pendingText, /Undo this/, "no Undo this while still waiting to run");
+
+    // Execution finishes on server; advance clock and reopen same version.
+    completed = true;
+    clock += 60 * 60 * 1000;
+    const reopened = drawReviewItem(store, { entry, embedded });
+    const reopenedText = await reopened.text();
+    assert.doesNotMatch(reopenedText, /waiting to run/i, "stale local waiting receipt is replaced by server done decision");
+    assert.match(reopenedText, /Shopify confirmed this change\./);
+    assert.match(reopenedText, /Undo this/);
+    assert.equal(called.filter((c) => c.name === "check_review_undo" && c.args.attemptId === "att_after_approve").length, 1);
+    store.dispose();
+  });
+
+  test(`ReviewItem (${mode}): changing live value, advancing clock 1h, and reopening rechecks undo`, async () => {
+    let clock = 2_000_000;
+    let changedLive = false;
+    const checks = [];
+    const store = reviewData(async (name, args) => {
+      if (name === "open_review") return openAnswer(makeDecidedReview("att_recheck").review);
+      if (name === "check_review_undo") {
+        checks.push(args);
+        if (!changedLive) return answer({ canUndo: true, attemptId: args.attemptId, decisionId: "dec_1", actionId: "shopify:update_product", summary: "Put title back." });
+        return answer({ canUndo: false, code: "live_state_changed", reason: "Somebody has changed it since.", changedFields: ["title"] });
+      }
+      return answer({});
+    }, { now: () => clock });
+
+    const entry = { businessId: BUSINESS, assetId: "rv_prod1", itemKey: "item1" };
+    const first = drawReviewItem(store, { entry, embedded });
+    assert.match(await first.text(), /Undo this/);
+    assert.equal(checks.length, 1);
+
+    changedLive = true;
+    clock += 60 * 60 * 1000;
+    const reopened = drawReviewItem(store, { entry, embedded });
+    const text = await reopened.text();
+    assert.equal(checks.length, 2, "reopening triggers a second live check_review_undo");
+    assert.doesNotMatch(text, /Undo this/, "stale Undo this button is gone");
+    assert.ok(text.includes("Somebody has changed it since."), `shows fresh server reason (got: ${text})`);
+    store.dispose();
+  });
+
+  test(`ReviewItem (${mode}): switching from item A to B while undo creates does not navigate away, and A keeps Open undo review`, async () => {
+    let releaseCreate;
+    const opened = [];
+    const twoItemReview = {
+      kind: "black4_review",
+      businessId: BUSINESS,
+      businessName: "Crumb & Hearth",
+      assetId: "rv_two",
+      title: "Two updates",
+      version: 1,
+      decideIn: "card",
+      items: [
+        {
+          key: "itemA",
+          version: 1,
+          title: "Item A",
+          workType: "storefront_content",
+          decidable: false,
+          status: "decided",
+          decision: { verdict: "approved", reviewer: "Sam Rivera", decidedAt: "2027-01-01T00:00:00.000Z", executionStatus: "completed", releaseOutcome: "went_live", changeState: "done", resultText: "Shopify confirmed A.", undoAttemptId: "att_A" },
+        },
+        {
+          key: "itemB",
+          version: 1,
+          title: "Item B",
+          workType: "storefront_content",
+          decidable: false,
+          status: "decided",
+          decision: { verdict: "approved", reviewer: "Sam Rivera", decidedAt: "2027-01-01T00:00:00.000Z", executionStatus: "completed", releaseOutcome: "went_live", changeState: "done", resultText: "Shopify confirmed B.", undoAttemptId: "att_B" },
+        },
+      ],
+    };
+    const store = reviewData(async (name, args) => {
+      if (name === "open_review") return openAnswer(twoItemReview);
+      if (name === "check_review_undo") return answer({ canUndo: true, attemptId: args.attemptId, decisionId: `dec_${args.attemptId}`, actionId: "shopify:update_product", summary: "Put it back." });
+      if (name === "create_review_undo") {
+        await new Promise((resolve) => { releaseCreate = resolve; });
+        return answer({ assetId: "rv_undo_A", version: 1, itemKey: "undo", revertsAttemptId: args.attemptId, actionId: "shopify:update_product", summary: "Put A back.", reviewUrl: "https://app.black4.ai/r/rv_undo_A?v=1&item=undo" });
+      }
+      if (name === "review_queue") return answer({ kind: "black4_review_queue", total: 1, listed: 1, truncated: false, reviews: [] });
+      return answer({});
+    });
+
+    const entryA = { businessId: BUSINESS, assetId: "rv_two", itemKey: "itemA" };
+    const entryB = { businessId: BUSINESS, assetId: "rv_two", itemKey: "itemB" };
+    const onOpenReview = (target) => opened.push(target);
+    let setCurrent;
+    const view = drawn((React) => {
+      const { ReviewItem } = reviewScreens(React, store, {
+        ui: buzzUi(React),
+        use: () => ({ status: "connected", account: { email: "sam@crumb.example" } }),
+      });
+      return () => {
+        const [entry, setEntry] = React.useState(entryA);
+        setCurrent = setEntry;
+        return React.createElement(ReviewItem, { entry, embedded, onOpenReview });
+      };
+    }, {});
+    assert.match(await view.text(), /Undo this/);
+
+    const words = (node) => node?.text ?? (Array.isArray(node) ? node.map(words).join("") : node && typeof node === "object" ? words(node.props?.children) : node == null || typeof node === "boolean" ? "" : String(node));
+    const nodes = await view.settle();
+    const undoBtn = nodes.find((n) => n.type === "button" && words(n) === "Undo this");
+    assert.ok(undoBtn, "Undo this button present on item A");
+    const creating = undoBtn.props.onClick({ stopPropagation() {} });
+    await settle();
+
+    // Switch to item B before item A's undo creation completes.
+    setCurrent(entryB);
+    await view.text();
+    releaseCreate();
+    await creating;
+    await settle();
+
+    assert.deepEqual(opened, [], "must not navigate away from item B when item A's undo creation finishes");
+
+    // Return to item A: the created undo Review stays reachable via Open undo review.
+    setCurrent(entryA);
+    const textA = await view.text();
+    assert.match(textA, /Open undo review/, "item A keeps created undo Review reachable");
+    await view.click("Open undo review");
+    assert.deepEqual(opened, [{ businessId: BUSINESS, assetId: "rv_undo_A", itemKey: "undo" }]);
+    store.dispose();
+  });
+}

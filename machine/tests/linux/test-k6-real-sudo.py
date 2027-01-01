@@ -707,7 +707,6 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
             run(["/usr/bin/sudo", "-n", "chown", "b4door:b4door", str(ci_door_state)])
             run(["/usr/bin/sudo", "-n", "chmod", "700", str(ci_door_state)])
             sudoers_body = (
-                "Defaults:b4door !requiretty\n"
                 f"b4door ALL=({ctrl_user}) NOPASSWD: {DOOR_EXEC_BIN} --caller *, {DOOR_EXEC_BIN} self-update\n"
             )
             tmp_s = tmp_base / "b4door-sudoers"

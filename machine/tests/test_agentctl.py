@@ -8418,7 +8418,7 @@ elif cmd == "cat":
         self.assertEqual(json.loads((root_dir / "runner.json").read_text())["doorUser"], "b4door")
         self.assertTrue((state_dir / "door-jti.json").is_file())
         sudoers_text = sudoers_file.read_text()
-        self.assertIn("Defaults:b4door !requiretty", sudoers_text)
+        self.assertNotIn("requiretty", sudoers_text)
         self.assertIn(f"b4door ALL=(b4runner) NOPASSWD: {exec_bin} --caller *, {exec_bin} self-update", sudoers_text)
         unit_text = unit_file.read_text()
         self.assertIn("User=b4door", unit_text)

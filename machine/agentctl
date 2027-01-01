@@ -11390,7 +11390,6 @@ def _sudo_run(args, input_text=None, check=True, timeout=30):
 
 def _door_sudoers_text(control_user, door_exec_path=DOOR_EXEC_BIN):
     return (
-        f"Defaults:{DOOR_USER} !requiretty\n"
         f"{DOOR_USER} ALL=({control_user}) NOPASSWD: {door_exec_path} --caller *, {door_exec_path} self-update\n"
     )
 

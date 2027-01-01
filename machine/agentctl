@@ -7692,6 +7692,20 @@ RELEASE_RETRY = (3600, 4 * 3600, 12 * 3600)  # a failed release, tried again aft
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_PATH_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
 MANUAL_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+RELEASE_TOKEN_RE = re.compile(r"^b4mr_v1\.[a-z0-9][a-z0-9-]{0,39}\.[A-Za-z0-9_-]{32,128}$")
+
+
+def release_api_base():
+    return (os.environ.get("BLACK4_RELEASE_API_BASE") or "https://api.black4.ai").rstrip("/")
+
+
+def release_token(st=None):
+    env_tok = (os.environ.get("BLACK4_RELEASE_TOKEN") or "").strip()
+    if env_tok: return env_tok
+    if isinstance(st, dict) and isinstance(st.get("releaseToken"), str):
+        tok = st["releaseToken"].strip()
+        if tok: return tok
+    return None
 
 
 def release_file():
@@ -7761,6 +7775,75 @@ def fetch_release(commit):
     return blob
 
 
+def fetch_platform_channel(channel, token, etag=None):
+    """Ask Platform Control which commit the private staff channel is at.
+    Returns (commit, etag, download_info) or (None, etag, None) on 304."""
+    import urllib.error, urllib.request
+    base = release_api_base()
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "black4-agentctl",
+    }
+    if etag: headers["If-None-Match"] = etag
+    req = urllib.request.Request(f"{base}/api/v1/agent-hosts/releases/{channel}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = r.read(65536).decode("utf-8")
+            next_etag = r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        if code == 304: return None, etag, None
+        raise OSError(f"Platform Control answered {code}")
+    except ValueError as e:
+        raise OSError(str(e))
+    try:
+        data = json.loads(body)
+    except ValueError as e:
+        raise OSError(f"Platform Control returned invalid JSON: {e}")
+    commit = data.get("commit") if isinstance(data, dict) else None
+    sha256 = data.get("sha256") if isinstance(data, dict) else None
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+        raise OSError("Platform Control did not name a commit")
+    if not isinstance(sha256, str) or not HEX64.match(sha256):
+        raise OSError("Platform Control did not provide a release SHA-256")
+    expected_prefix = f"{base}/api/v1/agent-hosts/releases/download/"
+    if not isinstance(url, str) or not url.startswith(expected_prefix):
+        raise OSError("Platform Control returned an unexpected release download URL")
+    return commit, (next_etag or f'"{commit}"'), {"url": url, "sha256": sha256}
+
+
+def fetch_platform_release(url, expected_sha256):
+    """Download a signed machine release tarball from Platform Control and
+    verify its SHA-256 digest before returning the bytes."""
+    import urllib.request
+    base = release_api_base()
+    expected_prefix = f"{base}/api/v1/agent-hosts/releases/download/"
+    if not isinstance(url, str) or not url.startswith(expected_prefix):
+        raise OSError("refusing release download outside Platform Control")
+    req = urllib.request.Request(url, headers={"User-Agent": "black4-agentctl"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        blob = r.read(RELEASE_MAX_BYTES + 1)
+    if len(blob) > RELEASE_MAX_BYTES: raise OSError("the release is larger than expected")
+    actual = hashlib.sha256(blob).hexdigest()
+    if actual != expected_sha256:
+        raise OSError(f"release SHA-256 mismatch (got {actual[:12]}, expected {expected_sha256[:12]})")
+    return blob
+
+
+def configure_release_token(raw_token):
+    token = (raw_token or "").strip()
+    if not RELEASE_TOKEN_RE.match(token):
+        fail("release token is not a valid b4mr_v1 token")
+    st = release_state()
+    st["releaseToken"] = token
+    for key in ("etag", "head", "branch"): st.pop(key, None)
+    save_release(st)
+    return {"ok": True, "source": "platform-control", "channel": st["channel"]}
+
+
 def release_paths(text):
     """The paths a release lists: one per line, # comments; each a plain
     relative path (no .., no absolute paths)."""
@@ -7825,22 +7908,30 @@ def self_update(now=None, force=False):
         if st["channel"] == "off": return {"ok": True, "skipped": "self-update is off"}
         if not force and now - (st.get("lastCheck") or 0) < RELEASE_CHECK_EVERY: return {"ok": True, "skipped": "checked recently"}
         st["lastCheck"] = now
-        branch = release_branch(st["channel"])
-        prev_etag = st.get("etag") if st.get("head") and st.get("branch") == branch else None
+        token = release_token(st)
+        download_info = None
+        branch = None if token else release_branch(st["channel"])
+        prev_etag = st.get("etag") if st.get("head") and (token or st.get("branch") == branch) else None
         try:
-            head, etag = fetch_channel_head(st["channel"], prev_etag)
+            if token:
+                head, etag, download_info = fetch_platform_channel(st["channel"], token, prev_etag)
+            else:
+                head, etag = fetch_channel_head(st["channel"], prev_etag)
         except OSError as e:
-            st["lastError"] = f"could not ask GitHub for {st['channel']}: {str(e)[:200]}"
+            source_name = "Platform Control" if token else "GitHub"
+            st["lastError"] = f"could not ask {source_name} for {st['channel']}: {str(e)[:200]}"
             save_release(st)
             log_line("self-update", st["lastError"])
             return {"ok": False, "error": st["lastError"]}
         head = head or st.get("head")
         if not isinstance(head, str) or not COMMIT_RE.match(head):
-            st["lastError"] = "GitHub did not name a commit"
+            st["lastError"] = ("Platform Control" if token else "GitHub") + " did not name a commit"
             st.pop("etag", None)
             save_release(st)
             return {"ok": False, "error": st["lastError"]}
-        st["branch"], st["head"], st["etag"] = branch, head, etag
+        if token: st.pop("branch", None)
+        else: st["branch"] = branch
+        st["head"], st["etag"] = head, etag
         if head == st.get("installed"):
             st["lastError"] = None
             save_release(st)
@@ -7852,8 +7943,16 @@ def self_update(now=None, force=False):
         if failed.get("commit") == head and now < (failed.get("next") or 0):
             save_release(st)
             return {"ok": True, "installed": st.get("installed"), "changed": False, "waiting": failed.get("next")}
-        try: blob = fetch_release(head)
-        except OSError as e:  # GitHub out of reach: just the next check
+        try:
+            if token:
+                if not download_info:
+                    head2, etag2, download_info = fetch_platform_channel(st["channel"], token, None)
+                    if head2: head, st["head"], st["etag"] = head2, head2, etag2
+                if not download_info: raise OSError("Platform Control did not provide a download URL")
+                blob = fetch_platform_release(download_info["url"], download_info["sha256"])
+            else:
+                blob = fetch_release(head)
+        except OSError as e:  # upstream out of reach: just the next check
             st["lastError"] = f"could not download {head[:12]}: {str(e)[:200]}"
             save_release(st)
             log_line("self-update", st["lastError"])
@@ -7890,10 +7989,13 @@ def note_manual(label):
     st = release_state()
     held = None
     if st["channel"] != "off":
-        try: held, _ = fetch_channel_head(st["channel"])
-        except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask GitHub: {str(e)[:200]}")
+        token = release_token(st)
+        try:
+            if token: held, _, _ = fetch_platform_channel(st["channel"], token)
+            else: held, _ = fetch_channel_head(st["channel"])
+        except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask {'Platform Control' if token else 'GitHub'}: {str(e)[:200]}")
     st.update({"installed": f"manual {label}", "installedAt": int(time.time()), "lastError": None,
-               "branch": release_branch(st["channel"]) if st["channel"] != "off" else None,
+               "branch": None if (st["channel"] == "off" or release_token(st)) else release_branch(st["channel"]),
                "heldAt": held if isinstance(held, str) and COMMIT_RE.match(held) else None})
     st.pop("failed", None)
     save_release(st)
@@ -7958,6 +8060,9 @@ def main(argv=None):
     if argv == ["self-update"]: return print(json.dumps(self_update()))
     if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))
     if argv == ["self-update", "--detach"]: return print(json.dumps(spawn_self_update()))
+    if argv == ["self-update", "--set-token"]:
+        try: return print(json.dumps(configure_release_token(sys.stdin.read())))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:2] == ["self-update", "--manual"] and len(argv) == 3:
         try: return print(json.dumps(note_manual(argv[2])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)

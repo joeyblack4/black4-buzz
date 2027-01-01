@@ -6198,6 +6198,87 @@ class SelfUpdateDetach(Base):
         self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": False}, "one already running is enough")
 
 
+class PlatformControlSelfUpdate(Base):
+    """Authenticated self-update against Platform Control's private release endpoints."""
+
+    def setUp(self):
+        super().setUp()
+        self.ran = self.a.ROOT / "setup-ran"
+        self.ok_setup = 'echo "$BLACK4_WORKFORCE_ROOT" >> "$BLACK4_WORKFORCE_ROOT/setup-ran"'
+        self.token = "b4mr_v1.commerce." + ("A" * 43)
+
+    def test_configure_token_and_authenticated_download_with_sha256_check(self):
+        import hashlib, http.server, threading
+        blob = release_tarball(HEAD_A, self.ok_setup)
+        good_sha = hashlib.sha256(blob).hexdigest()
+        state = {"commit": HEAD_A, "sha256": good_sha, "blob": blob, "auths": [], "etags": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path == "/api/v1/agent-hosts/releases/stable":
+                    state["auths"].append(self.headers.get("Authorization"))
+                    state["etags"].append(self.headers.get("If-None-Match"))
+                    if self.headers.get("Authorization") != f"Bearer {outer_token}":
+                        self.send_response(401); self.end_headers(); return
+                    if self.headers.get("If-None-Match") == f'"{state["commit"]}"':
+                        self.send_response(304); self.end_headers(); return
+                    body = json.dumps({
+                        "channel": "stable",
+                        "commit": state["commit"],
+                        "sha256": state["sha256"],
+                        "url": f"{base_url}/api/v1/agent-hosts/releases/download/tok.sig/machine-release.tar.gz",
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", f'"{state["commit"]}"')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/v1/agent-hosts/releases/download/tok.sig/machine-release.tar.gz":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.end_headers()
+                    self.wfile.write(state["blob"])
+                    return
+                self.send_response(404); self.end_headers()
+
+        outer_token = self.token
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        prev_base = os.environ.get("BLACK4_RELEASE_API_BASE")
+        os.environ["BLACK4_RELEASE_API_BASE"] = base_url
+        try:
+            configured = self.a.configure_release_token(self.token)
+            self.assertEqual(configured["ok"], True)
+            self.assertNotIn("releaseToken", self.a.release_view(), "release_view must never leak the token")
+
+            res = self.a.self_update(now=1000)
+            self.assertEqual((res["ok"], res["changed"], res["installed"]), (True, True, HEAD_A), res)
+            self.assertEqual(state["auths"], [f"Bearer {self.token}"])
+            self.assertEqual(len(self.ran.read_text().splitlines()), 1)
+
+            # Second check gets 304 and skips download.
+            res2 = self.a.self_update(now=2000)
+            self.assertEqual((res2["ok"], res2["changed"], res2["installed"]), (True, False, HEAD_A), res2)
+            self.assertEqual(state["etags"][-1], f'"{HEAD_A}"')
+
+            # Digest mismatch is refused without running setup.
+            state["commit"] = HEAD_B
+            state["sha256"] = "0" * 64
+            res3 = self.a.self_update(now=3000)
+            self.assertFalse(res3["ok"])
+            self.assertIn("SHA-256 mismatch", res3["error"])
+            self.assertEqual(len(self.ran.read_text().splitlines()), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            if prev_base is None: os.environ.pop("BLACK4_RELEASE_API_BASE", None)
+            else: os.environ["BLACK4_RELEASE_API_BASE"] = prev_base
+
+
 class CloudAgentGovernance(Base):
     """Customer cloud VM governance: company model pool billing, per-agent
     privacy/management isolation, and opt-in shared DM policy."""

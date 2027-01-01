@@ -352,6 +352,27 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer;
   }
 
+  /** Assigns or clears the agent that runs one job at one business, checking expectedAgent so concurrent writes don't silently overwrite each other. */
+  async function setJobAgent(businessId, jobId, agentId, expectedAgentId) {
+    if (!businessId || !jobId) throw new Error("Choose a job before assigning an agent.");
+    const answer = await invoke("assign_owner", {
+      agent: agentId ?? null,
+      expectedAgent: expectedAgentId ?? null,
+      jobIds: [jobId],
+      businessId,
+    });
+    const entry = Array.isArray(answer?.results) ? answer.results[0] : null;
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!entry) throw new Error("Couldn't confirm the agent change. Refresh and try again.");
+    if (entry.status === "refused") {
+      return { status: "refused", code: entry.code ?? null, reason: entry.reason ?? "Couldn't change this job's agent." };
+    }
+    return { status: entry.status ?? "changed", agent: entry.agents?.[businessId] ?? null };
+  }
+
   function invalidate(businessId) {
     if (businessId) {
       for (const map of [goals, skills]) map.delete(businessId);
@@ -375,6 +396,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     createJob,
     saveJob,
     setJobStatus,
+    setJobAgent,
     graduateJob,
     setJobSendTo, setJobPrivate,
     recordActivity,

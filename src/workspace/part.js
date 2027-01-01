@@ -527,6 +527,9 @@ export function workspaceCall(scope, current, invoke) {
       if (!jobs.has(args.standingWorkId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
+    } else if (name === "assign_owner") {
+      const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
+      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || args.agent === undefined) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

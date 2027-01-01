@@ -469,6 +469,7 @@ export function workspacePublicThread(session, current) {
 function jobsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const { JobAgentControl } = jobAgentControls(React);
   const now = helpers.now ?? (() => Date.now());
   const canCreate = !helpers.access || helpers.access.create !== false;
   const agents = helpers.agents ?? { find: () => null, open: () => false, subscribe: () => () => {} };
@@ -545,9 +546,10 @@ function jobsScreens(React, store, helpers = {}) {
     ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
 
   // `live`: the newest message in this job's conversation, when the reader is in it.
-  function jobRow(job, onOpen, selected = false, live = null) {
+  function jobRow(job, onOpen, selected = false, live = null, businessId = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const look = jobLook(job);
+    const needsAgent = jobNeedsAgent(job, businessId);
+    const look = needsAgent ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
@@ -556,7 +558,7 @@ function jobsScreens(React, store, helpers = {}) {
       title: job.name,
       subtitle: jobsListSubtitle(job, now()),
       // Work that is fine only says when it last moved. A word here means something to look at.
-      meta: !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
+      meta: needsAgent || !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
       chips: chips.length ? chips : undefined,
       onOpen: () => onOpen(job),
@@ -1265,6 +1267,23 @@ function jobsScreens(React, store, helpers = {}) {
                     }))
             : null)
       : null;
+    const assignedAgent = jobAgentState(full ?? job, businessId);
+    const agentChoice = fullState.data?.agentChoice ?? null;
+    const needsAgentNow = assignedAgent?.needs === "Needs an agent";
+    const assignedBuzzAgent = assignedAgent?.name ? agents.find(assignedAgent.name) : null;
+    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign)
+      ? h(JobAgentControl, {
+          agent: assignedAgent,
+          choice: agentChoice,
+          onAssign: typeof store.setJobAgent === "function"
+            ? (nextAgentId, expectedAgentId) => store.setJobAgent(businessId, jobId, nextAgentId, expectedAgentId)
+            : null,
+          onRefresh: () => { void store.loadJob(businessId, jobId, { force: true }).catch(() => {}); },
+          onOpenAgent: assignedBuzzAgent ? () => agents.open(assignedBuzzAgent.pubkey) : null,
+          disabled: busy,
+        })
+      : null;
+    const statusLook = needsAgentNow ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
     const briefContent = h(ui.Stack, { gap: 4 },
       linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -1298,7 +1317,7 @@ function jobsScreens(React, store, helpers = {}) {
       outputs.error ? h(ui.Failure, { message: "Couldn't refresh the job's reviews or reports.", retry: outputs.refresh }) : null,
       h(ui.StatusHeader, {
         title: job.name,
-        status: pill(jobLook(job)),
+        status: pill(statusLook),
         detail: [isProject ? "On-demand" : "Recurring",
           job.approval === "auto" ? "Acts without asking" : "",
           !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(", ") : ""].filter(Boolean).join(" · "),
@@ -1306,9 +1325,11 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
+      needsAgentNow ? jobAgentPanel : null,
       // What it delivers is the first fact; without it, the start of the instructions stands in.
       briefLine && !delivers ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine), briefMore ? h(ui.Actions, null, briefMore) : null) : null,
       facts,
+      !needsAgentNow ? jobAgentPanel : null,
       reviewsSection,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {
@@ -1967,7 +1988,7 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
                 }, false,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)),
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId)),
         counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
@@ -2025,6 +2046,8 @@ function jobsScreens(React, store, helpers = {}) {
         job,
         (picked) => { setCreating(null); setView("jobs"); selectJob(picked.id); },
         view === "jobs" && !creating && job.id === effectiveJobId,
+        null,
+        businessId,
       ));
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }

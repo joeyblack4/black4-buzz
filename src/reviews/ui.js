@@ -326,7 +326,7 @@ function reviewScreens(React, store, bridge) {
    * bar is only its buttons and the work gets the room.
    * `onNext`: after a decision saved here with nothing left in its review or job, the way to the next one.
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
+  function Decide({ review, item, onReload, onItem, onNext, onOpenReview, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
     const notice = useCautions(review, item, onItem), { approve, ready } = useApprove(review, item);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
@@ -344,6 +344,20 @@ function reviewScreens(React, store, bridge) {
       onUnsaved?.(true);
       return () => onUnsaved?.(false);
     }, [onUnsaved, unsaved]);
+    const decidedHere = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
+    const undoAttemptId = !hideDecidedStatus && typeof decidedHere?.undoAttemptId === "string" && decidedHere.undoAttemptId.trim()
+      ? decidedHere.undoAttemptId.trim() : null;
+    const activeUndoRef = React.useRef(null);
+    activeUndoRef.current = { id, undoAttemptId };
+    React.useEffect(() => () => { activeUndoRef.current = null; }, []);
+    const checkedUndoRef = React.useRef(null);
+    React.useEffect(() => {
+      if (!undoAttemptId || !review?.businessId) return;
+      const targetKey = `${id}/${undoAttemptId}`;
+      const reopen = checkedUndoRef.current !== targetKey;
+      checkedUndoRef.current = targetKey;
+      void store.checkUndo?.(review.businessId, undoAttemptId, { force: reopen });
+    }, [review, review?.businessId, id, undoAttemptId]);
     useTicking(receipt?.state === "pending");
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
@@ -365,7 +379,7 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "retry", variant: "prominent", onClick: () => store.retry(id) }, `Try ${VERDICT_WORDS[receipt.verdict].toLowerCase()} again`),
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
-    const decision = receipt?.decision ?? item.decision;
+    const decision = decidedHere;
     const shelf = store.shelfStatus?.(review) ?? null;
     const canShelve = Boolean(store.canShelve?.(review));
     const shelfLine = review.shelved
@@ -387,10 +401,30 @@ function reviewScreens(React, store, bridge) {
       const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
       const after = reviewAfterApproval(decision, follow);
       const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
+      const undoState = undoAttemptId ? store.undoStatus?.(review.businessId, undoAttemptId) : null;
+      const undoReason = undoState?.state === "unavailable" && undoState.reason ? Caption(undoState.reason) : null;
+      const undoError = undoState?.state === "failed" && undoState.message ? Line(undoState.message, { danger: true, role: "alert" }) : null;
+      const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
+      const startUndo = async () => {
+        if (!undoAttemptId) return;
+        const started = { id, businessId: review.businessId, undoAttemptId };
+        const created = await store.createUndo?.(started.businessId, started.undoAttemptId);
+        const current = activeUndoRef.current;
+        if (created?.ok && created.assetId && current?.id === started.id && current?.undoAttemptId === started.undoAttemptId) {
+          onOpenReview?.({ businessId: started.businessId, assetId: created.assetId, itemKey: created.itemKey });
+        }
+      };
+      const undoAction = undoAttemptId && (undoState?.state === "ready" || undoState?.state === "creating")
+        ? h(Button, { key: "undo-change", variant: "outline", shape: "capsule", loading: undoState.state === "creating", disabled: undoState.state === "creating", onClick: () => void startUndo() }, "Undo this")
+        : undoAttemptId && undoState?.state === "created" && onOpenReview
+          ? h(Button, { key: "open-undo", variant: "outline", shape: "capsule", onClick: () => onOpenReview({ businessId: review.businessId, assetId: undoState.assetId, itemKey: undoState.itemKey }) }, "Open undo review")
+          : null;
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
+          undoReason, undoError, undoCreatedNote,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
+        undoAction,
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
@@ -505,7 +539,7 @@ function reviewScreens(React, store, bridge) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection to decide only this one.")) });
   }
-  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onOpenReview, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -639,7 +673,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview, onFull }));
-    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onOpenReview, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -769,7 +803,7 @@ function reviewScreens(React, store, bridge) {
     const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
-    const decision = receipt?.decision ?? item.decision;
+    const decision = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
     const state = reviewState(item, receipt);
     const badgeText = isReport
       ? (canMark ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report") : "Report")

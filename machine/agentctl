@@ -9237,6 +9237,7 @@ def _move_root_locked(old_root, new_root, new_runtime, browser_from, browser_to,
         for uname in ("black4-door.service", "black4-workforce.service"):
             if uname in (journal.get("activeUnits") or []) or (uname == "black4-door.service" and uname in (journal.get("previousUnits") or {})):
                 systemctl("reset-failed", uname)
+                systemctl("enable", uname)
                 systemctl("restart", uname)
 
     set_root(HOME, str(new_root), str(new_runtime))
@@ -9339,7 +9340,7 @@ def unmove_root(journal_path=None, helper_config_path=None, manage_services=True
 def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_path, manage_services):
     # If b4door split is active, reverse it back to the control user's door BEFORE
     # moving ROOT back into $HOME (which b4door cannot traverse).
-    if (read_json(new_root / "runner.json", {}) or {}).get("doorUser") == DOOR_USER or (manage_services and LINUX and DOOR_SYSTEM_UNIT.is_file()):
+    if (read_json(new_root / "runner.json", {}) or {}).get("doorUser") == DOOR_USER or (manage_services and LINUX and _path_is_file_or_sudo(DOOR_SYSTEM_UNIT)):
         unsplit_door(manage_services=manage_services, root_dir=new_root, runtime_dir=new_runtime, restart_user_door=False)
     # Stop supervisor, door, and any currently running agents before moving back.
     if manage_services and LINUX:
@@ -9402,6 +9403,7 @@ def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_pat
         for uname in ("black4-door.service", "black4-workforce.service"):
             if uname in (journal.get("activeUnits") or []) or (uname == "black4-door.service" and uname in (journal.get("previousUnits") or {})):
                 systemctl("reset-failed", uname)
+                systemctl("enable", uname)
                 systemctl("restart", uname)
 
     global SELF
@@ -11566,17 +11568,44 @@ def _door_system_unit_text(control_user, root_dir, runtime_dir, state_dir=DOOR_S
     )
 
 
+def _path_is_file_or_sudo(path):
+    p = Path(path)
+    try:
+        return p.is_file()
+    except PermissionError:
+        if LINUX:
+            try:
+                return _sudo_run(["test", "-f", str(p)], check=False).returncode == 0
+            except (Fail, OSError):
+                return False
+        return False
+
+
+def _path_is_dir_or_sudo(path):
+    p = Path(path)
+    try:
+        return p.is_dir()
+    except PermissionError:
+        if LINUX:
+            try:
+                return _sudo_run(["test", "-d", str(p)], check=False).returncode == 0
+            except (Fail, OSError):
+                return False
+        return False
+
+
 def door_split_status(root_dir=None, unit_path=DOOR_SYSTEM_UNIT, sudoers_path=DOOR_SUDOERS, state_dir=DOOR_STATE_DIR):
     rdir = Path(root_dir) if root_dir is not None else ROOT
     rcfg = read_json(rdir / "runner.json", {}) or {}
+    unit_present = _path_is_file_or_sudo(unit_path)
     return {
         "ok": True,
-        "split": rcfg.get("doorUser") == DOOR_USER or Path(unit_path).is_file(),
+        "split": rcfg.get("doorUser") == DOOR_USER or unit_present,
         "doorUser": rcfg.get("doorUser") or None,
-        "systemUnitPresent": Path(unit_path).is_file(),
-        "sudoersPresent": Path(sudoers_path).is_file(),
-        "stateDirPresent": Path(state_dir).is_dir(),
-        "doorExecPresent": DOOR_EXEC_BIN.is_file(),
+        "systemUnitPresent": unit_present,
+        "sudoersPresent": _path_is_file_or_sudo(sudoers_path),
+        "stateDirPresent": _path_is_dir_or_sudo(state_dir),
+        "doorExecPresent": _path_is_file_or_sudo(DOOR_EXEC_BIN),
     }
 
 
@@ -11679,29 +11708,47 @@ def split_door(
 
     # 6. Hand off port 8410 from user unit -> system b4door unit, migrating
     #    door-jti.json only after the old door stops so no pass is missed.
+    #    Keep the old user door's autostart enabled until the new door has
+    #    answered /health, so even a hard kill halfway recovers on reboot,
+    #    and roll back cleanly on any failure after stopping the old door.
     old_jti = rdir / "run" / "door-jti.json"
     migrated_jti = False
     if manage_services:
         systemctl("stop", "black4-door.service")
-        systemctl("disable", "black4-door.service")
-    if old_jti.is_file():
-        _sudo_run(["install", "-o", DOOR_USER, "-g", DOOR_USER, "-m", "600", str(old_jti), str(sdir / "door-jti.json")])
-        migrated_jti = True
+    try:
+        if old_jti.is_file():
+            _sudo_run(["install", "-o", DOOR_USER, "-g", DOOR_USER, "-m", "600", str(old_jti), str(sdir / "door-jti.json")])
+            migrated_jti = True
+        if manage_services:
+            _sudo_run(["systemctl", "daemon-reload"])
+            _sudo_run(["systemctl", "enable", "--now", "black4-door.service"])
+            if verify:
+                door_ok, door_detail = _wait_door_health(rdir / "door.json", timeout=10.0)
+                if not door_ok:
+                    fail(f"b4door did not answer /health ({door_detail})")
+    except Exception as exc:
+        # Roll back to the control-user door immediately so the machine stays reachable.
+        try:
+            if manage_services:
+                _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
+            _sudo_run(["rm", "-f", str(sys_unit), str(sudoers), str(sdir / "door-jti.json")], check=False)
+            if manage_services:
+                _sudo_run(["systemctl", "daemon-reload"], check=False)
+            for cfg_name in ("machine.json", "door.json"):
+                cp = rdir / cfg_name
+                if cp.is_file():
+                    try:
+                        os.chmod(cp, 0o600)
+                    except OSError:
+                        pass
+            if manage_services:
+                systemctl("reset-failed", "black4-door.service")
+                systemctl("enable", "--now", "black4-door.service")
+        except Exception:
+            pass
+        fail(f"door-split failed ({exc}); rolled back to control-user door")
     if manage_services:
-        _sudo_run(["systemctl", "daemon-reload"])
-        _sudo_run(["systemctl", "enable", "--now", "black4-door.service"])
-        if verify:
-            door_ok, door_detail = _wait_door_health(rdir / "door.json", timeout=10.0)
-            if not door_ok:
-                # Roll back to user door immediately so the machine stays reachable.
-                try:
-                    _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
-                    _sudo_run(["rm", "-f", str(sys_unit), str(sudoers)], check=False)
-                    _sudo_run(["systemctl", "daemon-reload"], check=False)
-                    systemctl("enable", "--now", "black4-door.service")
-                except Exception:
-                    pass
-                fail(f"b4door did not answer /health ({door_detail}); rolled back to control-user door")
+        systemctl("disable", "black4-door.service")
 
     rcfg = read_json(rdir / "runner.json", {}) or {}
     if not isinstance(rcfg, dict):
@@ -11744,15 +11791,19 @@ def unsplit_door(
         _sudo_run(["systemctl", "daemon-reload"], check=False)
 
     # Copy door-jti.json back to control-owned ROOT/run/door-jti.json so replay
-    # protection is never lost across rollback.
+    # protection is never lost across rollback, then delete the old copy in
+    # state_dir so a future interrupted split+undo cannot overwrite a newer list.
     restored_jti = False
-    jti_check = _sudo_run(["test", "-f", str(sdir / "door-jti.json")], check=False)
+    jti_path = sdir / "door-jti.json"
+    jti_check = _sudo_run(["test", "-f", str(jti_path)], check=False)
     if jti_check.returncode == 0:
-        jti_read = _sudo_run(["cat", str(sdir / "door-jti.json")], check=False)
-        if jti_read.returncode == 0 and jti_read.stdout.strip():
-            private_dir(rdir / "run")
-            write_private(rdir / "run" / "door-jti.json", jti_read.stdout)
-            restored_jti = True
+        jti_read = _sudo_run(["cat", str(jti_path)], check=False)
+        if jti_read.returncode == 0:
+            if jti_read.stdout.strip():
+                private_dir(rdir / "run")
+                write_private(rdir / "run" / "door-jti.json", jti_read.stdout)
+                restored_jti = True
+            _sudo_run(["rm", "-f", str(jti_path)], check=False)
 
     for cfg_name in ("machine.json", "door.json"):
         cp = rdir / cfg_name
@@ -11772,6 +11823,7 @@ def unsplit_door(
         user_unit = HOME / ".config" / "systemd" / "user" / "black4-door.service"
         if user_unit.is_file():
             systemctl("daemon-reload")
+            systemctl("reset-failed", "black4-door.service")
             systemctl("enable", "--now", "black4-door.service")
             if verify:
                 door_healthy, _ = _wait_door_health(rdir / "door.json", timeout=10.0)

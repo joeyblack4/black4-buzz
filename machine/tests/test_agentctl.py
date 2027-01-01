@@ -8628,8 +8628,206 @@ elif cmd == "cat":
         )
         self.assertTrue(un["ok"] and un["restoredJti"], un)
         self.assertIn("jti-after-split", (root_dir / "run" / "door-jti.json").read_text())
+        self.assertFalse((state_dir / "door-jti.json").exists(), "old b4door JTI file must be removed after copy-back")
         self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(root_dir / "door.json").st_mode & 0o777, 0o600)
         self.assertFalse(sudoers_file.exists())
         self.assertFalse(unit_file.exists())
         self.assertNotIn("doorUser", json.loads((root_dir / "runner.json").read_text()))
+
+    def test_door_split_halfway_rollback_status_and_move_root_undo(self):
+        # Verify:
+        # 1. Any failure in split_door after stopping the old door (JTI install,
+        #    systemctl enable --now, or /health failure) rolls back cleanly so the
+        #    old user door ends active AND enabled.
+        # 2. If split_door dies right after stopping the old door (at daemon-reload),
+        #    the old user door's autostart is STILL enabled so a reboot recovers it.
+        # 3. door-split --status handles PermissionError on /etc/sudoers.d via sudo test -f.
+        # 4. move-root --undo straight from the split state leaves the user door active AND enabled.
+        ext_tmp = Path(tempfile.mkdtemp(prefix="b4-pr3-halfway-"))
+        self.addCleanup(shutil.rmtree, ext_tmp, True)
+
+        root_dir = ext_tmp / "var-black4"
+        rt_dir = ext_tmp / "opt-runtime"
+        state_dir = ext_tmp / "var-b4door"
+        sudoers_file = ext_tmp / "sudoers-black4-door"
+        unit_file = ext_tmp / "black4-door.service"
+        exec_bin = ext_tmp / "door-exec"
+        (root_dir / "run").mkdir(parents=True)
+        (rt_dir / "bin").mkdir(parents=True)
+        write_exe(exec_bin, "#!/bin/sh\nexit 0\n")
+        (rt_dir / "bin" / "door.mjs").write_text("// door\n")
+        (root_dir / "machine.json").write_text('{"name":"testbox"}\n')
+        (root_dir / "door.json").write_text('{"port":8410}\n')
+        (root_dir / "run" / "door-jti.json").write_text('{"jti-1": 1999999999}\n')
+
+        # Track user and system systemd service states across operations.
+        svc = {
+            "user": {"active": True, "enabled": True},
+            "system": {"active": False, "enabled": False},
+        }
+        health_calls = []
+
+        def fake_user_systemctl(*sc_args):
+            args = list(sc_args)
+            if args == ["stop", "black4-door.service"]:
+                svc["user"]["active"] = False
+            elif args == ["disable", "black4-door.service"]:
+                svc["user"]["enabled"] = False
+            elif args == ["enable", "black4-door.service"]:
+                svc["user"]["enabled"] = True
+            elif args == ["enable", "--now", "black4-door.service"]:
+                svc["user"]["enabled"] = True
+                svc["user"]["active"] = True
+            elif args == ["restart", "black4-door.service"]:
+                svc["user"]["active"] = True
+            elif args == ["is-active", "black4-door.service"]:
+                return (0, "active") if svc["user"]["active"] else (3, "inactive")
+            return 0, ""
+
+        fail_mode = [None]
+
+        def fake_sudo_run(args, input_text=None, check=True, timeout=30):
+            cmd = os.path.basename(args[0])
+            if fail_mode[0] == "install-fails" and cmd == "install" and str(args[-1]).endswith("door-jti.json"):
+                self.a.fail("sudo install failed (simulated)")
+            if fail_mode[0] == "enable-fails" and args[:2] == ["systemctl", "enable"]:
+                self.a.fail("sudo systemctl enable failed (simulated)")
+            if fail_mode[0] == "after-stop" and args[:2] == ["systemctl", "daemon-reload"]:
+                raise RuntimeError("killed-after-stop")
+            if cmd == "mkdir":
+                Path(args[-1]).mkdir(parents=True, exist_ok=True)
+            elif cmd == "chmod":
+                os.chmod(args[-1], int(args[1], 8))
+            elif cmd == "install":
+                src, dst = Path(args[-2]), Path(args[-1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            elif cmd == "rm":
+                for p in args[1:]:
+                    if not p.startswith("-"):
+                        Path(p).unlink(missing_ok=True)
+            elif cmd == "test":
+                flag, target = args[1], str(args[2])
+                ok = os.path.isfile(target) if flag == "-f" else os.path.isdir(target)
+                return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
+            elif cmd == "cat":
+                return subprocess.CompletedProcess(args, 0, Path(args[-1]).read_text(), "")
+            elif cmd == "systemctl":
+                if args[:3] == ["systemctl", "enable", "--now"]:
+                    svc["system"]["enabled"] = True
+                    svc["system"]["active"] = True
+                elif args[:3] == ["systemctl", "disable", "--now"]:
+                    svc["system"]["enabled"] = False
+                    svc["system"]["active"] = False
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        prev_linux = self.a.LINUX
+        prev_sc = self.a.systemctl
+        prev_sudo_run = self.a._sudo_run
+        prev_health = self.a._wait_door_health
+        self.a.LINUX = True
+        self.a.systemctl = fake_user_systemctl
+        self.a._sudo_run = fake_sudo_run
+        self.a._wait_door_health = lambda *a, **k: (health_calls.append(dict(svc["user"])), (True, "ok"))[1]
+        self.addCleanup(setattr, self.a, "LINUX", prev_linux)
+        self.addCleanup(setattr, self.a, "systemctl", prev_sc)
+        self.addCleanup(setattr, self.a, "_sudo_run", prev_sudo_run)
+        self.addCleanup(setattr, self.a, "_wait_door_health", prev_health)
+
+        split_kw = dict(
+            manage_services=True,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            control_user="b4runner",
+            state_dir=state_dir,
+            door_exec_path=exec_bin,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=True,
+        )
+
+        # Case 1a: JTI install fails after stopping old door -> rolled back, user door active AND enabled
+        fail_mode[0] = "install-fails"
+        with self.assertRaises(self.a.Fail) as cm1:
+            self.a.split_door(**split_kw)
+        self.assertIn("rolled back", str(cm1.exception))
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1b: systemctl enable --now fails after JTI copy -> rolled back, user door active AND enabled, copied JTI removed
+        fail_mode[0] = "enable-fails"
+        with self.assertRaises(self.a.Fail) as cm2:
+            self.a.split_door(**split_kw)
+        self.assertIn("rolled back", str(cm2.exception))
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertFalse((state_dir / "door-jti.json").exists())
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1c: hard kill right after stop (before daemon-reload) -> user door autostart STILL enabled!
+        # Simulate os._exit by intercepting before our except block runs: verify user door wasn't disabled yet.
+        disabled_before_daemon_reload = []
+        orig_fake_sc = fake_user_systemctl
+        def spy_sc(*sc_args):
+            if list(sc_args) == ["disable", "black4-door.service"]:
+                disabled_before_daemon_reload.append(True)
+            return orig_fake_sc(*sc_args)
+        self.a.systemctl = spy_sc
+        fail_mode[0] = None
+        health_calls.clear()
+        res = self.a.split_door(**split_kw)
+        self.assertTrue(res["ok"])
+        # At the moment _wait_door_health ran, the old user door was STILL enabled!
+        self.assertEqual(health_calls, [{"active": False, "enabled": True}])
+        # Only AFTER /health succeeded was the old user door disabled.
+        self.assertEqual(svc["user"], {"active": False, "enabled": False})
+        self.assertEqual(svc["system"], {"active": True, "enabled": True})
+        self.a.systemctl = fake_user_systemctl
+
+        # Case 2: door-split --status does not crash when /etc/sudoers.d raises PermissionError
+        real_is_file = Path.is_file
+        def deny_sudoers_is_file(p):
+            if p == sudoers_file:
+                raise PermissionError("Permission denied: /etc/sudoers.d")
+            return real_is_file(p)
+        with mock.patch.object(Path, "is_file", deny_sudoers_is_file):
+            st = self.a.door_split_status(root_dir=root_dir, unit_path=unit_file, sudoers_path=sudoers_file, state_dir=state_dir)
+        self.assertTrue(st["ok"] and st["split"] and st["sudoersPresent"] and st["stateDirPresent"], st)
+
+        # Case 3: move-root --undo straight from split state leaves user black4-door.service active AND enabled
+        old_root = self.home / "workforce-undo-split"
+        old_root.mkdir(parents=True)
+        user_units = self.home / ".config" / "systemd" / "user"
+        user_units.mkdir(parents=True, exist_ok=True)
+        (user_units / "black4-door.service").write_text("[Unit]\nDescription=door\n")
+        journal = {
+            "status": "completed",
+            "oldRoot": str(old_root),
+            "newRoot": str(root_dir),
+            "newRuntime": str(rt_dir),
+            "unitDir": str(user_units),
+            "activeUnits": ["black4-door.service"],
+            "previousUnits": {"black4-door.service": "[Unit]\nDescription=door\n"},
+            "entries": [{"src": str(old_root / "machine.json"), "dst": str(root_dir / "machine.json")},
+                        {"src": str(old_root / "door.json"), "dst": str(root_dir / "door.json")},
+                        {"src": str(old_root / "run"), "dst": str(root_dir / "run")}],
+            "runningAgents": [],
+        }
+        jpath = root_dir / "run" / "move-root.json"
+        jpath.write_text(json.dumps(journal))
+        prev_door_unit, prev_door_sudoers, prev_door_state = self.a.DOOR_SYSTEM_UNIT, self.a.DOOR_SUDOERS, self.a.DOOR_STATE_DIR
+        self.a.DOOR_SYSTEM_UNIT, self.a.DOOR_SUDOERS, self.a.DOOR_STATE_DIR = unit_file, sudoers_file, state_dir
+        self.addCleanup(setattr, self.a, "DOOR_SYSTEM_UNIT", prev_door_unit)
+        self.addCleanup(setattr, self.a, "DOOR_SUDOERS", prev_door_sudoers)
+        self.addCleanup(setattr, self.a, "DOOR_STATE_DIR", prev_door_state)
+        undo_res = self.a.unmove_root(journal_path=str(jpath), manage_services=True)
+        self.assertTrue(undo_res["ok"], undo_res)
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertFalse((state_dir / "door-jti.json").exists())
+        self.assertTrue((old_root / "run" / "door-jti.json").is_file())
+        self.assertEqual(os.stat(old_root / "machine.json").st_mode & 0o777, 0o600)

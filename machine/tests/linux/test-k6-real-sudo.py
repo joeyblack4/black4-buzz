@@ -729,6 +729,10 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
             run(["/usr/bin/sudo", "-n", visudo_bin, "-cf", str(tmp_s)])
             run(["/usr/bin/sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "440", str(tmp_s), str(ci_sudoers)])
 
+            # door-split --status handles restricted /etc/sudoers.d without PermissionError
+            st_split = a.door_split_status(root_dir=old_root, unit_path=tmp_base / "no-unit", sudoers_path=ci_sudoers, state_dir=ci_door_state)
+            assert st_split["ok"] is True and st_split["sudoersPresent"] is True and st_split["stateDirPresent"] is True, st_split
+
             # Proof 3 & 8: b4door cannot sudo -n true or run /bin/sh as control user
             assert run(["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "true"], check=False).returncode != 0
             assert run(["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "-u", ctrl_user, "/bin/sh", "-c", "id"], check=False).returncode != 0

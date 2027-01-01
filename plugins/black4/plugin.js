@@ -27789,8 +27789,6 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
           return;
         }
         await loadSpSites();
-        if (signInAttempt.current !== attemptId) return;
-        setNotice(`Signed in as ${access.account}. Choose a folder to connect.`);
       } catch (err) {
         if (signInAttempt.current !== attemptId) return;
         const code = err?.serverCode ?? err?.code;

@@ -833,4 +833,47 @@ test("8h: account switch clears previous browse state, drops late responses, and
   const unconfirmedText = await screen.text();
   assert.match(unconfirmedText, /Could not confirm your Microsoft sign-in/);
   assert.doesNotMatch(unconfirmedText, /Signed in as|Signed in to SharePoint/);
+
+  // 3. links returns an account, then sites returns sign_in_required -> never shows "Signed in as..." beside "Sign in with Microsoft"
+  let sitesRequireSignIn = false;
+  const raceCall = workspaceCall({ valid: () => true }, { current: business, staff: false, account: { name: "Pat" } }, async (name, args) => {
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-race", connectLink: "https://connect.nango.dev/race", expiresAt: new Date(Date.now() + 600_000).toISOString() };
+    }
+    if (name === "finalize_connection") {
+      sitesRequireSignIn = true;
+      return { connection: { id: "conn-sp-race", businessId: "alpine", status: "active" } };
+    }
+    if (name === "connect_context_sharepoint") {
+      if (args.read === "links") {
+        return {
+          step: "folder",
+          read: {
+            links: [],
+            shares: [],
+            teams: [],
+            access: { ...(sitesRequireSignIn ? { account: "revoked@alpine.example", failing: false } : {}), app: false },
+          },
+        };
+      }
+      if (args.read === "sites") {
+        const err = new Error("Sign in with Microsoft first, then choose a site.");
+        err.serverCode = "sign_in_required";
+        throw err;
+      }
+    }
+    return {};
+  });
+  const raceStore = contextStore(raceCall);
+  const raceScreen = drawn(
+    (react) => contextSourceScreens(react, raceStore, { pollMs: 10 }).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", initialSource: "sharepoint", permissions: admin, openExternal: () => {} },
+  );
+  assert.match(await raceScreen.text(), /Sign in with Microsoft/);
+  await raceScreen.click("Sign in");
+  await raceScreen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  const raceText = await raceScreen.text();
+  assert.match(raceText, /Sign in with Microsoft/);
+  assert.doesNotMatch(raceText, /Signed in as|revoked@alpine\.example/);
 });

@@ -589,7 +589,7 @@ test("ContextSourceView shows a saved SharePoint setup and continues it on the o
   await screen.click("Continue");
   assert.deepEqual(opened, ["https://app.black4.ai/businesses/meadowlark/context?inbox=sharepoint"]);
   // Google Drive needs nobody in IT, so a waiting SharePoint setup never hides it.
-  await screen.click("Link a Drive folder");
+  await screen.click("Connect a Drive folder");
   assert.equal(opened[1], "https://app.black4.ai/businesses/meadowlark/context?inbox=google-drive");
   assert.deepEqual(calls, [{ read: "links" }]);
 });
@@ -1975,23 +1975,28 @@ test("SharePoint and Google Drive folders both open Buzz's one folder screen fro
     return drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage, people: false } }).ToolsView,
       { businessId: "harbor", params, openExternal: (url) => web.push(url), openTab: (...to) => opened.push(to) });
   };
-  const folderScreen = ["context", { businessId: "harbor", params: { mode: "source" } }];
+  const folderScreen = (product) => ["context", { businessId: "harbor", params: { mode: "source", product } }];
   for (const connection of [drive, sharepoint]) {
+    const product = connection === drive ? "google-drive" : "sharepoint";
     const screen = await screenFor([connection], { tool: connection.id });
     assert.doesNotMatch(await screen.text(), connection === drive ? /Read and edit|Platform Control brokers|Check now|Disconnect|sign in again/i : /Read and edit/);
     assert.doesNotMatch(await screen.text(), /Payer|Pricing unknown|guardrails|Who can use it/, "each folder says who can use it, on that one screen");
     await screen.click("Choose folders");
-    assert.deepEqual(opened.pop(), folderScreen);
+    assert.deepEqual(opened.pop(), folderScreen(product));
     const viewer = await screenFor([connection], { tool: connection.id }, false);
     assert.doesNotMatch(await viewer.text(), /Choose folders/);
   }
   const add = await screenFor([], { view: "add" });
   await add.click("Google Drive");
   await add.click("Choose folders");
-  assert.deepEqual(opened.pop(), folderScreen);
+  assert.deepEqual(opened.pop(), folderScreen("google-drive"));
+  const addSp = await screenFor([], { view: "add" });
+  await addSp.click("Microsoft SharePoint");
+  await addSp.click("Connect SharePoint");
+  assert.deepEqual(opened.pop(), folderScreen("sharepoint"));
   const broken = await screenFor([{ ...sharepoint, status: "disconnected", connectionView: { version: 1, slot: "business", standing: "attention", nextIntent: { kind: "open_setup", label: "Reconnect" }, reasonMessage: "Sign in again." } }], { tool: "conn-sp" });
   await broken.click("Reconnect");
-  assert.deepEqual(opened.pop(), folderScreen);
+  assert.deepEqual(opened.pop(), folderScreen("sharepoint"));
   assert.deepEqual(web, [], "nobody is sent to the website for folders");
-  assert.ok(!calls.includes("start_connection"), "Buzz never starts a sign-in of its own for folders");
+  assert.ok(!calls.includes("start_connection"), "Tools hands SharePoint sign-in off to the one folder panel");
 });

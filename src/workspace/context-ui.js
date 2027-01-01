@@ -1326,6 +1326,7 @@ function contextScreens(React, store, helpers = {}) {
     initialDocRef = null,
     initialMode = null,
     params = {},
+    initialSource = null,
     communityOrigin = null,
     compact = false,
     embedded = false,
@@ -1357,6 +1358,7 @@ function contextScreens(React, store, helpers = {}) {
     const [brandPlace, setBrandPlace] = React.useState(() => brandPlaceFrom(params));
     const [brandDraft, setBrandDraft] = React.useState(false);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
+    const [sourceProduct, setSourceProduct] = React.useState(initialMode === "source" ? initialSource : null);
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
@@ -1384,10 +1386,10 @@ function contextScreens(React, store, helpers = {}) {
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setActiveSection("documents"); setSourceOpen(true); setCreating(false); }
+      if (initialMode === "source") { setActiveSection("documents"); setSourceOpen(true); setSourceProduct(initialSource ?? null); setCreating(false); }
       else if (initialMode === "photos" && ContextPhotosView) { setActiveSection("photos"); setSourceOpen(false); setCreating(false); }
       else if (initialMode === "new" && canEdit) { setActiveSection("documents"); setCreating(true); setSourceOpen(false); }
-    }, [initialMode, canEdit]);
+    }, [initialMode, initialSource, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
       requestedId: selectedBusinessId,
@@ -1481,9 +1483,10 @@ function contextScreens(React, store, helpers = {}) {
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      guardUnsaved("linking a folder", () => {
+      guardUnsaved("connecting a folder", () => {
         setActiveSection("documents");
         setCreating(false);
+        setSourceProduct(null);
         setSourceOpen(true);
       });
     };
@@ -1606,11 +1609,12 @@ function contextScreens(React, store, helpers = {}) {
         })
       : sourceOpen && ContextSourceView
         ? h(ContextSourceView, {
-            key: `source:${businessId}`,
+            key: `source:${businessId}:${sourceProduct ?? ""}`,
             businessId,
             businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            initialSource: sourceProduct,
             permissions: sourcePermissions,
-            onBack: () => setSourceOpen(false),
+            onBack: () => { setSourceOpen(false); setSourceProduct(null); },
             openExternal,
             onCopyLink,
           })
@@ -1665,7 +1669,7 @@ function contextScreens(React, store, helpers = {}) {
       canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
+        ...(sourcePermissions.connect ? [{ label: "Connect a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(!brandPart && openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),

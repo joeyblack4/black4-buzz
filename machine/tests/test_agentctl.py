@@ -8686,6 +8686,7 @@ elif cmd == "cat":
             return 0, ""
 
         fail_mode = [None]
+        orig_stat = os.stat
 
         def fake_sudo_run(args, input_text=None, check=True, timeout=30):
             cmd = os.path.basename(args[0])
@@ -8709,7 +8710,11 @@ elif cmd == "cat":
                         Path(p).unlink(missing_ok=True)
             elif cmd == "test":
                 flag, target = args[1], str(args[2])
-                ok = os.path.isfile(target) if flag == "-f" else os.path.isdir(target)
+                try:
+                    mode = orig_stat(target).st_mode
+                    ok = stat.S_ISREG(mode) if flag == "-f" else stat.S_ISDIR(mode)
+                except OSError:
+                    ok = False
                 return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
             elif cmd == "cat":
                 return subprocess.CompletedProcess(args, 0, Path(args[-1]).read_text(), "")
@@ -8789,12 +8794,12 @@ elif cmd == "cat":
         self.a.systemctl = fake_user_systemctl
 
         # Case 2: door-split --status does not crash when /etc/sudoers.d raises PermissionError
-        real_is_file = Path.is_file
-        def deny_sudoers_is_file(p):
-            if p == sudoers_file:
+        real_stat = os.stat
+        def deny_sudoers_stat(p, *args, **kwargs):
+            if Path(p) == sudoers_file:
                 raise PermissionError("Permission denied: /etc/sudoers.d")
-            return real_is_file(p)
-        with mock.patch.object(Path, "is_file", deny_sudoers_is_file):
+            return real_stat(p, *args, **kwargs)
+        with mock.patch.object(os, "stat", deny_sudoers_stat):
             st = self.a.door_split_status(root_dir=root_dir, unit_path=unit_file, sudoers_path=sudoers_file, state_dir=state_dir)
         self.assertTrue(st["ok"] and st["split"] and st["sudoersPresent"] and st["stateDirPresent"], st)
 

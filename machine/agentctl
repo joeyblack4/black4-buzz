@@ -11571,7 +11571,7 @@ def _door_system_unit_text(control_user, root_dir, runtime_dir, state_dir=DOOR_S
 def _path_is_file_or_sudo(path):
     p = Path(path)
     try:
-        return p.is_file()
+        return stat.S_ISREG(os.stat(p).st_mode)
     except PermissionError:
         if LINUX:
             try:
@@ -11579,18 +11579,22 @@ def _path_is_file_or_sudo(path):
             except (Fail, OSError):
                 return False
         return False
+    except OSError:
+        return False
 
 
 def _path_is_dir_or_sudo(path):
     p = Path(path)
     try:
-        return p.is_dir()
+        return stat.S_ISDIR(os.stat(p).st_mode)
     except PermissionError:
         if LINUX:
             try:
                 return _sudo_run(["test", "-d", str(p)], check=False).returncode == 0
             except (Fail, OSError):
                 return False
+        return False
+    except OSError:
         return False
 
 

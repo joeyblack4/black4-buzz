@@ -817,12 +817,133 @@ test("a failed detail read never turns a recurring job summary into No schedule"
       return { ...goals(), unlinkedJobs: [job] };
     });
     await store.loadGoals("biz");
-    const view = stage(React => jobsScreens(React, store).JobDetail, { businessId: "biz", jobId: job.id, compact });
+    const access = { manage: true, run: true };
+    const view = stage(React => jobsScreens(React, store, { access }).JobDetail, { businessId: "biz", jobId: job.id, compact });
     view.draw(); await settle();
     const detail = words(view.draw());
     assert.match(detail, /Couldn't refresh job details/);
     assert.match(detail, /Schedule Unavailable/);
-    assert.doesNotMatch(detail, /No schedule|Runs when asked/);
+    assert.doesNotMatch(detail, /No schedule|Runs when asked|Add an update|Pause/);
+    view.close();
+  }
+});
+
+test("shared job updates and status actions stay with staff in both layouts", async () => {
+  const admin = { manage: true, run: true, email: "pat@example.test" };
+  const member = { ...admin, manage: false };
+  const staff = { ...admin, staff: true };
+  const actions = async (compact, access, job) => {
+    const store = jobStore({ job }, talk);
+    await store.loadGoals("biz");
+    await store.loadJob("biz", talk.id);
+    const view = stage(React => jobsScreens(React, store, { access }).JobDetail, { businessId: "biz", jobId: talk.id, compact });
+    const more = all(view.draw(), "button").find(b => b.props["aria-label"] === "More job actions");
+    more?.props.onClick({ stopPropagation() {} });
+    const tree = view.draw();
+    const labels = [...all(tree, "button"), ...all(tree, "div").filter(row => row.props.role === "menuitem")].map(words);
+    view.close();
+    return labels;
+  };
+  for (const compact of [true, false]) {
+    for (const [kind, status, expected] of [
+      ["recurring", "active", ["Pause"]], ["recurring", "paused", ["Resume"]],
+      ["project", "active", ["Mark done", "Mark as stuck", "Repeat on a schedule"]],
+      ["project", "blocked", ["No longer stuck"]], ["project", "done", ["Reopen"]],
+    ]) {
+      const shared = { kind, status, shared: true, businessIds: ["biz"] };
+      for (const access of [staff, admin, member]) {
+        const labels = await actions(compact, access, shared);
+        for (const label of ["Add an update", ...expected]) {
+          assert.equal(labels.includes(label), access === staff, JSON.stringify({ compact, access, shared, label, labels }));
+        }
+      }
+    }
+    for (const scope of [{ allActive: true }, { businessIds: ["biz", "other"] }]) {
+      const labels = await actions(compact, admin, scope);
+      assert.ok(!labels.includes("Mark done") && !labels.includes("Add an update"));
+    }
+    for (const [status, action] of [["active", "Pause"], ["paused", "Resume"]]) {
+      const labels = await actions(compact, admin, { kind: "recurring", personal: true, owner: "lee@example.test", status });
+      assert.ok(labels.includes(action));
+      assert.ok(!labels.includes("Add an update"));
+    }
+  }
+});
+
+test("a job becoming shared preserves the draft but stops the save", async () => {
+  let shared = false, writes = 0;
+  const store = workStore(async name => {
+    if (name === "get_standing_work") return { job: { ...talk, shared } };
+    if (name === "record_job_activity") writes++;
+    return { ...goals(), unlinkedJobs: [talk] };
+  });
+  await store.loadGoals("biz");
+  await store.loadJob("biz", talk.id);
+  const access = { manage: true, run: true };
+  const view = stage(React => jobsScreens(React, store, { access }).JobDetail, { businessId: "biz", jobId: talk.id, compact: true });
+  const button = label => all(view.draw(), "button").find(b => words(b) === label);
+  button("Add an update").props.onClick();
+  all(view.draw(), "textarea")[0].props.onChange({ target: { value: "Keep this" } });
+  shared = true;
+  await store.loadJob("biz", talk.id, { force: true });
+  assert.equal(all(view.draw(), "textarea")[0].props.value, "Keep this");
+  assert.ok(button("Save").props.disabled);
+  await all(view.draw(), "form")[0].props.onSubmit();
+  assert.equal(writes, 0);
+  button("Cancel").props.onClick();
+  assert.equal(button("Add an update"), undefined);
+  view.close();
+});
+
+test("incoming and current conversations follow the same rules as updates", async () => {
+  const member = { manage: false, run: true, email: "pat@example.test" };
+  const admin = { ...member, manage: true };
+  const activeConversation = () => ({ channelId: "shop", rootId: "a".repeat(64) });
+  const session = { channels: { list: () => ({ channels: [{ id: "shop", visibility: "public", channelType: "stream" }] }) } };
+  for (const [access, extra, allowed] of [
+    [member, {}, true], [member, { kind: "recurring" }, false], [member, { personal: true, owner: member.email }, true],
+    [admin, { shared: true }, false], [{ ...admin, staff: true }, { shared: true }, true],
+    [{ ...admin, staff: true, manage: false }, {}, false],
+  ]) {
+    const store = jobStore({ job: extra });
+    await store.loadGoals("biz");
+    await store.loadJob("biz", talk.id);
+    for (const incoming of [true, false]) {
+      const view = stage(React => jobsScreens(React, store, { access, activeConversation }).JobDetail, {
+        businessId: "biz", jobId: talk.id, compact: true, session, linkDraft: incoming ? { url: "buzz://message" } : null,
+      });
+      assert.equal(words(view.draw()).includes(incoming ? "Add it here" : "Add this conversation"), allowed,
+        JSON.stringify({ access, extra, incoming }));
+      view.close();
+    }
+  }
+});
+
+test("Add to a job checks personal owners, known shared jobs and company permissions before ranking", async () => {
+  const jobs = [
+    { ...talk, name: "Spring menu" },
+    { ...talk, id: "r", name: "Daily totals", kind: "recurring" },
+    { ...talk, id: "s", name: "Shared plans", shared: true },
+    { ...talk, id: "mine", name: "My notes", personal: true },
+    { ...talk, id: "other", name: "Their notes", personal: true, mine: true },
+  ];
+  const admin = { run: true, manage: true, email: "pat@example.test" };
+  for (const [access, allowed] of [
+    [admin, [0, 1, 3]], [{ ...admin, manage: false }, [0, 3]], [{ ...admin, staff: true }, [0, 1, 2, 3, 4]],
+    [{ ...admin, manage: false, run: false }, []],
+  ]) {
+    const store = workStore(async (name, args) => {
+      if (name !== "get_standing_work") return { ...goals(), unlinkedJobs: jobs };
+      const job = jobs.find(j => j.id === args.standingWorkId);
+      return { job: { ...job, owner: job.id === "mine" ? admin.email : "lee@example.test" } };
+    });
+    await store.loadGoals("biz");
+    const view = stage(React => jobsScreens(React, store, { access }).JobsView, {
+      businessId: "biz", compact: true, params: { linkThread: "buzz://message", linkTitle: "Daily totals" },
+    });
+    view.draw(); await settle();
+    const rows = all(view.draw(), "button").map(words);
+    jobs.forEach((job, i) => assert.equal(rows.some(row => row.includes(job.name)), allowed.includes(i), JSON.stringify({ access, job, rows })));
     view.close();
   }
 });

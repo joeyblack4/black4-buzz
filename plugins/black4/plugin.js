@@ -23129,13 +23129,28 @@ export function jobsAccess(account, businessId) {
   return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
+// A customer's detail may list only their company even when other companies share the job.
+function jobAtOneBusiness(job, businessId) {
+  const ids = job?.businessIds ?? [businessId];
+  return Boolean(job && !job.shared && !job.allActive && ids.length === 1 && ids[0] === businessId);
+}
+
 /** Who may open the editor: Platform Control checks every save again. */
 export function jobMayEdit(job, businessId, access) {
   if (!job || !access) return false;
   // Someone's own job: only they change what it does.
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
   if (access.staff) return access.manage !== false;
-  return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+  return Boolean(access.manage && jobAtOneBusiness(job, businessId));
+}
+
+/** Updates and conversation links both call record_job_activity. */
+export function jobMayRecord(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (access.staff) return Boolean(access.manage);
+  if (!jobAtOneBusiness(job, businessId)) return false;
+  if (job.personal) return Boolean(access.run && jobMayEdit(job, businessId, access));
+  return Boolean(job.kind === "project" ? access.run : access.manage);
 }
 
 /** Who may change who approves a job for this business: matches `assign_owner` on the server.
@@ -24484,6 +24499,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const submitActivity = async (event) => {
       event?.preventDefault?.();
+      if (!canLog) return;
       const link = logLinkUrl.trim();
       const thread = /^buzz:/i.test(link);
       if (!logBody.trim() && !link) {
@@ -24633,9 +24649,10 @@ function jobsScreens(React, store, helpers = {}) {
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
     const mayEdit = jobMayEdit(full, businessId, helpers.access);
     const canRun = !helpers.access || helpers.access.run !== false;
-    // A person needs management rights to log activity on a company recurring job.
-    const canLog = canRun && (!helpers.access || mayEdit || (!job.personal && (isProject || helpers.access.manage)));
-    const canChangeStatus = !helpers.access || mayEdit || helpers.access.manage;
+    // Only the detail tells customers whether a job also covers other businesses.
+    const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
+    const canChangeStatus = !helpers.access || ((helpers.access.staff || jobAtOneBusiness(full, businessId)) &&
+      (mayEdit || helpers.access.manage));
     const resting = isProject ? done : paused;
     const mainAction = resting
       ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
@@ -24813,7 +24830,7 @@ function jobsScreens(React, store, helpers = {}) {
       openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
     };
 
-    const quickLink = compact && full && !linkDraft && !fullState.loading && !fullState.error &&
+    const quickLink = canLog && compact && full && !linkDraft && !fullState.loading && !fullState.error &&
       !resolvedThreads.some(t => t.channelId === currentConv?.channelId && t.messageId === currentConv?.rootId)
       ? workspacePublicThread(session, currentConv) : null;
     const confirmThread = async () => {
@@ -25050,14 +25067,14 @@ function jobsScreens(React, store, helpers = {}) {
       : null;
     const statusLook = jobLook({ ...job, agent: assignedAgent });
     const briefContent = h(ui.Stack, { gap: 4 },
-      linkDraft?.url
+      canLog && linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
             ui.Line(linkDraft.title || linkDraft.url),
             h(ui.Actions, null,
               h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: attachIncomingThread }, "Add it here"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => onClearLinkDraft?.() }, "Dismiss")))
         : null,
-      confirming
+      confirming && canChangeStatus
         ? h(ui.Notice, { title: `Pause ${job.name}?` },
             ui.Line(others.length
               ? `This job also runs for ${others.length} other business${others.length === 1 ? "" : "es"} (${others.slice(0, 3).map((entry) => entry.name).join(", ")}${others.length > 3 ? "…" : ""}). Pausing stops it for all of them.`
@@ -25066,7 +25083,7 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => change("paused") }, "Pause job"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirming(false) }, "Cancel")))
         : null,
-      graduating
+      graduating && canChangeStatus
         ? h(ui.Notice, { title: "Repeat this on a schedule?" },
             ui.Line("It keeps its history and runs on the schedule you pick."),
             h(ui.Row, { title: "Runs", trailing: h(ui.Pill, {
@@ -25126,7 +25143,7 @@ function jobsScreens(React, store, helpers = {}) {
               ],
             }) }),
             h(ui.Actions, null,
-              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: submitActivity }, "Save"),
+              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, disabled: !canLog, onClick: submitActivity }, "Save"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(false) }, "Cancel")))
         : null,
       missing.length
@@ -25135,7 +25152,7 @@ function jobsScreens(React, store, helpers = {}) {
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills") })
         : null,
       isProject && blocked ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
-        action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
+        action: canChangeStatus ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") : undefined }) : null,
       quickLink && quickLink === pendingThread
         ? h(ui.Notice, { title: "Add this conversation to " + job.name + "?" },
             ui.Line("Everyone who can see this job will see a link to it."),
@@ -25401,7 +25418,20 @@ function jobsScreens(React, store, helpers = {}) {
     const [linked, setLinked] = React.useState(null);
     const [error, setError] = React.useState("");
     const where = draft.channelName ? `#${String(draft.channelName).replace(/^#/, "")}` : "This conversation";
-    const ranked = workRankForThread(workAllJobs(data), draft, search);
+    // The list's "mine" includes assignees and runners. Only the detail identifies a personal job's owner.
+    React.useEffect(() => {
+      if (!helpers.access?.run || helpers.access.staff) return;
+      for (const job of workAllJobs(data)) {
+        if (job.personal && !job.owner && job.status !== "done" && !store.job(businessId, job.id).data) {
+          void store.loadJob(businessId, job.id).catch(() => {});
+        }
+      }
+    }, [businessId, data, helpers.access?.run, helpers.access?.staff]);
+    const eligible = workAllJobs(data).filter(job => {
+      const detail = store.job(businessId, job.id).data?.job;
+      return !helpers.access || jobMayRecord(detail ? { ...job, ...detail } : job, businessId, helpers.access);
+    });
+    const ranked = workRankForThread(eligible, draft, search);
     const link = async (job) => {
       setBusyId(job.id);
       setError("");
@@ -25782,7 +25812,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (linkDraft?.url && !jobId) {
         return h(LinkThreadPicker, {
-          businessId, draft: linkDraft, data, session,
+          businessId, draft: linkDraft, data: state.data, session,
           onCancel: () => setLinkDraft(null),
           onOpenJob: (id) => { setLinkDraft(null); setView("jobs"); selectJob(id); },
           onNewProject: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }),

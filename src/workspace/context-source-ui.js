@@ -153,6 +153,9 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     const [spDisconnecting, setSpDisconnecting] = React.useState(false);
     const [spDisconnectConfirm, setSpDisconnectConfirm] = React.useState(null); // { connectionId, accountLabel, guard }
     const [spDisconnectLoading, setSpDisconnectLoading] = React.useState(false);
+    const [spItState, setSpItState] = React.useState({ open: false, seq: 0 });
+    const resetSpIt = () => setSpItState((cur) => ({ open: false, seq: cur.seq + 1 }));
+    const autoOpenSpIt = () => setSpItState((cur) => ({ open: true, seq: cur.seq + 1 }));
     const signInAttempt = React.useRef(0);
     const browseSeq = React.useRef(0);
     const pollTimer = React.useRef(null);
@@ -185,7 +188,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       return res;
     };
 
-    const loadSpSites = async () => {
+    const loadSpSites = async ({ afterSignIn = false } = {}) => {
       const seq = ++browseSeq.current;
       setLoading(true);
       setError("");
@@ -204,8 +207,10 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
           setSpSitesLoaded(false);
           setSpBrowse(null);
           setSpAccess((prev) => ({ ...(prev && typeof prev === "object" ? prev : {}), account: null, failing: false }));
+          if (afterSignIn) autoOpenSpIt();
           return;
         }
+        if (afterSignIn) autoOpenSpIt();
         setError(String(err?.message ?? err ?? "Could not list SharePoint sites."));
       } finally {
         if (browseSeq.current === seq) setLoading(false);
@@ -256,6 +261,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       setSpPasteUrl("");
       setSpDisconnectConfirm(null);
       setSpDisconnectLoading(false);
+      resetSpIt();
       setDriveStatus(null);
       setDriveShared([]);
       setDriveSharedError("");
@@ -305,6 +311,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       setPicker("sharepoint");
       setSpBrowse(null);
       setSpGrantUrl(null);
+      resetSpIt();
       setError("");
       setNotice("");
       let access = spAccess;
@@ -351,12 +358,13 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
         if (signInAttempt.current !== attemptId) return;
         const access = refreshed?.read?.access ?? null;
         if (!access?.account || access.failing) {
+          autoOpenSpIt();
           setError(access?.failing
             ? "That Microsoft sign-in isn't working yet. Check IT approval or sign in again."
             : "Could not confirm your Microsoft sign-in. Refresh and try again.");
           return;
         }
-        await loadSpSites();
+        await loadSpSites({ afterSignIn: true });
       } catch (err) {
         if (signInAttempt.current !== attemptId) return;
         const code = err?.serverCode ?? err?.code;
@@ -369,6 +377,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
         }
         clearPoll();
         setSpSignIn(null);
+        autoOpenSpIt();
         setError(String(err?.message ?? err ?? "Could not finish signing in to Microsoft."));
         void loadSpLinks().catch(() => {});
       }
@@ -379,6 +388,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       const attemptId = ++signInAttempt.current;
       clearPoll();
       setSpDisconnectConfirm(null);
+      resetSpIt();
       setSpStarting(true);
       setSpSignIn(null);
       setError("");
@@ -440,6 +450,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       try {
         await store.disconnectSharePointSignIn(businessId, targetConnectionId);
         setSpDisconnectConfirm(null);
+        resetSpIt();
         setSpSites([]);
         setSpSitesLoaded(false);
         setSpBrowse(null);
@@ -462,6 +473,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       const target = String(siteUrl ?? "").trim();
       if (!target) return;
       const seq = ++browseSeq.current;
+      resetSpIt();
       setError("");
       setNotice("");
       setLoading(true);
@@ -672,10 +684,18 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
           title: "If Microsoft asks for IT approval",
           detail: "If Microsoft shows “Need admin approval” or “Approval required” (for example AADSTS90097), your company requires a one-time IT admin approval before signing in. Send IT this note; once they approve, sign in again.",
           action: h(ui.Actions, null,
-            h(CopyAction, { text: spItNote, label: "Copy message for IT", onCopy, variant: "prominent" }),
+            h(CopyAction, { text: spItNote, label: "Copy message for IT", onCopy, variant: "outline" }),
             openExternal ? small("Open approval link", () => openExternal(spApprovalUrl)) : null,
             h(CopyAction, { text: spApprovalUrl, label: "Copy approval link", onCopy })),
         })
+      : null;
+
+    const spItApprovalDisclosure = spItApprovalCard
+      ? h(ui.Disclosure, {
+          key: `sp-it-${spItState.seq}`,
+          title: "Microsoft asks for IT approval?",
+          defaultOpen: spItState.open,
+        }, spItApprovalCard)
       : null;
 
     const spDisconnectConfirmCard = spDisconnectConfirm
@@ -712,7 +732,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       const spVia = spSignedIn ? "signin" : undefined;
       return h(ui.Stack, { gap: 3 },
         h(ui.Actions, null,
-          small("All sources", () => { stopSignIn(); browseSeq.current++; setSpDisconnectConfirm(null); setPicker(null); setError(""); setNotice(""); }),
+          small("All sources", () => { stopSignIn(); browseSeq.current++; setSpDisconnectConfirm(null); resetSpIt(); setPicker(null); setError(""); setNotice(""); }),
           spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
             : spBrowse ? small("All sites", () => { browseSeq.current++; setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
           spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
@@ -722,28 +742,24 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
         error ? ui.ErrorLine(error) : null,
         spSignInWaiting,
         spDisconnectConfirmCard,
-        spNeedsSignIn
-          ? h(ui.Stack, { gap: 3 },
-              !spSignIn
-                ? h(ui.Group, null, h(ui.Row, {
-                    title: spAccess?.failing ? "Sign in to SharePoint again" : "Sign in with Microsoft",
-                    description: spAccess?.failing
-                      ? `The sign-in for ${spAccess.account} stopped working. Nothing you chose is lost.`
-                      : "Read only. Black 4 reads only the folders you choose and can't change, move, or delete files.",
-                    trailing: h(ui.Stack, { gap: 2 },
-                      canSignInHere
-                        ? small(spAccess?.failing ? "Sign in again" : "Sign in", () => void startSharePointSignIn(), {
-                            variant: "prominent",
-                            loading: spStarting,
-                            disabled: spStarting || spDisconnecting || spDisconnectLoading,
-                          })
-                        : openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
-                      spAccess?.account && typeof store.disconnectSharePointSignIn === "function"
-                        ? small("Disconnect sign-in", () => void askDisconnectSharePointAccount(), { variant: "ghost", loading: spDisconnectLoading, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spDisconnectConfirm) })
-                        : null),
-                  }))
-                : null,
-              spItApprovalCard)
+        spNeedsSignIn && !spSignIn
+          ? h(ui.Group, null, h(ui.Row, {
+              title: spAccess?.failing ? "Sign in to SharePoint again" : "Sign in with Microsoft",
+              description: spAccess?.failing
+                ? `The sign-in for ${spAccess.account} stopped working. Nothing you chose is lost.`
+                : "Read only. Black 4 reads only the folders you choose and can't change, move, or delete files.",
+              trailing: h(ui.Stack, { gap: 2 },
+                canSignInHere
+                  ? small(spAccess?.failing ? "Sign in again" : "Sign in", () => void startSharePointSignIn(), {
+                      variant: "prominent",
+                      loading: spStarting,
+                      disabled: spStarting || spDisconnecting || spDisconnectLoading,
+                    })
+                  : openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
+                spAccess?.account && typeof store.disconnectSharePointSignIn === "function"
+                  ? small("Disconnect sign-in", () => void askDisconnectSharePointAccount(), { variant: "ghost", loading: spDisconnectLoading, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spDisconnectConfirm) })
+                  : null),
+            }))
           : null,
         !spNeedsSignIn && spSignedIn
           ? h(ui.Group, null, h(ui.Row, {
@@ -754,7 +770,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
                 typeof store.disconnectSharePointSignIn === "function" ? small("Disconnect sign-in", () => void askDisconnectSharePointAccount(), { variant: "ghost", loading: spDisconnectLoading, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spDisconnectConfirm) }) : null),
             }))
           : null,
-        spSignIn && !spNeedsSignIn ? spItApprovalCard : null,
+        spNeedsSignIn || spSignIn || spItState.open ? spItApprovalDisclosure : null,
         spGrantUrl && openExternal
           ? h(ui.Callout, {
               tone: "attention",

@@ -25149,9 +25149,19 @@ function jobsScreens(React, store, helpers = {}) {
       : null;
     const agentChoice = fullState.data?.agentChoice ?? null;
     const detailJob = { ...job, agent: assignedAgent };
+    const agentNeed = workAgentNeed(detailJob);
     const needsAgentNow = workMissingAgent(detailJob);
-    const hasAgentNeed = Boolean(workAgentNeed(detailJob));
+    const hasAgentNeed = Boolean(agentNeed);
+    const hasCustomerWords = job.customerWords === true;
     const canAllowCustomerWords = helpers.access?.staff === true;
+    const customerNote = typeof full?.businessNotes?.[businessId] === "string"
+      ? full.businessNotes[businessId].trim()
+      : "";
+    const waitsForBlack4Ok = agentNeed === "Needs Black 4's OK";
+    const showTopCustomerWords = waitsForBlack4Ok || (
+      hasCustomerWords && canAllowCustomerWords && !assignedAgent?.id && !["paused", "done"].includes(job.status)
+    );
+    const showSettingsCustomerWords = hasCustomerWords && !showTopCustomerWords && canAllowCustomerWords && typeof store.allowCustomerWords === "function";
     const approveCustomerWords = async () => {
       if (!full || typeof full.version !== "number" || allowingWords || busy) return;
       setAllowingWords(true);
@@ -25164,27 +25174,31 @@ function jobsScreens(React, store, helpers = {}) {
         setAllowingWords(false);
       }
     };
-    const customerWordsBlock = job.customerWords === true
+    const allowCustomerWordsButton = canAllowCustomerWords && typeof store.allowCustomerWords === "function"
+      ? h(ui.Button, {
+          size: "sm",
+          variant: showTopCustomerWords ? "prominent" : "outline",
+          loading: allowingWords,
+          disabled: busy || !full || typeof full.version !== "number",
+          onClick: () => void approveCustomerWords(),
+        }, "I've read it, allow")
+      : undefined;
+    const customerWordsBlock = showTopCustomerWords
       ? h(ui.Stack, { gap: 2 },
           h(ui.Callout, {
             tone: "attention",
             title: "A customer changed this job",
             detail: "Black 4's agents won't run it until someone at Black 4 has read it.",
-            action: canAllowCustomerWords && typeof store.allowCustomerWords === "function"
-              ? h(ui.Button, {
-                  size: "sm",
-                  variant: "prominent",
-                  loading: allowingWords,
-                  disabled: busy || !full || typeof full.version !== "number",
-                  onClick: () => void approveCustomerWords(),
-                }, "I've read it, allow")
-              : undefined,
+            action: allowCustomerWordsButton,
           }),
           full?.instructions
             ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
             : fullState.loading
               ? h(ui.Skeleton, { layout: "item" })
-              : null)
+              : null,
+          customerNote
+            ? h(ui.ContextBox, { label: "Note for this business" }, ui.Paragraph(customerNote))
+            : null)
       : null;
     const agentScope = `${businessId}|${jobId}`;
     const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
@@ -25372,7 +25386,7 @@ function jobsScreens(React, store, helpers = {}) {
               onOpen: () => openTab("jobs", { businessId, params: { job: other.id } }),
             }))))
         : null,
-      full && (sendToSection || runner || skills.length || full.instructions)
+      full && (sendToSection || runner || skills.length || full.instructions || customerNote || showSettingsCustomerWords)
         ? h(ui.Disclosure, { title: "Settings", glyph: "settings" },
             h(ui.Stack, { gap: 4 },
               runner ? h(ui.ListGroup, { label: "Who does it" },
@@ -25385,7 +25399,21 @@ function jobsScreens(React, store, helpers = {}) {
                   title: skill.name,
                   trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
                 })))) : null,
-              full.instructions && !nothingYet && !job.customerWords ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
+              full.instructions && (!nothingYet || showSettingsCustomerWords) && !showTopCustomerWords
+                ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
+                : null,
+              customerNote && !showTopCustomerWords
+                ? h(ui.ContextBox, { label: "Note for this business" }, ui.Paragraph(customerNote))
+                : null,
+              showSettingsCustomerWords
+                ? h(ui.Stack, { gap: 2 },
+                    ui.Caption(customerNote && full.instructions
+                      ? "A customer changed this job. Read the instructions and note above before allowing Black 4's agents to run it."
+                      : customerNote
+                        ? "A customer changed this job. Read the note above before allowing Black 4's agents to run it."
+                        : "A customer changed this job. Read the instructions above before allowing Black 4's agents to run it."),
+                    h(ui.Actions, null, allowCustomerWordsButton))
+                : null))
         : null);
 
     return h(ui.Subview, { header }, leaveWarning,

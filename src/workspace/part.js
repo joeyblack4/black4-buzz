@@ -529,7 +529,9 @@ export function workspaceCall(scope, current, invoke) {
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
-      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || args.agent === undefined) throw stale();
+      const hasAgent = args.agent !== undefined;
+      const hasApprover = args.approver !== undefined;
+      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

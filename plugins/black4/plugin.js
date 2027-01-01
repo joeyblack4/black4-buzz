@@ -5710,6 +5710,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
     user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
+    photo: ["M15 8h.01", "M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12z", "M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5", "M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const uiState = /** @type {any} */ (buzzUi);
@@ -6806,12 +6807,59 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * optional quiet metadata chips beside it, both beneath the subtitle;
    * `trailing`: one quick action beside the row, outside its button.
    * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  /** Fixed-size leading media tile for SelectRow (`media: { src, glyph }`):
+   * shows a centred cover picture or the same-sized fallback icon tile when missing
+   * or failed, and retries whenever a refreshed URL arrives (ignoring stale errors). */
+  const MediaThumb = ({ src, glyph = "photo" }) => {
+    const url = typeof src === "string" && src.trim() ? src.trim() : null;
+    const [failedSrc, setFailedSrc] = React.useState(null);
+    const activeUrl = React.useRef(url);
+    activeUrl.current = url;
+    const showImg = Boolean(url && failedSrc !== url);
+    return h("span", {
+      "aria-hidden": true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        flex: "none",
+        boxSizing: "border-box",
+        width: "4.5rem",
+        height: "3.5rem",
+        overflow: "hidden",
+        borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)",
+        color: "var(--text-subtle)",
+        border: "1px solid var(--border-standard)",
+        alignSelf: "center",
+        marginBlock: "var(--space-row-gap)",
+      },
+    }, showImg
+      ? h("img", {
+          key: url,
+          src: url,
+          alt: "",
+          loading: "lazy",
+          decoding: "async",
+          referrerPolicy: "no-referrer",
+          onError: () => {
+            if (activeUrl.current === url) setFailedSrc(url);
+          },
+          style: {
+            display: "block",
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+          },
+        })
+      : icon(ICON[glyph] ?? ICON.photo, 20));
+  };
   const OpenRow = ({ selected, onOpen, children }) => buzzControls.NavigationItem
     ? h(buzzControls.NavigationItem, { selected, current: "true", multiline: true, onClick: onOpen,
         label: h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } }, children) })
     : h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen }, children);
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+  const SelectRow = ({ title, subtitle, meta, avatar, media, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
@@ -6820,6 +6868,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(OpenRow, { selected, onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
             avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
+            media ? h(MediaThumb, media) : null,
             h("span", buzzControls.NavigationItem ? { style: { flex: 1, minWidth: 0 } } : { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -9104,8 +9153,16 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
  * to rerun it. */
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
+  const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
+  if (serverText) return [serverText, who].filter(Boolean).join(" · ");
+  if (entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "waiting") return `Not started · ${who ?? "nobody has picked it up"}`;
+  if (entry.changeState === "unsure") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
+  if (entry.changeState === "failed") return `Couldn't finish · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "done") return `Done · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
-  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
   if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
@@ -9124,7 +9181,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
       && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
-      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
+      why: stuck ? [typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180)
+        : { ran: "Ran", uncertain: "We're not sure it went out", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
       total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
@@ -9132,11 +9190,18 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
   return { stuck, open, total: stuck.total + open.total };
 }
 
-/** What an approved item's state means, in one plain sentence: approving
- * gives permission, and an agent still has to make the change. `follow` is
- * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+/** What a decided item's state means, in one plain sentence. When the server
+ * sends `resultText`, show that exact customer-safe sentence without computing
+ * anything locally. `follow` is the item's Follow-up entry when it has one. */
 function reviewAfterApproval(decision, follow = null) {
-  if (decision?.verdict !== "approved") return null;
+  if (!decision) return null;
+  const serverText = typeof decision.resultText === "string" ? decision.resultText.trim() : "";
+  if (serverText) {
+    const who = decision.verdict === "approved" && decision.changeState !== "done" && follow?.waitingOn
+      ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+    return `${serverText}${who}`;
+  }
+  if (decision.verdict !== "approved") return null;
   const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
   const status = decision.executionStatus;
   if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
@@ -9147,7 +9212,6 @@ function reviewAfterApproval(decision, follow = null) {
         : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
   }
   if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
-  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
   if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
   return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
 }
@@ -9633,9 +9697,19 @@ function reviewState(item, receipt) {
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
-  const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
-  return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
+  const stateRun = {
+    waiting: decision.executionStatus === "not_applicable" ? "nothing to run" : "waiting to run",
+    doing: "running",
+    done: decision.releaseOutcome === "went_live" ? "live" : "done",
+    failed: "couldn't finish",
+    unsure: "we're not sure it went out",
+  };
+  const hasState = typeof decision.changeState === "string" && Object.hasOwn(stateRun, decision.changeState);
+  const run = hasState ? stateRun[decision.changeState]
+    : ({ pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+      blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run");
+  const done = hasState ? decision.changeState === "done" : decision.executionStatus === "completed";
+  return { tone: done ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
 /** Whether a review opened from `open_review` is a read-only report (marked
@@ -11173,7 +11247,8 @@ function reviewScreens(React, store, bridge) {
       }
       const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
       const after = reviewAfterApproval(decision, follow);
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after) : null,
+      const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
@@ -12608,13 +12683,23 @@ const REVIEW_PAST_START = Object.freeze({ verdict: "", period: "30", search: "" 
 function reviewPastState(decision) {
   if (decision.withdrawn) return { tone: "off", label: "Withdrawn" };
   if (decision.verdict === "rejected") return { tone: "off", label: "Rejected" };
-  if (decision.verdict === "changes_requested") return decision.superseded ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  const newer = decision.superseded || decision.hasNewerVersion;
+  if (decision.verdict === "changes_requested") return newer ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" } : { tone: "good", label: "Done" };
+  if (decision.changeState === "unsure") return { tone: "attention", label: "We're not sure it went out" };
+  if (decision.changeState === "failed") return { tone: "attention", label: "Couldn't finish" };
+  if (decision.changeState === "doing") return { tone: "moving", label: "Being done" };
+  if (decision.changeState === "waiting") {
+    if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
+    if (newer) return { tone: "ready", label: "New version came" };
+    return { tone: "moving", label: "Approved, not started" };
+  }
   if (decision.status === "completed") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
     : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
   if (decision.status === "blocked") return { tone: "attention", label: "Couldn't finish" };
   if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
   // Approved, then a newer version came before anyone ran it: this one no longer applies.
-  if (decision.status === "pending" && decision.superseded) return { tone: "ready", label: "New version came" };
+  if (decision.status === "pending" && newer) return { tone: "ready", label: "New version came" };
   return { tone: "moving", label: decision.status === "in_progress" ? "Being done" : "Approved, not started" };
 }
 
@@ -12645,8 +12730,12 @@ function reviewPastEntry(kind, businessId, entry) {
   if (kind === REVIEW_SHELVED) {
     return { ...base, at: entry.shelved?.at, line: [system, reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null)].filter(Boolean).join(" · ") };
   }
-  // What a person said comes first; else the report it ended with, when it couldn't finish; else which work it was.
-  const said = reviewQuoted(entry.feedback) ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
+  // Server's resultText leads on failed/unsure; otherwise what a person said, then resultText, then who it waits on, then which work it was.
+  const quote = reviewQuoted(entry.feedback);
+  const result = typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180) : null;
+  const urgentResult = result && (entry.changeState === "unsure" || entry.changeState === "failed");
+  const said = urgentResult ? [result, quote].filter(Boolean).join(" · ")
+    : quote ?? result ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
   return { ...base, at: entry.decidedAt, state: reviewPastState(entry), test: entry.test === true, line: said ? [system, said].filter(Boolean).join(" · ") : row.line };
 }
 
@@ -20967,6 +21056,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
+  async function setJobApprover(businessId, jobId, approver) {
+    const value = String(approver ?? "").trim();
+    if (!businessId || !jobId || !value) throw new Error("Choose who approves this job.");
+    const answer = await invoke("assign_owner", { approver: value, jobIds: [jobId], businessId });
+    const result = Array.isArray(answer?.results) ? answer.results.find((row) => row?.id === jobId) ?? answer.results[0] : null;
+    if (result?.status === "refused" || (Number(answer?.refused) > 0 && result?.status !== "changed" && result?.status !== "unchanged")) {
+      throw new Error(String(result?.reason || "Black 4 couldn't change who approves this job."));
+    }
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return result ?? answer ?? null;
+  }
+
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
     const answer = await invoke("record_job_activity", {
@@ -21057,7 +21162,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     setJobStatus,
     setJobAgent,
     graduateJob,
-    setJobSendTo, setJobPrivate,
+    setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
     changeSkills,
     invalidate,
@@ -22875,6 +22980,79 @@ export function jobMayEdit(job, businessId, access) {
   return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
 }
 
+/** Who may change who approves a job for this business: matches `assign_owner` on the server.
+ * Unlike `jobMayEdit`, a customer Admin can set their own business's approver on a shared job. */
+export function jobMaySetApprover(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
+  if (access.staff) return access.manage !== false;
+  return Boolean(access.manage);
+}
+
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
+export function jobApprover(job, businessId) {
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
+  if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
+    return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
+  }
+  const id = String(raw.id ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
+}
+
+/** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
+export function jobApproverOptions(approver, peopleData = null) {
+  const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
+  const seen = new Set(["anyone"]);
+  const groups = (Array.isArray(peopleData?.toolAccess?.groups) ? peopleData.toolAccess.groups : [])
+    .filter((group) => group?.groupId && String(group.name ?? "").trim())
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const group of groups) {
+    const id = String(group.groupId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const count = Array.isArray(group.members) ? group.members.length : null;
+    options.push({
+      id,
+      label: String(group.name).trim(),
+      detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
+    });
+  }
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const people = memberships
+    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
+    .map((m) => ({
+      id: String(m.workosUserId),
+      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
+      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  for (const person of people) {
+    if (seen.has(person.id)) continue;
+    seen.add(person.id);
+    options.push(person);
+  }
+  if (approver && approver.kind !== "anyone" && approver.id) {
+    const existing = options.find((opt) => opt.id === approver.id);
+    if (existing) {
+      if (approver.can === false) existing.detail = "Needs an approver";
+    } else {
+      options.splice(1, 0, {
+        id: approver.id,
+        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
+      });
+    }
+  }
+  if (!people.length && !seen.has("me")) options.push({ id: "me", label: "Me" });
+  options.push({ id: "?", label: "Someone else…" });
+  return options;
+}
+
 /** A job as the form holds it, for the business on screen. */
 export function jobDraft(job, businessId) {
   return {
@@ -23964,7 +24142,19 @@ function jobsScreens(React, store, helpers = {}) {
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
     const [agentNotice, setAgentNotice] = React.useState(null); // { scope: `${businessId}|${jobId}`, message }
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
+    const [approverBusy, setApproverBusy] = React.useState(false);
+    const [approverTyping, setApproverTyping] = React.useState(false);
+    const [approverDraft, setApproverDraft] = React.useState("");
+    const [approverError, setApproverError] = React.useState("");
+    const [, setPeopleTick] = React.useState(0);
+    // An older Platform Control says nothing about approvers: no line then, and no promise.
+    const approver = jobApprover(full, businessId);
+    const maySetApprover = Boolean(approver && jobMaySetApprover(full, businessId, helpers.access));
+    React.useEffect(() => helpers.peopleStore?.subscribe?.(() => setPeopleTick((n) => n + 1)), [helpers.peopleStore]);
+    React.useEffect(() => {
+      if (maySetApprover && helpers.access?.people && businessId) void helpers.peopleStore?.loadPeople?.(businessId);
+    }, [maySetApprover, helpers.access?.people, helpers.peopleStore, businessId]);
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim() || (approverTyping && approverDraft.trim())));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -23978,6 +24168,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
+      setApproverTyping(false);
+      setApproverDraft("");
+      setApproverError("");
       setShowBrief(!!talked?.showBrief);
       setHistoryOpen(!!talked?.historyOpen);
       setAllThreads(Boolean(talked?.all));
@@ -24476,6 +24669,60 @@ function jobsScreens(React, store, helpers = {}) {
     // Who answers for it and who does the work, each called what it is: a person or an agent.
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
+    const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
+    const saveApprover = async (next) => {
+      const value = String(next ?? "").trim();
+      if (!value || approverBusy) return;
+      setApproverBusy(true);
+      setApproverError("");
+      try {
+        await store.setJobApprover(businessId, jobId, value);
+        setApproverTyping(false);
+        setApproverDraft("");
+      } catch (err) {
+        setApproverError(String(err?.message ?? err ?? "Black 4 couldn't change who approves this job."));
+      } finally { setApproverBusy(false); }
+    };
+    const onPickApprover = (value) => {
+      setApproverError("");
+      if (value === "?") { setApproverTyping(true); return; }
+      setApproverTyping(false);
+      setApproverDraft("");
+      if (value === approver?.id) return;
+      void saveApprover(value);
+    };
+    const approverChip = !approver ? undefined
+      : needsApprover
+        ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
+        : approver.kind === "team"
+          ? { label: "Team", glyph: "people" }
+          : approver.kind === "person"
+            ? { label: "Person", glyph: "user" }
+            : undefined;
+    const approverFact = approver ? {
+      label: "Who approves",
+      value: maySetApprover
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+      chip: approverChip,
+      more: maySetApprover && (approverTyping || approverError)
+        ? h(ui.Stack, { gap: 2 },
+            approverTyping ? h(ui.Actions, null,
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+                onChange: (event) => setApproverDraft(event.target.value),
+                onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
+              h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: approverBusy, onClick: () => { setApproverTyping(false); setApproverDraft(""); setApproverError(""); } }, "Cancel")) : null,
+            approverError ? ui.ErrorLine(approverError) : null)
+        : undefined,
+      note: approverBusy
+        ? "Saving…"
+        : needsApprover
+          ? `${approver.name || "The named approver"} can no longer approve here, so anyone who can may approve.${maySetApprover ? " Name somebody else, or choose Anyone." : ""}`
+          : undefined,
+    } : null;
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const openReferenceLink = (item) => {
       const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
@@ -24521,6 +24768,7 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
+      approverFact,
       // Keep the newest output when it differs from the pending Review above.
       pending && newest?.item === pending ? null : { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
@@ -26501,6 +26749,51 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
+  /** Search the active business's photo/media library via search_assets (enforces business:view on server). */
+  async function searchAssets(businessId, input = {}) {
+    if (!businessId) return { businessId: "", assets: [], total: 0, closest: false };
+    const args = {
+      businessId,
+      ...(input.query ? { query: String(input.query) } : {}),
+      ...(input.kind ? { kind: String(input.kind) } : {}),
+      ...(input.status ? { status: String(input.status) } : {}),
+      ...(input.source ? { source: String(input.source) } : {}),
+      ...(input.orientation ? { orientation: String(input.orientation) } : {}),
+      ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
+      ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
+      ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
+    };
+    const data = await invoke("search_assets", args);
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned photos for a different business.");
+    }
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    if (assets.some((item) => typeof item?.assetId !== "string" || !item.assetId.trim())) {
+      throw new Error("Black 4 returned a photo without an id.");
+    }
+    return {
+      businessId,
+      assets,
+      total: Number(data?.total ?? assets.length),
+      closest: data?.closest === true,
+    };
+  }
+
+  /** Load one photo/media asset with signed preview/original URLs via get_asset. */
+  async function getAsset(businessId, assetId, { image = false } = {}) {
+    if (!businessId || !assetId) return null;
+    const data = await invoke("get_asset", { businessId, assetId, image: Boolean(image) });
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned a photo for a different business.");
+    }
+    const asset = data?.asset ?? null;
+    if (!asset || asset.assetId !== assetId) {
+      throw new Error("Black 4 returned a different photo than requested.");
+    }
+    return asset;
+  }
+
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
     if (!businessId || (!documentId && !path)) return null;
     const key = `${businessId}|${documentId || String(path).toLowerCase()}`;
@@ -26684,6 +26977,8 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadBundle,
     connectSharePoint,
     connectGoogleDrive,
+    searchAssets,
+    getAsset,
     recall,
     saveDocument,
     uploadDocument,
@@ -27263,6 +27558,449 @@ function contextSourceScreens(React, store) {
   return { ContextSourceView };
 }
 
+// ---- Black 4 Context: Photos library inside Buzz (6d.3) --------------------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function contextSafePhotoUrl(raw) {
+  try {
+    const parsed = new URL(String(raw ?? "").trim());
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function contextPhotoErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
+function contextPhotoErrorText(error) {
+  const code = contextPhotoErrorCode(error);
+  if (error?.status === 403 || code === "forbidden" || code === "customer_permission_required") {
+    return "You don't have permission to view photos for this business.";
+  }
+  return contextErrorText(error);
+}
+
+function contextPhotoSourceLabel(source) {
+  const key = String(source ?? "").trim().toLowerCase();
+  if (key === "shopify") return "Shopify";
+  if (key === "instagram") return "Instagram";
+  if (key === "sharepoint") return "SharePoint";
+  if (key === "gmail") return "Email";
+  if (key === "agent") return "Agent";
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+}
+
+function contextPhotoDate(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+}
+
+function contextPhotoCleanTitle(raw, maxLen = 80) {
+  const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  if (!firstLine) return "";
+  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+    return "";
+  }
+  if (withoutTags.length <= maxLen) return withoutTags;
+  const cut = withoutTags.slice(0, maxLen - 1);
+  const space = cut.lastIndexOf(" ");
+  const trimmed = (space >= Math.floor(maxLen * 0.5) ? cut.slice(0, space) : cut).replace(/[\s,;:.·|—–-]+$/, "");
+  return `${trimmed || cut.trim()}…`;
+}
+
+function contextPhotoHumanUpdater(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return null;
+  if (/^[a-z0-9_-]+:/i.test(name)) return null;
+  if (/^(?:agent|system|worker|bot|service|cron|import|sync|describer)(?:[_-][a-z0-9_-]+)?$/i.test(name)) return null;
+  if (/^(?:acct|usr|user|actor|op)_[a-z0-9_-]+$/i.test(name)) return null;
+  if (name.includes("@")) return null;
+  return name;
+}
+
+function contextPhotoUseLabel(use) {
+  const key = String(use ?? "").trim().toLowerCase();
+  if (key === "paid_ads") return "Paid ads";
+  if (key === "proposal") return "Proposal";
+  if (key === "website") return "Website";
+  if (key === "social") return "Social";
+  if (key === "print") return "Print";
+  return key;
+}
+
+function contextPhotoStatusMeta(status) {
+  if (status === "keep") return { tone: "good", label: "Keep" };
+  if (status === "archive") return { tone: "off", label: "Archived" };
+  return { tone: "moving", label: "Candidate" };
+}
+
+function contextPhotoTitle(asset, summary = null) {
+  if (summary) return contextPhotoTitle({ ...summary, kind: summary.kind ?? asset?.kind });
+  const fromAsset = contextPhotoCleanTitle(asset?.title);
+  if (fromAsset) return fromAsset;
+  const occurrences = Array.isArray(asset?.occurrences) ? asset.occurrences : [];
+  const fromFirstOcc = contextPhotoCleanTitle(occurrences[0]?.title);
+  if (fromFirstOcc) return fromFirstOcc;
+  const fromCaption = contextPhotoCleanTitle(asset?.caption);
+  if (fromCaption) return fromCaption;
+  const isVideo = asset?.kind === "video";
+  const rawSource = occurrences[0]?.source
+    || (Array.isArray(asset?.sources) && asset.sources[0])
+    || "";
+  const sourceLabel = contextPhotoSourceLabel(rawSource);
+  const noun = isVideo ? "Video" : "Photo";
+  return sourceLabel ? `${noun} from ${sourceLabel}` : noun;
+}
+
+function contextPhotoDimensions(asset) {
+  const w = Number(asset?.width ?? 0);
+  const h = Number(asset?.height ?? 0);
+  return w > 0 && h > 0 ? `${w} × ${h}` : null;
+}
+
+function contextPhotoDuration(asset) {
+  const sec = Number(asset?.durationSeconds);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const rounded = Math.round(sec);
+  const mins = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function contextPhotosScreens(React, store) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+
+  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
+    const [query, setQuery] = React.useState("");
+    const [submittedQuery, setSubmittedQuery] = React.useState("");
+    const [kind, setKind] = React.useState("image");
+    const [results, setResults] = React.useState(null);
+    const [loading, setLoading] = React.useState(true);
+    const [loadingMore, setLoadingMore] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [selectedId, setSelectedId] = React.useState(null);
+    const [detail, setDetail] = React.useState(null);
+    const [detailLoading, setDetailLoading] = React.useState(false);
+    const [detailError, setDetailError] = React.useState("");
+    const [detailErrorCode, setDetailErrorCode] = React.useState(null);
+
+    const searchSeq = React.useRef(0);
+    const detailSeq = React.useRef(0);
+    const prevBusinessRef = React.useRef(businessId);
+
+    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false } = {}) => {
+      const seq = ++searchSeq.current;
+      const effectiveQuery = String(nextQuery ?? "");
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setSubmittedQuery(effectiveQuery);
+        setLoading(true);
+        setLoadingMore(false);
+      }
+      setError("");
+      try {
+        const res = await store.searchAssets(businessId, {
+          ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
+          ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
+          limit: 40,
+          ...(offset > 0 ? { offset } : {}),
+        });
+        if (searchSeq.current !== seq) return;
+        if (append) {
+          setResults((prev) => {
+            const existing = Array.isArray(prev?.assets) ? prev.assets : [];
+            const seen = new Set(existing.map((item) => item.assetId));
+            const added = (Array.isArray(res?.assets) ? res.assets : []).filter((item) => !seen.has(item.assetId));
+            return {
+              ...res,
+              assets: [...existing, ...added],
+              total: Number(res?.total ?? (existing.length + added.length)),
+            };
+          });
+        } else {
+          setResults(res);
+        }
+      } catch (err) {
+        if (searchSeq.current !== seq) return;
+        if (!append) setResults(null);
+        setError(contextPhotoErrorText(err));
+      } finally {
+        if (searchSeq.current === seq) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    };
+
+    const openPhoto = async (assetId) => {
+      if (!assetId) return;
+      const seq = ++detailSeq.current;
+      setSelectedId(assetId);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(true);
+      try {
+        const asset = await store.getAsset(businessId, assetId, { image: false });
+        if (detailSeq.current !== seq) return;
+        if (!asset) {
+          setDetailErrorCode("asset_not_found");
+          return;
+        }
+        setDetail(asset);
+      } catch (err) {
+        if (detailSeq.current !== seq) return;
+        setDetail(null);
+        const code = contextPhotoErrorCode(err);
+        setDetailErrorCode(code);
+        setDetailError(code === "asset_not_found" ? "" : contextPhotoErrorText(err));
+      } finally {
+        if (detailSeq.current === seq) setDetailLoading(false);
+      }
+    };
+
+    // Reset all state on business change so photos and search terms never leak across businesses.
+    React.useEffect(() => {
+      searchSeq.current += 1;
+      detailSeq.current += 1;
+      const businessChanged = prevBusinessRef.current !== businessId;
+      prevBusinessRef.current = businessId;
+      const activeQuery = businessChanged ? "" : submittedQuery;
+      if (businessChanged && query) setQuery("");
+      if (businessChanged && submittedQuery) setSubmittedQuery("");
+      setResults(null);
+      setError("");
+      setSelectedId(null);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(false);
+      void runSearch(activeQuery, kind);
+    }, [businessId, kind]);
+
+    const selectedSummary = selectedId && Array.isArray(results?.assets)
+      ? results.assets.find((item) => item.assetId === selectedId) ?? null
+      : null;
+
+    if (selectedId) {
+      const shown = detail ?? selectedSummary;
+      const title = contextPhotoTitle(shown, selectedSummary);
+      const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
+      const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
+      const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
+      const isVideo = detail?.kind === "video";
+      const videoUrl = playbackUrl || originalUrl;
+      const openUrl = isVideo
+        ? (videoUrl || previewUrl)
+        : (originalUrl || playbackUrl || previewUrl);
+      const previewOnly = Boolean(openUrl && (isVideo ? !videoUrl : !(originalUrl || playbackUrl)));
+      const headerOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open original");
+      const imageOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open full photo");
+      const dims = contextPhotoDimensions(detail ?? selectedSummary);
+      const duration = contextPhotoDuration(detail ?? selectedSummary);
+      const sizeText = detail?.sizeBytes ? contextFormatBytes(detail.sizeBytes) : null;
+      const statusMeta = shown?.status ? contextPhotoStatusMeta(shown.status) : null;
+      const clearedUses = Array.isArray(detail?.clearedUses) ? detail.clearedUses : [];
+      const tags = Array.isArray(detail?.tags) ? detail.tags : [];
+      const occurrences = Array.isArray(detail?.occurrences) ? detail.occurrences : [];
+
+      const closeDetail = () => {
+        detailSeq.current += 1;
+        setSelectedId(null);
+        setDetail(null);
+        setDetailError("");
+        setDetailErrorCode(null);
+        setDetailLoading(false);
+      };
+
+      const header = h(ui.PanelHeader, {
+        title,
+        navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
+        actions: openExternal && openUrl
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, headerOpenLabel))
+          : undefined,
+      });
+
+      const body = detailLoading
+        ? h(ui.Skeleton, { layout: "detail" })
+        : detailErrorCode === "asset_not_found"
+          ? h(ui.EmptyState, {
+              title: "This photo isn't here",
+              description: "It may have been removed, or it belongs to another business.",
+              frame: "none",
+              action: h(ui.Button, { size: "sm", variant: "outline", onClick: closeDetail }, "Back to Photos"),
+            })
+        : detailError
+          ? h(ui.Failure, { message: detailError, retry: () => void openPhoto(selectedId) })
+          : !detail
+            ? h(ui.EmptyState, { title: "This photo isn't here", description: "Choose another photo from the library.", frame: "none" })
+            : h(ui.Stack, { gap: 4 },
+                previewUrl
+                  ? h(ui.CanvasImage, {
+                      src: previewUrl,
+                      alt: title,
+                      onOpen: openExternal && openUrl ? () => openExternal(openUrl) : undefined,
+                      openLabel: imageOpenLabel,
+                    })
+                  : h(ui.Notice, { title: "Preview unavailable" },
+                      ui.Line("Black 4 did not return a secure preview image for this asset.")),
+                detail.caption ? ui.Paragraph(detail.caption) : null,
+                h(ui.Group, null,
+                  statusMeta ? h(ui.Row, {
+                    title: "Status",
+                    description: detail.statusReason || undefined,
+                    trailing: h(ui.SignalPill, { tone: statusMeta.tone }, statusMeta.label),
+                  }) : null,
+                  dims || duration || sizeText ? h(ui.Row, {
+                    title: detail.kind === "video" ? "Video details" : "Photo details",
+                    description: [dims, duration, sizeText, detail.contentType || null].filter(Boolean).join(" · "),
+                  }) : null,
+                  detail.score != null ? h(ui.Row, {
+                    title: "Quality score",
+                    trailing: ui.Caption(`${detail.score}/100`),
+                  }) : null,
+                  detail.updatedAt ? h(ui.Row, {
+                    title: "Updated",
+                    description: [contextPhotoHumanUpdater(detail.updatedBy), contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
+                  }) : null),
+                clearedUses.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Cleared for" }),
+                      h(ui.ChipRow, null, ...clearedUses.map((use) => h(ui.Chip, { key: use, label: contextPhotoUseLabel(use), tone: "good" }))))
+                  : null,
+                tags.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Tags" }),
+                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, { key: `${tag.key}:${tag.value}:${idx}`, label: `${tag.key}: ${tag.value}` }))))
+                  : null,
+                occurrences.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Where it appears" }),
+                      h(ui.Group, null, ...occurrences.map((occ, idx) => {
+                        const occUrl = contextSafePhotoUrl(occ.url);
+                        const sourceLabel = contextPhotoSourceLabel(occ.source) || "Library";
+                        const occDate = contextPhotoDate(occ.publishedAt || occ.lastSeenAt);
+                        return h(ui.Row, {
+                          key: `${occ.source}:${occ.locator}:${idx}`,
+                          title: contextPhotoCleanTitle(occ.title) || sourceLabel,
+                          description: [sourceLabel, occDate].filter(Boolean).join(" · "),
+                          trailing: openExternal && occUrl
+                            ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(occUrl) }, "Open source")
+                            : undefined,
+                        });
+                      })))
+                  : null);
+
+      return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, body));
+    }
+
+    const assets = Array.isArray(results?.assets) ? results.assets : [];
+    const total = Number(results?.total ?? assets.length);
+    const submitSearch = (event) => {
+      event?.preventDefault?.();
+      void runSearch(query, kind);
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: "Photos",
+      meta: businessName ? ui.Caption(businessName) : undefined,
+      navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : undefined,
+      actions: h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(submittedQuery, kind) }, "Refresh")),
+    });
+
+    const listBody = loading
+      ? h(ui.Skeleton, { layout: "list" })
+      : error
+        ? h(ui.Failure, { message: error, retry: () => void runSearch(submittedQuery, kind) })
+        : !assets.length
+          ? h(ui.EmptyState, {
+              glyph: "bulb",
+              title: submittedQuery.trim() ? "No matching photos" : "No photos yet",
+              description: submittedQuery.trim()
+                ? "Try another search term or switch to All media."
+                : "Photos imported from your store, social accounts, or folders will appear here.",
+              frame: "none",
+            })
+          : h(ui.Stack, { gap: 3 },
+              results?.closest ? ui.Caption("No exact match for every word — showing closest matches first.") : null,
+              h(ui.ListGroup, { label: submittedQuery.trim() ? "Matches" : "Library", count: total },
+                ...assets.map((asset) => {
+                  const dims = contextPhotoDimensions(asset);
+                  const duration = contextPhotoDuration(asset);
+                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).filter(Boolean).join(", ") : "";
+                  const published = contextPhotoDate(asset.firstPublishedAt);
+                  const subtitle = [dims, duration, sources, published].filter(Boolean).join(" · ") || undefined;
+                  const status = asset.status === "keep" || asset.status === "archive"
+                    ? contextPhotoStatusMeta(asset.status)
+                    : undefined;
+                  const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
+                    ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
+                    : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail);
+                  return h(ui.SelectRow, {
+                    key: asset.assetId,
+                    title: contextPhotoTitle(asset),
+                    subtitle,
+                    media: { src: thumbnail, glyph: "photo" },
+                    meta: asset.score != null ? `${asset.score}/100` : undefined,
+                    status,
+                    chips,
+                    onOpen: () => void openPhoto(asset.assetId),
+                  });
+                })),
+              assets.length < total
+                ? h(ui.Actions, null,
+                    h(ui.Button, {
+                      size: "sm",
+                      variant: "outline",
+                      loading: loadingMore,
+                      disabled: loading || loadingMore,
+                      onClick: () => void runSearch(submittedQuery, kind, { offset: assets.length, append: true }),
+                    }, `Load more (${assets.length} of ${total})`))
+                : null);
+
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
+            h(ui.SearchField, {
+              label: "Search photos",
+              placeholder: "Search by caption, product, or scene…",
+              value: query,
+              onChange: setQuery,
+            }),
+            h(ui.Actions, null,
+              h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
+              query.trim() || submittedQuery.trim()
+                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
+                : null)),
+          h(ui.Tabs, {
+            variant: "segmented",
+            label: "Media kind",
+            fullWidth: true,
+            value: kind,
+            items: [
+              { value: "image", label: "Photos" },
+              { value: "video", label: "Videos" },
+              { value: "all", label: "All" },
+            ],
+            onChange: setKind,
+          }),
+          listBody)));
+  }
+
+  return { ContextPhotosView };
+}
+
 // ---- Black 4 Context: Buzz UI kit screens -----------------------------------
 // Drawn strictly with kit/buzz-ui.js + Buzz's native Markdown, DocumentEditor and Dialog.
 // Zero className, zero inline style, zero raw HTML controls.
@@ -27272,6 +28010,9 @@ function contextScreens(React, store, helpers = {}) {
   const ui = buzzUi(React);
   const ContextSourceView = typeof contextSourceScreens === "function"
     ? contextSourceScreens(React, store).ContextSourceView
+    : null;
+  const ContextPhotosView = typeof contextPhotosScreens === "function"
+    ? contextPhotosScreens(React, store).ContextPhotosView
     : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
@@ -28603,6 +29344,7 @@ function contextScreens(React, store, helpers = {}) {
     const [lastSave, setLastSave] = React.useState(null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
+    const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -28625,12 +29367,13 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); setPhotosOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setSourceOpen(true); setCreating(false); }
-      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); }
+      if (initialMode === "source") { setSourceOpen(true); setCreating(false); setPhotosOpen(false); }
+      else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
     }, [initialMode, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -28653,6 +29396,9 @@ function contextScreens(React, store, helpers = {}) {
         if (!active || !initialDocRef) return;
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
+        setSourceOpen(false);
+        setCreating(false);
+        setPhotosOpen(false);
         setSelectedPath(found.path);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
@@ -28693,6 +29439,7 @@ function contextScreens(React, store, helpers = {}) {
         setSelectedPath(null);
         setSourceOpen(false);
         setCreating(false);
+        setPhotosOpen(false);
       });
     };
 
@@ -28700,19 +29447,29 @@ function contextScreens(React, store, helpers = {}) {
     const openSource = () => {
       guardUnsaved("linking a folder", () => {
         setCreating(false);
+        setPhotosOpen(false);
         setSourceOpen(true);
+      });
+    };
+    const openPhotos = () => {
+      guardUnsaved("opening Photos", () => {
+        setCreating(false);
+        setSourceOpen(false);
+        setPhotosOpen(true);
       });
     };
     const openCreate = () => {
       if (!canEdit) return;
       guardUnsaved("starting a new document", () => {
         setSourceOpen(false);
+        setPhotosOpen(false);
         setCreating(true);
       });
     };
     const handleDocSaved = (saved) => {
       const savedPath = saved?.path ?? null;
       setCreating(false);
+      setPhotosOpen(false);
       setEditingDoc(false);
       setLeaveWarning(null);
       if (savedPath) {
@@ -28766,9 +29523,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setPhotosOpen(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && !creating && !photosOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -28814,17 +29571,25 @@ function contextScreens(React, store, helpers = {}) {
           leaveWarning,
           onDismissLeaveWarning: () => setLeaveWarning(null),
         })
-      : sourceOpen && ContextSourceView
-      ? h(ContextSourceView, {
-          key: `source:${businessId}`,
+      : photosOpen && ContextPhotosView
+      ? h(ContextPhotosView, {
+          key: `photos:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: sourcePermissions,
-          onBack: () => setSourceOpen(false),
+          onBack: () => setPhotosOpen(false),
           openExternal,
-          onCopyLink,
         })
-      : selectedPath
+      : sourceOpen && ContextSourceView
+        ? h(ContextSourceView, {
+            key: `source:${businessId}`,
+            businessId,
+            businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            permissions: sourcePermissions,
+            onBack: () => setSourceOpen(false),
+            openExternal,
+            onCopyLink,
+          })
+        : selectedPath
         ? h(ContextDocView, {
             key: `doc:${businessId}:${selectedPath}`,
             businessId,
@@ -28861,13 +29626,14 @@ function contextScreens(React, store, helpers = {}) {
       canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
+        ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
         ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
       ] }));
     if (compact) {
-      if (creating || sourceOpen || selectedPath) return detailNode(true);
+      if (creating || photosOpen || sourceOpen || selectedPath) return detailNode(true);
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -28885,7 +29651,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || sourceOpen || selectedPath),
+      showing: Boolean(creating || photosOpen || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -40934,7 +41700,9 @@ export function workspaceCall(scope, current, invoke) {
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
-      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || args.agent === undefined) throw stale();
+      const hasAgent = args.agent !== undefined;
+      const hasApprover = args.approver !== undefined;
+      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

@@ -226,14 +226,17 @@ test("4e.1: workspaceCall scopes assign_owner to the active business and a singl
 
   await call("get_goals_and_jobs", { businessId: "biz_alder" });
   await call("assign_owner", { agent: SCOUT, expectedAgent: null, jobIds: ["sw_weekly01"], businessId: "biz_alder" });
-  assert.equal(sent.length, 2);
+  await call("assign_owner", { approver: "ann@alder.test", jobIds: ["sw_weekly01"], businessId: "biz_alder" });
+  assert.equal(sent.length, 3);
 
-  // Refuses other business, unknown job, multiple jobs, reviewIds, or person changes.
+  // Refuses other business, unknown job, multiple jobs, reviewIds, person, or both/neither agent & approver.
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01"], businessId: "biz_other" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_unknown"], businessId: "biz_alder" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01", "sw_other"], businessId: "biz_alder" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01"], reviewIds: ["rv_1"], businessId: "biz_alder" }), /Business changed/);
   await assert.rejects(() => call("assign_owner", { person: "me", jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, approver: "ann@alder.test", jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
 });
 
 test("4e.1: job_agent_changed keeps its explanation and Refresh button through store refresh for both unassigned->assigned and assigned->reassigned transitions in panel and page", async () => {

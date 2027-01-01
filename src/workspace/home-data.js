@@ -308,6 +308,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
+  async function setJobApprover(businessId, jobId, approver) {
+    const value = String(approver ?? "").trim();
+    if (!businessId || !jobId || !value) throw new Error("Choose who approves this job.");
+    const answer = await invoke("assign_owner", { approver: value, jobIds: [jobId], businessId });
+    const result = Array.isArray(answer?.results) ? answer.results.find((row) => row?.id === jobId) ?? answer.results[0] : null;
+    if (result?.status === "refused" || (Number(answer?.refused) > 0 && result?.status !== "changed" && result?.status !== "unchanged")) {
+      throw new Error(String(result?.reason || "Black 4 couldn't change who approves this job."));
+    }
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return result ?? answer ?? null;
+  }
+
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
     const answer = await invoke("record_job_activity", {
@@ -398,7 +414,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     setJobStatus,
     setJobAgent,
     graduateJob,
-    setJobSendTo, setJobPrivate,
+    setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
     changeSkills,
     invalidate,

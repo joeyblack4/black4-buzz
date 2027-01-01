@@ -23,6 +23,17 @@ test("each decision says what became of it, and only good news is green", () => 
   assert.equal(said({ outcome: null }), "good: Done");
   assert.equal(said({ outcome: "did_not_go_live" }), "off: Done, not live");
   assert.equal(said({ status: "blocked", outcome: null }), "attention: Couldn't finish");
+  assert.equal(said({ status: "in_progress", outcome: null, changeState: "unsure" }), "attention: We're not sure it went out");
+  assert.equal(said({ status: "blocked", outcome: null, changeState: "unsure" }), "attention: We're not sure it went out");
+  assert.equal(said({ status: "in_progress", outcome: null, changeState: "failed" }), "attention: Couldn't finish");
+  assert.equal(said({ status: "in_progress", outcome: null, changeState: "done" }), "good: Done");
+  assert.equal(said({ status: "completed", outcome: "went_live", changeState: "done" }), "good: Live");
+  assert.equal(said({ status: "completed", outcome: "did_not_go_live", changeState: "done", resultText: "Confirmed live in Shopify." }), "good: Done", "early did_not_go_live corrected to done never shows Done, not live");
+  assert.equal(said({ status: "pending", outcome: null, changeState: "doing" }), "moving: Being done");
+  assert.equal(said({ status: "pending", outcome: null, changeState: "waiting", hasNewerVersion: true }), "ready: New version came");
+  assert.equal(said({ status: "not_applicable", outcome: null, changeState: "waiting" }), "good: Approved");
+  // No local attempt inference when changeState is absent or disagrees.
+  assert.equal(said({ status: "in_progress", outcome: null, attempt: "uncertain" }), "moving: Being done");
   assert.equal(said({ status: "in_progress", outcome: null }), "moving: Being done");
   assert.equal(said({ status: "pending", outcome: null }), "moving: Approved, not started");
   assert.equal(said({ status: "pending", outcome: null, superseded: true }), "ready: New version came", "it will never run");
@@ -49,6 +60,10 @@ test("a row says what the person said, else who it waits on, else which work it 
   assert.match(line({ verdict: "rejected", feedback: "Too busy for a phone screen" }), /“Too busy for a phone screen”/);
   assert.match(line({ verdict: "changes_requested", feedback: "Too long for a phone. Drop the second photo." }), /“Too long for a phone\. Drop the second photo\.”/, "the whole of it, not its first sentence");
   assert.match(line({ status: "blocked", waitingOn: "Menu agent" }), /Waiting on Menu agent/);
+  assert.match(line({ changeState: "done", resultText: "Shopify confirmed this change." }), /Shopify confirmed this change\./);
+  assert.match(line({ changeState: "unsure", feedback: "Looks good", resultText: "We don't know if this went through. Check Shopify before anyone sends it again." }),
+    /We don't know if this went through\. Check Shopify before anyone sends it again\. · “Looks good”/,
+    "unsure/failed resultText stays visible even when the approver added a note");
   assert.match(line({}), /Spring menu/);
   assert.match(reviewPastEntry("shelved", BUSINESS, shelved(1, { shelved: { at: "2026-12-01T12:00:00.000Z", by: "Sam Rivera", note: "Wait for the budget" } })).line, /“Wait for the budget”/);
   assert.match(reviewPastEntry("shelved", BUSINESS, shelved(1)).line, /Set aside by Sam Rivera/);

@@ -832,7 +832,7 @@ test("approved work that stalled says whether its change already ran, so nobody 
   assert.equal(reviewStalledWhy(entry({ status: "in_progress" })), "Started, no report since · waiting on Bakery Helper");
   // Platform Control says its pinned change ran: the work left is a read-back and a report.
   assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "ran" })), "Ran, not reported · waiting on Bakery Helper");
-  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "uncertain" })), "Ran, outcome unclear · waiting on Bakery Helper");
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "uncertain" })), "We're not sure it went out · waiting on Bakery Helper");
   // A change still running is not yet a result.
   assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "running" })), "Started, no report since · waiting on Bakery Helper");
   // An older Platform Control sends no attempt: it reads as before, by status.

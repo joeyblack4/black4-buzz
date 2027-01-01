@@ -13,13 +13,24 @@ const REVIEW_PAST_START = Object.freeze({ verdict: "", period: "30", search: "" 
 function reviewPastState(decision) {
   if (decision.withdrawn) return { tone: "off", label: "Withdrawn" };
   if (decision.verdict === "rejected") return { tone: "off", label: "Rejected" };
-  if (decision.verdict === "changes_requested") return decision.superseded ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  const newer = decision.superseded || decision.hasNewerVersion;
+  if (decision.verdict === "changes_requested") return newer ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
+    : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
+  if (decision.changeState === "unsure") return { tone: "attention", label: "We're not sure it went out" };
+  if (decision.changeState === "failed") return { tone: "attention", label: "Couldn't finish" };
+  if (decision.changeState === "doing") return { tone: "moving", label: "Being done" };
+  if (decision.changeState === "waiting") {
+    if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
+    if (newer) return { tone: "ready", label: "New version came" };
+    return { tone: "moving", label: "Approved, not started" };
+  }
   if (decision.status === "completed") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
     : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
   if (decision.status === "blocked") return { tone: "attention", label: "Couldn't finish" };
   if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
   // Approved, then a newer version came before anyone ran it: this one no longer applies.
-  if (decision.status === "pending" && decision.superseded) return { tone: "ready", label: "New version came" };
+  if (decision.status === "pending" && newer) return { tone: "ready", label: "New version came" };
   return { tone: "moving", label: decision.status === "in_progress" ? "Being done" : "Approved, not started" };
 }
 
@@ -50,8 +61,12 @@ function reviewPastEntry(kind, businessId, entry) {
   if (kind === REVIEW_SHELVED) {
     return { ...base, at: entry.shelved?.at, line: [system, reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null)].filter(Boolean).join(" · ") };
   }
-  // What a person said comes first; else the report it ended with, when it couldn't finish; else which work it was.
-  const said = reviewQuoted(entry.feedback) ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
+  // Server's resultText leads on failed/unsure; otherwise what a person said, then resultText, then who it waits on, then which work it was.
+  const quote = reviewQuoted(entry.feedback);
+  const result = typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180) : null;
+  const urgentResult = result && (entry.changeState === "unsure" || entry.changeState === "failed");
+  const said = urgentResult ? [result, quote].filter(Boolean).join(" · ")
+    : quote ?? result ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
   return { ...base, at: entry.decidedAt, state: reviewPastState(entry), test: entry.test === true, line: said ? [system, said].filter(Boolean).join(" · ") : row.line };
 }
 

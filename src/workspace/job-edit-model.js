@@ -92,13 +92,28 @@ export function jobsAccess(account, businessId) {
   return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
+// A customer's detail may list only their company even when other companies share the job.
+function jobAtOneBusiness(job, businessId) {
+  const ids = job?.businessIds ?? [businessId];
+  return Boolean(job && !job.shared && !job.allActive && ids.length === 1 && ids[0] === businessId);
+}
+
 /** Who may open the editor: Platform Control checks every save again. */
 export function jobMayEdit(job, businessId, access) {
   if (!job || !access) return false;
   // Someone's own job: only they change what it does.
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
   if (access.staff) return access.manage !== false;
-  return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+  return Boolean(access.manage && jobAtOneBusiness(job, businessId));
+}
+
+/** Updates and conversation links both call record_job_activity. */
+export function jobMayRecord(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (access.staff) return Boolean(access.manage);
+  if (!jobAtOneBusiness(job, businessId)) return false;
+  if (job.personal) return Boolean(access.run && jobMayEdit(job, businessId, access));
+  return Boolean(job.kind === "project" ? access.run : access.manage);
 }
 
 /** Who may change who approves a job for this business: matches `assign_owner` on the server.

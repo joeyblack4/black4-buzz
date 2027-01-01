@@ -109,12 +109,21 @@ test("signed in, it initializes the MCP over HTTPS with the bearer and registers
 });
 
 test("a forgotten MCP session is opened again and the call still answers", async (t) => {
-  const h = await harness(t);
+  const labels = [];
+  const h = await harness(t, {
+    running: [{ key: "desk", name: "Desk helper", place: "here" }],
+    beforeRequest(input) {
+      if (new URL(input.url).origin === MCP && JSON.parse(input.body ?? "{}").params?.name === "open_review") {
+        labels.push(new Headers(input.headers).get("x-black4-agent"));
+      }
+    },
+  });
   await settle();
   h.mcp.sessions.clear(); // the server restarted
-  const value = await h.registered.get("black4_open_review").call({}, {}, {});
+  const value = await h.registered.get("black4_open_review").call({ key: "desk" }, {}, {});
   assert.equal(value, "readable result");
   assert.equal(calls(h.mcp, "initialize").length, 2);
+  assert.deepEqual(labels, ["Desk helper", "Desk helper"]);
 });
 
 test("signed out, nothing reaches the MCP and the card offers Sign in", async (t) => {
@@ -134,6 +143,44 @@ test("defaults channel binding to the calling agent's channel and relay", async 
   const controller = new AbortController();
   await tool.call({ key: "agent", signal: controller.signal }, { channel: "channel-a" }, {});
   assert.deepEqual(h.mcp.calls.at(-1).params.arguments, { channelId: "channel-a", communityId: "relay:wss://example.test/" });
+});
+
+test("names each local caller from Buzz on direct and wrapped Black 4 tool calls", async (t) => {
+  const tools = ["get_standing_work", "assign_owner", "start_next_standing_run", "call_tool"]
+    .map((name) => ({ name, inputSchema: { type: "object" } }));
+  const requests = [];
+  const h = await harness(t, {
+    tools,
+    running: [
+      { key: "desk", name: " Desk   helper ", place: "here" },
+      { key: "notes", name: "Notes helper", place: "here" },
+      { key: "company", name: "Company helper", place: "hosted" },
+      { key: "emoji", name: "Desk helper 🌿", place: "here" },
+    ],
+    beforeRequest(input) {
+      if (new URL(input.url).origin !== MCP || !input.body) return;
+      const { method, params } = JSON.parse(input.body);
+      requests.push({ method, name: params?.name, label: new Headers(input.headers).get("x-black4-agent") });
+    },
+  });
+  await settle();
+  const call = (name, key, args) => h.registered.get(`black4_${name}`).call({ key }, {}, args);
+  await Promise.all([
+    call("get_standing_work", "desk", {}),
+    call("assign_owner", "notes", { agent: "Someone else" }),
+    call("start_next_standing_run", "desk", { agent: "Someone else" }),
+    call("call_tool", "notes", { name: "a_server_tool", arguments: { agent: "Someone else" } }),
+  ]);
+  await call("get_standing_work", "company", {});
+  await call("get_standing_work", "unknown", { agent: "Someone else" });
+  assert.equal(await call("get_standing_work", "emoji", {}), "readable result");
+
+  const labels = (name) => requests.filter((r) => r.method === "tools/call" && r.name === name).map((r) => r.label);
+  assert.deepEqual(labels("get_standing_work"), ["Desk helper", null, null, null]);
+  assert.deepEqual(labels("assign_owner"), ["Notes helper"]);
+  assert.deepEqual(labels("start_next_standing_run"), ["Desk helper"]);
+  assert.deepEqual(labels("call_tool"), ["Notes helper"]);
+  assert.ok(requests.filter((r) => r.method !== "tools/call" || r.name === "whoami").every((r) => r.label === null));
 });
 
 test("keeps private MCP metadata out of agent results and removes abort listeners", async (t) => {

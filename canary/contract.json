@@ -105,6 +105,8 @@
         "agents.snapshot",
         "agents.snapshot=>.running",
         "agents.snapshot=>.running[].key",
+        "agents.snapshot=>.running[].name",
+        "agents.snapshot=>.running[].place",
         "agents.snapshot=>.running[].relay",
         "agents.snapshot=>.running[].owner",
         "agents.snapshot=>.running[].pubkey",

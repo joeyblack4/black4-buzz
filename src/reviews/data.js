@@ -381,9 +381,14 @@ function reviewStalledWhy(entry) {
   const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
   const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
   if (serverText) return [serverText, who].filter(Boolean).join(" · ");
+  if (entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "waiting") return `Not started · ${who ?? "nobody has picked it up"}`;
+  if (entry.changeState === "unsure") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
+  if (entry.changeState === "failed") return `Couldn't finish · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "done") return `Done · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
-  if (entry.status === "in_progress" || entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
 
@@ -920,7 +925,7 @@ function reviewState(item, receipt) {
   const stateRun = {
     waiting: decision.executionStatus === "not_applicable" ? "nothing to run" : "waiting to run",
     doing: "running",
-    done: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+    done: decision.releaseOutcome === "went_live" ? "live" : "done",
     failed: "couldn't finish",
     unsure: "we're not sure it went out",
   };

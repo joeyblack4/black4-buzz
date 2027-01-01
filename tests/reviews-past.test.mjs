@@ -27,6 +27,8 @@ test("each decision says what became of it, and only good news is green", () => 
   assert.equal(said({ status: "blocked", outcome: null, changeState: "unsure" }), "attention: We're not sure it went out");
   assert.equal(said({ status: "in_progress", outcome: null, changeState: "failed" }), "attention: Couldn't finish");
   assert.equal(said({ status: "in_progress", outcome: null, changeState: "done" }), "good: Done");
+  assert.equal(said({ status: "completed", outcome: "went_live", changeState: "done" }), "good: Live");
+  assert.equal(said({ status: "completed", outcome: "did_not_go_live", changeState: "done", resultText: "Confirmed live in Shopify." }), "good: Done", "early did_not_go_live corrected to done never shows Done, not live");
   assert.equal(said({ status: "pending", outcome: null, changeState: "doing" }), "moving: Being done");
   assert.equal(said({ status: "pending", outcome: null, changeState: "waiting", hasNewerVersion: true }), "ready: New version came");
   assert.equal(said({ status: "not_applicable", outcome: null, changeState: "waiting" }), "good: Approved");

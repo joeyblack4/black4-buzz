@@ -43,8 +43,8 @@ function contextPhotoDate(iso) {
 function contextPhotoCleanTitle(raw, maxLen = 80) {
   const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
   if (!firstLine) return "";
-  const withoutTags = firstLine.replace(/(?:\s+#[^\s#]+)+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
-  if (!withoutTags || /^#[^\s#]+(?:\s+#[^\s#]+)*$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
     return "";
   }
   if (withoutTags.length <= maxLen) return withoutTags;
@@ -81,20 +81,16 @@ function contextPhotoStatusMeta(status) {
 }
 
 function contextPhotoTitle(asset, summary = null) {
-  const fromRow = contextPhotoCleanTitle(summary?.title);
-  if (fromRow) return fromRow;
+  if (summary) return contextPhotoTitle({ ...summary, kind: summary.kind ?? asset?.kind });
   const fromAsset = contextPhotoCleanTitle(asset?.title);
   if (fromAsset) return fromAsset;
   const occurrences = Array.isArray(asset?.occurrences) ? asset.occurrences : [];
-  for (const occ of occurrences) {
-    const fromOcc = contextPhotoCleanTitle(occ?.title);
-    if (fromOcc) return fromOcc;
-  }
-  const fromCaption = contextPhotoCleanTitle(asset?.caption) || contextPhotoCleanTitle(summary?.caption);
+  const fromFirstOcc = contextPhotoCleanTitle(occurrences[0]?.title);
+  if (fromFirstOcc) return fromFirstOcc;
+  const fromCaption = contextPhotoCleanTitle(asset?.caption);
   if (fromCaption) return fromCaption;
-  const isVideo = (asset?.kind ?? summary?.kind) === "video";
-  const rawSource = (Array.isArray(summary?.sources) && summary.sources[0])
-    || occurrences[0]?.source
+  const isVideo = asset?.kind === "video";
+  const rawSource = occurrences[0]?.source
     || (Array.isArray(asset?.sources) && asset.sources[0])
     || "";
   const sourceLabel = contextPhotoSourceLabel(rawSource);
@@ -154,6 +150,7 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -388,10 +385,12 @@ function contextPhotosScreens(React, store) {
                   const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
                     ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
                     : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail);
                   return h(ui.SelectRow, {
                     key: asset.assetId,
                     title: contextPhotoTitle(asset),
                     subtitle,
+                    media: { src: thumbnail, glyph: "photo" },
                     meta: asset.score != null ? `${asset.score}/100` : undefined,
                     status,
                     chips,

@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const source = readFileSync(new URL("../src/reviews/data.js", import.meta.url), "utf8");
-const { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewState, reviewUncertain } = new Function("plain", "REVIEW_PROVIDER_LOGOS", `${source}\nreturn { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewState, reviewUncertain };`)(
+assert.doesNotMatch(source, /\breviewUncertain\b/, "reviewUncertain must stay removed; screens obey server changeState/resultText only");
+const { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewState } = new Function("plain", "REVIEW_PROVIDER_LOGOS", `${source}\nreturn { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewState };`)(
   (text, max = 300) => String(text ?? "").trim().slice(0, max), { shopify: "data:image/svg+xml,shopify" });
 
 const entry = (n, extra = {}) => ({ decisionId: `d${n}`, businessId: "biz_crumb", businessName: "Crumb & Co", assetId: `rv_${n}`, key: "main", title: `Change ${n}`, age: "2d", waitingOn: null, ...extra });
@@ -15,7 +16,6 @@ test("the total is the server's, until a filter narrows what is listed", () => {
   const all = reviewFollowUps(queue);
   assert.deepEqual([all.stuck.total, all.open.total, all.total], [44, 3, 47]);
   assert.equal(all.stuck.entries[1].why, "We're not sure it went out · Waiting on Tea agent");
-  assert.equal(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", attempt: "uncertain" } }).text, "Approved by Sam · we're not sure it went out");
   const one = reviewFollowUps(queue, { businessId: "biz_crumb" });
   assert.deepEqual([one.stuck.total, one.open.total], [1, 3], "a narrowed list counts what it shows");
   assert.doesNotMatch(all.stuck.entries.map((item) => item.why).join(), /409/, "no technical report in the list");
@@ -23,22 +23,52 @@ test("the total is the server's, until a filter narrows what is listed", () => {
   assert.deepEqual(reviewFollowUps({ blocked: [], stalled: [] }).total, 0);
 });
 
-test("an approved item's sentence tells approval from the change itself, and claims only what is known", () => {
+test("decisions render server changeState and resultText directly without local inference", () => {
+  // Server changeState drives reviewState directly (all five states).
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "unsure" } }),
+    { tone: "approved", text: "Approved by Sam · we're not sure it went out" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "failed" } }),
+    { tone: "approved", text: "Approved by Sam · couldn't finish" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "done" } }),
+    { tone: "done", text: "Approved by Sam · done" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "pending", changeState: "doing" } }),
+    { tone: "approved", text: "Approved by Sam · running" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "waiting" } }),
+    { tone: "approved", text: "Approved by Sam · waiting to run" });
+  // No local attempt inference when server does not send changeState: "unsure".
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", attempt: "uncertain" } }),
+    { tone: "approved", text: "Approved by Sam · running" });
+
+  // Server resultText is shown verbatim across verdicts and states.
+  assert.equal(
+    reviewAfterApproval({ verdict: "approved", executionStatus: "in_progress", changeState: "unsure", resultText: "We don't know if this went through. Check Shopify before anyone sends it again." }),
+    "We don't know if this went through. Check Shopify before anyone sends it again.",
+  );
+  assert.equal(
+    reviewAfterApproval({ verdict: "approved", executionStatus: "in_progress", changeState: "unsure", resultText: "An early report said it didn't go out. Look once more." }, entry(1, { waitingOn: "Menu agent" })),
+    "An early report said it didn't go out. Look once more. Waiting on Menu agent.",
+  );
+  assert.equal(
+    reviewAfterApproval({ verdict: "approved", executionStatus: "completed", changeState: "done", resultText: "Shopify confirmed this change." }, entry(1, { waitingOn: "Menu agent" })),
+    "Shopify confirmed this change.",
+    "done changes do not append Waiting on",
+  );
+  assert.equal(
+    reviewAfterApproval({ verdict: "approved", executionStatus: "blocked", changeState: "failed", resultText: "Shopify rejected this change. Nothing was changed." }),
+    "Shopify rejected this change. Nothing was changed.",
+  );
+  assert.equal(
+    reviewAfterApproval({ verdict: "rejected", executionStatus: "not_applicable", changeState: "waiting", resultText: "Nothing was sent. This decision is final. Trying again needs a new Review." }),
+    "Nothing was sent. This decision is final. Trying again needs a new Review.",
+  );
+});
+
+test("an approved item's legacy fallback (without server resultText) tells approval from the change itself", () => {
   const say = (executionStatus, releaseOutcome = null, follow = null) => reviewAfterApproval({ verdict: "approved", executionStatus, releaseOutcome }, follow);
   assert.match(say("pending"), /^Approving gives permission\. An agent still has to make the change\.$/);
   assert.match(say("pending", null, entry(1)), /nobody has started it\.$/);
   assert.match(say("in_progress"), /making the change now/);
   assert.match(say("in_progress", null, entry(1)), /hasn't reported back/);
-  assert.match(say("in_progress", null, entry(1, { attempt: "uncertain" })), /We're not sure it went out\. Check what happened before running it again\./);
-  assert.match(reviewAfterApproval({ verdict: "approved", executionStatus: "in_progress", attempt: "uncertain" }), /We're not sure it went out\. Check what happened before running it again\./, "uncertain attempt directly on decision shows even without a stalled follow-up row");
-  assert.match(reviewAfterApproval({ verdict: "approved", executionStatus: "blocked", attempt: "uncertain" }), /We're not sure it went out\. Check what happened before running it again\./, "uncertain blocked item warns before rerunning");
-  // Recorded outcomes always win over an uncertain attempt.
-  assert.equal(reviewUncertain({ verdict: "approved", executionStatus: "blocked", releaseOutcome: "did_not_go_live", attempt: "uncertain" }), false);
-  assert.equal(reviewUncertain({ verdict: "approved", executionStatus: "blocked", releaseOutcome: "went_live", attempt: "uncertain" }), false);
-  assert.equal(reviewUncertain({ verdict: "approved", executionStatus: "not_applicable", releaseOutcome: null, attempt: "uncertain" }), false);
-  assert.equal(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "blocked", releaseOutcome: "did_not_go_live", attempt: "uncertain" } }).text, "Approved by Sam · couldn't finish");
-  assert.match(reviewAfterApproval({ verdict: "approved", executionStatus: "blocked", releaseOutcome: "did_not_go_live", attempt: "uncertain" }), /isn't live/);
-  assert.match(reviewAfterApproval({ verdict: "approved", executionStatus: "blocked", releaseOutcome: "went_live", attempt: "uncertain" }), /^The change is live/);
   assert.match(say("blocked"), /^The agent couldn't finish this change\./, "unknown outcome: no claim about what is live");
   assert.match(say("blocked", "did_not_go_live"), /isn't live/);
   assert.match(say("blocked", "went_live"), /^The change is live/);

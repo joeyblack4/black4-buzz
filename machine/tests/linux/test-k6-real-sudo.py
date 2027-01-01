@@ -25,9 +25,12 @@ import time
 
 REPO = Path(__file__).resolve().parents[3]
 HELPER_SRC = REPO / "machine" / "b4-agent-run"
+DOOR_EXEC_SRC = REPO / "machine" / "door-exec"
+DOOR_MJS_SRC = REPO / "machine" / "door.mjs"
 AGENTCTL_SRC = REPO / "machine" / "agentctl"
 HELPER_DIR = Path("/usr/local/lib/black4")
 HELPER_BIN = HELPER_DIR / "b4-agent-run"
+DOOR_EXEC_BIN = HELPER_DIR / "door-exec"
 HELPER_CFG = HELPER_DIR / "config.json"
 
 KEY_A = "d" * 64
@@ -59,6 +62,8 @@ def load_agentctl(home, root):
 def install_helper(ctrl_user, root_dir, runtime_dir):
     run(["/usr/bin/sudo", "-n", "mkdir", "-p", str(HELPER_DIR)])
     run(["/usr/bin/sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "755", str(HELPER_SRC), str(HELPER_BIN)])
+    if DOOR_EXEC_SRC.is_file():
+        run(["/usr/bin/sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "755", str(DOOR_EXEC_SRC), str(DOOR_EXEC_BIN)])
     cfg = json.dumps({"controlUser": ctrl_user, "rootDir": str(root_dir), "runtimeDir": str(runtime_dir)}, indent=2) + "\n"
     run(["/usr/bin/sudo", "-n", "/usr/bin/tee", str(HELPER_CFG)], input=cfg)
     run(["/usr/bin/sudo", "-n", "/bin/chown", "root:root", str(HELPER_CFG)])
@@ -612,6 +617,177 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         assert (claude_m / "projects" / old_slug / "memory" / "NEW.md").read_text().strip() == "new-fact"
         ext_file.unlink()
         shutil.rmtree(d_iso, ignore_errors=True)
+
+        # ---- 9. PR 3: b4door + door-exec + agent.sock real Linux SO_PEERCRED & sudoers ----
+        print("9. PR 3: b4door + door-exec + agent.sock (real SO_PEERCRED, real sudoers, JTI 0600)")
+        ci_sudoers = Path(f"/etc/sudoers.d/black4-door-ci-{os.getpid()}")
+        ci_door_state = Path(f"/var/lib/b4door-ci-{os.getpid()}")
+        created_b4door = False
+        sock_srv = None
+        try:
+            # 9a. Provision two real isolated agents (KEY_A, KEY_B) and test agent.sock with real SO_PEERCRED.
+            install_helper(ctrl_user, old_root, old_root)
+            a = load_agentctl(test_home, old_root)
+            a.use_account("alice@example.com")
+            (old_root / "runner.json").write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-ci", "osIsolation": True}) + "\n")
+            for k, name in ((KEY_A, "SockA"), (KEY_B, "SockB")):
+                dk = old_root / "agents" / k
+                (dk / "work").mkdir(parents=True, exist_ok=True)
+                (dk / "key").write_text("11" * 32); os.chmod(dk / "key", 0o600)
+                (dk / "agent.json").write_text(json.dumps({"name": name, "harness": "claude", "pays": "subscription", "createdBy": "alice@example.com"}))
+                (dk / "instructions.md").write_text(f"Prompt for {name}")
+                assert a.isolate_agent(k)["ok"]
+
+            # Absent socket -> clean JSON error (Proof 12)
+            absent_res = run(
+                ["/usr/bin/sudo", "-n", "-u", USER_A, "env", f"BLACK4_WORKFORCE_ROOT={old_root}", f"BLACK4_RUNTIME_ROOT={old_root}",
+                 "/usr/bin/python3", str(old_root / "bin" / "agentctl")],
+                input=json.dumps({"op": "status"}) + "\n",
+                check=False,
+            )
+            assert absent_res.returncode != 0
+            absent_json = json.loads(absent_res.stdout.strip())
+            assert absent_json["ok"] is False and "agent.sock unavailable" in absent_json["error"], absent_json
+
+            # Start real _AgentSockServer (real Linux SO_PEERCRED!)
+            (old_root / "run" / "supervisor.json").write_text('{"pid":1}'); os.chmod(old_root / "run" / "supervisor.json", 0o644)
+            sock_srv = a._AgentSockServer(old_root / "run" / "agent.sock")
+            sock_srv.start()
+            assert (os.stat(old_root / "run").st_mode & 0o777) == 0o711
+            assert (os.stat(old_root / "run" / "supervisor.json").st_mode & 0o777) == 0o600, "agent.sock startup must tighten regular files in run/ to 0600"
+            # Agent A cannot list run/ or read run/supervisor.json
+            assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "ls", str(old_root / "run")], check=False).returncode != 0
+            assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(old_root / "run" / "supervisor.json")], check=False).returncode != 0
+
+            def sock_call(as_user, req_obj):
+                r = run(
+                    ["/usr/bin/sudo", "-n", "-u", as_user, "env", f"BLACK4_WORKFORCE_ROOT={old_root}", f"BLACK4_RUNTIME_ROOT={old_root}",
+                     "/usr/bin/python3", str(old_root / "bin" / "agentctl")],
+                    input=json.dumps(req_obj) + "\n",
+                    check=False,
+                )
+                return json.loads(r.stdout.strip())
+
+            # Self-ops succeed for USER_A on KEY_A
+            st_a = sock_call(USER_A, {"op": "status"})
+            assert st_a["ok"] is True and st_a["name"] == "SockA", st_a
+            hb_set = sock_call(USER_A, {"op": "heartbeat.set", "minutes": 30, "prompt": "check queue"})
+            assert hb_set["ok"] is True and hb_set["heartbeat"] == 30, hb_set
+            ins_set = sock_call(USER_A, {"op": "instructions.set", "instructions": "Updated self prompt"})
+            assert ins_set["ok"] is True, ins_set
+            ins_get = sock_call(USER_A, {"op": "instructions.get"})
+            assert ins_get["ok"] is True and ins_get["instructions"] == "Updated self prompt", ins_get
+            set_ok = sock_call(USER_A, {"op": "settings.set", "effort": "medium"})
+            assert set_ok["ok"] is True, set_ok
+            mods = sock_call(USER_A, {"op": "models"})
+            assert mods["ok"] is True, mods
+
+            # Cross-agent pubkey, disallowed ops, and disallowed settings fields refused
+            bad_other = sock_call(USER_A, {"op": "status", "pubkey": KEY_B})
+            assert bad_other["ok"] is False and "another agent" in bad_other["error"], bad_other
+            bad_op = sock_call(USER_A, {"op": "list"})
+            assert bad_op["ok"] is False and "not allowed" in bad_op["error"], bad_op
+            bad_field = sock_call(USER_A, {"op": "settings.set", "respondTo": "anyone"})
+            assert bad_field["ok"] is False and "not allowed" in bad_field["error"], bad_field
+            bad_pays = sock_call(USER_A, {"op": "settings.set", "pays": "key"})
+            assert bad_pays["ok"] is False and "not allowed" in bad_pays["error"], bad_pays
+
+            # Control user connecting directly to agent.sock is refused (non-b4a-* UID)
+            ctrl_reply = a.agent_sock_request({"op": "status"}, sock_path=old_root / "run" / "agent.sock")
+            assert ctrl_reply["ok"] is False and "isolated agent users only" in ctrl_reply["error"], ctrl_reply
+
+            sock_srv.stop(); sock_srv = None
+
+            # 9b. Real b4door user + sudoers + door-exec -> agentctl (and refusal of everything else)
+            if run(["getent", "passwd", "b4door"], check=False).returncode != 0:
+                run(["/usr/bin/sudo", "-n", "/usr/sbin/useradd", "--system", "--user-group",
+                     "--no-create-home", "--home-dir", str(ci_door_state), "--shell", "/usr/sbin/nologin", "b4door"])
+                created_b4door = True
+            run(["/usr/bin/sudo", "-n", "mkdir", "-p", str(ci_door_state)])
+            run(["/usr/bin/sudo", "-n", "chown", "b4door:b4door", str(ci_door_state)])
+            run(["/usr/bin/sudo", "-n", "chmod", "700", str(ci_door_state)])
+            sudoers_body = (
+                "Defaults:b4door !requiretty\n"
+                f"b4door ALL=({ctrl_user}) NOPASSWD: {DOOR_EXEC_BIN} --caller *, {DOOR_EXEC_BIN} self-update\n"
+            )
+            tmp_s = tmp_base / "b4door-sudoers"
+            tmp_s.write_text(sudoers_body)
+            visudo_bin = shutil.which("visudo") or "/usr/sbin/visudo"
+            run(["/usr/bin/sudo", "-n", visudo_bin, "-cf", str(tmp_s)])
+            run(["/usr/bin/sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "440", str(tmp_s), str(ci_sudoers)])
+
+            # Proof 3 & 8: b4door cannot sudo -n true or run /bin/sh as control user
+            assert run(["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "true"], check=False).returncode != 0
+            assert run(["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "-u", ctrl_user, "/bin/sh", "-c", "id"], check=False).returncode != 0
+            # b4door cannot pass extra flags to door-exec
+            assert run(["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "-u", ctrl_user, str(DOOR_EXEC_BIN), "--caller", "alice@example.com", "--extra"], check=False).returncode != 0
+            # Agent A cannot run door-exec or read b4door state dir
+            assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "/usr/bin/sudo", "-n", "-u", ctrl_user, str(DOOR_EXEC_BIN), "--caller", "alice@example.com"], check=False).returncode != 0
+            assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "ls", str(ci_door_state)], check=False).returncode != 0
+            # b4door CAN run door-exec --caller alice@example.com -> agentctl list!
+            door_res = run(
+                ["/usr/bin/sudo", "-n", "-u", "b4door", "/usr/bin/sudo", "-n", "-u", ctrl_user, str(DOOR_EXEC_BIN), "--caller", "alice@example.com"],
+                input=json.dumps({"op": "list"}) + "\n",
+            )
+            door_json = json.loads(door_res.stdout.strip())
+            assert door_json["ok"] is True and len(door_json["agents"]) == 2, door_json
+
+            # 9c. Full HTTP round trip through door.mjs running as b4door -> door-exec -> agentctl,
+            #     with replay refusal (401) and door-jti.json owned by b4door (0600).
+            if sys_node and (os.stat(sys_node).st_mode & 0o005) == 0o005 and not sys_node.startswith(str(Path.home()) + "/"):
+                shutil.copy2(DOOR_MJS_SRC, old_root / "bin" / "door.mjs")
+                os.chmod(old_root / "bin" / "door.mjs", 0o644)
+                http_roundtrip = f"""
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {{ createDoor, listen, keyRing, replayStore, agentctlRunner, bodyDigest, ISSUER, TYP }} from {json.dumps(str(old_root / "bin" / "door.mjs"))};
+const pair = crypto.generateKeyPairSync("ec", {{ namedCurve: "P-256" }});
+const jwk = {{ ...pair.publicKey.export({{ format: "jwk" }}), kid: "ci-1", use: "sig", alg: "ES256" }};
+const b64 = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
+const body = JSON.stringify({{ op: "list" }});
+const now = Math.floor(Date.now() / 1000);
+const h = b64({{ alg: "ES256", typ: TYP, kid: "ci-1" }});
+const p = b64({{ iss: ISSUER, aud: "black4-hardware:ci-k6", sub: "u1", email: "alice@example.com", owner: null, op: "list", body: bodyDigest(Buffer.from(body)), iat: now, exp: now + 60, jti: "jti-ci-b4door-roundtrip-01" }});
+const sig = crypto.sign("sha256", Buffer.from(h + "." + p), {{ key: pair.privateKey, dsaEncoding: "ieee-p1363" }}).toString("base64url");
+const tok = h + "." + p + "." + sig;
+const jtiFile = path.join({json.dumps(str(ci_door_state))}, "door-jti.json");
+const handler = createDoor({{
+  machine: "ci-k6",
+  keys: keyRing(async () => ({{ keys: [jwk] }})),
+  replay: replayStore(jtiFile),
+  run: agentctlRunner({{ agentctl: "/unused", doorExec: {json.dumps(str(DOOR_EXEC_BIN))}, controlUser: {json.dumps(ctrl_user)}, timeout: 20 }}),
+}});
+const srv = await listen(handler, {{ port: 0 }});
+const url = "http://127.0.0.1:" + srv.address().port;
+const r1 = await fetch(url + "/agentctl", {{ method: "POST", body, headers: {{ authorization: "Black4-Hardware " + tok }} }});
+const j1 = await r1.json();
+const r2 = await fetch(url + "/agentctl", {{ method: "POST", body, headers: {{ authorization: "Black4-Hardware " + tok }} }});
+const j2 = await r2.json();
+srv.close();
+console.log(JSON.stringify({{ s1: r1.status, ok1: j1.ok, count: (j1.agents || []).length, s2: r2.status, err2: j2.error }}));
+"""
+                rt_script = tmp_base / "b4door-http.mjs"
+                rt_script.write_text(http_roundtrip)
+                os.chmod(rt_script, 0o644)
+                rt_out = run(["/usr/bin/sudo", "-n", "-u", "b4door", sys_node, str(rt_script)])
+                rt_json = json.loads(rt_out.stdout.strip().splitlines()[-1])
+                assert rt_json["s1"] == 200 and rt_json["ok1"] is True and rt_json["count"] == 2, rt_json
+                assert rt_json["s2"] == 401 and "already used" in (rt_json.get("err2") or ""), rt_json
+                b4door_uid = pwd.getpwnam("b4door").pw_uid
+                jti_st = run(["/usr/bin/sudo", "-n", "stat", "-c", "%u %a", str(ci_door_state / "door-jti.json")]).stdout.strip()
+                assert jti_st == f"{b4door_uid} 600", f"expected b4door 600 on door-jti.json, got {jti_st}"
+
+            for k in (KEY_A, KEY_B):
+                run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", k])
+        finally:
+            if sock_srv is not None:
+                sock_srv.stop()
+            run(["/usr/bin/sudo", "-n", "rm", "-f", str(ci_sudoers)], check=False)
+            run(["/usr/bin/sudo", "-n", "rm", "-rf", str(ci_door_state)], check=False)
+            if created_b4door:
+                run(["/usr/bin/sudo", "-n", "/usr/sbin/userdel", "b4door"], check=False)
+                run(["/usr/bin/sudo", "-n", "/usr/sbin/groupdel", "b4door"], check=False)
 
         print("ALL K6 REAL-SUDO CHECKS PASSED")
     finally:

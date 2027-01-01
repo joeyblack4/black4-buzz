@@ -97,7 +97,7 @@ Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
-import base64, calendar, contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, socket, stat, statistics, subprocess, sys, time
+import base64, calendar, contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, socket, stat, statistics, struct, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -353,7 +353,19 @@ def fail(message):
 
 def private_dir(path):
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    mode = 0o700
+    try:
+        if path == RUN and (os_isolation_enabled() or (RUN / "agent.sock").exists()):
+            mode = 0o711
+        elif path == AGENTS and (os_isolation_enabled() or any(
+            ((d / ".b4-isolated").is_file() or (d / "home").is_dir())
+            for d in AGENTS.iterdir()
+            if d.is_dir() and HEX64.match(d.name)
+        )):
+            mode = 0o711
+    except OSError:
+        pass
+    os.chmod(path, mode)
     return path
 
 
@@ -407,9 +419,17 @@ def log_tail(d, n):
 def log_line(name, message):
     """Append a line to run/<name>.log. Never pass a secret here."""
     try:
-        cap_log(private_dir(RUN) / f"{name}.log", RUN_LOG_CAP)
-        with open(RUN / f"{name}.log", "a") as f:
-            f.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + message + "\n")
+        log_path = private_dir(RUN) / f"{name}.log"
+        cap_log(log_path, RUN_LOG_CAP)
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + message + "\n")
+        except BaseException:
+            try: os.close(fd)
+            except OSError: pass
+            raise
     except OSError:
         pass
 
@@ -6346,27 +6366,51 @@ def drop_persistence():
         except OSError: pass
 
 
+SUPERVISOR_STATE_LOCK = threading.RLock()
+
+
 def supervise(passes=None):
     """Keep activated agents running. Only one supervisor runs at a time; a second
     one exits at once. Exits when agentctl itself is replaced, so cron (or
     systemd on Linux) picks up the new version within a minute."""
     private_dir(RUN)
-    lock = open(RUN / "supervisor.lock", "a")
+    lock_fd = os.open(RUN / "supervisor.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    lock = os.fdopen(lock_fd, "a")
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: return
     write_private(RUN / "supervisor.json", json.dumps({"pid": os.getpid(), "since": int(time.time())}))
     log_line("supervisor", f"supervisor {os.getpid()} up")
     born = SELF.stat().st_mtime if SELF.exists() else 0
+    sock_srv = None
     n = 0
-    while passes is None or n < passes:
-        n += 1
-        supervise_pass()
-        cleanup_logins()
-        if not any(read_settings(d).get("auth") for d in agent_dirs()):
-            drop_persistence(); break
-        if SELF.exists() and SELF.stat().st_mtime != born:
-            log_line("supervisor", "agentctl changed; exiting for cron or systemd to restart"); break
-        if passes is None or n < passes: time.sleep(SUPERVISE_EVERY)
+    try:
+        while passes is None or n < passes:
+            n += 1
+            want_sock = os_isolation_enabled()
+            if want_sock and sock_srv is None:
+                try:
+                    sock_srv = _AgentSockServer(RUN / "agent.sock")
+                    sock_srv.start()
+                    log_line("supervisor", f"agent.sock listening at {RUN / 'agent.sock'}")
+                except Exception as exc:
+                    log_line("supervisor", f"agent.sock failed to start: {str(exc)[:200]}")
+                    sock_srv = None
+            elif not want_sock and sock_srv is not None:
+                sock_srv.stop()
+                sock_srv = None
+                private_dir(RUN)
+            with SUPERVISOR_STATE_LOCK:
+                supervise_pass()
+                cleanup_logins()
+                has_active = any(read_settings(d).get("auth") for d in agent_dirs())
+            if not has_active:
+                drop_persistence(); break
+            if SELF.exists() and SELF.stat().st_mtime != born:
+                log_line("supervisor", "agentctl changed; exiting for cron or systemd to restart"); break
+            if passes is None or n < passes: time.sleep(SUPERVISE_EVERY)
+    finally:
+        if sock_srv is not None:
+            sock_srv.stop()
 
 
 def restarts(d):
@@ -7644,7 +7688,7 @@ def _ensure_agents_dir():
     return AGENTS
 
 
-def handle(req):
+def handle(req, self_pubkey=None):
     if not isinstance(req, dict): fail("request must be a JSON object")
     op = req.get("op")
     _ensure_agents_dir()
@@ -7804,8 +7848,8 @@ def handle(req):
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)
-    # The agent itself asking (from its shell): its restart waits for its turn.
-    me = CALLER is None and op in SELF_APPLY and d.exists() and inside_agent(d)
+    # The agent itself asking (from its shell or via agent.sock): its restart waits for its turn.
+    me = CALLER is None and op in SELF_APPLY and d.exists() and (inside_agent(d) or (self_pubkey is not None and self_pubkey == d.name))
     later = {"applies": "after this turn"} if me else {}
     # Asked for in person: the supervisor's backoff starts over.
     if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (stf(d, "restarts.json")).unlink(missing_ok=True)
@@ -9144,8 +9188,10 @@ def _move_root_locked(old_root, new_root, new_runtime, browser_from, browser_to,
         except OSError: pass
     for priv in (new_root / "accounts", new_root / "run"):
         if priv.is_dir():
-            try: os.chmod(priv, 0o700)
-            except OSError: pass
+            try:
+                os.chmod(priv, 0o711 if (priv.name == "run" and os_isolation_enabled()) else 0o700)
+            except OSError:
+                pass
     for pub in (new_runtime, new_runtime / "bin", new_runtime / "vendor", new_runtime / "mcp", browser_to):
         if pub.is_dir():
             try: os.chmod(pub, 0o755)
@@ -9283,6 +9329,10 @@ def unmove_root(journal_path=None, helper_config_path=None, manage_services=True
 
 
 def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_path, manage_services):
+    # If b4door split is active, reverse it back to the control user's door BEFORE
+    # moving ROOT back into $HOME (which b4door cannot traverse).
+    if (read_json(new_root / "runner.json", {}) or {}).get("doorUser") == DOOR_USER or (manage_services and LINUX and DOOR_SYSTEM_UNIT.is_file()):
+        unsplit_door(manage_services=manage_services, root_dir=new_root, runtime_dir=new_runtime, restart_user_door=False)
     # Stop supervisor, door, and any currently running agents before moving back.
     if manage_services and LINUX:
         for uname in ("black4-workforce.service", "black4-door.service"):
@@ -11024,10 +11074,596 @@ def _parse_isolate_argv(args):
     fail("usage: agentctl isolate --check [<pubkey>] | <pubkey> | --all")
 
 
+# -------------------------------------------------------- K6 PR 3: b4door split + agent.sock
+
+DOOR_USER = "b4door"
+AGENT_USER_RE = re.compile(r"^b4a-[0-9a-f]{12}$")
+DOOR_STATE_DIR = Path("/var/lib/b4door")
+DOOR_EXEC_BIN = Path("/usr/local/lib/black4/door-exec")
+DOOR_SUDOERS = Path("/etc/sudoers.d/black4-door")
+DOOR_SYSTEM_UNIT = Path("/etc/systemd/system/black4-door.service")
+DOOR_FORBIDDEN_GROUPS = frozenset({"root", "sudo", "wheel", "adm", "google-sudoers", "docker"})
+
+AGENT_SOCK_MAX_BYTES = 64 * 1024
+AGENT_SOCK_ALLOWED_OPS = frozenset({
+    "status",
+    "heartbeat.get",
+    "heartbeat.set",
+    "instructions.get",
+    "instructions.set",
+    "settings.set",
+    "start",
+    "models",
+})
+AGENT_SOCK_SETTINGS_FIELDS = frozenset({
+    "op", "pubkey",
+    "model", "effort", "compactAt",
+    "alerts", "scheduleWake", "scheduleScope",
+    *CONTROLS.keys(),
+})
+AGENT_SOCK_OP_FIELDS = {
+    "status": frozenset({"op", "pubkey"}),
+    "heartbeat.get": frozenset({"op", "pubkey"}),
+    "heartbeat.set": frozenset({"op", "pubkey", "minutes", "prompt"}),
+    "instructions.get": frozenset({"op", "pubkey"}),
+    "instructions.set": frozenset({"op", "pubkey", "instructions"}),
+    "settings.set": AGENT_SOCK_SETTINGS_FIELDS,
+    "start": frozenset({"op", "pubkey"}),
+    "models": frozenset({"op", "pubkey"}),
+}
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+
+
+def current_agent_os_user():
+    """Return `b4a-<12hex>` if the current process runs as an isolated agent
+    OS user, otherwise None."""
+    try:
+        import pwd as _pwd
+        name = _pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, AttributeError):
+        return None
+    return name if AGENT_USER_RE.fullmatch(name) else None
+
+
+def _socket_peer_uid(conn):
+    """Extract the connecting peer's kernel-verified UID via `SO_PEERCRED` on Linux."""
+    if sys.platform != "linux":
+        fail("SO_PEERCRED requires Linux")
+    raw = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", raw)
+    return int(uid)
+
+
+def _resolve_agent_sock_pubkey(peer_uid, lookup_username=None):
+    """Map a kernel-verified `peer_uid` to its unique isolated agent pubkey.
+    Refuses non-`b4a-*` users (including root, control, b4door), unknown UIDs,
+    unisolated agents, and ambiguous prefixes."""
+    if not isinstance(peer_uid, int) or peer_uid <= 0:
+        fail("agent.sock refuses privileged or invalid caller UID")
+    if lookup_username is not None:
+        username = lookup_username(peer_uid)
+    else:
+        import pwd as _pwd
+        try:
+            username = _pwd.getpwuid(peer_uid).pw_name
+        except KeyError:
+            username = None
+    if not isinstance(username, str) or not AGENT_USER_RE.fullmatch(username):
+        fail(f"agent.sock accepts isolated agent users only (got {username or peer_uid!r})")
+    prefix = username[4:]  # 12 hex chars
+    matches = [d.name for d in agent_dirs() if d.name.startswith(prefix) and agent_is_isolated(d)]
+    if not matches:
+        fail(f"caller {username} is not an isolated agent on this machine")
+    if len(matches) > 1:
+        fail(f"ambiguous isolated agent prefix for {username}")
+    return matches[0]
+
+
+def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None):
+    """Validate and execute a single self-service request from `agent.sock`.
+    Maps `peer_uid` -> `caller_pubkey`, refuses any other pubkey, enforces the
+    strict op & settings field allowlist, and serializes global state access."""
+    if not isinstance(req, dict):
+        return {"ok": False, "error": "request must be a JSON object"}
+    try:
+        caller_pubkey = _resolve_agent_sock_pubkey(peer_uid, lookup_username=lookup_username)
+    except Fail as exc:
+        return {"ok": False, "error": str(exc)}
+
+    op = req.get("op")
+    if not isinstance(op, str) or op not in AGENT_SOCK_ALLOWED_OPS:
+        return {"ok": False, "error": f"op {op!r} is not allowed on agent.sock"}
+
+    req_pubkey = req.get("pubkey")
+    if req_pubkey is not None:
+        if not isinstance(req_pubkey, str) or req_pubkey != caller_pubkey:
+            return {"ok": False, "error": "cannot act on another agent via agent.sock"}
+
+    allowed_fields = AGENT_SOCK_OP_FIELDS[op]
+    disallowed = sorted(k for k in req.keys() if k not in allowed_fields)
+    if disallowed:
+        return {"ok": False, "error": f"field(s) not allowed on agent.sock for {op}: {', '.join(disallowed)}"}
+
+    clean_req = dict(req)
+    if op != "models":
+        clean_req["pubkey"] = caller_pubkey
+    else:
+        clean_req.pop("pubkey", None)
+
+    global CALLER, CALLER_ROLE
+    with SUPERVISOR_STATE_LOCK:
+        saved_caller, saved_role, saved_account = CALLER, CALLER_ROLE, ACCOUNT
+        try:
+            CALLER, CALLER_ROLE = None, None
+            if op == "models":
+                d_self = AGENTS / caller_pubkey
+                if d_self.is_dir():
+                    as_agent(d_self)
+            return handle(clean_req, self_pubkey=caller_pubkey)
+        except Fail as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": f"agent.sock error: {type(exc).__name__}: {str(exc)[:200]}"}
+        finally:
+            CALLER, CALLER_ROLE = saved_caller, saved_role
+            use_account(saved_account)
+
+
+def _tighten_run_dir_files(run_dir):
+    """Ensure every regular file directly inside `run_dir` is mode 0600 so
+    opening `run_dir` to 0711 (traverse-only for agent.sock) never exposes
+    supervisor/door/journal state files to isolated agents."""
+    try:
+        for entry in run_dir.iterdir():
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077):
+                try:
+                    os.chmod(entry, 0o600)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+class _AgentSockServer:
+    """AF_UNIX stream server at `ROOT/run/agent.sock` authenticating every
+    connection by kernel `SO_PEERCRED` UID and serving self-service ops only."""
+
+    def __init__(self, sock_path, peer_uid_fn=None, lookup_username=None):
+        self.sock_path = Path(sock_path)
+        self.peer_uid_fn = peer_uid_fn or _socket_peer_uid
+        self.lookup_username = lookup_username
+        self._stop = threading.Event()
+        self._sock = None
+        self._thread = None
+
+    def start(self):
+        run_dir = self.sock_path.parent
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _tighten_run_dir_files(run_dir)
+        os.chmod(run_dir, 0o711)
+        if self.sock_path.exists() or self.sock_path.is_symlink():
+            st = os.lstat(self.sock_path)
+            if not stat.S_ISSOCK(st.st_mode):
+                fail(f"refusing to replace non-socket at {self.sock_path}")
+            self.sock_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o666)
+        srv.listen(32)
+        srv.setblocking(False)
+        self._sock = srv
+        self._thread = threading.Thread(target=self._serve, name="agent-sock", daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([self._sock], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                continue
+            try:
+                self._handle_conn(conn)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle_conn(self, conn):
+        conn.settimeout(5.0)
+        try:
+            peer_uid = self.peer_uid_fn(conn)
+        except Exception as exc:
+            self._send_reply(conn, {"ok": False, "error": f"peer auth failed: {exc}"})
+            return
+        buf = bytearray()
+        while len(buf) <= AGENT_SOCK_MAX_BYTES:
+            try:
+                chunk = conn.recv(4096)
+            except OSError:
+                return
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        if len(buf) > AGENT_SOCK_MAX_BYTES:
+            self._send_reply(conn, {"ok": False, "error": f"request exceeds {AGENT_SOCK_MAX_BYTES} bytes"})
+            return
+        line = bytes(buf).split(b"\n", 1)[0].strip()
+        try:
+            req = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_reply(conn, {"ok": False, "error": "request is not valid JSON"})
+            return
+        reply = _dispatch_agent_sock_request(req, peer_uid, lookup_username=self.lookup_username)
+        self._send_reply(conn, reply)
+
+    @staticmethod
+    def _send_reply(conn, reply):
+        try:
+            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        try:
+            if self.sock_path.exists() and stat.S_ISSOCK(os.lstat(self.sock_path).st_mode):
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+def agent_sock_request(req, sock_path=None, timeout=15.0):
+    """Send one JSON request to `ROOT/run/agent.sock` and return the parsed
+    JSON reply. Raises Fail with a clear message if the socket is absent or
+    unresponsive."""
+    target = Path(sock_path) if sock_path is not None else (RUN / "agent.sock")
+    if not target.exists():
+        fail(f"agent.sock unavailable at {target} (supervisor not running or osIsolation off)")
+    payload = (json.dumps(req) + "\n").encode("utf-8")
+    if len(payload) > AGENT_SOCK_MAX_BYTES:
+        fail(f"request exceeds {AGENT_SOCK_MAX_BYTES} bytes")
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(timeout)
+    try:
+        conn.connect(str(target))
+        conn.sendall(payload)
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks = []
+        total = 0
+        while total < (4 << 20):
+            data = conn.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            if b"\n" in data:
+                break
+    except OSError as exc:
+        fail(f"agent.sock connection failed at {target}: {exc}")
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+    if not raw:
+        fail(f"agent.sock closed without reply ({target})")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        fail(f"agent.sock returned invalid JSON: {exc}")
+
+
+def _sudo_run(args, input_text=None, check=True, timeout=30):
+    cmd = [SUDO_BIN, "-n", *[str(a) for a in args]]
+    res = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+    if check and res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:240]
+        fail(f"sudo {' '.join(str(a) for a in args[:3])} failed: {detail or f'exit {res.returncode}'}")
+    return res
+
+
+def _door_sudoers_text(control_user, door_exec_path=DOOR_EXEC_BIN):
+    return (
+        f"Defaults:{DOOR_USER} !requiretty\n"
+        f"{DOOR_USER} ALL=({control_user}) NOPASSWD: {door_exec_path} --caller *, {door_exec_path} self-update\n"
+    )
+
+
+def _door_system_unit_text(control_user, root_dir, runtime_dir, state_dir=DOOR_STATE_DIR, door_exec_path=DOOR_EXEC_BIN):
+    # Do NOT set ProtectHome=yes, PrivateTmp=yes, or NoNewPrivileges=yes:
+    # b4door must invoke sudo -> door-exec -> agentctl as control_user, and
+    # agentctl needs control_user's $HOME (.config/systemd/user). Linux DAC
+    # (0750 /home/<ctrl>, 0700 accounts/run) isolates b4door itself.
+    return (
+        "[Unit]\n"
+        f"Description=Black 4 hardware door ({DOOR_USER})\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "StartLimitIntervalSec=0\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={DOOR_USER}\n"
+        f"Group={DOOR_USER}\n"
+        f"Environment=BLACK4_WORKFORCE_ROOT={root_dir}\n"
+        f"Environment=BLACK4_RUNTIME_ROOT={runtime_dir}\n"
+        f"Environment=BLACK4_DOOR_STATE_DIR={state_dir}\n"
+        f"Environment=BLACK4_DOOR_EXEC={door_exec_path}\n"
+        f"Environment=BLACK4_CONTROL_USER={control_user}\n"
+        f"ExecStart={runtime_dir}/bin/node {runtime_dir}/bin/door.mjs\n"
+        "Restart=always\n"
+        "RestartSec=5\n"
+        "KillMode=process\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def door_split_status(root_dir=None, unit_path=DOOR_SYSTEM_UNIT, sudoers_path=DOOR_SUDOERS, state_dir=DOOR_STATE_DIR):
+    rdir = Path(root_dir) if root_dir is not None else ROOT
+    rcfg = read_json(rdir / "runner.json", {}) or {}
+    return {
+        "ok": True,
+        "split": rcfg.get("doorUser") == DOOR_USER or Path(unit_path).is_file(),
+        "doorUser": rcfg.get("doorUser") or None,
+        "systemUnitPresent": Path(unit_path).is_file(),
+        "sudoersPresent": Path(sudoers_path).is_file(),
+        "stateDirPresent": Path(state_dir).is_dir(),
+        "doorExecPresent": DOOR_EXEC_BIN.is_file(),
+    }
+
+
+def split_door(
+    manage_services=True,
+    root_dir=None,
+    runtime_dir=None,
+    control_user=None,
+    state_dir=None,
+    door_exec_path=None,
+    sudoers_path=None,
+    unit_path=None,
+    verify=True,
+):
+    """Move the hardware door (`door.mjs`) onto the unprivileged `b4door`
+    system user with replay store `/var/lib/b4door/door-jti.json` (0700) and
+    sudoers access limited strictly to `door-exec` as the control user."""
+    if not LINUX:
+        fail("door-split is supported on Linux only")
+    rdir = Path(root_dir) if root_dir is not None else ROOT
+    rtdir = Path(runtime_dir) if runtime_dir is not None else RUNTIME
+    sdir = Path(state_dir) if state_dir is not None else DOOR_STATE_DIR
+    exec_bin = Path(door_exec_path) if door_exec_path is not None else DOOR_EXEC_BIN
+    sudoers = Path(sudoers_path) if sudoers_path is not None else DOOR_SUDOERS
+    sys_unit = Path(unit_path) if unit_path is not None else DOOR_SYSTEM_UNIT
+    if control_user is None:
+        import pwd as _pwd
+        control_user = _pwd.getpwuid(os.getuid()).pw_name
+    if not control_user or control_user in ("root", DOOR_USER) or control_user.startswith("b4a-"):
+        fail(f"invalid control user for door-split: {control_user!r}")
+    home_prefix = str(HOME.resolve()) + os.sep
+    if str(rdir.resolve()).startswith(home_prefix) or str(rtdir.resolve()).startswith(home_prefix):
+        fail(f"door-split requires root ({rdir}) and runtime ({rtdir}) outside {HOME}; run `agentctl move-root` first")
+    if not (rtdir / "bin" / "door.mjs").is_file():
+        fail(f"door.mjs missing at {rtdir / 'bin' / 'door.mjs'}")
+    if not exec_bin.is_file():
+        fail(f"door-exec wrapper missing at {exec_bin}; run setup.sh first")
+
+    # 1. Create unprivileged `b4door` system user (no shell, no sudo group).
+    try:
+        import pwd as _pwd
+        _pwd.getpwnam(DOOR_USER)
+        exists = True
+    except (ImportError, KeyError):
+        exists = False
+    if not exists:
+        _sudo_run([
+            "/usr/sbin/useradd", "--system", "--user-group",
+            "--no-create-home", "--home-dir", str(sdir),
+            "--shell", "/usr/sbin/nologin", DOOR_USER,
+        ])
+    # Verify b4door is not in any privileged group.
+    try:
+        import grp as _grp
+        for g in _grp.getgrall():
+            if g.gr_name in DOOR_FORBIDDEN_GROUPS and DOOR_USER in g.gr_mem:
+                fail(f"{DOOR_USER} must not belong to privileged group {g.gr_name!r}")
+    except ImportError:
+        pass
+
+    # 2. Ensure /var/lib/b4door (0700 b4door:b4door) and migrate existing door-jti.json.
+    _sudo_run(["mkdir", "-p", str(sdir)])
+    _sudo_run(["chown", f"{DOOR_USER}:{DOOR_USER}", str(sdir)])
+    _sudo_run(["chmod", "700", str(sdir)])
+    old_jti = rdir / "run" / "door-jti.json"
+    migrated_jti = False
+    if old_jti.is_file():
+        _sudo_run(["install", "-o", DOOR_USER, "-g", DOOR_USER, "-m", "600", str(old_jti), str(sdir / "door-jti.json")])
+        migrated_jti = True
+
+    # 3. Ensure b4door can traverse ROOT (0711) and read machine.json / door.json (0644).
+    try:
+        os.chmod(rdir, 0o711)
+    except OSError:
+        pass
+    for cfg_name in ("machine.json", "door.json"):
+        cp = rdir / cfg_name
+        if cp.is_file():
+            try:
+                os.chmod(cp, 0o644)
+            except OSError:
+                pass
+
+    # 4. Validate and install /etc/sudoers.d/black4-door (0440 root:root).
+    sudoers_text = _door_sudoers_text(control_user, exec_bin)
+    tmp_sudoers = rdir / "run" / f".black4-door-sudoers.{os.getpid()}.tmp"
+    private_dir(rdir / "run")
+    write_private(tmp_sudoers, sudoers_text)
+    try:
+        visudo = shutil.which("visudo") or "/usr/sbin/visudo"
+        _sudo_run([visudo, "-cf", str(tmp_sudoers)])
+        _sudo_run(["install", "-o", "root", "-g", "root", "-m", "440", str(tmp_sudoers), str(sudoers)])
+    finally:
+        tmp_sudoers.unlink(missing_ok=True)
+
+    # 5. Write /etc/systemd/system/black4-door.service (0644 root:root).
+    unit_text = _door_system_unit_text(control_user, rdir, rtdir, state_dir=sdir, door_exec_path=exec_bin)
+    tmp_unit = rdir / "run" / f".black4-door-unit.{os.getpid()}.tmp"
+    write_private(tmp_unit, unit_text)
+    try:
+        _sudo_run(["install", "-o", "root", "-g", "root", "-m", "644", str(tmp_unit), str(sys_unit)])
+    finally:
+        tmp_unit.unlink(missing_ok=True)
+
+    # 6. Hand off port 8410 from user unit -> system b4door unit and verify /health.
+    if manage_services:
+        systemctl("stop", "black4-door.service")
+        systemctl("disable", "black4-door.service")
+        _sudo_run(["systemctl", "daemon-reload"])
+        _sudo_run(["systemctl", "enable", "--now", "black4-door.service"])
+        if verify:
+            door_ok, door_detail = _wait_door_health(rdir / "door.json", timeout=10.0)
+            if not door_ok:
+                # Roll back to user door immediately so the machine stays reachable.
+                try:
+                    _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
+                    _sudo_run(["rm", "-f", str(sys_unit), str(sudoers)], check=False)
+                    _sudo_run(["systemctl", "daemon-reload"], check=False)
+                    systemctl("enable", "--now", "black4-door.service")
+                except Exception:
+                    pass
+                fail(f"b4door did not answer /health ({door_detail}); rolled back to control-user door")
+
+    rcfg = read_json(rdir / "runner.json", {}) or {}
+    if not isinstance(rcfg, dict):
+        rcfg = {}
+    rcfg["doorUser"] = DOOR_USER
+    write_private(rdir / "runner.json", json.dumps(rcfg, indent=2) + "\n")
+    return {
+        "ok": True,
+        "doorUser": DOOR_USER,
+        "controlUser": control_user,
+        "stateDir": str(sdir),
+        "sudoers": str(sudoers),
+        "unit": str(sys_unit),
+        "migratedJti": migrated_jti,
+    }
+
+
+def unsplit_door(
+    manage_services=True,
+    root_dir=None,
+    runtime_dir=None,
+    state_dir=None,
+    sudoers_path=None,
+    unit_path=None,
+    verify=True,
+    restart_user_door=True,
+):
+    """Reverse `split_door`: stop/remove the system `b4door` unit and sudoers
+    entry, preserve `door-jti.json` back into `ROOT/run/door-jti.json`, clear
+    `runner.json` `doorUser`, and restart the control user's `black4-door.service`."""
+    rdir = Path(root_dir) if root_dir is not None else ROOT
+    sdir = Path(state_dir) if state_dir is not None else DOOR_STATE_DIR
+    sudoers = Path(sudoers_path) if sudoers_path is not None else DOOR_SUDOERS
+    sys_unit = Path(unit_path) if unit_path is not None else DOOR_SYSTEM_UNIT
+
+    if manage_services and LINUX:
+        _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
+    _sudo_run(["rm", "-f", str(sys_unit), str(sudoers)], check=False)
+    if manage_services and LINUX:
+        _sudo_run(["systemctl", "daemon-reload"], check=False)
+
+    # Copy door-jti.json back to control-owned ROOT/run/door-jti.json so replay
+    # protection is never lost across rollback.
+    restored_jti = False
+    jti_check = _sudo_run(["test", "-f", str(sdir / "door-jti.json")], check=False)
+    if jti_check.returncode == 0:
+        jti_read = _sudo_run(["cat", str(sdir / "door-jti.json")], check=False)
+        if jti_read.returncode == 0 and jti_read.stdout.strip():
+            private_dir(rdir / "run")
+            write_private(rdir / "run" / "door-jti.json", jti_read.stdout)
+            restored_jti = True
+
+    rcfg = read_json(rdir / "runner.json", None)
+    if isinstance(rcfg, dict) and "doorUser" in rcfg:
+        rcfg.pop("doorUser", None)
+        write_private(rdir / "runner.json", json.dumps(rcfg, indent=2) + "\n")
+
+    door_healthy = None
+    if manage_services and restart_user_door and LINUX:
+        user_unit = HOME / ".config" / "systemd/user/black4-door.service" if False else (HOME / ".config" / "systemd" / "user" / "black4-door.service")
+        if user_unit.is_file():
+            systemctl("daemon-reload")
+            systemctl("enable", "--now", "black4-door.service")
+            if verify:
+                door_healthy, _ = _wait_door_health(rdir / "door.json", timeout=10.0)
+    return {
+        "ok": True,
+        "restoredJti": restored_jti,
+        **({} if door_healthy is None else {"doorHealthy": door_healthy}),
+    }
+
+
+def _parse_door_split_argv(args):
+    if args == ["--status"]:
+        return door_split_status()
+    if args == ["--undo"]:
+        return unsplit_door()
+    if args == []:
+        return split_door()
+    fail("usage: agentctl door-split [--undo | --status]")
+
+
 def main(argv=None):
     global CALLER, CALLER_ROLE
     CALLER_ROLE = None
     argv = sys.argv[1:] if argv is None else argv
+    # Isolated agent users (`b4a-<12hex>`) talk to the control user strictly
+    # through `ROOT/run/agent.sock` (authenticated via kernel SO_PEERCRED).
+    if current_agent_os_user():
+        if argv in (["--help"], ["-h"]):
+            print("agentctl (isolated agent mode): pipe a self-service JSON request on stdin to talk to agent.sock")
+            return
+        if argv:
+            print(json.dumps({"ok": False, "error": "isolated agent users may only send self-service JSON requests on stdin via agent.sock"}))
+            sys.exit(1)
+        try:
+            try: req = json.loads(sys.stdin.read() or "{}")
+            except ValueError: fail("request is not JSON")
+            reply = agent_sock_request(req)
+        except Fail as e:
+            reply = {"ok": False, "error": str(e)}
+            print(json.dumps(reply))
+            sys.exit(1)
+        print(json.dumps(reply))
+        return
     if argv[:1] == ["--caller"]:
         # Only an authorized_keys forced command or the door passes this, and
         # then nothing else: a teammate's key never reaches supervise or a helper.
@@ -11082,6 +11718,9 @@ def main(argv=None):
             print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["unisolate"] and len(argv) == 2 and HEX64.match(argv[1]):
         try: return print(json.dumps(unisolate_agent(argv[1])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+    if argv[:1] == ["door-split"]:
+        try: return print(json.dumps(_parse_door_split_argv(argv[1:])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["doctor"]: sys.exit(print_doctor())
     if argv[:1] == ["login-helper"] and len(argv) == 2: return login_helper(argv[1])

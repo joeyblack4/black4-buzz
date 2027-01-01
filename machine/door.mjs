@@ -196,22 +196,37 @@ export async function checkPass({ authorization, body, machine, keys, replay, no
   return claims;
 }
 
-/** Runs agentctl as `caller` with `body` on stdin; resolves its JSON reply text. */
-export function agentctlRunner({ python = "/usr/bin/python3", agentctl, env = {}, timeout = AGENTCTL_TIMEOUT }) {
+/** Runs agentctl as `caller` with `body` on stdin; resolves its JSON reply text.
+ * When `doorExec` is set (the `b4door` unprivileged user split), reaches the
+ * control user strictly through `sudo -n -u <controlUser> <doorExec>`. */
+export function agentctlRunner({ python = "/usr/bin/python3", agentctl, env = {}, timeout = AGENTCTL_TIMEOUT, doorExec = null, controlUser = null, sudoBin = "/usr/bin/sudo" }) {
   return (caller, body, opts = {}) => new Promise((resolve, reject) => {
     if (!EMAIL.test(caller)) return reject(new Error("caller is not an email"));
-    // The environment cron gives agentctl, so agents started from here match
-    // the ones the supervisor starts. XDG_RUNTIME_DIR goes through when set:
-    // on Linux agentctl reaches the user's systemd through it.
-    const me = os.userInfo();
-    const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
-    const args = [agentctl, "--caller", caller];
-    if (typeof opts?.admin === "boolean") {
-      args.push("--caller-role", opts.admin ? "admin" : "member");
+    let cmd, args, spawnEnv;
+    if (doorExec) {
+      if (!controlUser || typeof controlUser !== "string") return reject(new Error("controlUser is required with doorExec"));
+      cmd = sudoBin;
+      args = ["-n", "-u", controlUser, doorExec, "--caller", caller];
+      if (typeof opts?.admin === "boolean") {
+        args.push("--caller-role", opts.admin ? "admin" : "member");
+      }
+      spawnEnv = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ...env };
+    } else {
+      // The environment cron gives agentctl, so agents started from here match
+      // the ones the supervisor starts. XDG_RUNTIME_DIR goes through when set:
+      // on Linux agentctl reaches the user's systemd through it.
+      const me = os.userInfo();
+      const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
+      cmd = python;
+      args = [agentctl, "--caller", caller];
+      if (typeof opts?.admin === "boolean") {
+        args.push("--caller-role", opts.admin ? "admin" : "member");
+      }
+      spawnEnv = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env };
     }
-    const child = spawn(python, args, {
+    const child = spawn(cmd, args, {
       stdio: ["pipe", "pipe", "ignore"],
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
+      env: spawnEnv,
     });
     let out = "", settled = false;
     const settle = (fn, value) => { if (!settled) { settled = true; clearTimeout(timer); fn(value); } };
@@ -357,15 +372,25 @@ export function scheduleSelfUpdate({ start, every = SELF_UPDATE_EVERY, random = 
   return () => timers.clearTimeout(timer);
 }
 
-/** Runs `agentctl self-update --detach` with the environment agentctlRunner gives it. */
-export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env = {}, log = (_msg) => {} }) {
+/** Runs `agentctl self-update --detach` with the environment agentctlRunner gives it.
+ * When `doorExec` is set (`b4door` split), triggers it through `sudo -n -u <controlUser> <doorExec> self-update`. */
+export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env = {}, log = (_msg) => {}, doorExec = null, controlUser = null, sudoBin = "/usr/bin/sudo" }) {
   return () => {
-    const me = os.userInfo();
-    const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
-    const child = spawn(python, [agentctl, "self-update", "--detach"], {
-      stdio: "ignore",
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
-    });
+    let child;
+    if (doorExec) {
+      if (!controlUser || typeof controlUser !== "string") { log("self-update skipped: controlUser missing with doorExec"); return; }
+      child = spawn(sudoBin, ["-n", "-u", controlUser, doorExec, "self-update"], {
+        stdio: "ignore",
+        env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ...env },
+      });
+    } else {
+      const me = os.userInfo();
+      const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
+      child = spawn(python, [agentctl, "self-update", "--detach"], {
+        stdio: "ignore",
+        env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
+      });
+    }
     child.on("error", (e) => log(`self-update did not start: ${e.message}`));
     child.unref();
   };
@@ -384,10 +409,17 @@ export async function main() {
     ...(root === path.join(home, "workforce") ? {} : { BLACK4_WORKFORCE_ROOT: root }),
     ...(runtimeRoot === root ? {} : { BLACK4_RUNTIME_ROOT: runtimeRoot }),
   };
-  const run = path.join(root, "run");
-  fs.mkdirSync(run, { recursive: true, mode: 0o700 });
-  const log = fileLog(path.join(run, "door.log"));
+  const doorExec = process.env.BLACK4_DOOR_EXEC || null;
+  const controlUser = process.env.BLACK4_CONTROL_USER || null;
+  const stateDir = process.env.BLACK4_DOOR_STATE_DIR
+    ? path.resolve(process.env.BLACK4_DOOR_STATE_DIR)
+    : path.join(root, "run");
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const log = fileLog(path.join(stateDir, "door.log"));
   const fail = (message) => { log(message); console.error(message); process.exit(1); };
+  if (Boolean(doorExec) !== Boolean(controlUser)) {
+    fail("BLACK4_DOOR_EXEC and BLACK4_CONTROL_USER must either both be set or both be unset");
+  }
 
   let machine;
   try { machine = JSON.parse(fs.readFileSync(path.join(root, "machine.json"), "utf8")).name; } catch {}
@@ -404,8 +436,8 @@ export async function main() {
   const handler = createDoor({
     machine,
     keys: keyRing(jwksLoader(jwksUrl)),
-    replay: replayStore(path.join(run, "door-jti.json")),
-    run: agentctlRunner({ agentctl: agentctlPath, env: childEnv }),
+    replay: replayStore(path.join(stateDir, "door-jti.json")),
+    run: agentctlRunner({ agentctl: agentctlPath, env: childEnv, doorExec, controlUser }),
     log,
   });
   let server;
@@ -414,7 +446,7 @@ export async function main() {
     fail(`cannot listen on ${host}:${port}: ${e.message}`);
   }
   log(`door ${process.pid} up on ${host}:${port} for ${machine}, keys ${jwksUrl === JWKS_URL ? "Platform Control" : jwksUrl}`);
-  scheduleSelfUpdate({ start: selfUpdateStarter({ agentctl: agentctlPath, env: childEnv, log }) });
+  scheduleSelfUpdate({ start: selfUpdateStarter({ agentctl: agentctlPath, env: childEnv, log, doorExec, controlUser }) });
   const born = fs.statSync(self).mtimeMs;
   const watch = setInterval(() => {
     let changed = true;

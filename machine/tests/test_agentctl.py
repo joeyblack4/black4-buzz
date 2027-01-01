@@ -8163,3 +8163,285 @@ else:
         cli_all = subprocess.run([PY, str(AGENTCTL), "isolate", "--all"], env=cli_env, capture_output=True, text=True)
         self.assertEqual(cli_all.returncode, 1, f"expected exit 1 on failed isolate --all: {cli_all.stdout} {cli_all.stderr}")
         self.assertFalse(json.loads(cli_all.stdout.strip().splitlines()[-1])["ok"])
+
+
+class K6OsIsolationPr3(Base):
+    """K6 PR 3: b4door split (`door-exec`, `door-split` / `--undo`, `move-root --undo`
+    rollback) and `agent.sock` self-service Unix domain socket with SO_PEERCRED
+    UID -> pubkey mapping and strict self-op/settings allowlists."""
+
+    _install_fake_helper_sudo = K6OsIsolationPr2._install_fake_helper_sudo
+    _enable_isolation = K6OsIsolationPr2._enable_isolation
+
+    def _load_door_exec(self):
+        import importlib.machinery
+        door_exec_path = REPO / "machine" / "door-exec"
+        loader = importlib.machinery.SourceFileLoader("door_exec_mod", str(door_exec_path))
+        spec = importlib.util.spec_from_loader("door_exec_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_door_exec_validation_and_clean_env(self):
+        de = self._load_door_exec()
+        cfg_file = self.home / "door-exec-cfg.json"
+        rt = self.home / "rt"
+        (rt / "bin").mkdir(parents=True)
+        actl = rt / "bin" / "agentctl"
+        write_exe(actl, "#!/bin/sh\nexit 0\n")
+        import pwd as _pwd
+        me_pw = _pwd.getpwuid(os.getuid())
+        cfg_file.write_text(json.dumps({
+            "controlUser": me_pw.pw_name,
+            "rootDir": str(self.home / "var-black4"),
+            "runtimeDir": str(rt),
+        }))
+        cfg = de.load_config(cfg_file, require_root_owned=False)
+
+        # Caller identity checks: ONLY b4door running as control user is accepted
+        self.assertEqual(de.require_b4door_to_control(cfg, euid=me_pw.pw_uid, sudo_user="b4door").pw_name, me_pw.pw_name)
+        for bad_sudo_user in ("", "root", me_pw.pw_name, "b4a-111111111111", "someone"):
+            with self.assertRaises(de.DoorExecError):
+                de.require_b4door_to_control(cfg, euid=me_pw.pw_uid, sudo_user=bad_sudo_user)
+        with self.assertRaises(de.DoorExecError):
+            de.require_b4door_to_control(cfg, euid=0, sudo_user="b4door")
+        with self.assertRaises(de.DoorExecError):
+            de.require_b4door_to_control(cfg, euid=me_pw.pw_uid + 1, sudo_user="b4door")
+
+        # Strict argv grammar
+        self.assertEqual(de.validate_argv(["self-update"]), ["self-update", "--detach"])
+        self.assertEqual(de.validate_argv(["--caller", "alex@meadowlark.example"]), ["--caller", "alex@meadowlark.example"])
+        self.assertEqual(
+            de.validate_argv(["--caller", "alex@meadowlark.example", "--caller-role", "admin"]),
+            ["--caller", "alex@meadowlark.example", "--caller-role", "admin"],
+        )
+        self.assertEqual(
+            de.validate_argv(["--caller", "alex@meadowlark.example", "--caller-role", "member"]),
+            ["--caller", "alex@meadowlark.example", "--caller-role", "member"],
+        )
+        for bad_argv in (
+            [],
+            ["supervise"],
+            ["isolate", "--all"],
+            ["self-update", "--now"],
+            ["--caller", "NOT_AN_EMAIL"],
+            ["--caller", "Alex@Upper.Example"],
+            ["--caller", "alex@meadowlark.example", "--caller-role", "superadmin"],
+            ["--caller", "alex@meadowlark.example", "--extra"],
+        ):
+            with self.assertRaises(de.DoorExecError, msg=f"expected refusal for {bad_argv}"):
+                de.validate_argv(bad_argv)
+
+        # Agentctl path must stay inside runtimeDir (refuses symlink escape)
+        self.assertEqual(de.validate_agentctl_path(str(rt)), str(actl.resolve()))
+        escape = self.home / "outside-exec"
+        write_exe(escape, "#!/bin/sh\nexit 0\n")
+        actl.unlink()
+        actl.symlink_to(escape)
+        with self.assertRaises(de.DoorExecError):
+            de.validate_agentctl_path(str(rt))
+
+        # Clean environment contains only expected control-user vars, never inherited secrets
+        env = de.build_clean_env(cfg, me_pw)
+        self.assertEqual(env["USER"], me_pw.pw_name)
+        self.assertEqual(env["HOME"], me_pw.pw_dir)
+        self.assertEqual(env["BLACK4_WORKFORCE_ROOT"], str(self.home / "var-black4"))
+        self.assertEqual(env["BLACK4_RUNTIME_ROOT"], str(rt))
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertNotIn("PYTHONPATH", env)
+
+    def test_agent_sock_self_service_isolation_and_run_permissions(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        ra = self.a.handle({"op": "provision", "name": "AgentA", "community": "https://acme.example", "config": {"harness": "claude"}})
+        rb = self.a.handle({"op": "provision", "name": "AgentB", "community": "https://acme.example", "config": {"harness": "claude"}})
+        self.assertTrue(ra["ok"] and rb["ok"])
+        pk_a, pk_b = ra["pubkey"], rb["pubkey"]
+        da, db = self.a.AGENTS / pk_a, self.a.AGENTS / pk_b
+        # Also create an un-isolated agent C to verify unisolated UIDs are refused.
+        self.a.RUNNER_FILE.write_text("{}")
+        dc = self.make_agent("claude")
+        self._enable_isolation()
+
+        # Absent socket returns clean Fail error (Proof 12)
+        sock_path = self.a.RUN / "agent.sock"
+        with self.assertRaises(self.a.Fail) as acm:
+            self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+        self.assertIn("agent.sock unavailable", str(acm.exception))
+
+        # Seed a 0644 file in RUN and start _AgentSockServer -> RUN 0711, file tightened to 0600
+        self.a.RUN.mkdir(parents=True, exist_ok=True)
+        secret_run_file = self.a.RUN / "supervisor.json"
+        secret_run_file.write_text('{"pid": 123}')
+        os.chmod(secret_run_file, 0o644)
+
+        uid_map = {
+            9101: f"b4a-{pk_a[:12]}",
+            9102: f"b4a-{pk_b[:12]}",
+            9103: f"b4a-{dc.name[:12]}",
+            9104: "b4door",
+            9105: "joey",
+        }
+        active_uid = [9101]
+        srv = self.a._AgentSockServer(
+            sock_path,
+            peer_uid_fn=lambda _conn: active_uid[0],
+            lookup_username=lambda u: uid_map.get(u),
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertEqual(os.stat(self.a.RUN).st_mode & 0o777, 0o711)
+        self.assertEqual(os.stat(secret_run_file).st_mode & 0o777, 0o600)
+        # private_dir(RUN) must preserve 0711 while osIsolation / agent.sock is active
+        self.a.private_dir(self.a.RUN)
+        self.assertEqual(os.stat(self.a.RUN).st_mode & 0o777, 0o711)
+
+        # Allowed self-service ops for Agent A (uid 9101)
+        st = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["name"], "AgentA")
+        st_explicit = self.a.agent_sock_request({"op": "status", "pubkey": pk_a}, sock_path=sock_path)
+        self.assertTrue(st_explicit["ok"], st_explicit)
+        hb_set = self.a.agent_sock_request({"op": "heartbeat.set", "minutes": 45, "prompt": "check work"}, sock_path=sock_path)
+        self.assertTrue(hb_set["ok"] and hb_set["heartbeat"] == 45, hb_set)
+        hb_get = self.a.agent_sock_request({"op": "heartbeat.get"}, sock_path=sock_path)
+        self.assertTrue(hb_get["ok"] and hb_get["heartbeat"] == 45, hb_get)
+        ins_set = self.a.agent_sock_request({"op": "instructions.set", "instructions": "Self updated"}, sock_path=sock_path)
+        self.assertTrue(ins_set["ok"], ins_set)
+        ins_get = self.a.agent_sock_request({"op": "instructions.get"}, sock_path=sock_path)
+        self.assertEqual(ins_get["instructions"], "Self updated")
+        set_ok = self.a.agent_sock_request({"op": "settings.set", "effort": "low"}, sock_path=sock_path)
+        self.assertTrue(set_ok["ok"], set_ok)
+        mods = self.a.agent_sock_request({"op": "models"}, sock_path=sock_path)
+        self.assertTrue(mods["ok"], mods)
+        # Self start uses me=True (deferred restart after turn, never killing caller mid-turn)
+        st_start = self.a.agent_sock_request({"op": "start"}, sock_path=sock_path)
+        self.assertTrue(st_start["ok"] and st_start.get("applies") == "after this turn", st_start)
+
+        # Naming another pubkey (Agent B) is ALWAYS refused
+        for op in ("status", "heartbeat.get", "instructions.get", "start"):
+            bad = self.a.agent_sock_request({"op": op, "pubkey": pk_b}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"{op} on other pubkey must fail: {bad}")
+            self.assertIn("another agent", bad["error"])
+
+        # Disallowed ops refused
+        for bad_op in ("list", "provision", "remove", "activate", "logout", "login.start", "signin.grant", "machine.status", "doctor", "definition.apply"):
+            bad = self.a.agent_sock_request({"op": bad_op}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"op {bad_op} must be refused")
+            self.assertIn("not allowed", bad["error"])
+
+        # Disallowed settings.set fields refused
+        for bad_field, val in (
+            ("respondTo", "anyone"),
+            ("businessId", "biz-other"),
+            ("dmRespondTo", "allowlist"),
+            ("allow", [pk_b]),
+            ("billingAccount", "business-pool"),
+            ("managers", ["evil@example.com"]),
+            ("pays", "key"),
+        ):
+            bad = self.a.agent_sock_request({"op": "settings.set", bad_field: val}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"settings.set {bad_field} must be refused: {bad}")
+            self.assertIn("not allowed", bad["error"])
+
+        # Unisolated agent UID (9103), b4door (9104), control user (9105), root (0), unknown UID (9999) all refused
+        for bad_uid in (9103, 9104, 9105, 0, 9999):
+            active_uid[0] = bad_uid
+            bad = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"uid {bad_uid} must be refused: {bad}")
+
+    def test_door_split_and_unsplit_unit_and_sudoers_generation(self):
+        # Verify sudoers & system unit templates and split_door / unsplit_door lifecycle
+        # using fake sudo/visudo and temporary paths outside $HOME.
+        ext_tmp = Path(tempfile.mkdtemp(prefix="b4-doorsplit-test-"))
+        self.addCleanup(shutil.rmtree, ext_tmp, ignore_errors=True)
+        root_dir = ext_tmp / "var-black4"
+        rt_dir = ext_tmp / "opt-runtime"
+        state_dir = ext_tmp / "var-b4door"
+        sudoers_file = ext_tmp / "sudoers-black4-door"
+        unit_file = ext_tmp / "black4-door.service"
+        exec_bin = ext_tmp / "door-exec"
+        (root_dir / "run").mkdir(parents=True)
+        (rt_dir / "bin").mkdir(parents=True)
+        write_exe(exec_bin, "#!/bin/sh\nexit 0\n")
+        (rt_dir / "bin" / "door.mjs").write_text("// door\n")
+        (root_dir / "machine.json").write_text('{"name":"testbox"}\n')
+        (root_dir / "run" / "door-jti.json").write_text('{"jti-abc": 1999999999}\n')
+
+        sudo_log = self.home / "door-split-sudo.jsonl"
+        fake_sudo = self.home / "fake-sudo-door"
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+with open({str(sudo_log)!r}, "a") as f: f.write(json.dumps(args) + "\\n")
+cmd = os.path.basename(args[0])
+if cmd == "mkdir":
+    pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)
+elif cmd in ("chown", "chmod", "useradd", "visudo", "systemctl"):
+    pass
+elif cmd == "install":
+    src, dst = pathlib.Path(args[-2]), pathlib.Path(args[-1])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+elif cmd == "rm":
+    for p in args[1:]:
+        if not p.startswith("-"): pathlib.Path(p).unlink(missing_ok=True)
+elif cmd == "test":
+    sys.exit(0 if pathlib.Path(args[-1]).is_file() else 1)
+elif cmd == "cat":
+    sys.stdout.write(pathlib.Path(args[-1]).read_text())
+""")
+        prev_sudo, prev_linux = self.a.SUDO_BIN, self.a.LINUX
+        self.a.SUDO_BIN, self.a.LINUX = str(fake_sudo), True
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+        self.addCleanup(setattr, self.a, "LINUX", prev_linux)
+
+        # Must refuse if root is still inside $HOME
+        with self.assertRaises(self.a.Fail) as hcm:
+            self.a.split_door(manage_services=False, root_dir=self.a.ROOT, runtime_dir=self.a.RUNTIME, door_exec_path=exec_bin)
+        self.assertIn("move-root", str(hcm.exception))
+
+        res = self.a.split_door(
+            manage_services=False,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            control_user="b4runner",
+            state_dir=state_dir,
+            door_exec_path=exec_bin,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=False,
+        )
+        self.assertTrue(res["ok"] and res["migratedJti"], res)
+        self.assertEqual(json.loads((root_dir / "runner.json").read_text())["doorUser"], "b4door")
+        self.assertTrue((state_dir / "door-jti.json").is_file())
+        sudoers_text = sudoers_file.read_text()
+        self.assertIn("Defaults:b4door !requiretty", sudoers_text)
+        self.assertIn(f"b4door ALL=(b4runner) NOPASSWD: {exec_bin} --caller *, {exec_bin} self-update", sudoers_text)
+        unit_text = unit_file.read_text()
+        self.assertIn("User=b4door", unit_text)
+        self.assertIn(f"Environment=BLACK4_DOOR_STATE_DIR={state_dir}", unit_text)
+        self.assertIn(f"Environment=BLACK4_DOOR_EXEC={exec_bin}", unit_text)
+        self.assertIn("Environment=BLACK4_CONTROL_USER=b4runner", unit_text)
+        self.assertNotIn("ProtectHome=yes", unit_text)
+        self.assertNotIn("NoNewPrivileges=yes", unit_text)
+
+        # Simulate a new JTI recorded by b4door, then unsplit_door restores it back to ROOT/run/door-jti.json
+        (state_dir / "door-jti.json").write_text('{"jti-after-split": 2000000000}\n')
+        (root_dir / "run" / "door-jti.json").unlink()
+        un = self.a.unsplit_door(
+            manage_services=False,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            state_dir=state_dir,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=False,
+        )
+        self.assertTrue(un["ok"] and un["restoredJti"], un)
+        self.assertIn("jti-after-split", (root_dir / "run" / "door-jti.json").read_text())
+        self.assertFalse(sudoers_file.exists())
+        self.assertFalse(unit_file.exists())
+        self.assertNotIn("doorUser", json.loads((root_dir / "runner.json").read_text()))

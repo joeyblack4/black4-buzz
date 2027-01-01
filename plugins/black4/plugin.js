@@ -22660,7 +22660,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },
-        h(ui.SearchField, { label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
+        h(ui.SearchField, { width: "100%", label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
         h(ui.Tabs, {
           variant: "segmented",
           label: "Filter skills",
@@ -22722,7 +22722,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 const ACTIVITY_FILTER_GROUPS = Object.freeze([
   { value: "all", label: "All" },
   { value: "reviews", label: "Reviews" },
-  { value: "published", label: "Went live" },
+  { value: "published", label: "Live" },
   { value: "context", label: "Context" },
   { value: "writes", label: "Writes" },
 ]);
@@ -28337,6 +28337,7 @@ function contextPhotosScreens(React, store) {
         h(ui.Stack, { gap: 4 },
           h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
             h(ui.SearchField, {
+              width: "100%",
               label: "Search photos",
               placeholder: "Search by caption, product, or scene…",
               value: query,
@@ -33663,7 +33664,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
     return h(ui.Stack, { gap: 4 },
-      h(ui.SearchField, { label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
+      h(ui.SearchField, { width: "100%", label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,

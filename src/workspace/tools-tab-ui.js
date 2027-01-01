@@ -362,7 +362,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
     return h(ui.Stack, { gap: 4 },
-      h(ui.SearchField, { label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
+      h(ui.SearchField, { width: "100%", label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,

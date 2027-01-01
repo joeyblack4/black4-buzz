@@ -3,7 +3,7 @@
 const ACTIVITY_FILTER_GROUPS = Object.freeze([
   { value: "all", label: "All" },
   { value: "reviews", label: "Reviews" },
-  { value: "published", label: "Went live" },
+  { value: "published", label: "Live" },
   { value: "context", label: "Context" },
   { value: "writes", label: "Writes" },
 ]);

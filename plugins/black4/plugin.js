@@ -21003,6 +21003,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
+  async function setJobApprover(businessId, jobId, approver) {
+    const value = String(approver ?? "").trim();
+    if (!businessId || !jobId || !value) throw new Error("Choose who approves this job.");
+    const answer = await invoke("assign_owner", { approver: value, jobIds: [jobId], businessId });
+    const result = Array.isArray(answer?.results) ? answer.results.find((row) => row?.id === jobId) ?? answer.results[0] : null;
+    if (result?.status === "refused" || (Number(answer?.refused) > 0 && result?.status !== "changed" && result?.status !== "unchanged")) {
+      throw new Error(String(result?.reason || "Black 4 couldn't change who approves this job."));
+    }
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return result ?? answer ?? null;
+  }
+
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
     const answer = await invoke("record_job_activity", {
@@ -21071,7 +21087,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     saveJob,
     setJobStatus,
     graduateJob,
-    setJobSendTo, setJobPrivate,
+    setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
     changeSkills,
     invalidate,
@@ -22883,6 +22899,79 @@ export function jobMayEdit(job, businessId, access) {
   return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
 }
 
+/** Who may change who approves a job for this business: matches `assign_owner` on the server.
+ * Unlike `jobMayEdit`, a customer Admin can set their own business's approver on a shared job. */
+export function jobMaySetApprover(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
+  if (access.staff) return access.manage !== false;
+  return Boolean(access.manage);
+}
+
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
+export function jobApprover(job, businessId) {
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
+  if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
+    return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
+  }
+  const id = String(raw.id ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
+}
+
+/** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
+export function jobApproverOptions(approver, peopleData = null) {
+  const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
+  const seen = new Set(["anyone"]);
+  const groups = (Array.isArray(peopleData?.toolAccess?.groups) ? peopleData.toolAccess.groups : [])
+    .filter((group) => group?.groupId && String(group.name ?? "").trim())
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const group of groups) {
+    const id = String(group.groupId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const count = Array.isArray(group.members) ? group.members.length : null;
+    options.push({
+      id,
+      label: String(group.name).trim(),
+      detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
+    });
+  }
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const people = memberships
+    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
+    .map((m) => ({
+      id: String(m.workosUserId),
+      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
+      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  for (const person of people) {
+    if (seen.has(person.id)) continue;
+    seen.add(person.id);
+    options.push(person);
+  }
+  if (approver && approver.kind !== "anyone" && approver.id) {
+    const existing = options.find((opt) => opt.id === approver.id);
+    if (existing) {
+      if (approver.can === false) existing.detail = "Needs an approver";
+    } else {
+      options.splice(1, 0, {
+        id: approver.id,
+        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
+      });
+    }
+  }
+  if (!people.length && !seen.has("me")) options.push({ id: "me", label: "Me" });
+  options.push({ id: "?", label: "Someone else…" });
+  return options;
+}
+
 /** A job as the form holds it, for the business on screen. */
 export function jobDraft(job, businessId) {
   return {
@@ -23748,7 +23837,19 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
+    const [approverBusy, setApproverBusy] = React.useState(false);
+    const [approverTyping, setApproverTyping] = React.useState(false);
+    const [approverDraft, setApproverDraft] = React.useState("");
+    const [approverError, setApproverError] = React.useState("");
+    const [, setPeopleTick] = React.useState(0);
+    // An older Platform Control says nothing about approvers: no line then, and no promise.
+    const approver = jobApprover(full, businessId);
+    const maySetApprover = Boolean(approver && jobMaySetApprover(full, businessId, helpers.access));
+    React.useEffect(() => helpers.peopleStore?.subscribe?.(() => setPeopleTick((n) => n + 1)), [helpers.peopleStore]);
+    React.useEffect(() => {
+      if (maySetApprover && helpers.access?.people && businessId) void helpers.peopleStore?.loadPeople?.(businessId);
+    }, [maySetApprover, helpers.access?.people, helpers.peopleStore, businessId]);
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim() || (approverTyping && approverDraft.trim())));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -23762,6 +23863,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
+      setApproverTyping(false);
+      setApproverDraft("");
+      setApproverError("");
       setShowBrief(!!talked?.showBrief);
       setHistoryOpen(!!talked?.historyOpen);
       setAllThreads(Boolean(talked?.all));
@@ -24260,6 +24364,60 @@ function jobsScreens(React, store, helpers = {}) {
     // Who answers for it and who does the work, each called what it is: a person or an agent.
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
+    const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
+    const saveApprover = async (next) => {
+      const value = String(next ?? "").trim();
+      if (!value || approverBusy) return;
+      setApproverBusy(true);
+      setApproverError("");
+      try {
+        await store.setJobApprover(businessId, jobId, value);
+        setApproverTyping(false);
+        setApproverDraft("");
+      } catch (err) {
+        setApproverError(String(err?.message ?? err ?? "Black 4 couldn't change who approves this job."));
+      } finally { setApproverBusy(false); }
+    };
+    const onPickApprover = (value) => {
+      setApproverError("");
+      if (value === "?") { setApproverTyping(true); return; }
+      setApproverTyping(false);
+      setApproverDraft("");
+      if (value === approver?.id) return;
+      void saveApprover(value);
+    };
+    const approverChip = !approver ? undefined
+      : needsApprover
+        ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
+        : approver.kind === "team"
+          ? { label: "Team", glyph: "people" }
+          : approver.kind === "person"
+            ? { label: "Person", glyph: "user" }
+            : undefined;
+    const approverFact = approver ? {
+      label: "Who approves",
+      value: maySetApprover
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+      chip: approverChip,
+      more: maySetApprover && (approverTyping || approverError)
+        ? h(ui.Stack, { gap: 2 },
+            approverTyping ? h(ui.Actions, null,
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+                onChange: (event) => setApproverDraft(event.target.value),
+                onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
+              h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: approverBusy, onClick: () => { setApproverTyping(false); setApproverDraft(""); setApproverError(""); } }, "Cancel")) : null,
+            approverError ? ui.ErrorLine(approverError) : null)
+        : undefined,
+      note: approverBusy
+        ? "Saving…"
+        : needsApprover
+          ? `${approver.name || "The named approver"} can no longer approve here, so anyone who can may approve.${maySetApprover ? " Name somebody else, or choose Anyone." : ""}`
+          : undefined,
+    } : null;
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const openReferenceLink = (item) => {
       const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
@@ -24305,6 +24463,7 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
+      approverFact,
       // Keep the newest output when it differs from the pending Review above.
       pending && newest?.item === pending ? null : { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
@@ -41209,6 +41368,8 @@ export function workspaceCall(scope, current, invoke) {
       if (!jobs.has(args.standingWorkId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
+    } else if (name === "assign_owner") {
+      if (args.businessId !== businessId || !Array.isArray(args.jobIds) || args.jobIds.length !== 1 || !jobs.has(args.jobIds[0]) || args.reviewIds !== undefined) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

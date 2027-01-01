@@ -134,8 +134,10 @@ LOGINCTL = shutil.which("loginctl") or "loginctl"
 DEFAULT_ISOLATED_ROOT = Path("/var/lib/black4")
 DEFAULT_ISOLATED_RUNTIME = Path("/opt/black4/runtime")
 HELPER_BIN = Path("/usr/local/lib/black4/b4-agent-run")
+HELPER_CONFIG = Path("/usr/local/lib/black4/config.json")
 SUDO_BIN = "/usr/bin/sudo"
 AGENT_ENV_HEADER_PREFIX = b"B4ENV1 "
+MOVE_SHIM_MARKER = "# Black 4 move-root shim"
 
 # Single canonical allowlist of environment variables an agent may receive across
 # both `_start()` and `run_acp_oneshot()` (`build_harness_env()`), plus
@@ -502,7 +504,12 @@ def running(d):
     try: pid = int((d / "pid").read_text())
     except (FileNotFoundError, ValueError): return None
     try: os.kill(pid, 0)
-    except OSError: return None
+    except PermissionError:
+        # Under per-agent OS isolation the recorded pid is owned by root (sudo)
+        # or b4a-<12hex>; EPERM proves the process is alive.
+        pass
+    except OSError:
+        return None
     if "buzz-acp" not in process_command(pid): return None
     return pid
 
@@ -571,18 +578,31 @@ def encode_helper_env(env):
 def write_room_readonly(path, content, pubkey=None):
     """Write a file at the room root (`instructions.md`, `heartbeat.md`).
     When OS isolation is enabled, mode 0640 control:<agent-group> lets the
-    agent read the file without being able to modify it."""
+    agent read the file without being able to modify it. The room directory is
+    setgid (2750) so new files inherit the agent group even from long-lived
+    processes (like black4-door.service) that started before the group existed;
+    never swallow a group or permission failure."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(content)
-    if os_isolation_enabled() and pubkey:
-        try:
+    try:
+        if os_isolation_enabled() and pubkey:
             import grp
-            gid = grp.getgrnam(agent_os_user(pubkey)).gr_gid
-            os.chown(tmp, -1, gid)
-        except (ImportError, KeyError, PermissionError, OSError):
-            pass
-        os.chmod(tmp, 0o640)
-    os.replace(tmp, path)
+            user = agent_os_user(pubkey)
+            try:
+                expected_gid = grp.getgrnam(user).gr_gid
+            except KeyError as exc:
+                fail(f"agent OS group {user!r} missing while writing {path.name}: {exc}")
+            try:
+                cur_gid = os.lstat(tmp).st_gid
+                if cur_gid != expected_gid:
+                    os.chown(tmp, -1, expected_gid)
+                os.chmod(tmp, 0o640)
+            except OSError as exc:
+                fail(f"cannot set group {user!r} (0640) on {path.name}: {exc}")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def helper_spawn_cmd(pubkey, cmd, args=(), cwd_rel="work"):
@@ -8052,6 +8072,8 @@ def run_setup(src):
     its output). Its whole output is in run/self-update-setup.log."""
     out_file = private_dir(RUN) / "self-update-setup.log"
     env = {**os.environ, "BLACK4_WORKFORCE_ROOT": str(ROOT)}
+    if RUNTIME != ROOT:
+        env["BLACK4_RUNTIME_ROOT"] = str(RUNTIME)
     env.pop("MACHINE_NAME", None)  # keep machine.json as it is
     try:
         with open(out_file, "w") as out:
@@ -8182,6 +8204,9 @@ def _rewrite_unit_for_move(text, old_root, new_root, new_runtime):
     has_root = False
     has_runtime = False
     for line in text.splitlines():
+        if line.startswith("Description=") and f"({old_root})" in line:
+            lines.append(line.replace(f"({old_root})", f"({new_root})"))
+            continue
         if line.startswith("Environment=BLACK4_WORKFORCE_ROOT="):
             lines.append(f"Environment=BLACK4_WORKFORCE_ROOT={new_root}")
             has_root = True
@@ -8212,11 +8237,209 @@ def _save_move_journal(journal, *paths):
         write_private(p, data)
 
 
-def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=None):
+def _path_exists_or_symlink(p):
+    return p.exists() or p.is_symlink()
+
+
+def _ensure_dir_privileged(path, mode):
+    """Ensure `path` exists owned by the current user with `mode`. Falls back to
+    `sudo -n install -d` when parent directories (like /var/lib or /opt) are
+    root-owned, and fails cleanly instead of raising a raw PermissionError."""
+    p = Path(path)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        os.chmod(p, mode)
+        return
+    except PermissionError:
+        pass
+    if LINUX:
+        uid, gid = str(os.getuid()), str(os.getgid())
+        # Ensure an intermediate /opt/black4 parent is traversable (0755) if missing.
+        if p.parent != p and not p.parent.exists():
+            parent_done = subprocess.run(
+                [SUDO_BIN, "-n", "install", "-d", "-o", uid, "-g", gid, "-m", "0755", str(p.parent)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if parent_done.returncode != 0:
+                detail = (parent_done.stderr or parent_done.stdout).strip()[:200]
+                fail(f"cannot create {p.parent} (need root/sudo): {detail or f'exit {parent_done.returncode}'}")
+        done = subprocess.run(
+            [SUDO_BIN, "-n", "install", "-d", "-o", uid, "-g", gid, "-m", f"{mode:04o}", str(p)],
+            capture_output=True, text=True, timeout=15,
+        )
+        if done.returncode == 0:
+            return
+        detail = (done.stderr or done.stdout).strip()[:200]
+        fail(f"cannot create {p} (need root/sudo): {detail or f'exit {done.returncode}'}")
+    fail(f"cannot create {p}: permission denied")
+
+
+def _helper_config_file(explicit=None):
+    if explicit is not None:
+        return Path(explicit)
+    env_val = (os.environ.get("BLACK4_HELPER_CONFIG") or "").strip()
+    return Path(env_val) if env_val else HELPER_CONFIG
+
+
+def _write_helper_config(cfg_path, text):
+    """Write `/usr/local/lib/black4/config.json` (root-owned 0644 on Linux, or
+    directly when writable in tests)."""
+    p = Path(cfg_path)
+    try:
+        st = os.lstat(p)
+        use_sudo = LINUX and os.geteuid() != 0 and st.st_uid == 0
+    except FileNotFoundError:
+        use_sudo = LINUX and os.geteuid() != 0 and not os.access(p.parent, os.W_OK)
+    if not use_sudo:
+        try:
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+            tmp.write_text(text)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if not LINUX:
+                fail(f"cannot update helper config {p}: permission denied")
+    done = subprocess.run(
+        [SUDO_BIN, "-n", "/usr/bin/tee", str(p)],
+        input=text, text=True, capture_output=True, timeout=15,
+    )
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip()[:200]
+        fail(f"cannot update helper config {p}: {detail or f'exit {done.returncode}'}")
+    for cmd in ([SUDO_BIN, "-n", "/bin/chown", "root:root", str(p)],
+                [SUDO_BIN, "-n", "/bin/chmod", "0644", str(p)]):
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()[:200]
+            fail(f"cannot set permissions on helper config {p}: {detail or f'exit {res.returncode}'}")
+
+
+def _rewrite_runtime_symlinks(runtime_dir, from_prefix, to_prefix):
+    """Rewrite absolute symlinks in `bin/` (and `mcp/`) whose target starts with
+    `from_prefix/` to `to_prefix/`. Returns the list of rewritten symlink paths."""
+    src_pre = str(from_prefix).rstrip("/") + "/"
+    dst_pre = str(to_prefix).rstrip("/") + "/"
+    rewritten = []
+    for sub in ("bin", "mcp"):
+        sub_dir = Path(runtime_dir) / sub
+        if not sub_dir.is_dir():
+            continue
+        for entry in sorted(sub_dir.iterdir()):
+            if not entry.is_symlink():
+                continue
+            target = os.readlink(entry)
+            if target.startswith(src_pre):
+                new_target = dst_pre + target[len(src_pre):]
+                tmp = entry.with_name(f".{entry.name}.{os.getpid()}.ln")
+                tmp.unlink(missing_ok=True)
+                os.symlink(new_target, tmp)
+                os.replace(tmp, entry)
+                rewritten.append(str(entry))
+    return rewritten
+
+
+def _broken_bin_symlinks(runtime_dir):
+    bin_dir = Path(runtime_dir) / "bin"
+    if not bin_dir.is_dir():
+        return []
+    broken = []
+    for entry in sorted(bin_dir.iterdir()):
+        if entry.is_symlink() and not entry.exists():
+            broken.append(f"{entry.name} -> {os.readlink(entry)}")
+    return broken
+
+
+def _write_agentctl_shim(old_root, new_root, new_runtime):
+    """Leave a working `~/workforce/bin/agentctl` shim after move-root so
+    existing commands work with no extra environment variables."""
+    bin_dir = Path(old_root) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(bin_dir, 0o755)
+    shim = bin_dir / "agentctl"
+    content = (
+        "#!/bin/sh\n"
+        f"{MOVE_SHIM_MARKER}\n"
+        f'export BLACK4_WORKFORCE_ROOT="${{BLACK4_WORKFORCE_ROOT:-{new_root}}}"\n'
+        f'export BLACK4_RUNTIME_ROOT="${{BLACK4_RUNTIME_ROOT:-{new_runtime}}}"\n'
+        f'exec "{new_runtime}/bin/agentctl" "$@"\n'
+    )
+    tmp = shim.with_name(f".agentctl.{os.getpid()}.tmp")
+    tmp.write_text(content)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, shim)
+    return shim
+
+
+def _remove_agentctl_shim(old_root):
+    """Remove our move-root shim from `old_root/bin/agentctl` (and empty
+    `old_root/bin`) so the real `bin/` can move back cleanly on --undo."""
+    bin_dir = Path(old_root) / "bin"
+    shim = bin_dir / "agentctl"
+    if shim.is_file() and not shim.is_symlink():
+        try:
+            text = shim.read_text(errors="ignore")
+        except OSError:
+            text = ""
+        if MOVE_SHIM_MARKER in text:
+            shim.unlink(missing_ok=True)
+            try:
+                if bin_dir.is_dir() and not any(bin_dir.iterdir()):
+                    bin_dir.rmdir()
+            except OSError:
+                pass
+
+
+def _wait_door_health(door_json_path, timeout=10.0):
+    """Poll the local door's `/health` until HTTP 200 `{"ok": true}` or timeout.
+    Returns `(ok, detail)`."""
+    import urllib.request
+    cfg = read_json(door_json_path, None)
+    if not isinstance(cfg, dict) or not cfg.get("port"):
+        return False, f"invalid or missing {door_json_path}"
+    host = cfg.get("host") or "127.0.0.1"
+    port = cfg["port"]
+    url = f"http://{host}:{port}/health"
+    deadline = time.monotonic() + timeout
+    last_err = "no response"
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 200:
+                    try:
+                        body = json.loads(raw)
+                    except ValueError:
+                        body = {}
+                    if isinstance(body, dict) and body.get("ok") is True:
+                        return True, f"HTTP 200 at {url}"
+                    last_err = f"unexpected /health body at {url}: {raw[:120]}"
+                else:
+                    last_err = f"HTTP {resp.status} at {url}"
+        except Exception as exc:
+            last_err = f"{url}: {exc}"
+        time.sleep(0.25)
+    return False, last_err
+
+
+def _is_reverted_journal_only_dir(run_dir):
+    if not run_dir.is_dir():
+        return False
+    items = list(run_dir.iterdir())
+    if len(items) != 1 or items[0].name != "move-root.json":
+        return False
+    j = read_json(items[0], None)
+    return isinstance(j, dict) and j.get("status") == "reverted"
+
+
+def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=None,
+              helper_config_path=None, verify=True, manage_services=True):
     """Idempotent, journaled move of accounts/, run/, agents/, config, runtime
     (bin/, vendor/, mcp/) and Chromium out of the login's closed home into
     /var/lib/black4 and /opt/black4/runtime (with Chromium at runtime/browser).
-    Reversible via unmove_root()."""
+    Reversible via unmove_root(). Only writes status='done' after the door
+    answers and doctor is healthy."""
     old_root = ROOT
     new_root = Path(target_root) if target_root else DEFAULT_ISOLATED_ROOT
     new_runtime = Path(target_runtime) if target_runtime else DEFAULT_ISOLATED_RUNTIME
@@ -8225,47 +8448,35 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
     browser_from = Path(browser_src) if browser_src is not None else (HOME / ".cache" / "ms-playwright")
     browser_to = new_runtime / "browser"
     units_path = Path(unit_dir) if unit_dir is not None else (HOME / ".config" / "systemd" / "user")
+    helper_cfg_path = _helper_config_file(helper_config_path)
     journal_new = new_root / "run" / "move-root.json"
     journal_old = old_root / "move-root.json"
 
+    global SELF
     existing = read_json(journal_new, None) or read_json(journal_old, None)
     if (isinstance(existing, dict) and existing.get("status") == "done"
             and existing.get("newRoot") == str(new_root) and existing.get("newRuntime") == str(new_runtime)):
         set_root(HOME, str(new_root), str(new_runtime))
+        if (BIN / "agentctl").is_file():
+            SELF = BIN / "agentctl"
         return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
                 "browser": str(browser_to) if browser_to.exists() else None, "journal": str(journal_new)}
     if old_root == new_root and RUNTIME == new_runtime:
         return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
                 "browser": str(browser_to) if browser_to.exists() else None}
 
-    if isinstance(existing, dict) and existing.get("status") == "in_progress":
+    resuming = isinstance(existing, dict) and existing.get("status") in ("in_progress", "failed_verify")
+    if resuming:
         journal = existing
         old_root = Path(journal["oldRoot"])
+        journal_old = old_root / "move-root.json"
     else:
-        prev_runner_text = (old_root / "runner.json").read_text() if (old_root / "runner.json").is_file() else None
-        prev_units = {}
-        if units_path.is_dir():
-            for uname in MOVE_UNIT_NAMES:
-                ufile = units_path / uname
-                if ufile.is_file():
-                    prev_units[uname] = ufile.read_text()
-        journal = {
-            "version": 1,
-            "status": "in_progress",
-            "startedAt": int(time.time()),
-            "oldRoot": str(old_root),
-            "newRoot": str(new_root),
-            "newRuntime": str(new_runtime),
-            "unitDir": str(units_path),
-            "previousRunnerJson": prev_runner_text,
-            "previousUnits": prev_units,
-            "entries": [],
-        }
-
-    new_root.mkdir(parents=True, exist_ok=True)
-    new_runtime.mkdir(parents=True, exist_ok=True)
-    (new_root / "run").mkdir(parents=True, exist_ok=True)
-    _save_move_journal(journal, journal_new, journal_old)
+        # Clean up a leftover reverted-only journal dir from a prior --undo so a
+        # fresh re-move doesn't treat its own reverted receipt as a collision.
+        if _is_reverted_journal_only_dir(new_root / "run"):
+            (new_root / "run" / "move-root.json").unlink(missing_ok=True)
+            try: (new_root / "run").rmdir()
+            except OSError: pass
 
     planned = []
     for name in MOVE_ROOT_DIRS:
@@ -8274,39 +8485,104 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         planned.append(("root_file", old_root / name, new_root / name))
     for name in MOVE_RUNTIME_DIRS:
         planned.append(("runtime_dir", old_root / name, new_runtime / name))
-    if browser_from.exists() or browser_to.exists():
+    if _path_exists_or_symlink(browser_from) or _path_exists_or_symlink(browser_to):
         planned.append(("browser", browser_from, browser_to))
+
+    # Preflight: refuse before moving anything if any target already exists
+    # alongside a source (never silently skip an existing target directory).
+    for kind, src, dst in planned:
+        if not (_path_exists_or_symlink(src) and _path_exists_or_symlink(dst)):
+            continue
+        if resuming and kind == "root_dir" and src.name == "run":
+            for item in src.iterdir():
+                if item.name == "move-root.json":
+                    continue
+                if _path_exists_or_symlink(dst / item.name):
+                    fail(f"move-root target already exists: {dst / item.name} (remove or move it before retrying)")
+            continue
+        fail(f"move-root target already exists: {dst} (remove or move it before retrying)")
+
+    # Prepare destination roots (using sudo -n when parent dirs are root-owned).
+    _ensure_dir_privileged(new_root, 0o711)
+    _ensure_dir_privileged(new_runtime, 0o755)
+
+    if not resuming:
+        prev_runner_text = (old_root / "runner.json").read_text() if (old_root / "runner.json").is_file() else None
+        prev_helper_text = helper_cfg_path.read_text() if helper_cfg_path.is_file() else None
+        prev_units = {}
+        if units_path.is_dir():
+            for uname in MOVE_UNIT_NAMES:
+                ufile = units_path / uname
+                if ufile.is_file():
+                    prev_units[uname] = ufile.read_text()
+        active_units = []
+        if manage_services and LINUX:
+            for uname in MOVE_UNIT_NAMES:
+                if systemctl("is-active", "--quiet", uname) is True:
+                    active_units.append(uname)
+        running_agents = [d.name for d in agent_dirs() if running(d)]
+        journal = {
+            "version": 1,
+            "status": "in_progress",
+            "startedAt": int(time.time()),
+            "oldRoot": str(old_root),
+            "newRoot": str(new_root),
+            "newRuntime": str(new_runtime),
+            "unitDir": str(units_path),
+            "helperConfigPath": str(helper_cfg_path),
+            "previousRunnerJson": prev_runner_text,
+            "previousHelperConfig": prev_helper_text,
+            "previousUnits": prev_units,
+            "activeUnits": active_units,
+            "runningAgents": running_agents,
+            "entries": [],
+        }
+
+    # Stop supervisor, door, and running agents BEFORE moving directories so
+    # nothing writes into old_root or restarts agents mid-move.
+    if manage_services and LINUX:
+        for uname in ("black4-workforce.service", "black4-door.service"):
+            if uname in (journal.get("activeUnits") or []) or uname in (journal.get("previousUnits") or {}):
+                systemctl("stop", uname)
+    for key in list(journal.get("runningAgents") or []):
+        d_old = old_root / "agents" / key
+        if d_old.is_dir():
+            stop(d_old)
+            stop_sieve(d_old)
+
+    # Save initial journal in old_root first so old_root/run can move wholesale.
+    _save_move_journal(journal, journal_old)
 
     recorded = {(e["src"], e["dst"]) for e in journal["entries"]}
     moved = []
     for kind, src, dst in planned:
-        if src.exists() and not dst.exists():
+        src_here = _path_exists_or_symlink(src)
+        dst_here = _path_exists_or_symlink(dst)
+        if src_here and not dst_here:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if (str(src), str(dst)) not in recorded:
                 journal["entries"].append({"kind": kind, "src": str(src), "dst": str(dst), "moved": False})
                 recorded.add((str(src), str(dst)))
-                _save_move_journal(journal, journal_new, journal_old)
+                _save_move_journal(journal, journal_new if (new_root / "run").is_dir() else None, journal_old)
             shutil.move(str(src), str(dst))
             for entry in journal["entries"]:
                 if entry["src"] == str(src) and entry["dst"] == str(dst):
                     entry["moved"] = True
             moved.append(str(dst))
-            _save_move_journal(journal, journal_new, journal_old)
-        elif dst.exists() and not src.exists():
+            _save_move_journal(journal, journal_new if (new_root / "run").is_dir() else None, journal_old)
+        elif dst_here and not src_here:
             if (str(src), str(dst)) in recorded:
                 for entry in journal["entries"]:
                     if entry["src"] == str(src) and entry["dst"] == str(dst):
                         entry["moved"] = True
-            elif kind == "root_dir" and src.name == "run":
-                # run/ was created above for journal; if old run/ still had files, move them in.
-                pass
-        elif kind == "root_dir" and src.name == "run" and src.exists() and dst.exists():
-            # Merge remaining files from old run/ into new run/.
-            for item in list(src.iterdir()):
-                if item.name == "move-root.json":
-                    continue
-                target_item = dst / item.name
-                if not target_item.exists():
+        elif src_here and dst_here:
+            if resuming and kind == "root_dir" and src.name == "run":
+                for item in list(src.iterdir()):
+                    if item.name == "move-root.json":
+                        continue
+                    target_item = dst / item.name
+                    if _path_exists_or_symlink(target_item):
+                        fail(f"move-root target already exists: {target_item}")
                     if (str(item), str(target_item)) not in recorded:
                         journal["entries"].append({"kind": "run_item", "src": str(item), "dst": str(target_item), "moved": False})
                         recorded.add((str(item), str(target_item)))
@@ -8317,6 +8593,20 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
                             entry["moved"] = True
                     moved.append(str(target_item))
                     _save_move_journal(journal, journal_new, journal_old)
+            else:
+                fail(f"move-root target already exists: {dst}")
+
+    (new_root / "run").mkdir(parents=True, exist_ok=True)
+    _save_move_journal(journal, journal_new, journal_old)
+
+    # Rewrite absolute symlinks in bin/ (and mcp/) from old_root -> new_runtime.
+    rewritten_links = _rewrite_runtime_symlinks(new_runtime, str(old_root), str(new_runtime))
+    broken = _broken_bin_symlinks(new_runtime)
+    if broken:
+        journal["status"] = "failed_verify"
+        journal["verifyProblems"] = [f"broken symlinks in {new_runtime / 'bin'}: {', '.join(broken)}"]
+        _save_move_journal(journal, journal_new, journal_old)
+        fail(f"move-root left broken symlink(s) in {new_runtime / 'bin'}: {', '.join(broken[:5])}")
 
     # Set directory modes: ROOT/agents 0711, accounts/run 0700, runtime 0755 read-only to agents.
     try: os.chmod(new_root, 0o711)
@@ -8342,29 +8632,85 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         rcfg["playwrightBrowsersPath"] = str(browser_to)
     write_private(new_root / "runner.json", json.dumps(rcfg, indent=2) + "\n")
 
-    # Update systemd --user units if present.
+    # Update root helper config.json if present.
+    if helper_cfg_path.is_file():
+        hcfg = read_json(helper_cfg_path, None)
+        if not isinstance(hcfg, dict):
+            fail(f"helper config unreadable: {helper_cfg_path}")
+        hcfg["rootDir"] = str(new_root)
+        hcfg["runtimeDir"] = str(new_runtime)
+        _write_helper_config(helper_cfg_path, json.dumps(hcfg, indent=2) + "\n")
+
+    # Leave a working shim at <old_root>/bin/agentctl so existing commands keep working.
+    shim = _write_agentctl_shim(old_root, new_root, new_runtime)
+    journal["shimPath"] = str(shim)
+
+    # Update systemd --user units, reload daemon, and restart services.
     for uname, prev_text in (journal.get("previousUnits") or {}).items():
         ufile = units_path / uname
         if ufile.parent.is_dir():
             ufile.write_text(_rewrite_unit_for_move(prev_text, str(old_root), str(new_root), str(new_runtime)))
+    if manage_services and LINUX and (journal.get("previousUnits") or journal.get("activeUnits")):
+        systemctl("daemon-reload")
+        for uname in ("black4-door.service", "black4-workforce.service"):
+            if uname in (journal.get("activeUnits") or []) or (uname == "black4-door.service" and uname in (journal.get("previousUnits") or {})):
+                systemctl("reset-failed", uname)
+                systemctl("restart", uname)
+
+    set_root(HOME, str(new_root), str(new_runtime))
+    if (BIN / "agentctl").is_file():
+        SELF = BIN / "agentctl"
+
+    # Restart agents that were running before the move.
+    restarted_agents = []
+    for key in list(journal.get("runningAgents") or []):
+        d_new = AGENTS / key
+        if d_new.is_dir():
+            start(d_new)
+            restarted_agents.append(key)
+
+    # Verify door /healthz and doctor health BEFORE marking status='done'.
+    if verify:
+        verify_problems = []
+        door_expected = (
+            (new_root / "door.json").is_file()
+            and ("black4-door.service" in (journal.get("activeUnits") or [])
+                 or "black4-door.service" in (journal.get("previousUnits") or {}))
+        )
+        if door_expected:
+            door_ok, door_detail = _wait_door_health(new_root / "door.json", timeout=10.0)
+            if not door_ok:
+                verify_problems.append(f"door did not answer /health ({door_detail})")
+        doc = doctor()
+        if not doc.get("healthy"):
+            verify_problems.extend(doc.get("problems") or ["doctor reported unhealthy"])
+        if verify_problems:
+            journal["status"] = "failed_verify"
+            journal["verifyProblems"] = verify_problems
+            _save_move_journal(journal, journal_new, journal_old)
+            fail("move-root verification failed: " + "; ".join(verify_problems))
 
     journal["status"] = "done"
     journal["completedAt"] = int(time.time())
+    journal.pop("verifyProblems", None)
     _save_move_journal(journal, journal_new, journal_old)
-    set_root(HOME, str(new_root), str(new_runtime))
     return {
         "ok": True,
         "oldRoot": str(old_root),
         "root": str(new_root),
         "runtime": str(new_runtime),
         "browser": str(browser_to) if browser_to.is_dir() else None,
+        "shim": str(shim),
+        "rewrittenSymlinks": len(rewritten_links),
+        "restartedAgents": restarted_agents,
         "moved": moved,
         "journal": str(journal_new),
     }
 
 
-def unmove_root(journal_path=None):
-    """Reverse move_root() by replaying its journal in reverse order."""
+def unmove_root(journal_path=None, helper_config_path=None, manage_services=True):
+    """Reverse move_root() by replaying its journal in reverse order, restoring
+    symlinks, helper config, systemd units, services, and running agents."""
     candidates = []
     if journal_path:
         candidates.append(Path(journal_path))
@@ -8384,14 +8730,41 @@ def unmove_root(journal_path=None):
 
     old_root = Path(journal["oldRoot"])
     new_root = Path(journal["newRoot"])
+    new_runtime = Path(journal["newRuntime"])
+    helper_cfg_path = _helper_config_file(helper_config_path or journal.get("helperConfigPath"))
+
+    # Stop supervisor, door, and any currently running agents before moving back.
+    if manage_services and LINUX:
+        for uname in ("black4-workforce.service", "black4-door.service"):
+            if uname in (journal.get("activeUnits") or []) or uname in (journal.get("previousUnits") or {}):
+                systemctl("stop", uname)
+    running_now = []
+    if (new_root / "agents").is_dir():
+        for d in sorted((new_root / "agents").iterdir()):
+            if d.is_dir() and running(d):
+                running_now.append(d.name)
+                stop(d)
+                stop_sieve(d)
+    to_restart = list(dict.fromkeys([*running_now, *(journal.get("runningAgents") or [])]))
+
+    # Remove shim and old_root journal copy so bin/ and old_root restore cleanly.
+    _remove_agentctl_shim(old_root)
+    (old_root / "move-root.json").unlink(missing_ok=True)
+    # Remove move-root.json from new_root/run BEFORE moving run/ back so old_root/run
+    # does not accumulate a stray journal file.
+    (new_root / "run" / "move-root.json").unlink(missing_ok=True)
+
     old_root.mkdir(parents=True, exist_ok=True)
     restored = []
     for entry in reversed(journal["entries"]):
         src, dst = Path(entry["src"]), Path(entry["dst"])
-        if dst.exists() and not src.exists():
+        if _path_exists_or_symlink(dst) and not _path_exists_or_symlink(src):
             src.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(dst), str(src))
             restored.append(str(src))
+
+    # Rewrite bin/ (and mcp/) symlinks back from new_runtime -> old_root.
+    _rewrite_runtime_symlinks(old_root, str(new_runtime), str(old_root))
 
     # Restore exact previous runner.json.
     prev_runner = journal.get("previousRunnerJson")
@@ -8401,17 +8774,49 @@ def unmove_root(journal_path=None):
         write_private(old_root / "runner.json", prev_runner)
     (new_root / "runner.json").unlink(missing_ok=True)
 
-    # Restore previous systemd --user units.
+    # Restore previous root helper config.json.
+    prev_helper = journal.get("previousHelperConfig")
+    if prev_helper is not None and helper_cfg_path.parent.is_dir():
+        _write_helper_config(helper_cfg_path, prev_helper)
+
+    # Restore previous systemd --user units, reload daemon, and restart services.
     units_path = Path(journal.get("unitDir") or (HOME / ".config" / "systemd" / "user"))
     for uname, prev_text in (journal.get("previousUnits") or {}).items():
         if units_path.is_dir():
             (units_path / uname).write_text(prev_text)
+    if manage_services and LINUX and (journal.get("previousUnits") or journal.get("activeUnits")):
+        systemctl("daemon-reload")
+        for uname in ("black4-door.service", "black4-workforce.service"):
+            if uname in (journal.get("activeUnits") or []) or (uname == "black4-door.service" and uname in (journal.get("previousUnits") or {})):
+                systemctl("reset-failed", uname)
+                systemctl("restart", uname)
 
+    global SELF
     journal["status"] = "reverted"
     journal["revertedAt"] = int(time.time())
-    _save_move_journal(journal, old_root / "run" / "move-root.json", old_root / "move-root.json")
+    # Keep reverted receipt under new_root/run (not old_root) so old_root matches pre-move state.
+    _save_move_journal(journal, new_root / "run" / "move-root.json")
     set_root(HOME, str(old_root), str(old_root))
-    return {"ok": True, "restoredRoot": str(old_root), "restored": restored}
+    if (BIN / "agentctl").is_file():
+        SELF = BIN / "agentctl"
+
+    restarted_agents = []
+    for key in to_restart:
+        d_old = AGENTS / key
+        if d_old.is_dir():
+            start(d_old)
+            restarted_agents.append(key)
+
+    door_restored = None
+    if manage_services and (old_root / "door.json").is_file() and (
+        "black4-door.service" in (journal.get("activeUnits") or [])
+        or "black4-door.service" in (journal.get("previousUnits") or {})
+    ):
+        door_restored, _ = _wait_door_health(old_root / "door.json", timeout=5.0)
+
+    return {"ok": True, "restoredRoot": str(old_root), "restored": restored,
+            "restartedAgents": restarted_agents,
+            **({} if door_restored is None else {"doorHealthy": door_restored})}
 
 
 def _parse_move_root_argv(args):

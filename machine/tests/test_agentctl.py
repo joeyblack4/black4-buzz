@@ -6927,21 +6927,43 @@ class K6OsIsolationPr1(Base):
         # Control user via sudo succeeds.
         helper.require_control_caller(cfg, euid=0, sudo_user="b4runner")
 
-        # Planted symlink inside home/ pointing at another agent's secret key is refused without touching target.
+        # Symlinks and sockets inside home/work: chown changes ownership of the link/socket
+        # itself without following it (so node_modules/.bin works and external targets are
+        # never touched), while hard links (st_nlink > 1) are refused.
         other_secret = self.home / "other-agent-key"
         other_secret.write_text("TOP_SECRET_KEY")
         agent_home = self.home / "agent-home"
-        (agent_home / "work").mkdir(parents=True)
+        (agent_home / "work" / "node_modules" / ".bin").mkdir(parents=True)
+        (agent_home / "work" / "tool").write_text("hi")
+        (agent_home / "work" / "node_modules" / ".bin" / "tool").symlink_to("../../tool")
         (agent_home / "work" / "planted").symlink_to(other_secret)
-        with self.assertRaises(helper.HelperError):
-            helper.chown_tree_nofollow(agent_home, "work/planted", os.getuid(), os.getgid())
-        with self.assertRaises(helper.HelperError):
-            helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        # Symlink in work succeeds (link itself chowned, target untouched).
+        helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        self.assertEqual(other_secret.read_text(), "TOP_SECRET_KEY")
+        # Symlink in intermediate directory traversal is still refused.
         with self.assertRaises(helper.HelperError):
             helper.open_dir_nofollow(agent_home, ["work", "planted"])
         with self.assertRaises(helper.HelperError):
             helper.validate_rel_parts("../state/key")
-        self.assertEqual(other_secret.read_text(), "TOP_SECRET_KEY")
+        # Hard link (st_nlink > 1) is refused.
+        hard_path = agent_home / "work" / "hard"
+        os.link(other_secret, hard_path)
+        with self.assertRaises(helper.HelperError) as cm:
+            helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        self.assertIn("hard-linked", str(cm.exception))
+        hard_path.unlink()
+        # _ensure_dir_fd refuses a planted symlink at work (Finding #1).
+        victim_dir = self.home / "victim-dir"
+        victim_dir.mkdir()
+        home_for_setup = self.home / "setup-home"
+        home_for_setup.mkdir()
+        (home_for_setup / "work").symlink_to(victim_dir)
+        home_fd = os.open(str(home_for_setup), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(helper.HelperError):
+                helper._ensure_dir_fd(home_fd, "work", os.getuid(), os.getgid(), 0o2770)
+        finally:
+            os.close(home_fd)
 
         # Runtime command validation: only executable inside runtimeDir is allowed.
         rt = self.home / "rt"
@@ -7029,6 +7051,13 @@ elif verb == "kill":
         secret_key = (d / "key").read_text().strip()
         oauth_tok = self.a.claude_token()
 
+        # Mock grp.getgrnam so this non-root unit test can run without creating an OS group.
+        import grp as _grp
+        orig_getgrnam = _grp.getgrnam
+        fake_gr = type("G", (), {"gr_gid": os.getgid()})()
+        _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        self.addCleanup(setattr, _grp, "getgrnam", orig_getgrnam)
+
         # 1. Normal _start() under osIsolation
         self.a.START_GRACE = 0.2
         pid = self.a.start(d)
@@ -7036,6 +7065,28 @@ elif verb == "kill":
         # Room-root prompt files are mode 0640 (readable by agent group, not writable).
         self.assertEqual((d / "instructions.md").stat().st_mode & 0o777, 0o640)
         self.assertEqual((d / "heartbeat.md").stat().st_mode & 0o777, 0o640)
+
+        # Verify write_room_readonly refuses loudly (never swallows chown errors) if group mismatches.
+        bad_gr = type("G", (), {"gr_gid": os.getgid() + 99999})()
+        _grp.getgrnam = lambda name: bad_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        orig_chown = os.chown
+        def _deny_chown(*_a, **_kw):
+            raise PermissionError(1, "Operation not permitted")
+        os.chown = _deny_chown
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.write_room_readonly(d / "instructions.md", "should fail", pubkey=d.name)
+        finally:
+            os.chown = orig_chown
+            _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+
+        # Verify running(d) treats PermissionError from os.kill(pid, 0) as alive (root/b4a-* owned pid).
+        orig_kill = os.kill
+        os.kill = lambda p, sig: (_ for _ in ()).throw(PermissionError(1, "Operation not permitted")) if (p == pid and sig == 0) else orig_kill(p, sig)
+        try:
+            self.assertEqual(self.a.running(d), pid)
+        finally:
+            os.kill = orig_kill
 
         # 2. run_acp_oneshot() under osIsolation (stdin block + JSON-RPC stream)
         self.a.use_agent_account(s)
@@ -7067,18 +7118,25 @@ elif verb == "kill":
             self.assertEqual(set(call["env"]) - self.a.AGENT_ENV_ALLOWLIST, set())
 
     def test_move_root_and_undo_with_chromium_units_and_interrupted_resume(self):
-        # Populate old root inside HOME/workforce, Chromium cache, and systemd user units.
+        # Populate old root inside HOME/workforce, Chromium cache, absolute bin/ symlinks,
+        # helper config, and systemd user units.
         old_root = self.a.ROOT
         (old_root / "accounts" / "alice@example.com" / "secrets").mkdir(parents=True)
         (old_root / "accounts" / "alice@example.com" / "secrets" / "claude").write_text("tok-123")
         (old_root / "agents" / ("a" * 64)).mkdir(parents=True)
         (old_root / "run").mkdir(parents=True, exist_ok=True)
         (old_root / "run" / "door-jti.json").write_text("{}")
+        (old_root / "vendor" / "node-test" / "bin").mkdir(parents=True, exist_ok=True)
+        write_exe(old_root / "vendor" / "node-test" / "bin" / "node", "#!/bin/sh\necho v24\n")
+        (old_root / "bin" / "node-link").symlink_to(old_root / "vendor" / "node-test" / "bin" / "node")
         (old_root / "mcp").mkdir(parents=True, exist_ok=True)
         write_exe(old_root / "mcp" / "black4", "#!/bin/sh\nexit 0\n")
-        (old_root / "door.json").write_text('{"host":"10.30.16.9","port":8410}\n')
+        (old_root / "door.json").write_text('{"host":"127.0.0.1","port":8410}\n')
         (old_root / "machine.json").write_text('{"name":"test-vm"}\n')
         (old_root / "runner.json").write_text('{"profile":"customer-vm","businessId":"biz-1"}\n')
+        helper_cfg = self.home / "helper-config.json"
+        helper_cfg_orig = json.dumps({"controlUser": "testuser", "rootDir": str(old_root), "runtimeDir": str(old_root)}, indent=2) + "\n"
+        helper_cfg.write_text(helper_cfg_orig)
         browser_src = self.home / ".cache" / "ms-playwright"
         (browser_src / "chromium-1234").mkdir(parents=True)
         (browser_src / "chromium-1234" / "chrome").write_text("bin")
@@ -7090,12 +7148,62 @@ elif verb == "kill":
         target_root = self.home / "var-lib-black4"
         target_runtime = self.home / "opt-black4-runtime"
 
-        res = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        # Finding #5: an existing target folder (even empty) must be refused, never skipped silently.
+        (target_root / "agents").mkdir(parents=True)
+        with self.assertRaises(self.a.Fail) as cm:
+            self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                             helper_config_path=helper_cfg, verify=False, manage_services=False)
+        self.assertIn("already exists", str(cm.exception))
+        self.assertTrue((old_root / "agents" / ("a" * 64)).is_dir(), "refused move must leave agents untouched")
+        (target_root / "agents").rmdir()
+
+        # Finding #4f: unhealthy doctor or dead door must fail verification and NOT write status='done'.
+        orig_doctor = self.a.doctor
+        orig_health = self.a._wait_door_health
+        self.a.doctor = lambda: {"healthy": False, "problems": ["simulated doctor failure"]}
+        self.a._wait_door_health = lambda *_a, **_kw: (False, "connection refused")
+        try:
+            with self.assertRaises(self.a.Fail) as vcm:
+                self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                 helper_config_path=helper_cfg, verify=True, manage_services=False)
+            self.assertIn("verification failed", str(vcm.exception))
+            j_fail = json.loads((target_root / "run" / "move-root.json").read_text())
+            self.assertNotEqual(j_fail.get("status"), "done")
+            self.assertEqual(j_fail.get("status"), "failed_verify")
+        finally:
+            self.a.doctor = orig_doctor
+            self.a._wait_door_health = orig_health
+
+        # Undo from failed_verify restores everything cleanly.
+        self.assertTrue(self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)["ok"])
+        self.assertTrue((old_root / "agents" / ("a" * 64)).is_dir())
+        self.assertEqual(os.readlink(old_root / "bin" / "node-link"), str(old_root / "vendor" / "node-test" / "bin" / "node"))
+
+        # Full verified move with healthy doctor + healthy door.
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        self.a._wait_door_health = lambda *_a, **_kw: (True, "HTTP 200")
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        self.addCleanup(setattr, self.a, "_wait_door_health", orig_health)
+
+        res = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                               helper_config_path=helper_cfg, verify=True, manage_services=False)
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.a.ROOT, target_root)
         self.assertEqual(self.a.RUNTIME, target_runtime)
         self.assertEqual(self.a.BIN, target_runtime / "bin")
         self.assertEqual(self.a.BLACK4_MCP, target_runtime / "mcp" / "black4")
+        # Symlinks in bin/ rewritten to target_runtime with zero broken links.
+        self.assertEqual(os.readlink(target_runtime / "bin" / "node-link"), str(target_runtime / "vendor" / "node-test" / "bin" / "node"))
+        self.assertEqual(self.a._broken_bin_symlinks(target_runtime), [])
+        # Helper config updated to new paths.
+        hcfg_after = json.loads(helper_cfg.read_text())
+        self.assertEqual(hcfg_after["rootDir"], str(target_root))
+        self.assertEqual(hcfg_after["runtimeDir"], str(target_runtime))
+        # Shim left at old_root/bin/agentctl so existing commands keep working.
+        shim = old_root / "bin" / "agentctl"
+        self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
+        self.assertIn(str(target_root), shim.read_text())
+        self.assertIn(str(target_runtime), shim.read_text())
         self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
         self.assertTrue((target_root / "run" / "door-jti.json").is_file())
         self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
@@ -7112,14 +7220,19 @@ elif verb == "kill":
         self.assertIn(f"ExecStart={target_runtime}/bin/node", updated_unit)
 
         # Idempotent second call.
-        res_again = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        res_again = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                     helper_config_path=helper_cfg, verify=True, manage_services=False)
         self.assertTrue(res_again["ok"] and res_again.get("alreadyMoved"))
 
-        # Reversal restores everything including Chromium, runner.json, and systemd unit.
-        undo = self.a.unmove_root()
+        # Reversal restores everything including symlinks, helper config, Chromium, runner.json, and systemd unit.
+        undo = self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)
         self.assertTrue(undo["ok"], undo)
         self.assertEqual(self.a.ROOT, old_root)
         self.assertEqual(self.a.RUNTIME, old_root)
+        self.assertEqual(os.readlink(old_root / "bin" / "node-link"), str(old_root / "vendor" / "node-test" / "bin" / "node"))
+        self.assertEqual(helper_cfg.read_text(), helper_cfg_orig)
+        self.assertFalse((old_root / "move-root.json").exists())
+        self.assertFalse((old_root / "run" / "move-root.json").exists())
         self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
         self.assertTrue((browser_src / "chromium-1234" / "chrome").is_file())
         self.assertEqual((unit_dir / "black4-door.service").read_text(), door_unit_orig)
@@ -7131,15 +7244,41 @@ elif verb == "kill":
         partial = {
             "version": 1, "status": "in_progress", "startedAt": 1,
             "oldRoot": str(old_root), "newRoot": str(target_root), "newRuntime": str(target_runtime),
-            "unitDir": str(unit_dir),
+            "unitDir": str(unit_dir), "helperConfigPath": str(helper_cfg),
             "previousRunnerJson": (old_root / "runner.json").read_text(),
+            "previousHelperConfig": helper_cfg_orig,
             "previousUnits": {"black4-door.service": door_unit_orig},
+            "activeUnits": [], "runningAgents": [],
             "entries": [{"kind": "root_dir", "src": str(old_root / "accounts"), "dst": str(target_root / "accounts"), "moved": True}],
         }
         (target_root / "run" / "move-root.json").write_text(json.dumps(partial))
-        resumed = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        resumed = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                   helper_config_path=helper_cfg, verify=True, manage_services=False)
         self.assertTrue(resumed["ok"], resumed)
         self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
         self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
-        self.assertTrue(self.a.unmove_root()["ok"])
+        self.assertTrue(self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)["ok"])
         self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+
+    def test_move_root_stops_running_agents_before_move_and_restarts_after(self):
+        self.a.agent_path = lambda: f"{self.a.BIN}:/usr/bin:/bin"
+        self.sign_in()
+        d = self.make_agent("claude")
+        self.a.start(d)
+        pid_before = self.a.running(d)
+        self.assertTrue(pid_before, "agent should be running before move-root")
+        orig_doctor = self.a.doctor
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        target_root = self.home / "moved-root"
+        target_runtime = self.home / "moved-runtime"
+        res = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res["ok"], res)
+        self.assertIn(d.name, res.get("restartedAgents") or [])
+        pid_after = self.a.running(target_root / "agents" / d.name)
+        self.assertTrue(pid_after and pid_after != pid_before, f"expected restarted pid, before={pid_before} after={pid_after}")
+        undo = self.a.unmove_root(manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        pid_back = self.a.running(self.a.AGENTS / d.name)
+        self.assertTrue(pid_back and pid_back != pid_after)
+        self.a.stop(self.a.AGENTS / d.name)

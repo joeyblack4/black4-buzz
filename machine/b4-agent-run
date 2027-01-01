@@ -21,9 +21,18 @@ import pwd
 import re
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
+
+ACL_XATTR_VERSION = 2
+ACL_USER_OBJ = 0x01
+ACL_USER = 0x02
+ACL_GROUP_OBJ = 0x04
+ACL_MASK = 0x10
+ACL_OTHER = 0x20
+ACL_UNDEFINED_ID = 0xFFFFFFFF
 
 CONFIG_PATH = Path("/usr/local/lib/black4/config.json")
 PUBKEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -243,59 +252,189 @@ def open_dir_nofollow(base_dir, rel_parts=()):
         raise
 
 
-def chown_tree_nofollow(base_dir, relpath, uid, gid):
+def _set_posix_acl_fd(fd, ctrl_uid, is_dir, owner_perm=7, group_perm=7):
+    """Grant the control user direct POSIX ACL access (and default ACL on dirs)
+    on an already-open fd, keeping OTHER at 0. This lets long-lived control
+    processes (like black4-door.service) access newly created agent rooms/work
+    dirs without needing supplementary group refresh, while keeping other
+    agents completely blocked."""
+    if sys.platform != "linux" or ctrl_uid is None:
+        return
+    owner_p = owner_perm & 7
+    group_p = group_perm & 7
+    ctrl_p = 7 if is_dir else ((owner_p | 6) & 7)
+    mask_p = (ctrl_p | group_p) & 7
+    header = struct.pack("=I", ACL_XATTR_VERSION)
+    entries = [
+        (ACL_USER_OBJ, owner_p, ACL_UNDEFINED_ID),
+        (ACL_USER, ctrl_p, int(ctrl_uid)),
+        (ACL_GROUP_OBJ, group_p, ACL_UNDEFINED_ID),
+        (ACL_MASK, mask_p, ACL_UNDEFINED_ID),
+        (ACL_OTHER, 0, ACL_UNDEFINED_ID),
+    ]
+    blob = header + b"".join(struct.pack("=HHI", tag, perm, ident) for tag, perm, ident in entries)
+    try:
+        os.setxattr(fd, "system.posix_acl_access", blob)
+        if is_dir:
+            def_entries = [
+                (ACL_USER_OBJ, 7, ACL_UNDEFINED_ID),
+                (ACL_USER, 7, int(ctrl_uid)),
+                (ACL_GROUP_OBJ, 7, ACL_UNDEFINED_ID),
+                (ACL_MASK, 7, ACL_UNDEFINED_ID),
+                (ACL_OTHER, 0, ACL_UNDEFINED_ID),
+            ]
+            def_blob = header + b"".join(struct.pack("=HHI", tag, perm, ident) for tag, perm, ident in def_entries)
+            os.setxattr(fd, "system.posix_acl_default", def_blob)
+    except OSError as exc:
+        raise HelperError(f"cannot set POSIX ACL on agent directory/file: {exc}") from exc
+
+
+def _open_root_dir_nofollow(root_path, uid, gid, mode):
+    """Ensure `root_path` exists as a real directory (never a symlink), open it
+    with O_DIRECTORY|O_NOFOLLOW, and apply fchown + fchmod via the open fd."""
+    p = Path(root_path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        os.makedirs(p, exist_ok=True)
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused symlink or non-directory at root: {p}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HelperError(f"refused symlink or non-directory at root: {p}") from exc
+        raise HelperError(f"cannot open root directory {p}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused non-directory at root: {p}")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _ensure_dir_fd(parent_fd, name, uid, gid, mode, acl_ctrl_uid=None):
+    """Create `name` inside `parent_fd` if missing, open it with
+    O_DIRECTORY|O_NOFOLLOW (refusing symlinks and non-directories), and apply
+    fchown/fchmod (plus optional POSIX ACL) strictly through the open fd."""
+    validate_rel_parts(name)
+    try:
+        os.mkdir(name, mode & 0o777, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HelperError(f"refused symlink or non-directory at {name!r}") from exc
+        raise HelperError(f"cannot open directory {name!r}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused non-directory at {name!r}")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        if acl_ctrl_uid is not None:
+            _set_posix_acl_fd(fd, acl_ctrl_uid, is_dir=True, owner_perm=(mode >> 6) & 7, group_perm=(mode >> 3) & 7)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
+    """Change ownership of one directory entry `name` inside `parent_fd` without
+    following symlinks. Refuses hard-linked files (st_nlink > 1) so no shared
+    inode outside the agent's room can ever be given away. Changes ownership of
+    symlinks and sockets themselves without following them."""
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except OSError as exc:
+        raise HelperError(f"chown target not found: {name!r}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            sub_fd = os.open(name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise HelperError(f"refused symlink directory: {name!r}: {exc}") from exc
+        try:
+            _chown_dir_fd(sub_fd, uid, gid, ctrl_uid=ctrl_uid)
+        finally:
+            os.close(sub_fd)
+        return
+    if st.st_nlink > 1:
+        raise HelperError(f"refused hard-linked entry (st_nlink={st.st_nlink}): {name!r}")
+    if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+        os.chown(name, uid, gid, dir_fd=parent_fd, follow_symlinks=False)
+        return
+    if stat.S_ISREG(st.st_mode):
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            ffd = os.open(name, open_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise HelperError(f"refused symlink race at {name!r}") from exc
+            raise HelperError(f"cannot open file for chown {name!r}: {exc}") from exc
+        try:
+            fst = os.fstat(ffd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise HelperError(f"refused file type change during chown: {name!r}")
+            if fst.st_nlink > 1:
+                raise HelperError(f"refused hard-linked file (st_nlink={fst.st_nlink}): {name!r}")
+            os.fchown(ffd, uid, gid)
+            if ctrl_uid is not None:
+                _set_posix_acl_fd(
+                    ffd,
+                    ctrl_uid,
+                    is_dir=False,
+                    owner_perm=(fst.st_mode >> 6) & 7,
+                    group_perm=(fst.st_mode >> 3) & 7,
+                )
+        finally:
+            os.close(ffd)
+        return
+    raise HelperError(f"refused special file at chown target: {name!r}")
+
+
+def chown_tree_nofollow(base_dir, relpath, uid, gid, ctrl_uid=None):
     """Change ownership of `base_dir/relpath` (file or directory tree) without
-    ever following symlinks. Refuses immediately if any symlink is encountered."""
+    ever following symlinks. Refuses hard links (st_nlink > 1) and changes
+    symlinks/sockets themselves without following them."""
     parts = validate_rel_parts(relpath, allow_empty=True)
     parent_parts = parts[:-1] if parts else []
     target_name = parts[-1] if parts else None
     parent_fd = open_dir_nofollow(base_dir, parent_parts)
     try:
         if target_name is None:
-            _chown_dir_fd(parent_fd, uid, gid)
+            _chown_dir_fd(parent_fd, uid, gid, ctrl_uid=ctrl_uid)
             return
-        try:
-            st = os.lstat(target_name, dir_fd=parent_fd)
-        except OSError as exc:
-            raise HelperError(f"chown target not found: {relpath!r}: {exc}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise HelperError(f"refused symlink at chown target: {relpath!r}")
-        if stat.S_ISDIR(st.st_mode):
-            flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                sub_fd = os.open(target_name, flags, dir_fd=parent_fd)
-            except OSError as exc:
-                raise HelperError(f"refused symlink directory: {relpath!r}: {exc}") from exc
-            try:
-                _chown_dir_fd(sub_fd, uid, gid)
-            finally:
-                os.close(sub_fd)
-        elif stat.S_ISREG(st.st_mode):
-            os.chown(target_name, uid, gid, dir_fd=parent_fd, follow_symlinks=False)
-        else:
-            raise HelperError(f"refused non-regular file at chown target: {relpath!r}")
+        _chown_entry(parent_fd, target_name, uid, gid, ctrl_uid=ctrl_uid)
     finally:
         os.close(parent_fd)
 
 
-def _chown_dir_fd(dfd, uid, gid):
+def _chown_dir_fd(dfd, uid, gid, ctrl_uid=None):
+    st = os.fstat(dfd)
     os.fchown(dfd, uid, gid)
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    names = os.listdir(dfd)
-    for name in names:
-        st = os.lstat(name, dir_fd=dfd)
-        if stat.S_ISLNK(st.st_mode):
-            raise HelperError(f"refused symlink inside home tree: {name!r}")
-        if stat.S_ISDIR(st.st_mode):
-            sub_fd = os.open(name, flags, dir_fd=dfd)
-            try:
-                _chown_dir_fd(sub_fd, uid, gid)
-            finally:
-                os.close(sub_fd)
-        elif stat.S_ISREG(st.st_mode):
-            os.chown(name, uid, gid, dir_fd=dfd, follow_symlinks=False)
-        else:
-            raise HelperError(f"refused special file inside home tree: {name!r}")
+    if st.st_mode & stat.S_ISGID:
+        os.fchmod(dfd, st.st_mode & 0o7777)
+    if ctrl_uid is not None:
+        _set_posix_acl_fd(
+            dfd,
+            ctrl_uid,
+            is_dir=True,
+            owner_perm=((st.st_mode >> 6) & 7) or 7,
+            group_perm=((st.st_mode >> 3) & 7) or 7,
+        )
+    for name in os.listdir(dfd):
+        _chown_entry(dfd, name, uid, gid, ctrl_uid=ctrl_uid)
 
 
 def remove_tree_nofollow(parent_dir, name):
@@ -434,25 +573,29 @@ def verb_setup(cfg, pubkey):
     if cfg["controlUser"] not in group_entry.gr_mem:
         _run_cmd(["/usr/sbin/usermod", "-aG", user, cfg["controlUser"]])
 
-    # Directory layout and permissions:
-    # ROOT (0711), ROOT/agents (0711), ROOT/agents/<key> (0750 control:group),
-    # home/ (2770 control:group), home/work (2770 agent:group), state/ (0700 control).
-    for d in (root, agents_dir):
-        d.mkdir(parents=True, exist_ok=True)
-        os.chown(d, ctrl_pw.pw_uid, ctrl_pw.pw_gid)
-        os.chmod(d, 0o711)
-    room.mkdir(exist_ok=True)
-    os.chown(room, ctrl_pw.pw_uid, gid)
-    os.chmod(room, 0o750)
-    home.mkdir(exist_ok=True)
-    os.chown(home, ctrl_pw.pw_uid, gid)
-    os.chmod(home, 0o2770)
-    work.mkdir(exist_ok=True)
-    os.chown(work, uid, gid)
-    os.chmod(work, 0o2770)
-    state.mkdir(exist_ok=True)
-    os.chown(state, ctrl_pw.pw_uid, ctrl_pw.pw_gid)
-    os.chmod(state, 0o700)
+    # Directory layout and permissions (all opened with O_DIRECTORY|O_NOFOLLOW
+    # and modified strictly via fchown/fchmod on open fds so planted symlinks
+    # can never hijack ownership):
+    # ROOT (0711), ROOT/agents (0711), ROOT/agents/<key> (2750 control:group),
+    # home/ (2770 control:group + ctrl ACL), home/work (2770 agent:group + ctrl ACL),
+    # state/ (0700 control).
+    fds = []
+    try:
+        root_fd = _open_root_dir_nofollow(root, ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o711)
+        fds.append(root_fd)
+        agents_fd = _ensure_dir_fd(root_fd, "agents", ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o711)
+        fds.append(agents_fd)
+        room_fd = _ensure_dir_fd(agents_fd, pubkey, ctrl_pw.pw_uid, gid, 0o2750)
+        fds.append(room_fd)
+        home_fd = _ensure_dir_fd(room_fd, "home", ctrl_pw.pw_uid, gid, 0o2770, acl_ctrl_uid=ctrl_pw.pw_uid)
+        fds.append(home_fd)
+        work_fd = _ensure_dir_fd(home_fd, "work", uid, gid, 0o2770, acl_ctrl_uid=ctrl_pw.pw_uid)
+        fds.append(work_fd)
+        state_fd = _ensure_dir_fd(room_fd, "state", ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o700)
+        fds.append(state_fd)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
     print(json.dumps({"ok": True, "osUser": user, "uid": uid, "gid": gid}))
 
 
@@ -570,9 +713,10 @@ def verb_chown(cfg, args):
         raise HelperError("chown requires <pubkey> <relpath>")
     pubkey = validate_pubkey(args[0])
     relpath = args[1]
+    ctrl_uid = pwd.getpwnam(cfg["controlUser"]).pw_uid
     user, uid, gid = _resolve_agent_ids(pubkey, cfg["controlUser"])
     home_dir = Path(cfg["rootDir"]) / "agents" / pubkey / "home"
-    chown_tree_nofollow(home_dir, relpath, uid, gid)
+    chown_tree_nofollow(home_dir, relpath, uid, gid, ctrl_uid=ctrl_uid)
     print(json.dumps({"ok": True, "osUser": user, "path": relpath}))
 
 

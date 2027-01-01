@@ -673,6 +673,71 @@ def verb_kill(cfg, args):
     print(json.dumps({"ok": True, "osUser": user, "signaled": signaled}))
 
 
+TEMP_CLEANUP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def _cleanup_uid_in_dir_fd(dfd, target_uid, depth=0, max_depth=4):
+    """Remove all entries owned by `target_uid` inside `dfd` without following
+    symlinks. Only descends into world-writable non-symlink subdirectories up
+    to `max_depth`."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        if st.st_uid == target_uid:
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                try:
+                    sub_fd = os.open(name, flags, dir_fd=dfd)
+                except OSError:
+                    continue
+                try:
+                    _clear_dir_fd(sub_fd)
+                finally:
+                    os.close(sub_fd)
+                try:
+                    os.rmdir(name, dir_fd=dfd)
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+        elif depth < max_depth and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o002):
+            try:
+                sub_fd = os.open(name, flags, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                _cleanup_uid_in_dir_fd(sub_fd, target_uid, depth=depth + 1, max_depth=max_depth)
+            finally:
+                os.close(sub_fd)
+
+
+def _cleanup_uid_temp_files(target_uid, ctrl_uid, roots=TEMP_CLEANUP_ROOTS):
+    """Delete any files/directories owned by `target_uid` in shared temp
+    directories (`/tmp`, `/var/tmp`, `/dev/shm`) before deleting the OS user so
+    a future agent that Linux assigns the same UID can never read them."""
+    if not isinstance(target_uid, int) or target_uid <= 0 or target_uid == ctrl_uid:
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    for root in roots:
+        try:
+            dfd = os.open(str(root), flags)
+        except OSError:
+            continue
+        try:
+            _cleanup_uid_in_dir_fd(dfd, target_uid)
+        finally:
+            os.close(dfd)
+
+
 def verb_remove(cfg, args):
     if len(args) != 1:
         raise HelperError("remove requires <pubkey>")
@@ -698,6 +763,7 @@ def verb_remove(cfg, args):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        _cleanup_uid_temp_files(uid, ctrl_uid)
     agents_dir = Path(cfg["rootDir"]) / "agents"
     if agents_dir.is_dir():
         remove_tree_nofollow(agents_dir, pubkey)

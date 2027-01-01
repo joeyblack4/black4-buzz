@@ -337,6 +337,22 @@ print('DOOR_PROBE_OK')
         run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", KEY_B])
         assert run(["getent", "passwd", USER_A], check=False).returncode != 0
 
+        # ---- 5b. remove cleans /tmp, /var/tmp, and /dev/shm files owned by the deleted agent UID ----
+        print("5b. remove cleans /tmp, /var/tmp, and /dev/shm files owned by removed agent UID")
+        tmp_tag = f"k6-uid-cleanup-{os.getpid()}"
+        tmp_paths = [f"/tmp/{tmp_tag}", f"/var/tmp/{tmp_tag}", f"/dev/shm/{tmp_tag}"]
+        run([
+            "/usr/bin/sudo", "-n", "-u", USER_A, "sh", "-c",
+            " && ".join(f"(umask 077 && echo secret > {p})" for p in tmp_paths),
+        ])
+        for p in tmp_paths:
+            assert Path(p).exists(), f"expected {p} created by {USER_A}"
+        run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", KEY_A])
+        for p in tmp_paths:
+            assert not Path(p).exists(), f"{p} must be deleted on remove so a reused UID cannot read it"
+        # Re-setup KEY_A? Not needed beyond section 5; clean KEY_B too before move-root.
+        run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", KEY_B])
+
         # ---- 6. Findings #4 & #5: move-root + --undo with real root-owned /var/lib & /opt ----
         print("6. move-root + --undo with root-owned targets, bin symlinks, helper config, shim, health gate")
         # Start a local HTTP /healthz server to emulate the door

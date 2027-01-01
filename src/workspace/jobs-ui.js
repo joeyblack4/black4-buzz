@@ -134,7 +134,8 @@ export function jobsWhyAttention(job, nowMs = Date.now()) {
     const said = jobsSanitizeLine(job.latestUpdate?.body, 80);
     return said ? `Marked as stuck. Last update: ${said}` : "Marked as stuck, waiting on something";
   }
-  if (workMissingAgent(job)) return workBriefSummary(job, 110) || "Waiting for someone to choose an agent";
+  const agentNeed = workAgentNeed(job);
+  if (agentNeed) return workBriefSummary(job, 110) || (workMissingAgent(job) ? "Waiting for someone to choose an agent" : agentNeed);
   if (job.health === "late") return `Missed its usual time. ${workResultText(job, nowMs)}`;
   return job.waitingReviews === 1 ? "A review is waiting for a decision" : `${job.waitingReviews} reviews are waiting for a decision`;
 }
@@ -537,18 +538,20 @@ function jobsScreens(React, store, helpers = {}) {
   // `live`: the newest message in this job's conversation, when the reader is in it.
   function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const needsAgent = job.status !== "done" && jobNeedsAgent(job, businessId);
-    const look = needsAgent ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
+    const rowAgent = jobAgentState(job, businessId);
+    const rowJob = rowAgent ? { ...job, agent: rowAgent } : job;
+    const look = jobLook(rowJob);
+    const hasNeed = Boolean(workAgentNeed(rowJob));
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
       key: job.id,
-      avatar: jobMark(job),
+      avatar: jobMark(rowJob),
       title: selected && restoreFocus && React.cloneElement
         ? React.cloneElement(ui.Strong(job.name), { ref: restoreFocus }) : job.name,
-      subtitle: jobsListSubtitle(job, now()),
+      subtitle: jobsListSubtitle(rowJob, now()),
       // Work that is fine only says when it last moved. A word here means something to look at.
-      meta: needsAgent || !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
+      meta: hasNeed || !workQuietHealth(rowJob) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
       chips: chips.length ? chips : undefined,
       onOpen: () => onOpen(job),
@@ -614,6 +617,7 @@ function jobsScreens(React, store, helpers = {}) {
     const place = React.useMemo(() => ({ top: talked?.top ?? 0 }), [businessId, jobId]);
     const [allThreads, setAllThreads] = React.useState(Boolean(talked?.all));
     const [busy, setBusy] = React.useState(false);
+    const [allowingWords, setAllowingWords] = React.useState(false);
     const [error, setError] = React.useState("");
     const [navFailure, setNavFailure] = React.useState(null); // { target, reason, canOpenChannel }
     const navReqRef = React.useRef(0);
@@ -645,6 +649,8 @@ function jobsScreens(React, store, helpers = {}) {
       setGraduating(false);
       setEditing(null);
       setLogging(false);
+      setAllowingWords(false);
+      setError("");
       // Words meant for one job never turn up on another.
       setLogBody("");
       setLogLinkUrl("");
@@ -1351,7 +1357,58 @@ function jobsScreens(React, store, helpers = {}) {
             : null)
       : null;
     const agentChoice = fullState.data?.agentChoice ?? null;
-    const needsAgentNow = job.status !== "done" && assignedAgent?.needs === "Needs an agent";
+    const detailJob = { ...job, agent: assignedAgent };
+    const agentNeed = workAgentNeed(detailJob);
+    const needsAgentNow = workMissingAgent(detailJob);
+    const hasAgentNeed = Boolean(agentNeed);
+    const hasCustomerWords = job.customerWords === true;
+    const canAllowCustomerWords = helpers.access?.staff === true;
+    const customerNote = typeof full?.businessNotes?.[businessId] === "string"
+      ? full.businessNotes[businessId].trim()
+      : "";
+    const waitsForBlack4Ok = agentNeed === "Needs Black 4's OK";
+    const showTopCustomerWords = waitsForBlack4Ok || (
+      hasCustomerWords && canAllowCustomerWords && !assignedAgent?.id && !["paused", "done"].includes(job.status)
+    );
+    const showSettingsCustomerWords = hasCustomerWords && !showTopCustomerWords && canAllowCustomerWords && typeof store.allowCustomerWords === "function";
+    const approveCustomerWords = async () => {
+      if (!full || typeof full.version !== "number" || allowingWords || busy) return;
+      setAllowingWords(true);
+      setError("");
+      try {
+        await store.allowCustomerWords(businessId, jobId, full.version);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't allow this job."));
+      } finally {
+        setAllowingWords(false);
+      }
+    };
+    const allowCustomerWordsButton = canAllowCustomerWords && typeof store.allowCustomerWords === "function"
+      ? h(ui.Button, {
+          size: "sm",
+          variant: showTopCustomerWords ? "prominent" : "outline",
+          loading: allowingWords,
+          disabled: busy || !full || typeof full.version !== "number",
+          onClick: () => void approveCustomerWords(),
+        }, "I've read it, allow")
+      : undefined;
+    const customerWordsBlock = showTopCustomerWords
+      ? h(ui.Stack, { gap: 2 },
+          h(ui.Callout, {
+            tone: "attention",
+            title: "A customer changed this job",
+            detail: "Black 4's agents won't run it until someone at Black 4 has read it.",
+            action: allowCustomerWordsButton,
+          }),
+          full?.instructions
+            ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
+            : fullState.loading
+              ? h(ui.Skeleton, { layout: "item" })
+              : null,
+          customerNote
+            ? h(ui.ContextBox, { label: "Note for this business" }, ui.Paragraph(customerNote))
+            : null)
+      : null;
     const agentScope = `${businessId}|${jobId}`;
     const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
     const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
@@ -1370,7 +1427,7 @@ function jobsScreens(React, store, helpers = {}) {
           disabled: busy,
         })
       : null;
-    const statusLook = jobLook({ ...job, agent: assignedAgent });
+    const statusLook = jobLook(detailJob);
     const briefContent = h(ui.Stack, { gap: 4 },
       canLog && linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -1412,6 +1469,7 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
+      customerWordsBlock,
       needsAgentNow ? jobAgentPanel : null,
       approvalRow,
       !needsAgentNow ? jobAgentPanel : null,
@@ -1424,7 +1482,7 @@ function jobsScreens(React, store, helpers = {}) {
       }) : null,
       recurringStatus ? h(ui.Stack, { gap: 2 },
         h(ui.FactList, { label: "When it runs", items: [recurringStatus.lastFinished, recurringStatus.nextRun].map(fact => ({
-          label: needsAgentNow && fact.title === "Next run" ? "Schedule" : fact.title, value: fact.value, note: fact.description,
+          label: hasAgentNeed && fact.title === "Next run" ? "Schedule" : fact.title, value: fact.value, note: fact.description,
           chip: fact.alert ? { label: "It failed", tone: "amber" } : undefined,
         })) }),
         runBars.length > 1 ? h(ui.RunStrip, { label: jobRunsLine(runBars), items: runBars, value: pickedRun?.id ?? null,
@@ -1537,7 +1595,7 @@ function jobsScreens(React, store, helpers = {}) {
               onOpen: () => openTab("jobs", { businessId, params: { job: other.id } }),
             }))))
         : null,
-      full && (sendToSection || runner || skills.length || full.instructions)
+      full && (sendToSection || runner || skills.length || full.instructions || customerNote || showSettingsCustomerWords)
         ? h(ui.Disclosure, { title: "Settings", glyph: "settings" },
             h(ui.Stack, { gap: 4 },
               runner ? h(ui.ListGroup, { label: "Who does it" },
@@ -1550,7 +1608,21 @@ function jobsScreens(React, store, helpers = {}) {
                   title: skill.name,
                   trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
                 })))) : null,
-              full.instructions && !nothingYet ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
+              full.instructions && (!nothingYet || showSettingsCustomerWords) && !showTopCustomerWords
+                ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
+                : null,
+              customerNote && !showTopCustomerWords
+                ? h(ui.ContextBox, { label: "Note for this business" }, ui.Paragraph(customerNote))
+                : null,
+              showSettingsCustomerWords
+                ? h(ui.Stack, { gap: 2 },
+                    ui.Caption(customerNote && full.instructions
+                      ? "A customer changed this job. Read the instructions and note above before allowing Black 4's agents to run it."
+                      : customerNote
+                        ? "A customer changed this job. Read the note above before allowing Black 4's agents to run it."
+                        : "A customer changed this job. Read the instructions above before allowing Black 4's agents to run it."),
+                    h(ui.Actions, null, allowCustomerWordsButton))
+                : null))
         : null);
 
     return h(ui.Subview, { header }, leaveWarning,

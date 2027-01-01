@@ -21321,7 +21321,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     : Promise.resolve(null);
 
   /** Add a new idea to the bottom of the business's backlog (title + businessId are enough). */
-  async function createIdea(businessId, { name, why = null, summary = null, instructions = null, goalPaths = [], kind = "project" } = {}) {
+  async function createIdea(businessId, { name = "", why = null, summary = null, instructions = null, goalPaths = [], kind = "project" } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
@@ -21361,7 +21361,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
    * an edit of an active job, saves any form edits while still an idea, then starts via
    * `assign_owner({ start: true })` when an agent is chosen (inspecting `results[0]` and surfacing
    * its `reason` on refusal) or `update_standing_work({ status: "active" })` when starting alone. */
-  async function startIdea(businessId, ideaId, { expectedVersion = null, kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = null, approval = "review" } = {}) {
+  async function startIdea(businessId, ideaId, { expectedVersion = null, kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = undefined, approval = "review" } = {}) {
     const reread = () => Promise.all([
       loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
       loadGoals(businessId, { force: true, after: true }).catch(() => {}),
@@ -21413,7 +21413,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         businessId,
         jobIds: [ideaId],
         agent: chosenAgent,
-        expectedAgent: expectedAgentId ?? currentAgent ?? null,
+        expectedAgent: expectedAgentId !== undefined ? expectedAgentId : currentAgent,
         start: true,
       });
       const row = Array.isArray(answer?.results)
@@ -21421,15 +21421,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         : null;
       const [, , refreshed] = await reread();
       if (!row) {
-        const err = new Error("Couldn't confirm starting this idea. Refresh and try again.");
-        if (savedVersion !== null) err.savedVersion = savedVersion;
-        throw err;
+        throw Object.assign(new Error("Couldn't confirm starting this idea. Refresh and try again."), savedVersion !== null ? { savedVersion } : {});
       }
       if (row.status === "refused" || (Number(answer?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
         const reason = typeof row.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
-        const err = new Error(reason);
-        if (savedVersion !== null) err.savedVersion = savedVersion;
-        throw err;
+        throw Object.assign(new Error(reason), savedVersion !== null ? { savedVersion } : {});
       }
       agentResult = row;
       started = refreshed?.job ?? { ...started, status: "active" };
@@ -24342,7 +24338,7 @@ export function ideasScreens(React, store, helpers = {}) {
           endsAt: recurring && schedule.ends ? jobEndsAt(schedule.ends) : null,
           goalPaths: goal ? [goal] : [],
           agentId: choice?.mayAssign ? (agentId || null) : undefined,
-          expectedAgentId: openedAgentRef.current ?? (assigned?.id ?? null),
+          expectedAgentId: openedAgentRef.current !== undefined ? openedAgentRef.current : (assigned?.id ?? null),
           approval: recurring && helpers.access?.manage && !asks ? "auto" : "review",
         });
         onStarted?.(result?.job ?? { id: idea.id });
@@ -26725,7 +26721,7 @@ function jobsScreens(React, store, helpers = {}) {
         canCreate ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation")) : null));
   }
 
-  function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
+  function JobsView({ businessId, jobState = null, params = /** @type {any} */ ({}), session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();

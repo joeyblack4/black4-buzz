@@ -175,7 +175,7 @@ export function ideasScreens(React, store, helpers = {}) {
           endsAt: recurring && schedule.ends ? jobEndsAt(schedule.ends) : null,
           goalPaths: goal ? [goal] : [],
           agentId: choice?.mayAssign ? (agentId || null) : undefined,
-          expectedAgentId: openedAgentRef.current ?? (assigned?.id ?? null),
+          expectedAgentId: openedAgentRef.current !== undefined ? openedAgentRef.current : (assigned?.id ?? null),
           approval: recurring && helpers.access?.manage && !asks ? "auto" : "review",
         });
         onStarted?.(result?.job ?? { id: idea.id });

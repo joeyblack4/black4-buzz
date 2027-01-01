@@ -1831,7 +1831,7 @@ function jobsScreens(React, store, helpers = {}) {
         canCreate ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation")) : null));
   }
 
-  function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
+  function JobsView({ businessId, jobState = null, params = /** @type {any} */ ({}), session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();

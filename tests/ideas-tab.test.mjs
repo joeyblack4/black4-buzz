@@ -521,6 +521,16 @@ test("startIdea with an agent refuses cleanly on person-required or agent refusa
     },
   );
 
+  // 2b. Explicit expectedAgentId: null is preserved even when someone else concurrently assigned an agent
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3, businessAgents: { [BIZ]: { id: "ag2", name: "Relay" } } });
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, agentId: "ag1", expectedAgentId: null }),
+    () => true,
+  );
+  const preserveNullCall = calls.find((c) => c.name === "assign_owner");
+  assert.equal(preserveNullCall.args.expectedAgent, null, "explicit expectedAgentId: null must not fall back to a concurrently assigned agent");
+
   // 3. Start NEVER clears an existing planned agent (even if someone tries agentId: null or races with another person's Start)
   calls.length = 0;
   currentJob = sampleIdea({ id: "sw_idea01", version: 3, businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } });

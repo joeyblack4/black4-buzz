@@ -8,6 +8,9 @@ function contextScreens(React, store, helpers = {}) {
   const ContextSourceView = typeof contextSourceScreens === "function"
     ? contextSourceScreens(React, store).ContextSourceView
     : null;
+  const ContextPhotosView = typeof contextPhotosScreens === "function"
+    ? contextPhotosScreens(React, store).ContextPhotosView
+    : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
@@ -1338,6 +1341,7 @@ function contextScreens(React, store, helpers = {}) {
     const [lastSave, setLastSave] = React.useState(null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
+    const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -1360,12 +1364,13 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); setPhotosOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setSourceOpen(true); setCreating(false); }
-      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); }
+      if (initialMode === "source") { setSourceOpen(true); setCreating(false); setPhotosOpen(false); }
+      else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
     }, [initialMode, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -1388,6 +1393,9 @@ function contextScreens(React, store, helpers = {}) {
         if (!active || !initialDocRef) return;
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
+        setSourceOpen(false);
+        setCreating(false);
+        setPhotosOpen(false);
         setSelectedPath(found.path);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
@@ -1428,6 +1436,7 @@ function contextScreens(React, store, helpers = {}) {
         setSelectedPath(null);
         setSourceOpen(false);
         setCreating(false);
+        setPhotosOpen(false);
       });
     };
 
@@ -1435,19 +1444,29 @@ function contextScreens(React, store, helpers = {}) {
     const openSource = () => {
       guardUnsaved("linking a folder", () => {
         setCreating(false);
+        setPhotosOpen(false);
         setSourceOpen(true);
+      });
+    };
+    const openPhotos = () => {
+      guardUnsaved("opening Photos", () => {
+        setCreating(false);
+        setSourceOpen(false);
+        setPhotosOpen(true);
       });
     };
     const openCreate = () => {
       if (!canEdit) return;
       guardUnsaved("starting a new document", () => {
         setSourceOpen(false);
+        setPhotosOpen(false);
         setCreating(true);
       });
     };
     const handleDocSaved = (saved) => {
       const savedPath = saved?.path ?? null;
       setCreating(false);
+      setPhotosOpen(false);
       setEditingDoc(false);
       setLeaveWarning(null);
       if (savedPath) {
@@ -1501,9 +1520,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setPhotosOpen(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && !creating && !photosOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -1549,17 +1568,25 @@ function contextScreens(React, store, helpers = {}) {
           leaveWarning,
           onDismissLeaveWarning: () => setLeaveWarning(null),
         })
-      : sourceOpen && ContextSourceView
-      ? h(ContextSourceView, {
-          key: `source:${businessId}`,
+      : photosOpen && ContextPhotosView
+      ? h(ContextPhotosView, {
+          key: `photos:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: sourcePermissions,
-          onBack: () => setSourceOpen(false),
+          onBack: () => setPhotosOpen(false),
           openExternal,
-          onCopyLink,
         })
-      : selectedPath
+      : sourceOpen && ContextSourceView
+        ? h(ContextSourceView, {
+            key: `source:${businessId}`,
+            businessId,
+            businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            permissions: sourcePermissions,
+            onBack: () => setSourceOpen(false),
+            openExternal,
+            onCopyLink,
+          })
+        : selectedPath
         ? h(ContextDocView, {
             key: `doc:${businessId}:${selectedPath}`,
             businessId,
@@ -1596,13 +1623,14 @@ function contextScreens(React, store, helpers = {}) {
       canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
+        ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
         ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
       ] }));
     if (compact) {
-      if (creating || sourceOpen || selectedPath) return detailNode(true);
+      if (creating || photosOpen || sourceOpen || selectedPath) return detailNode(true);
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -1620,7 +1648,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || sourceOpen || selectedPath),
+      showing: Boolean(creating || photosOpen || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed

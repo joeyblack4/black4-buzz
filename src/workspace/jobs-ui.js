@@ -1158,6 +1158,7 @@ function jobsScreens(React, store, helpers = {}) {
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
     const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
     const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverSelectedId = approver ? jobApproverSelectedId(approver, approverPeople) : "";
     const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
     const saveApprover = async (next) => {
       const value = String(next ?? "").trim();
@@ -1177,7 +1178,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (value === "?") { setApproverTyping(true); return; }
       setApproverTyping(false);
       setApproverDraft("");
-      if (value === approver?.id) return;
+      if (value === approverSelectedId) return;
       void saveApprover(value);
     };
     const approverChip = !approver ? undefined
@@ -1191,13 +1192,13 @@ function jobsScreens(React, store, helpers = {}) {
     const approverFact = approver ? {
       label: "Who approves",
       value: maySetApprover
-        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
-        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approverSelectedId, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || (needsApprover ? "Needs an approver" : approver.kind === "team" ? "Named team" : "Named person")),
       chip: approverChip,
       more: maySetApprover && (approverTyping || approverError)
         ? h(ui.Stack, { gap: 2 },
             approverTyping ? h(ui.Actions, null,
-              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person: name or email", "aria-label": "Approver name or email",
                 onChange: (event) => setApproverDraft(event.target.value),
                 onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
               h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),

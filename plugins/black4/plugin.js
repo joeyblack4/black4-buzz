@@ -23127,6 +23127,44 @@ export function jobApprover(job, businessId) {
   return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
 }
 
+/** Approvable people from `get_business_access`, deduped by `personId` (`who.person.id`) so a person with two sign-ins appears once. */
+function jobApproverPeople(peopleData) {
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const byPerson = new Map();
+  for (const m of memberships) {
+    if (m?.status !== "active" || !m.workosUserId || m.roleSlug === "business-viewer") continue;
+    if (m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) continue;
+    const id = String(m.workosUserId).trim();
+    if (!id) continue;
+    const personId = typeof m.personId === "string" && m.personId.trim() ? m.personId.trim() : "";
+    const key = personId || id;
+    const name = String(m.name ?? "").trim();
+    const email = String(m.email ?? "").trim();
+    const prev = byPerson.get(key);
+    if (!prev || (!prev.hasName && name)) {
+      byPerson.set(key, {
+        id,
+        personId,
+        hasName: Boolean(name),
+        label: name || email || id,
+        detail: name && email ? email : undefined,
+      });
+    }
+  }
+  return [...byPerson.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** The option id in `jobApproverOptions` matching `approver`.
+ * The server returns `who.person.id` (`acct_…`) for a named person while `assign_owner` takes a `workosUserId` (`user_…`). */
+export function jobApproverSelectedId(approver, peopleData = null) {
+  if (!approver) return "";
+  if (approver.kind === "person" && approver.id) {
+    const match = jobApproverPeople(peopleData).find((person) => person.personId === approver.id || person.id === approver.id);
+    if (match) return match.id;
+  }
+  return approver.id;
+}
+
 /** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
 export function jobApproverOptions(approver, peopleData = null) {
   const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
@@ -23145,28 +23183,21 @@ export function jobApproverOptions(approver, peopleData = null) {
       detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
     });
   }
-  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
-  const people = memberships
-    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
-    .map((m) => ({
-      id: String(m.workosUserId),
-      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
-      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
-    }))
-    .sort((a, b) => a.label.localeCompare(b.label));
+  const people = jobApproverPeople(peopleData);
   for (const person of people) {
     if (seen.has(person.id)) continue;
     seen.add(person.id);
-    options.push(person);
+    options.push({ id: person.id, label: person.label, detail: person.detail });
   }
   if (approver && approver.kind !== "anyone" && approver.id) {
-    const existing = options.find((opt) => opt.id === approver.id);
+    const selectedId = jobApproverSelectedId(approver, peopleData);
+    const existing = options.find((opt) => opt.id === selectedId);
     if (existing) {
       if (approver.can === false) existing.detail = "Needs an approver";
     } else {
       options.splice(1, 0, {
         id: approver.id,
-        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        label: approver.name || (approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Named team" : "Named person"),
         detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
       });
     }
@@ -24570,6 +24601,7 @@ function jobsScreens(React, store, helpers = {}) {
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
     const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
     const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverSelectedId = approver ? jobApproverSelectedId(approver, approverPeople) : "";
     const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
     const saveApprover = async (next) => {
       const value = String(next ?? "").trim();
@@ -24589,7 +24621,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (value === "?") { setApproverTyping(true); return; }
       setApproverTyping(false);
       setApproverDraft("");
-      if (value === approver?.id) return;
+      if (value === approverSelectedId) return;
       void saveApprover(value);
     };
     const approverChip = !approver ? undefined
@@ -24603,13 +24635,13 @@ function jobsScreens(React, store, helpers = {}) {
     const approverFact = approver ? {
       label: "Who approves",
       value: maySetApprover
-        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
-        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approverSelectedId, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || (needsApprover ? "Needs an approver" : approver.kind === "team" ? "Named team" : "Named person")),
       chip: approverChip,
       more: maySetApprover && (approverTyping || approverError)
         ? h(ui.Stack, { gap: 2 },
             approverTyping ? h(ui.Actions, null,
-              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person: name or email", "aria-label": "Approver name or email",
                 onChange: (event) => setApproverDraft(event.target.value),
                 onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
               h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),

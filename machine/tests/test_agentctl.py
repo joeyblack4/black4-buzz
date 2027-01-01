@@ -7365,8 +7365,13 @@ elif verb == "kill":
         new_slug = self.a._project_slug(new_work)
         old_gsess = self.a._grok_session_dir_name(old_work)
         new_gsess = self.a._grok_session_dir_name(new_work)
+        old_gws = self.a._grok_workspace_name(old_work)
+        new_gws = self.a._grok_workspace_name(new_work)
+        # Verify BLAKE3 workspace naming matches real Grok 1.0.70 vectors.
+        self.assertEqual(self.a._grok_workspace_name("/tmp/k6grok/old/agents/x/work"), "work-b121bc10")
+        self.assertEqual(self.a._grok_workspace_name("/tmp/k6grok/new/agents/x/work"), "work-ea1b3f45")
 
-        # Seed per-work-path memory/sessions for Claude, Qwen, and Grok.
+        # Seed per-work-path memory/sessions for Claude, Qwen, and Grok (using real Grok work-<8hex> BLAKE3 name).
         homes = old_root / "accounts" / OWNER / "homes"
         (homes / "claude" / "projects" / old_slug / "memory").mkdir(parents=True, exist_ok=True)
         (homes / "claude" / "projects" / old_slug / "memory" / "fact.md").write_text("claude-mem")
@@ -7374,8 +7379,8 @@ elif verb == "kill":
         (homes / "qwen" / "projects" / old_slug / "memory" / "fact.md").write_text("qwen-mem")
         (homes / "grok" / "sessions" / old_gsess).mkdir(parents=True, exist_ok=True)
         (homes / "grok" / "sessions" / old_gsess / "c1.jsonl").write_text("grok-sess")
-        (homes / "grok" / "memory-v2" / "workspaces" / old_slug).mkdir(parents=True, exist_ok=True)
-        (homes / "grok" / "memory-v2" / "workspaces" / old_slug / "w.md").write_text("grok-ws")
+        (homes / "grok" / "memory-v2" / "workspaces" / old_gws).mkdir(parents=True, exist_ok=True)
+        (homes / "grok" / "memory-v2" / "workspaces" / old_gws / "w.md").write_text("grok-ws")
 
         # 1. move-root --check reports .venv without modifying anything.
         chk = self.a.move_root_check()
@@ -7392,8 +7397,9 @@ elif verb == "kill":
         self.assertEqual((new_homes / "claude" / "projects" / new_slug / "memory" / "fact.md").read_text(), "claude-mem")
         self.assertEqual((new_homes / "qwen" / "projects" / new_slug / "memory" / "fact.md").read_text(), "qwen-mem")
         self.assertEqual((new_homes / "grok" / "sessions" / new_gsess / "c1.jsonl").read_text(), "grok-sess")
-        self.assertEqual((new_homes / "grok" / "memory-v2" / "workspaces" / new_slug / "w.md").read_text(), "grok-ws")
+        self.assertEqual((new_homes / "grok" / "memory-v2" / "workspaces" / new_gws / "w.md").read_text(), "grok-ws")
         self.assertFalse((new_homes / "claude" / "projects" / old_slug).exists())
+        self.assertFalse((new_homes / "grok" / "memory-v2" / "workspaces" / old_gws).exists())
 
         # 3. Buzz handle() requests keep AGENTS at 0711 when osIsolation is enabled.
         rcfg = json.loads((target_root / "runner.json").read_text())
@@ -7403,22 +7409,33 @@ elif verb == "kill":
         self.assertTrue(self.a.handle({"op": "list"})["ok"])
         self.assertEqual(os.stat(self.a.AGENTS).st_mode & 0o777, 0o711, "handle() must never close AGENTS to 0700 under osIsolation")
 
-        # 4. move-root --undo refuses while any agent is in an isolated room, naming it.
+        # 4. move-root --undo refuses while any agent has the explicit .b4-isolated marker, naming it;
+        #    an agent's own un-marked `home/` folder does NOT block --undo even with osIsolation on.
         (target_root / "agents" / d.name / "home").mkdir(exist_ok=True)
         (target_root / "agents" / d.name / ".b4-isolated").write_text(json.dumps({"version": 1, "pubkey": d.name}))
         with self.assertRaises(self.a.Fail) as ucm:
             self.a.unmove_root(manage_services=False)
         self.assertIn(d.name[:12], str(ucm.exception))
         (target_root / "agents" / d.name / ".b4-isolated").unlink()
-        (target_root / "agents" / d.name / "home").rmdir()
-        rcfg["osIsolation"] = False
-        (target_root / "runner.json").write_text(json.dumps(rcfg))
 
-        # 5. move-root --undo renames all 4 memory/session folders back to old_slug / old_gsess.
+        # Also verify memory learned AFTER move-root (for an agent with none before) comes back on --undo.
+        d2 = self.make_agent("claude")
+        d2_new_slug = self.a._project_slug(target_root / "agents" / d2.name / "work")
+        d2_old_slug = self.a._project_slug(old_root / "agents" / d2.name / "work")
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory" / "later.md").write_text("learned-after")
+
+        # 5. move-root --undo succeeds despite d's own `home/` folder, renames all 5 memory/session folders back,
+        #    and a leftover systemd.log beside the reverted receipt does not block a fresh move-root.
         undo = self.a.unmove_root(manage_services=False)
         self.assertTrue(undo["ok"], undo)
         self.assertEqual((homes / "claude" / "projects" / old_slug / "memory" / "fact.md").read_text(), "claude-mem")
+        self.assertEqual((homes / "claude" / "projects" / d2_old_slug / "memory" / "later.md").read_text(), "learned-after")
         self.assertEqual((homes / "qwen" / "projects" / old_slug / "memory" / "fact.md").read_text(), "qwen-mem")
         self.assertEqual((homes / "grok" / "sessions" / old_gsess / "c1.jsonl").read_text(), "grok-sess")
-        self.assertEqual((homes / "grok" / "memory-v2" / "workspaces" / old_slug / "w.md").read_text(), "grok-ws")
+        self.assertEqual((homes / "grok" / "memory-v2" / "workspaces" / old_gws / "w.md").read_text(), "grok-ws")
         self.assertFalse((homes / "claude" / "projects" / new_slug).exists())
+        (target_root / "run" / "systemd.log").write_text("systemd line\n")
+        res_again = self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+        self.assertTrue(res_again["ok"], res_again)
+        self.assertTrue(self.a.unmove_root(manage_services=False)["ok"])

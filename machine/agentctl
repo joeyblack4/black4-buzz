@@ -8453,13 +8453,19 @@ def _wait_door_health(door_json_path, timeout=10.0):
     return False, last_err
 
 
+REVERTED_RUN_LEFTOVERS = frozenset({"move-root.json", "systemd.log"})
+
+
 def _is_reverted_journal_only_dir(run_dir):
     if not run_dir.is_dir():
         return False
     items = list(run_dir.iterdir())
-    if len(items) != 1 or items[0].name != "move-root.json":
+    if not items or not all(p.name in REVERTED_RUN_LEFTOVERS and p.is_file() and not p.is_symlink() for p in items):
         return False
-    j = read_json(items[0], None)
+    jpath = run_dir / "move-root.json"
+    if not jpath.is_file():
+        return False
+    j = read_json(jpath, None)
     return isinstance(j, dict) and j.get("status") == "reverted"
 
 
@@ -8539,78 +8545,109 @@ def _scan_path_sensitive_dirs(base_dir, scan_entries):
     return sorted(set(found))
 
 
-def _rename_move_root_agent_memories(old_root, new_root, journal):
+_BLAKE3_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_BLAKE3_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+_BLAKE3_MIX = ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15), (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))
+
+
+def _blake3_short(data):
+    """Single-chunk BLAKE3 (up to 1024 bytes), stdlib-only, matching Grok 1.0.70's
+    workspace folder hashing (`<basename>-<first 8 hex of BLAKE3(path)>`)."""
+    if len(data) > 1024:
+        raise ValueError("BLAKE3 path exceeds single-chunk 1024-byte limit")
+    mask, cv = 0xFFFFFFFF, list(_BLAKE3_IV)
+    rot = lambda x, n: ((x >> n) | (x << (32 - n))) & mask
+    blocks = [data[i:i + 64] for i in range(0, len(data), 64)] or [b""]
+    for i, block in enumerate(blocks):
+        flags = (1 if i == 0 else 0) | (2 | 8 if i == len(blocks) - 1 else 0)
+        m = [int.from_bytes(block.ljust(64, b"\0")[j:j + 4], "little") for j in range(0, 64, 4)]
+        v = cv + list(_BLAKE3_IV[:4]) + [0, 0, len(block), flags]
+        for _ in range(7):
+            for k, (a, b, c, d) in enumerate(_BLAKE3_MIX):
+                for word, r1, r2 in ((m[2 * k], 16, 12), (m[2 * k + 1], 8, 7)):
+                    v[a] = (v[a] + v[b] + word) & mask; v[d] = rot(v[d] ^ v[a], r1)
+                    v[c] = (v[c] + v[d]) & mask; v[b] = rot(v[b] ^ v[c], r2)
+            m = [m[p] for p in _BLAKE3_PERM]
+        cv = [v[j] ^ v[j + 8] for j in range(8)]
+    return b"".join(x.to_bytes(4, "little") for x in cv).hex()
+
+
+def _grok_workspace_name(work_path):
+    """Grok 1.0.70 names a workspace memory folder `<basename>-<first 8 hex of BLAKE3(path)>`."""
+    p = str(work_path)
+    return f"{p.rstrip('/').rsplit('/', 1)[-1]}-{_blake3_short(p.encode('utf-8'))[:8]}"
+
+
+def _rename_agent_work_memories(from_root, to_root, live_root):
     """Rename per-work-path harness memory/session folders under
-    `<new_root>/accounts/*/homes/` so Claude, Qwen, and Grok keep their memory
-    and sessions when `move-root` changes `<old_root>/agents/<pk>/work` to
-    `<new_root>/agents/<pk>/work`. Records every rename in
-    `journal['renamedMemories']` so `move-root --undo` reverses them cleanly."""
-    agents_dir = new_root / "agents"
-    accounts_dir = new_root / "accounts"
+    `<live_root>/accounts/*/homes/` from `<from_root>/agents/<pk>/work` to
+    `<to_root>/agents/<pk>/work` for every agent in `<live_root>/agents/`.
+    Computed directly per agent (never trusting only a journal list) so both
+    interrupted `move-root` retries and memories learned after `move-root`
+    reverse cleanly on `move-root --undo`."""
+    agents_dir = live_root / "agents"
+    accounts_dir = live_root / "accounts"
     if not agents_dir.is_dir() or not accounts_dir.is_dir():
         return []
-    journal.setdefault("renamedMemories", [])
-    recorded = {(e["src"], e["dst"]) for e in journal["renamedMemories"]}
     renamed = []
     for d in sorted(agents_dir.iterdir()):
         if not d.is_dir() or not HEX64.match(d.name):
             continue
         pk = d.name
-        old_work = old_root / "agents" / pk / "work"
-        new_work = new_root / "agents" / pk / "work"
-        old_slug = _project_slug(old_work)
-        new_slug = _project_slug(new_work)
-        old_sess = _grok_session_dir_name(old_work)
-        new_sess = _grok_session_dir_name(new_work)
+        from_work = from_root / "agents" / pk / "work"
+        to_work = to_root / "agents" / pk / "work"
+        from_slug = _project_slug(from_work)
+        to_slug = _project_slug(to_work)
+        from_sess = _grok_session_dir_name(from_work)
+        to_sess = _grok_session_dir_name(to_work)
+        from_gws = _grok_workspace_name(from_work)
+        to_gws = _grok_workspace_name(to_work)
         for acct_dir in sorted(accounts_dir.iterdir()):
             homes_dir = acct_dir / "homes"
             if not homes_dir.is_dir() or homes_dir.is_symlink():
                 continue
             pairs = [
-                (homes_dir / "claude" / "projects" / old_slug, homes_dir / "claude" / "projects" / new_slug),
-                (homes_dir / "claude-key" / "projects" / old_slug, homes_dir / "claude-key" / "projects" / new_slug),
-                (homes_dir / "qwen" / "projects" / old_slug, homes_dir / "qwen" / "projects" / new_slug),
-                (homes_dir / "qwen-key" / "projects" / old_slug, homes_dir / "qwen-key" / "projects" / new_slug),
-                (homes_dir / "grok" / "sessions" / old_sess, homes_dir / "grok" / "sessions" / new_sess),
-                (homes_dir / "grok-key" / "sessions" / old_sess, homes_dir / "grok-key" / "sessions" / new_sess),
-                (homes_dir / "grok" / "memory-v2" / "workspaces" / old_slug, homes_dir / "grok" / "memory-v2" / "workspaces" / new_slug),
-                (homes_dir / "grok-key" / "memory-v2" / "workspaces" / old_slug, homes_dir / "grok-key" / "memory-v2" / "workspaces" / new_slug),
-                (homes_dir / "grok" / "memory-v2" / "workspaces" / old_sess, homes_dir / "grok" / "memory-v2" / "workspaces" / new_sess),
-                (homes_dir / "grok-key" / "memory-v2" / "workspaces" / old_sess, homes_dir / "grok-key" / "memory-v2" / "workspaces" / new_sess),
+                (homes_dir / "claude" / "projects" / from_slug, homes_dir / "claude" / "projects" / to_slug),
+                (homes_dir / "claude-key" / "projects" / from_slug, homes_dir / "claude-key" / "projects" / to_slug),
+                (homes_dir / "qwen" / "projects" / from_slug, homes_dir / "qwen" / "projects" / to_slug),
+                (homes_dir / "qwen-key" / "projects" / from_slug, homes_dir / "qwen-key" / "projects" / to_slug),
+                (homes_dir / "grok" / "sessions" / from_sess, homes_dir / "grok" / "sessions" / to_sess),
+                (homes_dir / "grok-key" / "sessions" / from_sess, homes_dir / "grok-key" / "sessions" / to_sess),
+                (homes_dir / "grok" / "memory-v2" / "workspaces" / from_gws, homes_dir / "grok" / "memory-v2" / "workspaces" / to_gws),
+                (homes_dir / "grok-key" / "memory-v2" / "workspaces" / from_gws, homes_dir / "grok-key" / "memory-v2" / "workspaces" / to_gws),
+                (homes_dir / "grok" / "memory-v2" / "workspaces" / from_slug, homes_dir / "grok" / "memory-v2" / "workspaces" / to_slug),
+                (homes_dir / "grok-key" / "memory-v2" / "workspaces" / from_slug, homes_dir / "grok-key" / "memory-v2" / "workspaces" / to_slug),
+                (homes_dir / "grok" / "memory-v2" / "workspaces" / from_sess, homes_dir / "grok" / "memory-v2" / "workspaces" / to_sess),
+                (homes_dir / "grok-key" / "memory-v2" / "workspaces" / from_sess, homes_dir / "grok-key" / "memory-v2" / "workspaces" / to_sess),
             ]
             for src, dst in pairs:
                 if src == dst:
                     continue
                 if src.is_dir() and not src.is_symlink() and not _path_exists_or_symlink(dst):
                     shutil.move(str(src), str(dst))
-                    if (str(src), str(dst)) not in recorded:
-                        journal["renamedMemories"].append({"src": str(src), "dst": str(dst)})
-                        recorded.add((str(src), str(dst)))
                     renamed.append({"src": str(src), "dst": str(dst)})
     return renamed
 
 
-def _restore_move_root_agent_memories(journal):
-    """Reverse `_rename_move_root_agent_memories` before moving `accounts/` back."""
-    restored = []
-    for entry in reversed(journal.get("renamedMemories") or []):
-        src, dst = Path(entry["src"]), Path(entry["dst"])
-        if _path_exists_or_symlink(dst) and not _path_exists_or_symlink(src):
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            restored.append({"src": str(dst), "dst": str(src)})
-    return restored
-
-
 def _isolated_agents_under(agents_root):
-    """Return sorted pubkeys of agents currently in isolated rooms (or mid-isolate/unisolate)."""
+    """Return sorted pubkeys of agents currently in isolated rooms (or
+    mid-isolate/unisolate), checking ONLY the explicit `.b4-isolated` marker
+    and `run/isolate.json` (never an agent's own `home/` folder)."""
+    import stat as _stat
     found = set()
     if agents_root.is_dir():
         for d in sorted(agents_root.iterdir()):
             if not d.is_dir() or not HEX64.match(d.name):
                 continue
-            if (d / ".b4-isolated").is_file() or (os_isolation_enabled() and (d / "home").is_dir()):
-                found.add(d.name)
+            marker = d / ".b4-isolated"
+            try:
+                st = os.lstat(marker)
+            except OSError:
+                st = None
+            if st is not None and _stat.S_ISREG(st.st_mode):
+                meta = read_json(marker, None)
+                if isinstance(meta, dict) and meta.get("version") == 1 and meta.get("pubkey") == d.name:
+                    found.add(d.name)
     iso_journal = read_json(agents_root.parent / "run" / "isolate.json", None)
     if isinstance(iso_journal, dict) and isinstance(iso_journal.get("agents"), dict):
         for pk, rec in iso_journal["agents"].items():
@@ -8714,10 +8751,11 @@ def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=
         if helper_config_path is None and journal.get("helperConfigPath"):
             helper_cfg_path = _helper_config_file(journal["helperConfigPath"])
     else:
-        # Clean up a leftover reverted-only journal dir from a prior --undo so a
-        # fresh re-move doesn't treat its own reverted receipt as a collision.
+        # Clean up a leftover reverted-only journal dir (plus optional systemd.log)
+        # from a prior --undo so a fresh re-move doesn't treat it as a collision.
         if _is_reverted_journal_only_dir(new_root / "run"):
-            (new_root / "run" / "move-root.json").unlink(missing_ok=True)
+            for leftover in REVERTED_RUN_LEFTOVERS:
+                (new_root / "run" / leftover).unlink(missing_ok=True)
             try: (new_root / "run").rmdir()
             except OSError: pass
 
@@ -8861,8 +8899,10 @@ def _move_root_locked(old_root, new_root, new_runtime, browser_from, browser_to,
 
     # Rename per-work-path harness memory/session dirs (Claude/Qwen/Grok) so
     # moving ROOT/agents/<pk>/work -> new_root/agents/<pk>/work preserves memory.
-    renamed_memories = _rename_move_root_agent_memories(old_root, new_root, journal)
-    _save_move_journal(journal, journal_new, journal_old)
+    renamed_memories = _rename_agent_work_memories(old_root, new_root, new_root)
+    if renamed_memories:
+        journal.setdefault("renamedMemories", []).extend(renamed_memories)
+        _save_move_journal(journal, journal_new, journal_old)
 
     # Rewrite absolute symlinks in bin/ (and mcp/) from old_root -> new_runtime.
     rewritten_links = _rewrite_runtime_symlinks(new_runtime, str(old_root), str(new_runtime))
@@ -9034,8 +9074,10 @@ def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_pat
                 stop_sieve(d)
     to_restart = list(dict.fromkeys([*running_now, *(journal.get("runningAgents") or [])]))
 
-    # Restore per-work-path memory/session folder names BEFORE moving accounts/ back.
-    _restore_move_root_agent_memories(journal)
+    # Restore per-work-path memory/session folder names directly per agent
+    # BEFORE moving accounts/ back (covers memories learned after move-root and
+    # interrupted renames alike).
+    _rename_agent_work_memories(new_root, old_root, new_root)
 
     # Remove shim and old_root journal copy so bin/ and old_root restore cleanly.
     _remove_agentctl_shim(old_root)

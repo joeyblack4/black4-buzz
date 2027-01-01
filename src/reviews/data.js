@@ -1043,6 +1043,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
+  const undoStates = new Map(); // `${businessId}/${attemptId}` -> undo check/create state
+  const undoFlights = new Map(); // `${businessId}/${attemptId}` or `create:${businessId}/${attemptId}` -> Promise
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const missingRead = new Set(); // `${item id}@${version}` missing from the queue and already read again for it
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -1354,6 +1356,100 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
+  const undoStatus = (businessId, attemptId) => (businessId && attemptId ? undoStates.get(undoKey(businessId, attemptId)) ?? null : null);
+
+  /** Lazily checks whether a succeeded change can be undone right now. Never called while listing Reviews. */
+  const checkUndo = async (businessId, attemptId, { force = false } = {}) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const existing = undoStates.get(key);
+    if (!force && existing && existing.state !== "failed") return existing;
+    if (undoFlights.has(key)) return undoFlights.get(key);
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "checking" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        let next;
+        if (data?.canUndo === true) {
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240) };
+        } else if (data?.code === "undo_disabled") {
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240) };
+        } else {
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now." };
+        }
+        // Never overwrite an active creation or already-created undo Review with a late check.
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } catch (error) {
+        if (stale()) return null;
+        const next = error?.serverCode === "undo_disabled"
+          ? { state: "disabled", code: "undo_disabled", reason: "" }
+          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone." };
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } finally {
+        if (mine === epoch) undoFlights.delete(key);
+      }
+    })();
+    undoFlights.set(key, flight);
+    return flight;
+  };
+
+  /** Opens a brand-new undo Review that someone has to approve. Guarded against double-presses. */
+  const createUndo = async (businessId, attemptId) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const flightKey = `create:${key}`;
+    if (undoFlights.has(flightKey)) return null;
+    const existing = undoStates.get(key);
+    if (existing?.state === "creating") return null;
+    if (existing?.state === "created") return { ok: true, businessId, assetId: existing.assetId, version: existing.version, itemKey: existing.itemKey, summary: existing.summary, reviewUrl: existing.reviewUrl };
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "creating", summary: existing?.summary ?? "" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("create_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        if (typeof data?.assetId !== "string" || !data.assetId) throw new Error("Black 4 didn't return the new undo review.");
+        const created = {
+          state: "created",
+          assetId: data.assetId,
+          version: Number.isInteger(data.version) ? data.version : 1,
+          itemKey: typeof data.itemKey === "string" && data.itemKey ? data.itemKey : "undo",
+          summary: plain(data.summary, 240),
+          reviewUrl: typeof data.reviewUrl === "string" ? data.reviewUrl : null,
+        };
+        undoStates.set(key, created);
+        changed();
+        Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+        return { ok: true, businessId, assetId: created.assetId, version: created.version, itemKey: created.itemKey, summary: created.summary, reviewUrl: created.reviewUrl };
+      } catch (error) {
+        if (stale()) return null;
+        const code = error?.serverCode ?? null;
+        const message = plain(error?.message ?? error, 280) || "Couldn't open an undo review.";
+        if (code === "undo_disabled") undoStates.set(key, { state: "disabled", code, reason: message });
+        else if (code === "already_undone") undoStates.set(key, { state: "unavailable", code, reason: message });
+        else undoStates.set(key, { state: "failed", code, message });
+        changed();
+        return { ok: false, error, code, message };
+      } finally {
+        if (mine === epoch) undoFlights.delete(flightKey);
+      }
+    })();
+    undoFlights.set(flightKey, flight);
+    return flight;
+  };
 
   /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
    * Never records a decision and never triggers an approval wake in chat. */
@@ -1896,7 +1992,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1907,6 +2003,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
+    undoStatus, checkUndo, createUndo,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
@@ -1920,6 +2017,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       assignStates.clear();
       reviewers.clear();
       reportStates.clear();
+      undoStates.clear();
+      undoFlights.clear();
       listeners.clear();
       decisionListeners.clear();
       reportListeners.clear();

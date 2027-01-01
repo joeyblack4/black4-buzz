@@ -95,6 +95,7 @@ export const APP_ONLY_TOOLS = Object.freeze([
   "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
   "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
+  "check_review_undo", "create_review_undo",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -9769,6 +9770,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
+  const undoStates = new Map(); // `${businessId}/${attemptId}` -> undo check/create state
+  const undoFlights = new Map(); // `${businessId}/${attemptId}` or `create:${businessId}/${attemptId}` -> Promise
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const missingRead = new Set(); // `${item id}@${version}` missing from the queue and already read again for it
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -10080,6 +10083,100 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
+  const undoStatus = (businessId, attemptId) => (businessId && attemptId ? undoStates.get(undoKey(businessId, attemptId)) ?? null : null);
+
+  /** Lazily checks whether a succeeded change can be undone right now. Never called while listing Reviews. */
+  const checkUndo = async (businessId, attemptId, { force = false } = {}) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const existing = undoStates.get(key);
+    if (!force && existing && existing.state !== "failed") return existing;
+    if (undoFlights.has(key)) return undoFlights.get(key);
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "checking" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        let next;
+        if (data?.canUndo === true) {
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240) };
+        } else if (data?.code === "undo_disabled") {
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240) };
+        } else {
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now." };
+        }
+        // Never overwrite an active creation or already-created undo Review with a late check.
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } catch (error) {
+        if (stale()) return null;
+        const next = error?.serverCode === "undo_disabled"
+          ? { state: "disabled", code: "undo_disabled", reason: "" }
+          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone." };
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } finally {
+        if (mine === epoch) undoFlights.delete(key);
+      }
+    })();
+    undoFlights.set(key, flight);
+    return flight;
+  };
+
+  /** Opens a brand-new undo Review that someone has to approve. Guarded against double-presses. */
+  const createUndo = async (businessId, attemptId) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const flightKey = `create:${key}`;
+    if (undoFlights.has(flightKey)) return null;
+    const existing = undoStates.get(key);
+    if (existing?.state === "creating") return null;
+    if (existing?.state === "created") return { ok: true, businessId, assetId: existing.assetId, version: existing.version, itemKey: existing.itemKey, summary: existing.summary, reviewUrl: existing.reviewUrl };
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "creating", summary: existing?.summary ?? "" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("create_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        if (typeof data?.assetId !== "string" || !data.assetId) throw new Error("Black 4 didn't return the new undo review.");
+        const created = {
+          state: "created",
+          assetId: data.assetId,
+          version: Number.isInteger(data.version) ? data.version : 1,
+          itemKey: typeof data.itemKey === "string" && data.itemKey ? data.itemKey : "undo",
+          summary: plain(data.summary, 240),
+          reviewUrl: typeof data.reviewUrl === "string" ? data.reviewUrl : null,
+        };
+        undoStates.set(key, created);
+        changed();
+        Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+        return { ok: true, businessId, assetId: created.assetId, version: created.version, itemKey: created.itemKey, summary: created.summary, reviewUrl: created.reviewUrl };
+      } catch (error) {
+        if (stale()) return null;
+        const code = error?.serverCode ?? null;
+        const message = plain(error?.message ?? error, 280) || "Couldn't open an undo review.";
+        if (code === "undo_disabled") undoStates.set(key, { state: "disabled", code, reason: message });
+        else if (code === "already_undone") undoStates.set(key, { state: "unavailable", code, reason: message });
+        else undoStates.set(key, { state: "failed", code, message });
+        changed();
+        return { ok: false, error, code, message };
+      } finally {
+        if (mine === epoch) undoFlights.delete(flightKey);
+      }
+    })();
+    undoFlights.set(flightKey, flight);
+    return flight;
+  };
 
   /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
    * Never records a decision and never triggers an approval wake in chat. */
@@ -10622,7 +10719,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -10633,6 +10730,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
+    undoStatus, checkUndo, createUndo,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
@@ -10646,6 +10744,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       assignStates.clear();
       reviewers.clear();
       reportStates.clear();
+      undoStates.clear();
+      undoFlights.clear();
       listeners.clear();
       decisionListeners.clear();
       reportListeners.clear();
@@ -11132,7 +11232,7 @@ function reviewScreens(React, store, bridge) {
    * bar is only its buttons and the work gets the room.
    * `onNext`: after a decision saved here with nothing left in its review or job, the way to the next one.
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
+  function Decide({ review, item, onReload, onItem, onNext, onOpenReview, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
     const notice = useCautions(review, item, onItem), { approve, ready } = useApprove(review, item);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
@@ -11150,6 +11250,13 @@ function reviewScreens(React, store, bridge) {
       onUnsaved?.(true);
       return () => onUnsaved?.(false);
     }, [onUnsaved, unsaved]);
+    const decidedHere = receipt?.decision ?? item.decision;
+    const undoAttemptId = !hideDecidedStatus && typeof decidedHere?.undoAttemptId === "string" && decidedHere.undoAttemptId.trim()
+      ? decidedHere.undoAttemptId.trim() : null;
+    React.useEffect(() => {
+      if (!undoAttemptId || !review?.businessId) return;
+      void store.checkUndo?.(review.businessId, undoAttemptId);
+    }, [review?.businessId, undoAttemptId]);
     useTicking(receipt?.state === "pending");
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
@@ -11193,10 +11300,26 @@ function reviewScreens(React, store, bridge) {
       const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
       const after = reviewAfterApproval(decision, follow);
       const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
+      const undoState = undoAttemptId ? store.undoStatus?.(review.businessId, undoAttemptId) : null;
+      const undoReason = undoState?.state === "unavailable" && undoState.reason ? Caption(undoState.reason) : null;
+      const undoError = undoState?.state === "failed" && undoState.message ? Line(undoState.message, { danger: true, role: "alert" }) : null;
+      const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
+      const startUndo = async () => {
+        if (!undoAttemptId) return;
+        const created = await store.createUndo?.(review.businessId, undoAttemptId);
+        if (created?.ok && created.assetId) onOpenReview?.({ businessId: review.businessId, assetId: created.assetId, itemKey: created.itemKey });
+      };
+      const undoAction = undoAttemptId && (undoState?.state === "ready" || undoState?.state === "creating")
+        ? h(Button, { key: "undo-change", variant: "outline", shape: "capsule", loading: undoState.state === "creating", disabled: undoState.state === "creating", onClick: () => void startUndo() }, "Undo this")
+        : undoAttemptId && undoState?.state === "created" && onOpenReview
+          ? h(Button, { key: "open-undo", variant: "outline", shape: "capsule", onClick: () => onOpenReview({ businessId: review.businessId, assetId: undoState.assetId, itemKey: undoState.itemKey }) }, "Open undo review")
+          : null;
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
+          undoReason, undoError, undoCreatedNote,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
+        undoAction,
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
@@ -11311,7 +11434,7 @@ function reviewScreens(React, store, bridge) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection to decide only this one.")) });
   }
-  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onOpenReview, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -11445,7 +11568,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview, onFull }));
-    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onOpenReview, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -13516,7 +13639,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
       // With the list open, putting it away is what makes the work bigger; the open decision stays as it is.
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onOpenReview: (target) => { setLane("decide"); openEntry(target); }, onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
       : link.status === "connected" && queue ? empty : null;
@@ -13614,7 +13737,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
     const toFull = () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey });
     const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: toFull }) : null;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onOpenReview: (target) => { setLane("decide"); setEntry(target); }, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });

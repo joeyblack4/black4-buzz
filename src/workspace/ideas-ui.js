@@ -722,5 +722,5 @@ export function ideasScreens(React, store, helpers = {}) {
       h(ui.PanelFrame, null, split));
   }
 
-  return { IdeasView };
+  return { IdeasView, IdeaDetail };
 }

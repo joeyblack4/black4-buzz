@@ -24885,7 +24885,7 @@ export function ideasScreens(React, store, helpers = {}) {
       h(ui.PanelFrame, null, split));
   }
 
-  return { IdeasView };
+  return { IdeasView, IdeaDetail };
 }
 
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
@@ -25363,7 +25363,9 @@ function jobsScreens(React, store, helpers = {}) {
   const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
-  const IdeasView = typeof ideasScreens === "function" ? ideasScreens(React, store, { ...helpers, ScheduleFields, JobAgentControl }).IdeasView : null;
+  const ideasBundle = typeof ideasScreens === "function" ? ideasScreens(React, store, { ...helpers, ScheduleFields, JobAgentControl }) : null;
+  const IdeasView = ideasBundle?.IdeasView ?? null;
+  const IdeaDetail = ideasBundle?.IdeaDetail ?? null;
   const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
@@ -25666,6 +25668,41 @@ function jobsScreens(React, store, helpers = {}) {
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
     }
 
+    // An idea opened through any Jobs link renders the same idea screen as the Ideas tab:
+    // Start, Join another job, and Not doing — never Mark done or Mark as stuck.
+    if (job.status === "idea" && IdeaDetail) {
+      const fromGoalNode = fromGoal ? workFindGoal(goalsData, fromGoal) : null;
+      const ideasListData = typeof ideasList === "function" ? ideasList(store.ideas?.(businessId)?.data) : [];
+      const rankIdx = ideasListData.findIndex((item) => item.id === job.id);
+      return h(IdeaDetail, {
+        businessId,
+        idea: full ?? job,
+        rank: rankIdx >= 0 ? rankIdx + 1 : 0,
+        goalsData,
+        compact,
+        onBack: fromGoalNode && openTab
+          ? () => openTab("home", { businessId, params: { goal: fromGoal } })
+          : (onBack ?? (listHidden && onShowList ? onShowList : undefined)),
+        onOpenJob: (id) => {
+          if (onSelectJob) onSelectJob(id);
+          else openTab?.("jobs", { businessId, params: { job: id } });
+        },
+        onRemoved: (info) => {
+          if (info?.kind === "joined" && info.targetJob?.id) {
+            if (onSelectJob) onSelectJob(info.targetJob.id);
+            else openTab?.("jobs", { businessId, params: { job: info.targetJob.id } });
+          } else if (onRestoredIdea) {
+            onRestoredIdea(jobId);
+          } else if (onBack) {
+            onBack();
+          } else if (onShowList) {
+            onShowList();
+          }
+        },
+        onUnsaved,
+      });
+    }
+
     // The editor takes the screen while it's open, and starts from the job as it was then.
     if (editing && full) {
       return h(JobEditor, { key: `${editing}:${jobId}`, businessId, job: full, copy: editing === "copy", onUnsaved, onCancel: () => setEditing(null),
@@ -25867,24 +25904,28 @@ function jobsScreens(React, store, helpers = {}) {
     const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
     const canChangeStatus = !helpers.access || ((helpers.access.staff || jobAtOneBusiness(full, businessId)) &&
       (mayEdit || helpers.access.manage));
+    const isIdea = job.status === "idea";
     const ending = full?.ending ?? job?.ending ?? null;
     const joinedJobId = full?.joinedJobId ?? job?.joinedJobId ?? null;
     const joinedTarget = joinedJobId ? workFindJob(goalsData, joinedJobId) : null;
+    const isJoined = done && ending === "joined";
     const canRestoreIdea = Boolean(canChangeStatus && done && ending === "not_doing" && typeof store.restoreIdea === "function");
     const resting = isProject ? done : paused;
     const mainAction = canRestoreIdea
       ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => void restoreToIdeas() }, "Back to ideas")
-      : resting
+      : resting && !isJoined
         ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
-        : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
+        : !resting && !isIdea && canLog
+          ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update")
+          : null;
     const moreActions = [
       ...(compact && mayEdit ? [{ label: "Edit", disabled: busy, onSelect: () => setEditing("edit") }] : []),
       ...(canRestoreIdea && canChangeStatus ? [{ label: "Start as job", onSelect: () => change("active") }] : []),
-      ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
-      ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
-      ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(canRepeat && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
-      ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(resting && !isIdea && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
+      ...(canChangeStatus && isProject && !done && !isIdea ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
+      ...(canChangeStatus && isProject && !done && !isIdea ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
+      ...(canRepeat && !graduating && !isIdea ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canChangeStatus && !isProject && !paused && !isIdea ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];

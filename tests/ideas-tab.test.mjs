@@ -384,7 +384,7 @@ test("done job endings show Not doing, Joined (with link), or Done, and only Not
   assert.equal(restoreCall.args.expectedVersion, 4);
   assert.equal(restoredId, "sw_nd01");
 
-  // 2. Joined detail shows "Joined", links to target job, and does NOT offer "Back to ideas"
+  // 2. Joined detail shows "Joined", links to target job, and does NOT offer "Back to ideas" or "Reopen"
   let openedTarget = null;
   const jnScreen = drawn(
     (React) => jobsScreens(React, store, { access }).JobDetail,
@@ -394,6 +394,7 @@ test("done job endings show Not doing, Joined (with link), or Done, and only Not
   assert.match(jnText, /Joined/);
   assert.match(jnText, /Referral landing page refresh/);
   assert.doesNotMatch(jnText, /Back to ideas/);
+  assert.doesNotMatch(jnText, /\bReopen\b/);
   await jnScreen.click("Open Referral landing page refresh");
   assert.equal(openedTarget, "sw_job01");
 
@@ -591,4 +592,35 @@ test("panel degrades cleanly on a pre-696 server without ideaCount or status=ide
   assert.match(text, /Referral landing page refresh/);
   assert.match(text, /Ideas/);
   assert.doesNotMatch(text, /Ideas · /);
+});
+
+test("opening an idea via a Jobs link offers Start, Join another job, and Not doing — never Mark done or Mark as stuck", async () => {
+  const idea1 = sampleIdea({ id: "sw_idea01", name: "Explore referral rewards", why: "Customers asked for a share link." });
+  const store = workStore(async (name, args) => {
+    if (name === "get_goals_and_jobs") return sampleGoalsData({ ideaCount: 1 });
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 1, jobs: [idea1] };
+    if (name === "get_standing_work" && args.standingWorkId === "sw_idea01") {
+      return { job: idea1, agentChoice: { mayAssign: true, agents: [] }, runs: [], threads: [], updates: [], links: [], reach: [], models: [] };
+    }
+    return {};
+  });
+  await store.loadGoals(BIZ);
+  await store.loadIdeas(BIZ);
+  await store.loadJob(BIZ, "sw_idea01");
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+
+  for (const compact of [false, true]) {
+    const view = drawn(
+      (React) => jobsScreens(React, store, { access }).JobsView,
+      { businessId: BIZ, compact, params: { job: "sw_idea01" } },
+    );
+    const text = await view.text();
+    assert.match(text, /Explore referral rewards/);
+    assert.match(text, /\bStart\b/);
+    assert.match(text, /Join another job/);
+    assert.match(text, /Not doing/);
+    assert.doesNotMatch(text, /Mark done/);
+    assert.doesNotMatch(text, /Mark as stuck/);
+    assert.doesNotMatch(text, /Repeat on a schedule/);
+  }
 });

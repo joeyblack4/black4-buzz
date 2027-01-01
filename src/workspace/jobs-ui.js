@@ -629,7 +629,19 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
+    const [approverBusy, setApproverBusy] = React.useState(false);
+    const [approverTyping, setApproverTyping] = React.useState(false);
+    const [approverDraft, setApproverDraft] = React.useState("");
+    const [approverError, setApproverError] = React.useState("");
+    const [, setPeopleTick] = React.useState(0);
+    // An older Platform Control says nothing about approvers: no line then, and no promise.
+    const approver = jobApprover(full, businessId);
+    const maySetApprover = Boolean(approver && jobMaySetApprover(full, businessId, helpers.access));
+    React.useEffect(() => helpers.peopleStore?.subscribe?.(() => setPeopleTick((n) => n + 1)), [helpers.peopleStore]);
+    React.useEffect(() => {
+      if (maySetApprover && helpers.access?.people && businessId) void helpers.peopleStore?.loadPeople?.(businessId);
+    }, [maySetApprover, helpers.access?.people, helpers.peopleStore, businessId]);
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim() || (approverTyping && approverDraft.trim())));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -643,6 +655,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
+      setApproverTyping(false);
+      setApproverDraft("");
+      setApproverError("");
       setShowBrief(!!talked?.showBrief);
       setHistoryOpen(!!talked?.historyOpen);
       setAllThreads(Boolean(talked?.all));
@@ -1141,6 +1156,60 @@ function jobsScreens(React, store, helpers = {}) {
     // Who answers for it and who does the work, each called what it is: a person or an agent.
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
+    const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
+    const saveApprover = async (next) => {
+      const value = String(next ?? "").trim();
+      if (!value || approverBusy) return;
+      setApproverBusy(true);
+      setApproverError("");
+      try {
+        await store.setJobApprover(businessId, jobId, value);
+        setApproverTyping(false);
+        setApproverDraft("");
+      } catch (err) {
+        setApproverError(String(err?.message ?? err ?? "Black 4 couldn't change who approves this job."));
+      } finally { setApproverBusy(false); }
+    };
+    const onPickApprover = (value) => {
+      setApproverError("");
+      if (value === "?") { setApproverTyping(true); return; }
+      setApproverTyping(false);
+      setApproverDraft("");
+      if (value === approver?.id) return;
+      void saveApprover(value);
+    };
+    const approverChip = !approver ? undefined
+      : needsApprover
+        ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
+        : approver.kind === "team"
+          ? { label: "Team", glyph: "people" }
+          : approver.kind === "person"
+            ? { label: "Person", glyph: "user" }
+            : undefined;
+    const approverFact = approver ? {
+      label: "Who approves",
+      value: maySetApprover
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+      chip: approverChip,
+      more: maySetApprover && (approverTyping || approverError)
+        ? h(ui.Stack, { gap: 2 },
+            approverTyping ? h(ui.Actions, null,
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+                onChange: (event) => setApproverDraft(event.target.value),
+                onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
+              h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: approverBusy, onClick: () => { setApproverTyping(false); setApproverDraft(""); setApproverError(""); } }, "Cancel")) : null,
+            approverError ? ui.ErrorLine(approverError) : null)
+        : undefined,
+      note: approverBusy
+        ? "Saving…"
+        : needsApprover
+          ? `${approver.name || "The named approver"} can no longer approve here, so anyone who can may approve.${maySetApprover ? " Name somebody else, or choose Anyone." : ""}`
+          : undefined,
+    } : null;
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const openReferenceLink = (item) => {
       const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
@@ -1186,6 +1255,7 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
+      approverFact,
       // Keep the newest output when it differs from the pending Review above.
       pending && newest?.item === pending ? null : { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },

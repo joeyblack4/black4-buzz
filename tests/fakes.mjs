@@ -295,7 +295,7 @@ export function fakeReviews({ shelf = false, decide = ["ok"], cardClient = true,
       if (!args.businessId && needsBusiness) return { error: { code: -32602, message: "MCP error -32602: businessId is required" } };
       if (args.assetId !== self.review.assetId || (args.businessId && args.businessId !== self.review.businessId)) return refusal("review_not_found", "No review was found.");
       const decisionTokens = {};
-      if (cardClient) for (const entry of self.review.items.filter((candidate) => candidate.decidable)) {
+      if (cardClient) for (const entry of self.review.items.filter((candidate) => candidate.decidable || candidate.maySendBack)) {
         const token = `b4rd_${String(++serial).padStart(43, "0")}`;
         self.tokens.set(token, { key: entry.key, version: entry.version });
         decisionTokens[entry.key] = { token, version: entry.version, expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString() };
@@ -312,11 +312,12 @@ export function fakeReviews({ shelf = false, decide = ["ok"], cardClient = true,
       if (self.spent.has(args.decisionToken)) return refusal("decision_token_used");
       self.spent.add(args.decisionToken);
       const target = self.review.items.find((entry) => entry.key === args.itemKey);
+      if (args.verdict === "approved" && target.mayApprove === false) return refusal("final_approver_required", target.approveWhy);
       const record = () => {
         const decision = { id: `dec_${self.decisions.length + 1}`, businessId: args.businessId, assetId: args.assetId, version: args.version, itemKey: args.itemKey,
           verdict: args.verdict, feedback: args.feedback ?? null, reviewer: "Sam Rivera", decidedAt: new Date().toISOString(), executionStatus: args.verdict === "approved" ? "pending" : "not_applicable" };
         self.decisions.push(decision);
-        Object.assign(target, { decidable: false, status: "decided", decision: { verdict: decision.verdict, decidedAt: decision.decidedAt, executionStatus: decision.executionStatus, releaseOutcome: null, completedAt: null, reviewer: decision.reviewer, feedback: decision.feedback, executedBy: null } });
+        Object.assign(target, { decidable: false, ...(target.maySendBack === undefined ? {} : { mayApprove: false, maySendBack: false }), status: "decided", decision: { verdict: decision.verdict, decidedAt: decision.decidedAt, executionStatus: decision.executionStatus, releaseOutcome: null, completedAt: null, reviewer: decision.reviewer, feedback: decision.feedback, executedBy: null } });
         return decision;
       };
       if (step === "hang") { record(); return new Promise(() => {}); }

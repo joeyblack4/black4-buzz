@@ -254,6 +254,60 @@ test("Undo sends nothing, and Ask for changes needs words before it can be sent"
   assert.ok(a.button(a.panel(), "Approve"), "back to the choice");
 });
 
+test("somebody who may only send it back gets Ask for changes and Reject, the reason there is no Approve, and a saved answer", async (t) => {
+  // The job names Morgan. Black 4 answers twice: no to Approve, yes to sending it back.
+  const WHY = "Only the person named on this job can approve it. You can still send it back.";
+  const theirs = async (options) => {
+    const a = await app(t, options);
+    Object.assign(a.reviews.review.items[0], { status: "another_approver", decidable: false, mayApprove: false, maySendBack: true, approveWhy: WHY });
+    return a;
+  };
+  const a = await theirs();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  let view = await a.shown();
+  assert.equal(a.button(view, "Approve"), null);
+  assert.ok(a.button(view, "Ask for changes") && a.button(view, "Reject"));
+  assert.match(a.label(view), /Another approver decides.*Only the person named on this job can approve it/);
+  t.mock.timers.reset();
+
+  for (const [name, verdict, send, after] of [["Ask for changes", "changes_requested", /^Send|^Ask/, /Changes asked by Sam Rivera/], ["Reject", "rejected", /^Reject|^Send/, /Rejected by Sam Rivera/]]) {
+    const b = await theirs({ stateful: true });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    b.button(await b.shown(), name).props.onClick();
+    view = b.panel();
+    b.find(view, (node) => node.props?.value === "" && typeof node.props?.onChange === "function" && /textarea/.test(node.type)).props.onChange({ target: { value: "Use the winter price." } });
+    b.button(b.panel(), send).props.onClick();
+    t.mock.timers.tick(8100); await settle(); await settle();
+    assert.deepEqual(decided(b).map(({ args }) => [args.itemKey, args.verdict, args.feedback]), [["hero", verdict, "Use the winter price."]]);
+    view = b.panel();
+    assert.match(b.label(view), after);
+    assert.deepEqual(["Approve", "Ask for changes", "Reject"].map((word) => b.button(view, word)), [null, null, null], "nothing left to answer");
+    t.mock.timers.reset();
+  }
+});
+
+test("somebody who may do neither keeps one quiet line, and a server that answers only once means both", async (t) => {
+  const a = await app(t);
+  Object.assign(a.reviews.review.items[0], { status: "another_approver", decidable: false, mayApprove: false, maySendBack: false });
+  let view = await a.shown();
+  assert.match(a.label(view), /Another approver decides/);
+  assert.deepEqual(["Approve", "Ask for changes", "Reject"].map((word) => a.button(view, word)), [null, null, null]);
+  const b = await app(t); // decidable alone, as before the two answers
+  view = await b.shown();
+  assert.ok(["Approve", "Ask for changes", "Reject"].every((word) => b.button(view, word)));
+});
+
+test("in a chat too: an item whose yes is somebody else's can be sent back", async (t) => {
+  const a = await app(t, { stateful: true });
+  Object.assign(a.reviews.review.items[0], { status: "another_approver", decidable: false, mayApprove: false, maySendBack: true, approveWhy: "Only the person named on this job can approve it. You can still send it back." });
+  const draw = () => a.expand(a.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  for (let i = 0; i < 3; i += 1) { draw(); await settle(); }
+  const view = draw();
+  assert.equal(a.button(view, "Approve"), null);
+  assert.ok(a.button(view, "Ask for changes") && a.button(view, "Reject"), a.label(view));
+  assert.match(a.label(view), /You can still send it back/);
+});
+
 test("a conflict reads the review again and offers the new version; a hung answer is unknown until read again", async (t) => {
   const stale = await app(t, { reviews: { decide: ["stale_review"] } });
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });

@@ -391,7 +391,9 @@ function reviewScreens(React, store, bridge) {
         ? h(Button, { key: "unshelve", variant: "outline", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
         : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve whole review"))
       : null;
-    if (decision || !item.decidable) {
+    // The yes is somebody else's, and this person may still send it back.
+    const onlyBack = !decision && !store.canDecide(review, item) && !!store.canSendBack?.(review, item);
+    if (decision || (!item.decidable && !onlyBack)) {
       if (hideDecidedStatus) {
         const extraStatus = [decision?.feedback ? Caption(decision.feedback) : null, shelfLine, shelfError].filter(Boolean);
         const extraAction = review.shelved ? shelfButton : null;
@@ -428,7 +430,7 @@ function reviewScreens(React, store, bridge) {
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
-    if (!store.canDecide(review, item)) {
+    if (!onlyBack && !store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
       const elsewhere = review.decideIn === "reviews" && bridge.outside?.(); // An AI app that can't send decisions: Full view opens it in Black 4.
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line(elsewhere ? "This app can't send your decision. Open Full view to decide it." : "Deciding isn't available on this connection yet."), shelfLine, shelfError) },
@@ -445,6 +447,14 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "send", variant: compose === "rejected" ? "destructive" : "prominent", disabled: !feedback.trim(), onClick: send }, words.send),
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
+    const sendBack = [h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
+      h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject")];
+    if (onlyBack) {
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, hideDecidedStatus ? null : Strong(reviewState(item, receipt).text), item.approveWhy ? Line(plain(item.approveWhy, 300)) : null, shelfLine, shelfError), roomy: !!item.approveWhy },
+        ...sendBack,
+        onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
+        shelfButton);
+    }
     const card = item.card ?? {}, standing = standingOf(review, item);
     // A warning takes their room: both are said in full under Before you decide, open right above the bar.
     const terms = !hideTerms && !notice;
@@ -457,8 +467,7 @@ function reviewScreens(React, store, bridge) {
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
-      h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
+      ...sendBack,
       shelfButton);
   }
 
@@ -606,8 +615,8 @@ function reviewScreens(React, store, bridge) {
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
         approve: !bulkSelection && !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
-        changes: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
-        reject: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
+        changes: !bulkSelection && !bar && review && item && !receipt && store.canSendBack(review, item) ? () => setCompose("changes_requested") : null,
+        reject: !bulkSelection && !bar && review && item && !receipt && store.canSendBack(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
       });
     }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar, bulkSelection]);

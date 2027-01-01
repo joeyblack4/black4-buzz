@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- An AI app keeps this page for weeks. It fetches the two files by these names each time; card.js then puts its own release's card.css in card-style. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Black 4 review</title>
+<link rel="stylesheet" href="style.css">
+<style id="card-style">
+/* The app gives this page its width; the page tells the app how tall it is. */
+html, body { height: auto; margin: 0; overflow: auto; background: transparent; }
+body { color: var(--text-standard); }
+#root { padding: max(0.5rem, var(--edge-top, 0px)) max(0.5rem, var(--edge-right, 0px)) max(0.5rem, var(--edge-bottom, 0px)) max(0.5rem, var(--edge-left, 0px)); }
+.list { position: relative; height: 36rem; overflow: hidden; border: 1px solid rgb(128 128 128 / 0.2); border-radius: 0.875rem; background: var(--surface-panel); }
+.done { display: grid; gap: 0.5rem; animation: late 1ms 0.5s backwards; }
+.decisions:not(:empty) + .done { display: none; }
+@keyframes late { from { visibility: hidden; } }
+.note, .unopened { margin: 0; padding: 0.75rem; font-size: 0.875rem; }
+.note h1 { font-size: 0.9375rem; font-weight: 600; }
+.note p { margin: 0.25rem 0 0; opacity: 0.7; }
+.unopened span { user-select: all; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="card.js"></script>
+</body>
+</html>

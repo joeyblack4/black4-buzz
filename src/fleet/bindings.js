@@ -91,6 +91,12 @@ function bindingWho(email, { people = [], viewerEmail = null, displayName = null
     works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
 }
 
+/** Single display name for a personal agent's owner, shared by "Works for" on the agent's profile and 1h private hints. */
+function bindingOwnerDisplayName(worksFor, you = Boolean(worksFor?.you)) {
+  if (you) return "you";
+  return worksFor?.person?.name ?? worksFor?.chip ?? null;
+}
+
 /** Who the agent works for, in words: { kind, chip, sentence }. */
 function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
   const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
@@ -480,39 +486,28 @@ const BINDING_ROLE_LABELS = Object.freeze({
   "business-viewer": "Viewer",
 });
 
-/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
- * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+/** Derives the viewer role and build-agent permission strictly from `account.screens` for one business.
+ * Fails closed when `account.screens` or `businessId` is absent; never falls back to Admin in another business. */
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
-  if (typeof hasServerScreens === "function" && hasServerScreens(account)) {
-    if (businessId) {
-      return {
-        email: account.email ?? null,
-        name: account.name ?? null,
-        staff,
-        admin: workspaceCan(account, businessId, "users:manage"),
-        canBuild: workspaceCan(account, businessId, "agents:build"),
-      };
-    }
-    const ids = Object.keys(account.screens);
+  if (businessId) {
     return {
       email: account.email ?? null,
       name: account.name ?? null,
       staff,
-      admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
-      canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+      admin: workspaceCan(account, businessId, "users:manage"),
+      canBuild: workspaceCan(account, businessId, "agents:build"),
     };
   }
-  const rows = Array.isArray(account.businesses) ? account.businesses : [];
-  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
-  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
-  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
-  if (businessId) {
-    const active = rows.find((b) => b.businessId === businessId) ?? null;
-    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
-  }
-  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+  const ids = hasServerScreens(account) ? Object.keys(account.screens) : [];
+  return {
+    email: account.email ?? null,
+    name: account.name ?? null,
+    staff,
+    admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
+    canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+  };
 }
 
 /** Delegated assistants waiting on this viewer to accept. */
@@ -526,19 +521,34 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
+  const empty = { supported: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
-  const client = bindingsClient(call);
+  const listStrict = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    if (!Array.isArray(result?.bindings)) {
+      throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+    }
+    return result.bindings;
+  };
   let bindings = [];
+  let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
-      bindings = await client.listAll(businessId ? { businessId } : {});
+      bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
     } else {
-      const queries = [client.list({})];
-      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
-      const lists = await Promise.all(queries);
+      const ownPromise = listStrict({});
+      let businessPromise = null;
+      if (businessId && viewer.admin) {
+        businessPromise = listStrict({ businessId }).then(
+          (rows) => ({ ok: true, rows }),
+          () => ({ ok: false, rows: [] }),
+        );
+      }
+      const ownRows = await ownPromise;
+      const businessResult = businessPromise ? await businessPromise : null;
+      if (businessResult) businessBindingsFailed = !businessResult.ok;
       const seen = new Map();
-      for (const rows of lists) {
+      for (const rows of [ownRows, ...(businessResult?.ok ? [businessResult.rows] : [])]) {
         for (const row of rows) {
           if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
         }
@@ -622,6 +632,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
+    businessBindingsFailed,
     bindings,
     people: [...peopleByEmail.values()],
     tools,
@@ -645,4 +656,4 @@ function bindingShouldUpdate(prev, next) {
   return true;
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingOwnerDisplayName, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };

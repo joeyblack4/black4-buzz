@@ -29,12 +29,20 @@ function rig(answers) {
 }
 
 test("a person sees loading and places by their own permissions", () => {
-  const account = { kind: "customer", businesses: [{ businessId: "larkfield", permissions: ["data:view"] }, { businessId: "tools", permissions: ["connections:manage"] }, { businessId: "own", admin: true }] };
+  const account = {
+    kind: "customer",
+    screens: {
+      larkfield: { views: ["data"], can: ["data:view"] },
+      tools: { views: ["data"], can: ["connections:manage"] },
+      own: { views: ["data"], can: ["connections:view", "connections:manage", "data:view"] },
+    },
+  };
   assert.deepEqual(dataPermissions(account, "larkfield"), { loading: false, places: true, manage: false, staff: false });
   assert.deepEqual(dataPermissions(account, "tools"), { loading: true, places: false, manage: true, staff: false });
   assert.deepEqual(dataPermissions(account, "own"), { loading: true, places: true, manage: true, staff: false });
   assert.deepEqual(dataPermissions(account, "elsewhere"), { loading: false, places: false, manage: false, staff: false });
-  assert.equal(dataPermissions({ kind: "staff" }, "larkfield").staff, true);
+  assert.deepEqual(dataPermissions({ kind: "staff", screens: { larkfield: { views: ["data"], can: ["connections:manage", "data:view"] } } }, "larkfield"), { loading: true, places: true, manage: true, staff: true });
+  assert.deepEqual(dataPermissions({ kind: "staff" }, "larkfield"), { loading: false, places: false, manage: false, staff: true });
 });
 
 test("sources sort by what they need, and say it plainly", () => {

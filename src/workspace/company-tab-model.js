@@ -3,7 +3,7 @@
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "buzz", label: "Buzz" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -74,7 +74,7 @@ export function companyPeople(access, viewerEmail = null) {
       status: m.status,
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
     };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
@@ -126,7 +126,7 @@ export function companyPeople(access, viewerEmail = null) {
       roleName: companyRoleName(m.roleSlug),
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
       you,
       leaving,
       onlyAdmin: admins.length === 1 && admins[0].id === m.id,
@@ -237,15 +237,77 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
   return null;
 }
 
+/** Named teams this person belongs to, sorted by name. */
+export function companyPersonTeams(access, userId) {
+  if (!userId) return [];
+  const groups = Array.isArray(access?.toolAccess?.groups) ? access.toolAccess.groups : [];
+  return [...groups]
+    .filter((g) => g?.groupId && Array.isArray(g.members) && g.members.includes(userId))
+    .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+}
+
+/** Nameless selected-tool teams: active people with their own selected tool set, grouped by identical tool choice. */
+export function companyNamelessTeams(access, people = []) {
+  const tools = companyTools(access);
+  const savedPeople = Array.isArray(access?.toolAccess?.people) ? access.toolAccess.people : [];
+  if (!tools || !savedPeople.length) return [];
+  const byUser = new Map();
+  for (const p of Array.isArray(people) ? people : []) {
+    if (!p || p.leaving) continue;
+    for (const uid of Array.isArray(p.userIds) && p.userIds.length ? p.userIds : [p.userId]) {
+      if (uid && !byUser.has(uid)) byUser.set(uid, p);
+    }
+  }
+  const bySig = new Map();
+  for (const entry of savedPeople) {
+    if (!entry?.workosUserId || entry.all !== false) continue;
+    const person = byUser.get(entry.workosUserId);
+    if (!person) continue;
+    const selection = companyToolSelection(entry, tools);
+    if (!selection.allowed.length) continue;
+    const sig = JSON.stringify([
+      [...selection.allowed].sort(),
+      [...selection.readOnly].sort(),
+      [...selection.warehouseOnly].sort(),
+    ]);
+    const bucket = bySig.get(sig) ?? { key: sig, members: [], names: [], selection };
+    if (!bucket.members.includes(entry.workosUserId)) {
+      bucket.members.push(entry.workosUserId);
+      bucket.names.push(person.name || person.email || entry.workosUserId);
+    }
+    bySig.set(sig, bucket);
+  }
+  const labelFor = (names) => {
+    const sorted = [...names].sort((a, b) => a.localeCompare(b));
+    if (sorted.length === 1) return `Only ${sorted[0]}`;
+    if (sorted.length === 2) return `${sorted[0]} & ${sorted[1]}`;
+    return `${sorted[0]}, ${sorted[1]} & ${sorted.length - 2} more`;
+  };
+  return [...bySig.values()]
+    .map((bucket) => ({
+      key: bucket.key,
+      label: labelFor(bucket.names),
+      members: [...bucket.members].sort(),
+      selection: bucket.selection,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, agent, brand, item, group } = params;
-  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
+  const { section, view, person, invitation, request, agent, brand, item, group, team } = params;
+  if (section === "access") {
+    if (!manage) return { section: "roles" };
+    if (group) return { team: group };
+    if (view === "new-group") return { view: "new-team" };
+    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
+  }
+  if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "details") return { section };
   if (section === "roles" || !manage) return { section: "roles" };
-  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
+  return team ? { team } : view === "new-team" ? { view } : person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
 
 /** A failed call as one sentence a person can act on. */
@@ -327,7 +389,7 @@ export function companyValidPersonAccess(value, businessId, userId) {
   }
   if (!a.data || typeof a.data.known !== "boolean") return false;
   if (a.data.known) {
-    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    const validAreas = a.data.areas === undefined || a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
     if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
   } else if (typeof a.data.why !== "string") {
     return false;

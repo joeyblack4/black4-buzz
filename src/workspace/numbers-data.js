@@ -14,10 +14,11 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), records: new Map(), run: null, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), own: new Set(), records: new Map(), run: null, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const metricOf = (s, key) => s.model?.metrics.find((metric) => metric.key === key);
   let calling = 0;
   const inLine = [];
   /** Every figure is asked for here, so quick changes of period can't pile up calls. `wanted`: whether anyone still waits for it. */
@@ -42,7 +43,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.own.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -65,6 +66,21 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     if (s.run?.done !== false && held.some((value) => value.soon != null && !value.reading && now() - value.soon >= NUMBERS_RETRY_MS)) await loadValues(businessId, { failed: "soon" });
   }
 
+  /** What some numbers come to over a period. One written as its own query may answer only for its own days: refused for
+   * this period it's asked for those, and from then on straight away. Only an answer that says it's for its own days
+   * counts: any other number asked without a period answers for 30 days, which nobody picked. */
+  async function figure(s, businessId, keys, window, wanted) {
+    const key = keys[0], picked = () => count({ businessId, name: key, ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, wanted);
+    const own = async () => { const answer = await count({ businessId, name: key }, wanted); if (numbersOwnDays(answer)) { s.own.add(key); return answer; } s.own.delete(key); return null; };
+    if (s.own.has(key)) return (await own()) ?? picked();
+    try { return await picked(); }
+    catch (error) {
+      const answer = numbersRefused(error) && keys.length === 1 && metricOf(s, key)?.type === "sql" ? await own() : null;
+      if (!answer) throw error;
+      return answer;
+    }
+  }
+
   /** Values for one period, a few reads at a time so each number shows as soon as it's known.
    * If a group is refused its numbers are read one by one: one broken definition never hides the rest.
    * Read again, a figure stays on screen until its newer one is known.
@@ -85,7 +101,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     emit();
     /** A group's total. True when Black 4 is still counting a newer one. */
     const total = async (keys) => {
-      const answer = await count({ businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, current);
+      const answer = await figure(s, businessId, keys, window, current);
       for (const [key, value] of numbersFrom(keys, answer)) {
         const last = held.get(key), same = last?.shaped && last.from === value.from && last.to === value.to;
         held.set(key, same ? { ...last, soon: undefined, ...value } : value);
@@ -101,7 +117,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
         const away = numbersAway(error);
         // Asking for each number alone can't help when it's Black 4 that is busy or out of reach.
         if (keys.length > 1 && !away) queue.push(...keys.map((key) => [key]));
-        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, problem: numbersProblem(error), ...(away ? { soon: now() } : {}) }); }
+        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, ...numbersProblem(error, metricOf(s, key)), ...(away ? { soon: now() } : {}) }); }
       }
     };
     const draw = async (keys) => { if (await shape(businessId, keys, held, current)) old.add(keys); };
@@ -143,7 +159,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     for (let turn = 0; turn <= NUMBERS_AGAIN && current(); turn += 1) {
       let answer;
       try { answer = await count({ businessId, name: metric.key, window, grain: "total", by: [by] }, current); }
-      catch (error) { if (!held.rows) done({ problem: numbersProblem(error) }); return; }
+      catch (error) { if (!held.rows) done(numbersProblem(error, metric)); return; }
       const rows = numbersParts(by, answer, metric);
       done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
       if (!rows || !numbersAgain(answer)) return;

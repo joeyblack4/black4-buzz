@@ -1,6 +1,6 @@
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone -------
+// ---- Black 4 Company Access: teams, audit log & timezone --------------------
 // Zero React, zero network. Platform Control enforces exact admin permissions
-// on every call; this model formats groups, data area policies and log entries.
+// on every call; this model formats teams, log entries and exports.
 
 const ACCESS_COMMON_TIMEZONES = Object.freeze([
   { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
@@ -39,49 +39,6 @@ function accessMembers(access) {
     }
   }
   return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name) || a.userId.localeCompare(b.userId));
-}
-
-/** Group data areas by sourceLabel for readable checklists. */
-function accessAreasBySource(areas) {
-  const bySource = new Map();
-  for (const area of Array.isArray(areas) ? areas : []) {
-    if (!area?.id) continue;
-    const key = area.source || "other";
-    if (!bySource.has(key)) bySource.set(key, { source: key, label: area.sourceLabel || key, areas: [] });
-    bySource.get(key).areas.push(area);
-  }
-  return [...bySource.values()];
-}
-
-/** Find the company default policy (or null when unconfigured). */
-function accessCompanyPolicy(dataAccess) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "company")?.selection ?? null;
-}
-
-/** Find a group's explicit data-access policy (or null when inheriting company default). */
-function accessGroupPolicy(dataAccess, groupId) {
-  if (!groupId) return null;
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "group" && p.subject.groupId === groupId)?.selection ?? null;
-}
-
-/** Plain-language summary of a data-access selection. */
-function accessDataSelectionWords(selection, areas) {
-  if (!selection) return "Inherits company default";
-  if (selection.all) return "All data areas";
-  const ids = Array.isArray(selection.areas) ? selection.areas : [];
-  if (!ids.length) return "No data areas";
-  const labels = new Map((Array.isArray(areas) ? areas : []).map((a) => [a.id, a.label]));
-  const names = ids.map((id) => labels.get(id) || id);
-  if (names.length <= 3) return names.join(", ");
-  return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
-}
-
-/** Whether the signed-in admin can grant a given data area based on ownAccess. */
-function accessCanGrantArea(ownAccess, areaId) {
-  if (!ownAccess || ownAccess.all) return true;
-  return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
 }
 
 const ACCESS_REFUSAL_CODE = /read_only|readonly|forbidden|denied|not_allowed|not_permitted|unauthori[sz]ed|refused|no_access|requires_approval|review_required/i;
@@ -204,11 +161,11 @@ function accessFormatExport(record, format = "json") {
   return { text: JSON.stringify(record, null, 2), mime: "application/json;charset=utf-8", ext: "json", filename: `${slug}-record.json` };
 }
 
-/** Validate a group draft before saving. Returns error string or "". */
+/** Validate a team draft before saving. Returns error string or "". */
 function accessGroupProblem({ name } = {}) {
   const trimmed = String(name ?? "").trim();
-  if (!trimmed) return "Give the group a name, like Sales or Finance.";
-  if (trimmed.length > 80) return "Keep the group name under 80 characters.";
+  if (!trimmed) return "Give the team a name, like Sales or Finance.";
+  if (trimmed.length > 80) return "Keep the team name under 80 characters.";
   return "";
 }
 

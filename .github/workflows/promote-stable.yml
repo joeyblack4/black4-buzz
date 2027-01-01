@@ -49,7 +49,7 @@ jobs:
             # Called only after both CI jobs. Ignore late runs and unrelated changes.
             test "$branch" = staging && test "$TARGET_SHA" = "$GITHUB_SHA" || exit 1
             if git merge-base --is-ancestor "$TARGET_SHA" origin/staging ||
-               git diff --quiet origin/staging "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
+               git diff --quiet origin/staging "$TARGET_SHA" -- plugins/black4 plugins/subscriptions browser/site; then
               exit 0
             fi
           else
@@ -67,13 +67,14 @@ jobs:
             exit 0
           fi
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          if ! git diff --quiet origin/stable "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
+          publish=$(bash scripts/what-to-publish.sh "$TARGET_SHA")
+          if [ -n "$publish" ]; then
             echo "stock=true" >> "$GITHUB_OUTPUT"
             if [ "$branch" = staging ] && ! gh release view "staging-$TARGET_SHA" >/dev/null 2>&1; then
-              echo "pack=true" >> "$GITHUB_OUTPUT"
+              echo "$publish=true" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "Core and Local Subscriptions match production. Keep the existing downloads." >> "$GITHUB_STEP_SUMMARY"
+            echo "The plugins and the browser's files match production. Keep the existing release." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/setup-node@v4
         if: steps.resolve.outputs.pack == 'true'
@@ -112,6 +113,15 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
           cd "$RUNNER_TEMP/source"
           ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
+      - name: Take production's downloads when only the browser's files changed
+        if: steps.resolve.outputs.reuse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/stock" --pattern black4-core.json --pattern black4-local-subscriptions.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' > "$RUNNER_TEMP/production.sha256"
+          cd "$RUNNER_TEMP/stock" && sha256sum --strict --check "$RUNNER_TEMP/production.sha256"
       - name: Publish and verify the two pinned downloads
         if: steps.resolve.outputs.stock == 'true'
         env:

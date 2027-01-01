@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
-const staff = { kind: "staff" };
-const admin = { kind: "customer", businesses: [{ ...a, admin: true }] };
+const STAFF_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "you"];
+const CUSTOMER_VIEWS = ["context", "home", "jobs", "reviews", "reports", "you"];
+const FULL_CAN = ["business:view", "business:manage", "context:edit", "connections:view", "connections:manage", "data:view", "work:request", "reviews:view", "reviews:approve", "reviews:publish", "users:manage", "agents:build"];
+const screensFor = (ids, views, can = FULL_CAN) => Object.fromEntries(ids.map(id => [id, { views, can }]));
+const staff = { kind: "staff", screens: screensFor(["alpine", "brook", "business-black4"], STAFF_VIEWS) };
+const admin = { kind: "customer", businesses: [{ ...a, admin: true }], screens: screensFor(["alpine"], CUSTOMER_VIEWS) };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function harness(person = staff, list = () => [a,b]) {
   let origin = a.buzzCommunity.communityId;
@@ -22,6 +26,15 @@ test("match the exact selected communityId before the relay or previous business
   assert.equal(workspaceBusinesses([a,b],admin,a.buzzCommunity.communityId).current,a);
   assert.equal(workspaceBusinesses([a,{...b,buzzCommunity:a.buzzCommunity}],staff,a.buzzCommunity.communityId).current,null);
   assert.equal(workspaceBusinesses([{...a,status:"retired"}],staff,a.buzzCommunity.communityId).current,null);
+});
+test("in a browser tab, without a community, a person opens any business they may see, and nobody else's", () => {
+  const site = "https://app.black4.ai", c = { ...a, businessId: "cove", name: "cove" };
+  const both = { kind: "customer", businesses: [], screens: screensFor(["alpine", "brook"], CUSTOMER_VIEWS) };
+  assert.deepEqual(workspaceBusinesses([a, b], admin, site), { current: a, choices: [a] });
+  assert.deepEqual(workspaceBusinesses([a, b, c], both, site), { current: null, choices: [a, b] });
+  assert.deepEqual(workspaceBusinesses([a, { ...b, status: "retired" }], both, site), { current: a, choices: [a] });
+  assert.deepEqual(workspaceBusinesses([b], admin, site), { current: null, choices: [] });
+  for (const other of ["https://app.black4.ai.example.test", "https://api.black4.ai"]) assert.equal(workspaceBusinesses([a, b], both, other).current, null);
 });
 test("the shared community opens the authorized internal workspace and keeps explicit business switching", async () => {
   const shared = { buzzCommunity: { communityId: "wss://black4.communities.buzz.xyz" } };
@@ -98,10 +111,10 @@ test("change clears the old selection before the new list arrives, drops late re
 });
 test("a business someone just made opens once their sign-in includes it, and not over a draft", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }] };
+  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }], screens: screensFor([a.businessId], CUSTOMER_VIEWS) };
   let rows = [a], renewed = 0, busy = false;
   const sim = harness(mine, () => rows);
-  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })) }); }, busy: () => busy });
+  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })), screens: screensFor(rows.map(row => row.businessId), CUSTOMER_VIEWS) }); }, busy: () => busy });
   await tick(); assert.equal(scope.snapshot().current, a);
   const ready = scope.openNew(scope.snapshot(), c.businessId); await tick();
   assert.equal(renewed, 0, "nothing on screen moves until it's there");
@@ -178,7 +191,7 @@ test("All Features pins the seven available customer shortcuts for admins and me
   };
   const labels = rows => rows.map(row => row.props.label);
   const six = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Team Agents"];
-  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }] }]) {
+  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }], screens: screensFor([a.businessId], CUSTOMER_VIEWS, ["business:view"]) }]) {
     sim.switchTo(a, person);
     await tick();
     const sidebar = render();
@@ -225,7 +238,7 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   registered = [roster];
   sim.switchTo(a,admin); await tick();
   assert.ok(row("conversation"));
-  sim.switchTo(b,{ ...admin, businesses: [{ ...b, admin: true }] }); await tick();
+  sim.switchTo(b, { ...admin, businesses: [{ ...b, admin: true }], screens: screensFor([b.businessId], CUSTOMER_VIEWS) }); await tick();
   assert.equal(row("page"), undefined, "don't open the previous relay's agent roster");
   ctx.relay.snapshot = () => ({ origin: b.buzzCommunity.communityId });
   assert.ok(row("page"));
@@ -322,7 +335,7 @@ test("customer index excludes foreign or internal records and cannot open privat
 });
 
 test("a hundred changes with the relay still behind never reuse a previous scope", async () => {
-  const sim = harness({kind:"customer", businesses: [{...a,admin:true},{...b,admin:true}]});
+  const sim = harness({ kind: "customer", businesses: [{ ...a, admin: true }, { ...b, admin: true }], screens: screensFor([a.businessId, b.businessId], CUSTOMER_VIEWS) });
   const scope = workspaceSession(sim);
   await tick();
   for (let i = 0; i < 100; i++) {
@@ -562,7 +575,7 @@ test("a review's job opens beside the chat on screen, else on its page, and only
 test("unmapped customer members choose explicitly, never over a conflicting, retired or forbidden mapping", async () => {
   const origin = a.buzzCommunity.communityId;
   const unbound = { businessId: "own", name: "Orchard", status: "active" };
-  const customer = { kind: "customer", businesses: [{ ...unbound, admin: false }] };
+  const customer = { kind: "customer", businesses: [{ ...unbound, admin: false }], screens: screensFor([unbound.businessId], CUSTOMER_VIEWS, ["business:view"]) };
   const result = rows => workspaceBusinesses(rows, customer, origin);
   assert.deepEqual(result([unbound]), { current: null, choices: [unbound] });
   for (const rows of [[a,unbound], [{...a,status:"retired"},unbound], [{...unbound,status:"retired"}],
@@ -688,7 +701,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     { admin: false, permissions: ["business:view","reviews:view"] }, {}];
   const shown = [];
   for (const role of roles) {
-    const person = { kind: "customer", businesses: [{ ...a, ...role }] };
+    const person = { kind: "customer", businesses: [{ ...a, ...role }], screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.admin ? FULL_CAN : (role.permissions ?? [])) };
     const sim = harness(person);
     let card;
     const react = { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: "fragment",
@@ -712,14 +725,14 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     scope.dispose();
   }
   for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS) }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
   assert.equal(workspaceCanSee(staff, b.businessId), true);
-  for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, "you"), true, "customer always sees You");
+  for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.permissions ?? []) }, a.businessId, "you"), true, "customer always sees You");
   for (const tab of ["tools", "team", "data", "company"]) {
     assert.equal(workspaceCanSee(staff, b.businessId, tab), true, `staff: ${tab}`);
-    for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, tab), false, `customer: ${tab}`);
+    for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS, role.permissions ?? []) }, a.businessId, tab), false, `customer: ${tab}`);
   }
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
 });
@@ -751,7 +764,7 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   scope.dispose();
 });
 
-test("a customer who lands on a screen that isn't out yet is told so and sent to the web, and nothing of it is drawn", async () => {
+test("a customer who lands on a screen that isn't theirs is told who has it, and nothing of it is drawn", async () => {
   const sim = harness(admin);
   let page;
   const ctx = { ...sim.ctx,
@@ -763,14 +776,60 @@ test("a customer who lands on a screen that isn't out yet is told so and sent to
   assert.equal(scope.snapshot().current, a);
   for (const tab of ["tools", "team", "data", "company"]) {
     const node = page.component({ route: { params: { tab, business: a.businessId } } });
-    assert.equal(node.props.title, "This screen isn’t in Buzz yet", tab);
-    assert.equal(node.props.action.children[0], "Open Black 4 on the web");
+    assert.equal(node.props.title, "This screen is for your company's Admins", tab);
+    assert.equal(node.props.action, undefined);
   }
   for (const compact of [true, false]) {
     const pageOrPanel = page.component({ compact, route: { params: { business: a.businessId, tab: "company", section: "brand" } } });
-    assert.equal(pageOrPanel.props.title, "This screen isn’t in Buzz yet");
+    assert.equal(pageOrPanel.props.title, "This screen is for your company's Admins");
   }
   assert.equal(typeof page.component({ route: { params: { tab: "jobs", business: a.businessId } } }).type, "function");
+  scope.dispose();
+});
+
+test("in a browser tab the address says which business it is, and a review's own link needs none", async () => {
+  const both = { kind: "customer", businesses: [], screens: screensFor(["alpine", "brook"], CUSTOMER_VIEWS) }, site = "https://app.black4.ai";
+  const effects = [], opened = [], cards = [], every = { id: "reviews", component() {} };
+  const showed = [], nav = { showing(target) { showed.push(target.route.params); }, open(target) { opened.push(target.route.params); return { status: "opened" }; }, snapshot: () => ({}), subscribe: () => () => {} };
+  let page;
+  const ctx = { relay: { origin: site, snapshot: () => ({ origin: site }) },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: "fragment", useRef: v => ({ current: v }), useState: v => [v, () => {}], useReducer: () => [0, () => {}],
+      useMemo: f => f(), useCallback: f => f, useEffect: f => { effects.push(f); }, useSyncExternalStore: (_, read) => read() },
+    pages: { register(p) { page = p; }, snapshot: () => [every], subscribe: () => () => {} }, panels: { register() {} }, effect() {} };
+  const scope = installWorkspace(ctx, { list: () => [a, b], account: () => both, listen: () => () => {}, lookup: key => key === "navigation" ? nav : undefined, call: async () => ({ businesses: [a, b] }),
+    sections: { registerCard(card) { cards.push(card); } } });
+  await tick();
+  const draw = params => { effects.length = 0; const node = page.component({ route: { params } }); effects.splice(0).forEach(run => run()); return node; };
+  assert.equal(scope.snapshot().current, null);
+
+  const review = draw({ tab: "reviews", asset: "rv_1" });
+  assert.equal(review.type, every.component);
+  assert.deepEqual(review.props.route, { version: 1, params: { asset: "rv_1" } });
+  assert.equal(scope.snapshot().current, null, "a review's link picks no business");
+  review.props.registerCommands({ getParams: () => ({ asset: "rv_2", item: "hero" }) });
+  review.props.registerCommands(null);
+  assert.deepEqual(showed.splice(0), [{ tab: "reviews", asset: "rv_2", item: "hero" }], "the address follows what is open");
+
+  draw({ tab: "jobs", business: "cove" });
+  assert.equal(scope.snapshot().current, null, "a business that isn't theirs is never chosen");
+  draw({ tab: "jobs", business: "alpine" });
+  assert.equal(scope.snapshot().current, a);
+  draw({ tab: "jobs", business: "brook" });
+  assert.equal(scope.snapshot().current, b, "another address is another business");
+  for (const compact of [false, true]) {
+    const node = page.component({ route: { params: { tab: "home", business: "brook" } }, compact });
+    node.type(node.props).children[0].props.registerCommands({ getParams: () => ({ goal: "g1" }) });
+  }
+  assert.deepEqual(showed, [{ tab: "home", goal: "g1", business: "brook" }], "a page has an address, a panel beside a chat has none");
+
+  const find = (node, label) => !node || typeof node !== "object" ? undefined : Array.isArray(node) ? node.map(n => find(n, label)).find(Boolean)
+    : node.props?.label === label ? node : typeof node.type === "function" && /^(BusinessPicker|BusinessRows)$/.test(node.type.name) ? find(node.type(node.props), label) : find(node.children, label);
+  const menu = selected => cards.at(-1).component({ Row: "row", selected });
+  assert.deepEqual(["Goals", "Reviews"].map(label => find(menu("home"), label)?.props.selected), [true, false]);
+  opened.length = 0;
+  find(menu("home"), "Switch business").props.onChange("alpine");
+  assert.deepEqual(opened, [{ tab: "home", business: "alpine" }], "the address moves with the business, on the same screen");
+  assert.equal(scope.snapshot().current, a);
   scope.dispose();
 });
 
@@ -837,7 +896,7 @@ test("linked report threads use the selected business mapping and never borrow a
 
 test("the sidebar business picker switches the shared workspace without icon actions", async () => {
   const other = { ...b, buzzCommunity: a.buzzCommunity };
-  const sim = harness({ kind: "customer", businesses: [{...a,admin:true},{...other,admin:true}] });
+  const sim = harness({ kind: "customer", businesses: [{ ...a, admin: true }, { ...other, admin: true }], screens: screensFor([a.businessId, other.businessId], CUSTOMER_VIEWS) });
   let card;
   const ctx = { ...sim.ctx, pages:{register(){},snapshot:()=>[]}, effect(){},
     react:{createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_,read)=>read(),
@@ -907,6 +966,35 @@ test("repeat sidebar clicks reset only the list requested and protect unfinished
   assert.equal(view("context")[0].props.key, before.key);
   assert.equal(opened.length, 2);
   assert.deepEqual(opened[0], opened[1], "same address, no throwaway history parameters");
+});
+
+test("a button elsewhere never opens Context over an unsaved document", async t => {
+  const sim = harness(admin);
+  const commands = { current: null }, opened = [];
+  let page;
+  const nav = { open: dest => opened.push(dest), snapshot: () => null };
+  const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => commands, useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: name => name === "navigation" ? nav : null,
+    call: async () => ({ businesses: [a] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const view = tab => {
+    const node = page.component({ route: { params: { business: a.businessId, tab } }, compact: false });
+    return node.type(node.props).children;
+  };
+  const folders = () => view("reports")[0].props.openTab("context", { businessId: a.businessId, params: { mode: "source" } });
+  view("context")[0].props.registerCommands({ editing: true });
+  await folders();
+  assert.equal(opened.length, 0, "the draft stays on screen");
+  assert.ok(view("context")[1], "and says why");
+  await view("reports")[0].props.openTab("jobs");
+  assert.equal(opened.length, 1, "other screens still open");
+  view("context")[0].props.registerCommands(null);
+  await folders();
+  assert.deepEqual(opened[1].route.params, { mode: "source", business: a.businessId, tab: "context" });
 });
 
 test("opening a job's conversation in another channel puts the job back when Buzz drops it", async () => {
@@ -1072,7 +1160,13 @@ test("the map screen Core had is gone for everyone: an old link says so, whateve
   assert.equal(page.route.validate({ tab: "money-map" }), true);
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
-  const staffAccount = { kind: "staff", businessPermissions: { [a.businessId]: ["money-map:view"] } };
+  const staffAccount = {
+    kind: "staff",
+    screens: {
+      [a.businessId]: { views: [...STAFF_VIEWS, "money-map"], can: [...FULL_CAN, "money-map:view"] },
+      [b.businessId]: { views: STAFF_VIEWS, can: FULL_CAN },
+    },
+  };
   sim.switchTo(a, staffAccount); await tick();
   assert.equal(row(), undefined, "Business Map is its own plugin");
   assert.equal(screen().props.title, "This view is unavailable.");
@@ -1080,7 +1174,7 @@ test("the map screen Core had is gone for everyone: an old link says so, whateve
   sim.switchTo(a, { kind: "staff", screens: { [a.businessId]: { views: ["jobs", "money-map"], can: ["money-map:edit"] } } }); await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
-  sim.switchTo(a, { kind: "customer", businesses: [{ ...a, admin: true, permissions: ["money-map:view", "money-map:edit"] }] });
+  sim.switchTo(a, { kind: "customer", screens: screensFor([a.businessId], [...CUSTOMER_VIEWS, "money-map"], [...FULL_CAN, "money-map:view", "money-map:edit"]) });
   await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
@@ -1089,6 +1183,32 @@ test("the map screen Core had is gone for everyone: an old link says so, whateve
   sim.switchTo(b, staffAccount); await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
+});
+
+test("Team Agents and How it works open beside chat when Black 4 lists the screens itself", async t => {
+  const sim = harness(admin);
+  let page;
+  const ctx = { ...sim.ctx, pages: { register(p) { if (p.id === "workspace") page = p; } }, effect() {}, panels: { register() {} },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => ({ current: null }), useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null, call: async () => ({ businesses: [a, b] }), sections: { registerCard() {} } });
+  t.after(scope.dispose);
+  await tick();
+  const screen = (tab) => page.component({ route: { params: { tab, business: a.businessId } }, compact: true });
+  // The exact list Platform Control sends: neither page is on it.
+  const views = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "roadmap", "you"];
+  for (const kind of ["staff", "customer"]) {
+    sim.switchTo(a, { kind, businesses: [a], screens: { [a.businessId]: { views, can: [] } } }); await tick();
+    for (const tab of ["agents", "guide"]) {
+      assert.notEqual(screen(tab).props.title, "This view is unavailable.", `${kind} ${tab}`);
+      assert.equal(screen(tab).props.params.tab, tab);
+    }
+    assert.equal(screen("money-map").props.title, "This view is unavailable.");
+  }
+  // Someone with no screens in this business still gets nothing.
+  sim.switchTo(a, { kind: "customer", businesses: [a], screens: { [a.businessId]: { views: [], can: [] } } }); await tick();
+  for (const tab of ["agents", "guide"]) assert.notEqual(screen(tab)?.props?.params?.tab, tab);
 });
 
 test("workspace links fit Buzz's small preview rail and keep their open and dismiss actions", async () => {
@@ -1179,8 +1299,8 @@ test("job threads use centered history visits and prefer a verified shared chann
 });
 
 test("retired Roadmap links, saved pins, and board routes land cleanly in Jobs without calling Roadmap tools", async () => {
-  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap"), { tab: "jobs", business: "b1" });
-  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?item=card-42"), { tab: "jobs", business: "b1" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap"), { tab: "jobs", business: "b1", view: "list" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?item=card-42"), { tab: "jobs", business: "b1", view: "list" });
   assert.equal(workspaceChatTarget("https://app.black4.ai/businesses/b1/roadmap?evil=1"), null);
 
   const sim = harness();

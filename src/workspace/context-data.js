@@ -55,6 +55,8 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   const docsCache = new Map();
   // Revision history keyed by `${businessId}|${path.toLowerCase()}`
   const historyCache = new Map();
+  // One earlier version with its text, keyed by `${businessId}|${path}|${revision}`. A version never changes.
+  const versionCache = new Map();
   // Bundle previews keyed by `${businessId}|${docId}`
   const bundleCache = new Map();
   // Inflight dedup map
@@ -238,6 +240,29 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
+  /** What a document said at one revision. */
+  async function loadVersion(businessId, path, revision) {
+    if (!businessId || !path || !revision) return null;
+    const key = `${docKey(businessId, path)}|${revision}`, cached = versionCache.get(key);
+    if (cached?.data) return cached.data;
+    return dedup(`version:${key}`, async () => {
+      const pending = { data: null, loading: true, error: null };
+      const settle = (state) => { if (versionCache.get(key) === pending) { setBounded(versionCache, key, state, CONTEXT_HISTORY_CACHE_MAX); emit(); } };
+      setBounded(versionCache, key, pending, CONTEXT_HISTORY_CACHE_MAX);
+      emit();
+      try {
+        const answer = await invoke("get_context_history", { businessId, path, revision });
+        const data = answer?.revisions?.find((row) => row.revision === revision && typeof row.body === "string");
+        if (!data) throw new Error("Black 4 didn't send that version. Try again.");
+        settle({ data, loading: false, error: null });
+        return data;
+      } catch (error) {
+        settle({ data: null, loading: false, error: contextErrorText(error) });
+        throw error;
+      }
+    });
+  }
+
   async function loadReferences(businessId, { force = false } = {}) {
     if (!businessId) return null;
     const entry = ensureBiz(businessId);
@@ -277,10 +302,73 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** What Black 4 has saved about linking a folder; Buzz never links or discards one itself. */
+  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
-    return invoke("connect_context_sharepoint", { businessId, read: String(input.read ?? "links").trim() });
+    const read = String(input.read ?? "links").trim();
+    return invoke("connect_context_sharepoint", {
+      businessId,
+      read,
+      ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
+      ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Browse and link permitted Google Drive folders shared with this business. */
+  async function connectGoogleDrive(businessId, input = {}) {
+    if (!businessId) return null;
+    return invoke("connect_google_drive", {
+      businessId,
+      action: String(input.action ?? "status").trim(),
+      ...(typeof input.url === "string" && input.url.trim() ? { url: input.url.trim() } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Search the active business's photo/media library via search_assets (enforces business:view on server). */
+  async function searchAssets(businessId, input = {}) {
+    if (!businessId) return { businessId: "", assets: [], total: 0, closest: false };
+    const args = {
+      businessId,
+      ...(input.query ? { query: String(input.query) } : {}),
+      ...(input.kind ? { kind: String(input.kind) } : {}),
+      ...(input.status ? { status: String(input.status) } : {}),
+      ...(input.source ? { source: String(input.source) } : {}),
+      ...(input.orientation ? { orientation: String(input.orientation) } : {}),
+      ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
+      ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
+      ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
+    };
+    const data = await invoke("search_assets", args);
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned photos for a different business.");
+    }
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    if (assets.some((item) => typeof item?.assetId !== "string" || !item.assetId.trim())) {
+      throw new Error("Black 4 returned a photo without an id.");
+    }
+    return {
+      businessId,
+      assets,
+      total: Number(data?.total ?? assets.length),
+      closest: data?.closest === true,
+    };
+  }
+
+  /** Load one photo/media asset with signed preview/original URLs via get_asset. */
+  async function getAsset(businessId, assetId, { image = false } = {}) {
+    if (!businessId || !assetId) return null;
+    const data = await invoke("get_asset", { businessId, assetId, image: Boolean(image) });
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned a photo for a different business.");
+    }
+    const asset = data?.asset ?? null;
+    if (!asset || asset.assetId !== assetId) {
+      throw new Error("Black 4 returned a different photo than requested.");
+    }
+    return asset;
   }
 
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
@@ -345,28 +433,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     return saved;
   }
 
-  /** Sends a file ahead of its save, in pieces small enough for Buzz, and says which upload it is. */
-  async function sendFile({ businessId, path, name, contentType, bytes, onProgress }) {
-    const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
-    const uploadId = prepared?.uploadId;
-    if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
-    const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
-    let next = 0, sent = 0, failed = false;
-    onProgress?.(0);
-    const send = async () => {
-      while (next < parts && !failed) {
-        const part = next++;
-        const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
-        // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
-        try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
-        sent++;
-        onProgress?.(sent / parts);
-      }
-    };
-    await Promise.all([send(), send(), send()]);
-    return uploadId;
-  }
-
   /** A link that downloads a document's original for the next few minutes. A plugin can't save a file itself. */
   async function fileLink(businessId, documentId) {
     const link = await invoke("get_context_file_link", { businessId, documentId });
@@ -382,10 +448,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
     if (!bytes.length) throw new Error("Choose a nonempty file.");
     if (bytes.length > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB or smaller.`);
-    const contentType = file.contentType || "application/octet-stream";
-    const filePayload = { name: file.name, contentType, ...(bytes.length <= CONTEXT_INLINE_FILE_BYTES
-      ? { contentBase64: contextFileBase64(bytes) }
-      : { uploadId: await sendFile({ businessId, path, name: file.name, contentType, bytes, onProgress }) }) };
+    const filePayload = await contextFilePayload(invoke, { businessId, path, file: { ...file, bytes }, onProgress });
     return saveDocument({
       businessId,
       path,
@@ -462,6 +525,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     }
     docsCache.clear();
     historyCache.clear();
+    versionCache.clear();
     bundleCache.clear();
     emit();
   }
@@ -477,16 +541,21 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     businessState(businessId) { return businessId ? byBusiness.get(businessId) ?? null : null; },
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
+    versionState(businessId, path, revision) { return businessId && path && revision ? versionCache.get(`${docKey(businessId, path)}|${revision}`) ?? null : null; },
     bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
     changed: (businessId) => changes?.(businessId, "context") ?? null,
     loadBusinesses,
     loadBusiness,
     loadDocument,
     loadHistory,
+    loadVersion,
     loadReferences,
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    connectGoogleDrive,
+    searchAssets,
+    getAsset,
     recall,
     saveDocument,
     uploadDocument,

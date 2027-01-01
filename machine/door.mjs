@@ -237,7 +237,7 @@ export function agentctlRunner({ python = "/usr/bin/python3", agentctl, env = {}
 }
 
 /** The HTTP handler. Everything outside is injected so tests run it in-process. */
-export function createDoor({ machine, keys, replay, run, now = () => Date.now() / 1000, log = () => {} }) {
+export function createDoor({ machine, keys, replay, run, now = () => Date.now() / 1000, log = (_msg) => {} }) {
   let inFlight = 0;
   const send = (res, status, value) => {
     const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -358,7 +358,7 @@ export function scheduleSelfUpdate({ start, every = SELF_UPDATE_EVERY, random = 
 }
 
 /** Runs `agentctl self-update --detach` with the environment agentctlRunner gives it. */
-export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env = {}, log = () => {} }) {
+export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env = {}, log = (_msg) => {} }) {
   return () => {
     const me = os.userInfo();
     const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};

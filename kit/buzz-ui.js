@@ -9,9 +9,11 @@
 //
 // It must run at a module's top level and inside a plugin's apply(), so it
 // stores no state on React. Cordis exposes optional services via reflect.
+/** @param {BuzzContext} ctx */
 function bindBuzzUi(ctx) {
   const controls = ctx.reflect?.get?.("ui");
-  if (controls && ctx.react) (buzzUi.hosts ??= new WeakMap()).set(ctx.react, controls);
+  const ui = /** @type {any} */ (buzzUi);
+  if (controls && ctx.react) (ui.hosts ??= new WeakMap()).set(ctx.react, controls);
 }
 
 /** Each part takes what Buzz's component takes, in Buzz's names.
@@ -64,9 +66,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
     user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
+    photo: ["M15 8h.01", "M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12z", "M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5", "M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
-  const buzzControls = buzzUi.hosts?.get(React) ?? {};
+  const uiState = /** @type {any} */ (buzzUi);
+  const buzzControls = uiState.hosts?.get(React) ?? {};
   // The public API filters unknown props. Preserve DOM-only behavior (refs,
   // keyboard shortcuts, focus and event handlers) on the compatibility path.
   const accepts = (props, keys) => Object.keys(props).every(key => props[key] == null || keys.includes(key));
@@ -74,7 +78,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const isolated = child => h("span", { onClick: stop, onDoubleClick: stop, onPointerDown: stop, onKeyDown: stop }, child);
   const Fragment = React.Fragment;
   // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
-  const frames = (buzzUi.frames ??= new WeakMap());
+  const frames = (uiState.frames ??= new WeakMap());
   if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
   const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -531,7 +535,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
       background: transparent ? "transparent" : undefined,
       borderBottom: "1px solid var(--border-standard)" } },
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(children)) : each(children),
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
@@ -1159,12 +1163,59 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * optional quiet metadata chips beside it, both beneath the subtitle;
    * `trailing`: one quick action beside the row, outside its button.
    * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  /** Fixed-size leading media tile for SelectRow (`media: { src, glyph }`):
+   * shows a centred cover picture or the same-sized fallback icon tile when missing
+   * or failed, and retries whenever a refreshed URL arrives (ignoring stale errors). */
+  const MediaThumb = ({ src, glyph = "photo" }) => {
+    const url = typeof src === "string" && src.trim() ? src.trim() : null;
+    const [failedSrc, setFailedSrc] = React.useState(null);
+    const activeUrl = React.useRef(url);
+    activeUrl.current = url;
+    const showImg = Boolean(url && failedSrc !== url);
+    return h("span", {
+      "aria-hidden": true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        flex: "none",
+        boxSizing: "border-box",
+        width: "4.5rem",
+        height: "3.5rem",
+        overflow: "hidden",
+        borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)",
+        color: "var(--text-subtle)",
+        border: "1px solid var(--border-standard)",
+        alignSelf: "center",
+        marginBlock: "var(--space-row-gap)",
+      },
+    }, showImg
+      ? h("img", {
+          key: url,
+          src: url,
+          alt: "",
+          loading: "lazy",
+          decoding: "async",
+          referrerPolicy: "no-referrer",
+          onError: () => {
+            if (activeUrl.current === url) setFailedSrc(url);
+          },
+          style: {
+            display: "block",
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+          },
+        })
+      : icon(ICON[glyph] ?? ICON.photo, 20));
+  };
   const OpenRow = ({ selected, onOpen, children }) => buzzControls.NavigationItem
     ? h(buzzControls.NavigationItem, { selected, current: "true", multiline: true, onClick: onOpen,
         label: h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } }, children) })
     : h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen }, children);
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+  const SelectRow = ({ title, subtitle, meta, avatar, media, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
@@ -1173,6 +1224,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(OpenRow, { selected, onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
             avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
+            media ? h(MediaThumb, media) : null,
             h("span", buzzControls.NavigationItem ? { style: { flex: 1, minWidth: 0 } } : { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -1310,7 +1362,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * report those arrows look like "next report" and do nothing, so the bar is
    * hidden while the page shown is the one given. It comes back when a link leads
    * to another page (Back is needed then) or when the page fails (Reload retries). */
-  const LivePage = ({ View, url, label }) => {
+  const LivePage = ({ View, url, label, type }) => {
     const id = `b4-live-${React.useId()}`;
     let home = url;
     try { home = new URL(url).href; } catch {}
@@ -1322,7 +1374,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
     return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
       h("style", null, `${rule} { display: none; }`),
-      h(View, { key: url, url, storage: "black4-review-work", label }));
+      // Buzz shows any file by itself. A browser tab has to know what it is (browser/README.md).
+      h(View, { key: url, url, storage: "black4-review-work", label, contentType: type }));
   };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
@@ -1543,7 +1596,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** Lines stacked inside a row's label. */
   const Lines = (...lines) => h("span", { className: "grid gap-1" }, ...lines);
   /** A status or alert line, as Builderlab's sign-in writes it. */
-  const Line = (text, { role, id, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
+  const Line = (text, { role = undefined, id = undefined, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
   /** Pre-formatted text (the file viewer's). */
   const Pre = (text) => h("pre", { style: { margin: 0, fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)",
     whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "18rem", overflow: "auto" } }, text);
@@ -1738,6 +1791,8 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   const appleWebKit = () => typeof navigator !== "undefined" && /^(Mac|iPhone|iPad|iPod)/.test(navigator.platform ?? "")
     && /AppleWebKit/.test(navigator.userAgent ?? "") && !/Chrome|Chromium|Edg/.test(navigator.userAgent ?? "");
+  /** Keys are worth naming where there are keys: not on a phone. */
+  const keyHint = (text) => typeof matchMedia === "function" && matchMedia("(hover: none)").matches ? null : Caption(text);
   const stillMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   /** Buzz's avatar pack for a picture (its poster URL), if it is one. */
   const packOf = (picture) => AVATARS.find((avatar) => avatar.url === String(picture ?? "").split("#", 1)[0]);
@@ -3026,6 +3081,6 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
-    Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
+    Title, Heading, Paragraph, Caption, keyHint, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

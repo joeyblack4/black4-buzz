@@ -127,12 +127,15 @@ test("a link to a goal: one newer than the list is found, and a missing one says
 });
 
 test("a link to a job that isn't there says so plainly", async () => {
-  const store = workStore(async (name) => { if (name === "get_standing_work") throw new Error("standing_work_not_found: Standing work not found"); return goals(); });
+  const store = workStore(async (name) => {
+    if (name === "get_standing_work") throw Object.assign(new Error("No standing work sw_gone."), { serverCode: "standing_work_not_found" });
+    return goals();
+  });
   const view = stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-gone", params: { job: "sw_gone" } });
   view.draw(); await settle();
   const now = words(view.draw());
   assert.match(now, /This job isn't here/);
-  assert.doesNotMatch(now, /standing_work_not_found/);
+  assert.doesNotMatch(now, /No standing work|standing_work_not_found/);
   view.close();
 });
 
@@ -698,3 +701,51 @@ test("both job links name the source and restore the same scrolled job on each r
     } finally { view.close(); }
   }
 });
+
+for (const compact of [true, false]) {
+  for (const route of ["standing-work", "zoom=jobs"]) {
+    test(`8b bookmark opens a fresh Jobs list via ${route} in ${compact ? "panel" : "page"}`, async () => {
+      const { workspaceChatTarget } = await import("../plugins/black4/plugin.js");
+      const businessId = "meadow-" + (compact ? "panel-" : "page-") + (route === "standing-work" ? "old" : "zoom");
+      const path = route === "standing-work" ? "/standing-work?businessId=" + businessId : "/businesses/" + businessId + "?zoom=jobs";
+      const params = workspaceChatTarget("https://app.black4.ai" + path);
+      assert.equal(params?.tab, "jobs");
+      assert.equal(params.business, businessId);
+      assert.equal(params.view, "list");
+      const rows = [
+        { id: "sw_99", kind: "recurring", name: "Old timer", status: "active" },
+        { id: "sw_42", kind: "project", name: "New flyers", status: "active" },
+      ];
+      const fetched = [];
+      const store = workStore(async (name, input) => {
+        if (name === "get_standing_work") {
+          fetched.push(input.standingWorkId);
+          return { job: rows[0], links: [], threads: [], updates: [], runs: [] };
+        }
+        if (name === "get_business_skills") return { skills: [] };
+        return { ...goals(), businessId, unlinkedJobs: rows };
+      });
+      await store.loadGoals(businessId);
+      let commands, screen;
+      const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+      Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+        getItem: key => key === "black4:workspace:jobs:last:" + businessId
+          ? JSON.stringify({ jobId: "sw_99", type: "recurring", whose: "all" }) : null,
+      } });
+      try {
+        screen = stage(React => jobsScreens(React, store, {}).JobsView, {
+          businessId, params, compact, openTab() {}, registerCommands: value => { commands = value; },
+        });
+        screen.draw(); await settle(); screen.draw(); await settle();
+        const body = words(screen.draw());
+        assert.deepEqual({ route: commands.getParams(), fetched }, { route: { view: "list", whose: "all" }, fetched: [] });
+        assert.match(body, /Old timer/);
+        assert.match(body, /New flyers/);
+      } finally {
+        screen?.close();
+        if (previous) Object.defineProperty(globalThis, "sessionStorage", previous);
+        else delete globalThis.sessionStorage;
+      }
+    });
+  }
+}

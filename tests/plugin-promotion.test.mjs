@@ -1,12 +1,69 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const checkPromotion = fileURLToPath(new URL("../scripts/check-plugin-promotion.sh", import.meta.url));
+const whatToPublish = fileURLToPath(new URL("../scripts/what-to-publish.sh", import.meta.url));
+
+test("a release follows what production serves: new downloads for a plugin, the same two for the browser's files", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "black4-publish-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (file, text) => {
+    mkdirSync(join(directory, file, ".."), { recursive: true });
+    writeFileSync(join(directory, file), text);
+    git("add", file);
+    git("commit", "-m", file);
+    return git("rev-parse", "HEAD");
+  };
+  const ask = (sha, tag = "stable-1") => {
+    writeFileSync(join(directory, "gh"), `#!/bin/sh\n[ "$*" = "api repos/example/plugin/releases/latest --jq .tag_name" ] && echo ${tag}\n`, { mode: 0o755 });
+    return spawnSync("bash", [whatToPublish, sha], {
+      cwd: directory, encoding: "utf8", env: { ...process.env, PATH: directory + ":" + process.env.PATH, GITHUB_REPOSITORY: "example/plugin" },
+    });
+  };
+  const needs = (sha, tag) => {
+    const { status, stdout, stderr } = ask(sha, tag);
+    assert.equal(status, 0, stderr);
+    return stdout.trim();
+  };
+
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("config", "tag.gpgsign", "false");
+  commit("plugins/black4/plugin.js", "core 1");
+  commit("plugins/subscriptions/plugin.js", "subscriptions 1");
+  git("tag", "stable-1", commit("browser/site/card.js", "card 1"));
+
+  assert.equal(needs(commit("README.md", "words")), "");
+  assert.equal(needs(commit("browser/card.js", "the source, which nobody is served")), "");
+  const card = commit("browser/site/card.js", "card 2");
+  assert.equal(needs(card), "reuse");
+  // December 31: the branches had moved past a card nobody was served. The release still says what is missing.
+  git("branch", "stable", card);
+  assert.equal(needs(commit("README.md", "more words")), "reuse");
+  assert.equal(needs(git("rev-parse", "HEAD"), (git("tag", "stable-2", card), "stable-2")), "");
+  assert.equal(needs(commit("plugins/subscriptions/plugin.js", "subscriptions 2")), "pack");
+  assert.equal(needs(commit("plugins/black4/plugin.js", "core 2")), "pack");
+  // Without an answer nothing is published and nothing moves.
+  assert.notEqual(ask(card, "stable-unknown").status, 0);
+  assert.notEqual(ask("0".repeat(40)).status, 0);
+});
+
+test("both release workflows ask what to publish, and staging moves for a browser-only change", () => {
+  const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
+  for (const name of ["promote-stable.yml", "hotfix-stable.yml"]) {
+    // On a line of its own, so a failed lookup stops the run. Inside a test it reads as "nothing to publish".
+    assert.match(workflow(name), /^ *publish=\$\(bash scripts\/what-to-publish\.sh "\$TARGET_SHA"\)$/m, name);
+  }
+  assert.match(workflow("promote-stable.yml"), /diff --quiet origin\/staging "\$TARGET_SHA" -- plugins\/black4 plugins\/subscriptions browser\/site;/);
+});
 
 test("production only advances to the exact staged commit", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "black4-promotion-"));

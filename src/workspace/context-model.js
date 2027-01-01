@@ -36,6 +36,38 @@ async function contextFileSha256(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** The file a person picked, read into memory. Throws the words to show when it can't be sent. */
+async function contextReadFile(rawFile) {
+  const sizeBytes = Number(rawFile.size ?? 0);
+  if (!sizeBytes) throw new Error("Choose a nonempty file.");
+  if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
+  const bytes = new Uint8Array(await rawFile.arrayBuffer());
+  return { name: String(rawFile.name || "document"), contentType: String(rawFile.type || "application/octet-stream"), sizeBytes: bytes.byteLength, sizeLabel: contextFormatBytes(bytes.byteLength), bytes };
+}
+/** A file as save_context_document takes it: with the save when it's small, else sent ahead in pieces small enough for Buzz. */
+async function contextFilePayload(invoke, { businessId, path, file, onProgress = (_share) => {} }) {
+  const { name, bytes } = file, contentType = file.contentType || "application/octet-stream";
+  if (bytes.length <= CONTEXT_INLINE_FILE_BYTES) return { name, contentType, contentBase64: contextFileBase64(bytes) };
+  const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
+  const uploadId = prepared?.uploadId;
+  if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
+  const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
+  let next = 0, sent = 0, failed = false;
+  onProgress(0);
+  const send = async () => {
+    while (next < parts && !failed) {
+      const part = next++;
+      const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
+      // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
+      try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
+      sent++;
+      onProgress(sent / parts);
+    }
+  };
+  await Promise.all([send(), send(), send()]);
+  return { name, contentType, uploadId };
+}
+
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
   { id: "Customers & market", label: "Customers & market", folder: "context", description: "Customers, competitors, common questions and online presence." },
@@ -65,7 +97,7 @@ function contextUnwrap(result) {
 }
 
 /** Parse a Platform Control Context URL or internal Context panel target.
- * Brand Kit URLs (/context/brand) stay on Platform Control web and return null. */
+ * Brand Kit URLs (/context/brand) open Company > Brand and return null here. */
 function contextUrlParse(target) {
   if (typeof target !== "string") return null;
   const raw = target.trim();
@@ -75,12 +107,12 @@ function contextUrlParse(target) {
   if (url.origin !== CONTEXT_ORIGIN) return null;
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/context") {
-    const businessId = url.searchParams.get("business")?.trim() || null;
+    const businessId = (url.searchParams.get("business") ?? url.searchParams.get("businessId"))?.trim() || null;
     const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
     const mode = url.searchParams.get("mode")?.trim() || null;
     return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
   }
-  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  const match = pathname.match(/^\/businesses\/([^/]+)\/(?:context|brain)$/);
   if (!match) return null;
   let businessId;
   try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }
@@ -102,35 +134,17 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
   return query ? `${base}?${query}` : base;
 }
 
-/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, folder linking). */
-function contextPlatformUrl(businessId, { docId, brand = false, folders = null } = {}) {
+/** Black 4's one folder screen, opened for "sharepoint" or "google-drive": linking a folder is the only part of Context that stays on the web. */
+function contextFoldersUrl(businessId, from) {
   if (!businessId) return CONTEXT_HOME;
-  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
-  if (brand) return `${base}/brand`;
-  // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
-  if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
-  if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
-  return base;
+  return `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context?inbox=${encodeURIComponent(from)}`;
 }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    return {
-      view: typeof hasServerScreens === "function" && hasServerScreens(account)
-        ? workspaceCanSee(account, businessId, "context")
-        : true,
-      connect: workspaceCan(account, businessId, "business:manage"),
-    };
-  }
-  if (account?.kind === "staff") return { view: true, connect: true };
-  const row = Array.isArray(account?.businesses)
-    ? account.businesses.find((b) => b?.businessId === businessId)
-    : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
   return {
-    view: true,
-    connect: row?.admin === true || held.includes("business:manage"),
+    view: workspaceCanSee(account, businessId, "context"),
+    connect: workspaceCan(account, businessId, "business:manage"),
   };
 }
 
@@ -456,9 +470,10 @@ function contextDraftFromMessage(message, { channelName = "", isPublic = false, 
 
 /** Check whether an error looks like an optimistic-concurrency revision conflict. */
 function contextIsRevisionConflict(error) {
-  const code = String(error?.serverCode ?? "").toLowerCase();
+  const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+  const status = Number(error?.status ?? error?.httpStatus ?? 0);
   const msg = String(error?.message ?? error ?? "").toLowerCase();
-  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+  return status === 409 || code.includes("revision") || code.includes("conflict") || /expectedrevision|revision (?:mismatch|conflict)|stale revision|changed since you read/i.test(msg);
 }
 
 /** Look up a plain-English description for a Context group (from defaults or canonical table). */

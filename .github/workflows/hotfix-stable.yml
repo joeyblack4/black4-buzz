@@ -95,7 +95,9 @@ jobs:
             exit 0
           fi
           echo "publish=true" >> "$GITHUB_OUTPUT"
-          if ! git diff --quiet origin/stable "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
+          # The pack step below keeps each published bundle that didn't change.
+          publish=$(bash scripts/what-to-publish.sh "$TARGET_SHA")
+          if [ -n "$publish" ]; then
             echo "stock=true" >> "$GITHUB_OUTPUT"
             if ! gh release view "$LANE-$TARGET_SHA" >/dev/null 2>&1; then
               if [ "$LANE" = feature ] && [ "$ACTION" = production ]; then
@@ -105,7 +107,7 @@ jobs:
               echo "pack=true" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "Core and Local Subscriptions match production. Keep the existing downloads." >> "$GITHUB_STEP_SUMMARY"
+            echo "The plugins and the browser's files match production. Keep the existing release." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/setup-node@v4
         if: steps.resolve.outputs.pack == 'true'

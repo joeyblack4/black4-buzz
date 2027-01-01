@@ -20,7 +20,7 @@ const mod = new Function(
     .map((path) => readFileSync(new URL("../" + path, import.meta.url), "utf8").replace(/^export /gm, ""))
     .concat(
       "const companyParts = () => ({}), bindingToolLogo = () => null;",
-      "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessAreasBySource, accessCompanyPolicy, accessGroupPolicy, accessDataSelectionWords, accessCanGrantArea, accessLogOutcome, accessLogFilter, accessLogRow, accessExportDateProblem, accessExportSummary, accessFormatExport, accessGroupProblem, accessTimezoneProblem, companyPlace };",
+      "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessLogOutcome, accessLogFilter, accessLogRow, accessExportDateProblem, accessExportSummary, accessFormatExport, accessGroupProblem, accessTimezoneProblem, companyPlace };",
     )
     .join("\n"),
 )();
@@ -30,11 +30,6 @@ const {
   companyAccessScreens,
   accessGroupsList,
   accessMembers,
-  accessAreasBySource,
-  accessCompanyPolicy,
-  accessGroupPolicy,
-  accessDataSelectionWords,
-  accessCanGrantArea,
   accessLogOutcome,
   accessLogFilter,
   accessLogRow,
@@ -107,7 +102,7 @@ function makeReact() {
   };
 }
 
-test("company access model formats groups, data areas, log rows and validation", () => {
+test("company access model formats teams, log rows and validation", () => {
   const access = {
     memberships: [
       { workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active", agent: false },
@@ -122,26 +117,7 @@ test("company access model formats groups, data areas, log rows and validation",
   };
   assert.deepEqual(accessGroupsList(access).map((g) => g.name), ["Finance", "Sales"]);
   assert.deepEqual(accessMembers(access).map((m) => m.name), ["Pat"]);
-
-  const areas = [
-    { id: "shopify.sales", source: "shopify", sourceLabel: "Shopify", label: "Orders & sales" },
-    { id: "shopify.inventory", source: "shopify", sourceLabel: "Shopify", label: "Products & inventory" },
-    { id: "marketing.ga4", source: "marketing", sourceLabel: "Marketing", label: "Google Analytics" },
-  ];
-  assert.equal(accessAreasBySource(areas).length, 2);
-  assert.equal(accessDataSelectionWords({ all: false, areas: ["shopify.sales", "marketing.ga4"] }, areas), "Orders & sales, Google Analytics");
-  assert.equal(accessDataSelectionWords({ all: true, areas: [] }, areas), "All data areas");
-  assert.equal(accessCanGrantArea({ all: false, areas: ["shopify.sales"] }, "shopify.sales"), true);
-  assert.equal(accessCanGrantArea({ all: false, areas: ["shopify.sales"] }, "marketing.ga4"), false);
-
-  const dataAccess = {
-    policies: [
-      { id: "p1", subject: { kind: "company" }, selection: { all: false, areas: ["shopify.sales"] } },
-      { id: "p2", subject: { kind: "group", groupId: "g2" }, selection: { all: true, areas: [] } },
-    ],
-  };
-  assert.deepEqual(accessCompanyPolicy(dataAccess), { all: false, areas: ["shopify.sales"] });
-  assert.deepEqual(accessGroupPolicy(dataAccess, "g2"), { all: true, areas: [] });
+  assert.deepEqual(companyPlace({ section: "access", view: "data-default" }, true), { section: "access" });
 
   const row = accessLogRow(
     { id: "e1", at: "2026-12-16T03:00:00Z", kind: "customer", workosUserId: "u1", agentKey: "k1", operation: "get_shopify_orders", effect: "read", outcome: "error", code: "forbidden", ms: 42 },
@@ -182,16 +158,19 @@ test("company access model formats groups, data areas, log rows and validation",
   assert.match(accessFormatExport(sampleRecord, "csv").text, /goal,g1,Grow revenue/);
   assert.deepEqual(companyPlace({ section: "access", view: "export" }, true), { section: "access", view: "export" });
 
-  assert.match(accessGroupProblem({ name: "" }), /Give the group a name/);
+  assert.match(accessGroupProblem({ name: "" }), /Give the team a name/);
   assert.equal(accessGroupProblem({ name: "Sales" }), "");
   assert.match(accessTimezoneProblem("bad zone!"), /IANA timezone/);
   assert.equal(accessTimezoneProblem("America/Los_Angeles"), "");
 
   assert.deepEqual(companyPlace({ section: "access", view: "log" }, true), { section: "access", view: "log" });
   assert.deepEqual(companyPlace({ section: "access", view: "log" }, false), { section: "roles" });
+  assert.deepEqual(companyPlace({ section: "access", group: "g1" }, true), { team: "g1" });
+  assert.deepEqual(companyPlace({ section: "access", view: "new-group" }, true), { view: "new-team" });
+  assert.deepEqual(companyPlace({ section: "access", group: "g1" }, false), { section: "roles" });
 });
 
-test("companyAccessStore loads access, data areas, log and attributes writes via workspaceCall", async () => {
+test("companyAccessStore loads access, log and attributes writes via workspaceCall without calling get_data_access", async () => {
   const calls = [];
   const call = workspaceCall(
     { valid: () => true },
@@ -206,16 +185,6 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
           toolAccess: { tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }], groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }] },
         };
       }
-      if (name === "get_data_access") {
-        return {
-          businessId: "alpine",
-          enabled: true,
-          ownAccess: { all: true, areas: [] },
-          areas: [{ id: "shopify.sales", source: "shopify", sourceLabel: "Shopify", label: "Orders & sales" }],
-          policies: [{ id: "p1", subject: { kind: "company" }, selection: { all: true, areas: [] } }],
-          resources: [{ kind: "warehouse", connector: "shopify", resource: "orders", areas: ["shopify.sales"] }],
-        };
-      }
       if (name === "get_access_log") {
         return {
           businessId: "alpine",
@@ -224,7 +193,6 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
         };
       }
       if (name === "set_access_group") return { businessId: "alpine", group: { groupId: "g2", name: args.name } };
-      if (name === "set_data_access_default") return { businessId: "alpine", dataAccess: args.dataAccess };
       if (name === "set_reporting_timezone") return { businessId: "alpine", timezone: args.timezone, previous: null };
       if (name === "export_business_record") return { business: { id: "alpine", name: "Alpine Bakery" }, generatedAt: "2026-12-16T00:00:00Z", period: { from: args.from ?? null, to: args.to ?? null }, reviewScope: "shared", goals: { items: [] }, jobs: { items: [], runs: [] }, skills: { own: [], shared: [] }, reviews: { items: [] } };
       return {};
@@ -233,7 +201,7 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
 
   const store = companyAccessStore(call);
   await store.load("alpine");
-  assert.equal(store.stateOf("alpine").dataAccess.enabled, true);
+  assert.equal(calls.some((c) => c.name === "get_data_access"), false);
 
   await store.loadLog("alpine", { person: "u1" });
   assert.equal(store.stateOf("alpine").log.length, 1);
@@ -243,10 +211,6 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
   assert.equal(grp.ok, true);
   const groupCall = calls.find((c) => c.name === "set_access_group");
   assert.equal(groupCall.args.requestedBy, "Pat");
-
-  const def = await store.saveDefaultDataAccess("alpine", { all: false, areas: ["shopify.sales"] });
-  assert.equal(def.ok, true);
-  assert.equal(calls.find((c) => c.name === "set_data_access_default").args.requestedBy, "Pat");
 
   const tz = await store.saveTimezone("alpine", "America/New_York");
   assert.equal(tz.ok, true);
@@ -260,7 +224,7 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
   assert.deepEqual(calls.find((c) => c.name === "export_business_record").args, { businessId: "alpine", from: "2026-01-01" });
 });
 
-test("companyAccessScreens renders overview, groups, data access and log views", async () => {
+test("companyAccessScreens renders overview, teams link and log views without data-area controls", async () => {
   const store = companyAccessStore(async (name) => {
     if (name === "list_customer_access") {
       return {
@@ -268,16 +232,6 @@ test("companyAccessScreens renders overview, groups, data access and log views",
         memberships: [{ workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active" }],
         invitations: [],
         toolAccess: { tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }], groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }] },
-      };
-    }
-    if (name === "get_data_access") {
-      return {
-        businessId: "alpine",
-        enabled: true,
-        ownAccess: { all: true, areas: [] },
-        areas: [{ id: "shopify.sales", source: "shopify", sourceLabel: "Shopify", label: "Orders & sales" }],
-        policies: [{ id: "p1", subject: { kind: "company" }, selection: { all: false, areas: ["shopify.sales"] } }],
-        resources: [{ kind: "warehouse", connector: "shopify", resource: "orders", areas: ["shopify.sales"] }],
       };
     }
     if (name === "get_access_log") {
@@ -296,10 +250,9 @@ test("companyAccessScreens renders overview, groups, data access and log views",
   const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
   react.reset();
   const overview = textOf(renderTree(screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-  assert.match(overview, /Access groups/);
-  assert.match(overview, /Sales/);
-  assert.match(overview, /Data access/);
-  assert.match(overview, /Orders & sales/);
+  assert.match(overview, /Teams/);
+  assert.match(overview, /Manage 1 team/);
+  assert.doesNotMatch(overview, /Data access|Data restrictions|Classified resources|Edit default/);
   assert.match(overview, /Access log/);
   assert.match(overview, /Reporting timezone/);
 
@@ -309,6 +262,75 @@ test("companyAccessScreens renders overview, groups, data access and log views",
   const logText = textOf(renderTree(logScreen.View({ businessId: "alpine", place: { section: "access", view: "log" }, open: () => {}, onDraft: () => {} })));
   assert.match(logText, /get_shopify_orders/);
   assert.match(logText, /Pat/);
+});
+
+test("companyAccessScreens counts unnamed teams so Access agrees with People and labels date/timezone inputs", async () => {
+  const makeOverview = async (toolAccess) => {
+    const store = companyAccessStore(async (name) => {
+      if (name === "list_customer_access") {
+        return {
+          businessId: "alpine",
+          memberships: [
+            { id: "om_pat", workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active", roleSlug: "business-admin" },
+            { id: "om_sam", workosUserId: "u2", name: "Sam", email: "sam@alpine.test", status: "active", roleSlug: "business-teammate" },
+          ],
+          invitations: [],
+          toolAccess,
+        };
+      }
+      return {};
+    });
+    await store.load("alpine");
+    const react = makeReact();
+    const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
+    react.reset();
+    return { screen, react };
+  };
+
+  // Unnamed team only: never claims Teams 0 / None yet while People shows a team without a name.
+  const onlyUnnamed = await makeOverview({
+    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
+    groups: [],
+    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+  });
+  const unnamedText = textOf(renderTree(onlyUnnamed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
+  assert.match(unnamedText, /Teams/);
+  assert.match(unnamedText, /\b1\b/);
+  assert.match(unnamedText, /1 without a name/);
+  assert.match(unnamedText, /Manage 1 team/);
+  assert.doesNotMatch(unnamedText, /None yet|Set up teams/);
+
+  // Mix of named + unnamed teams shows the combined total and breakdown.
+  const mixed = await makeOverview({
+    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
+    groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }],
+    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+  });
+  const mixedText = textOf(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
+  assert.match(mixedText, /\b2\b/);
+  assert.match(mixedText, /1 named · 1 unnamed/);
+  assert.match(mixedText, /Manage 2 teams/);
+
+  // Export and timezone inputs expose accessible labels linked to their row titles.
+  const collect = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) { node.forEach((n) => collect(n, out)); return out; }
+    out.push(node);
+    if (node.props?.children) collect(node.props.children, out);
+    if (Array.isArray(node.children)) node.children.forEach((n) => collect(n, out));
+    return out;
+  };
+  mixed.react.reset();
+  const exportNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "export" }, open: () => {}, onDraft: () => {} })));
+  const fromInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "From date");
+  const toInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "To date");
+  assert.ok(fromInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === fromInput.props.id), "From date input is labeled");
+  assert.ok(toInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === toInput.props.id), "To date input is labeled");
+
+  mixed.react.reset();
+  const tzNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} })));
+  const tzInput = tzNodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
+  assert.ok(tzInput?.props.id && tzNodes.some((n) => n.type === "label" && n.props.htmlFor === tzInput.props.id), "IANA timezone name input is labeled");
 });
 
 test("companyAccessStore loadLog ignores stale out-of-order person filter responses", async () => {
@@ -326,3 +348,4 @@ test("companyAccessStore loadLog ignores stale out-of-order person filter respon
   assert.deepEqual(store.stateOf("alpine").log.map((e) => e.id), ["new"]);
   assert.equal(store.stateOf("alpine").logPerson, "u2");
 });
+

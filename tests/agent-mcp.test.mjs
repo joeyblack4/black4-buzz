@@ -81,9 +81,10 @@ test("the signed event matches the wire format and passes real verification", ()
   assert.equal(event.pubkey, agent);
   assert.equal(event.created_at, Math.floor(now / 1000));
   assert.equal(event.content, "");
-  assert.deepEqual(event.tags, [
+  assert.deepEqual(event.tags.slice(0, 4), [
     ["u", "https://api.black4.ai/mcp"], ["method", "POST"], ["payload", createHash("sha256").update(body).digest("hex")], authTag,
   ]);
+  assert.deepEqual(event.tags.slice(4).map(([name, value]) => [name, /^[0-9a-f]{32}$/.test(value)]), [["black4-request", true]]);
   assert.equal(event.id, eventId(event));
   assert.ok(header.startsWith("Nostr "));
   assert.deepEqual(JSON.parse(Buffer.from(header.slice(6), "base64")), event);
@@ -93,6 +94,8 @@ test("the signed event matches the wire format and passes real verification", ()
   const check = (over = {}) => verifyRequest({ header, method: "POST", url: "https://api.black4.ai/mcp", body, now, seen, ...over });
   assert.deepEqual(check(), { agent, owner });
   assert.equal(check().error, "replayed_event", "an event id is single-use");
+  const again = signRequest({ secret: agentSecret, authTag, url, body, now });
+  assert.deepEqual(check({ header: again.header }), { agent, owner }, "the same words in the same second are a new request, not a repeat");
   const fresh = (o = {}) => verifyRequest({ header: signRequest({ secret: agentSecret, authTag, url, body, now }).header, method: "POST", url: "https://api.black4.ai/mcp", body, now, ...o });
   assert.equal(fresh({ body: Buffer.from(body + " ") }).error, "wrong_payload");
   assert.equal(fresh({ url: "https://api.black4.ai/other" }).error, "wrong_url");

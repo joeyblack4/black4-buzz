@@ -118,12 +118,13 @@ function reportsStore(call, { sync, changes = null } = {}) {
     if (!item || (report.latestVersion && item.version < report.latestVersion)) {
       throw new Error("This version is unavailable. Refresh Reports to get the latest version.");
     }
-    const preview = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key]?.url;
+    const { url: preview, contentType: type } = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key] ?? {};
     const show = item.card?.show;
     const text = (show?.type === "text" && show.after) || item.brief?.after;
     const takeaway = reportsTakeaway(report) || (typeof item.takeaway === "string" ? item.takeaway.replace(/\s+/g, " ").trim() : "");
     return {
       url: typeof preview === "string" && /^https:\/\//.test(preview) ? preview : null,
+      ...(typeof type === "string" ? { type } : {}),
       text: typeof text === "string" ? text.trim() : "",
       takeaway: takeaway || "",
     };

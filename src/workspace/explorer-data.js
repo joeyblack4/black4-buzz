@@ -35,7 +35,7 @@ function explorerStore(call, { now } = {}) {
       if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") {
         patch(businessId, { datasets: [], dataAccess: null, loading: false, error: null });
       } else {
-        patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+        patch(businessId, { loading: false, error: dataProblem(error) });
       }
     }
   }

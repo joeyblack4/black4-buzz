@@ -167,7 +167,7 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
     ],
   );
 
-  const guideHandoff = connectionHandoff({
+  const beforeConnecting = {
     version: 1,
     slot: "personal",
     standing: "disconnected",
@@ -188,9 +188,16 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
       },
     },
     nextAction: null,
-  });
+  };
+  const guideHandoff = connectionHandoff(beforeConnecting);
   assert.equal(guideHandoff?.headline, "Need IT approval for Microsoft 365?");
   assert.equal(guideHandoff?.requestedAccess, "Read-only mail and calendar");
+  // The same general advice comes with an account that works, or one that needs something else: no help box for it.
+  for (const standing of ["ready", "paused", "needs_attention", "unknown"]) assert.equal(connectionHandoff({ ...beforeConnecting, standing }), null, standing);
+  // Help this connection really needs still shows, whatever its standing.
+  const needed = { ...beforeConnecting.setupSpec.setupGuide.handoff, plainHeadline: "An admin has to approve this" };
+  assert.equal(connectionHandoff({ ...beforeConnecting, standing: "needs_attention", nextAction: { handoff: needed } })?.headline, "An admin has to approve this");
+  assert.equal(connectionHandoff({ ...beforeConnecting, standing: "needs_attention", resumableSetup: { handoff: needed } })?.headline, "An admin has to approve this");
 
   assert.match(connectionUsageSummary({ payer: "Black 4", calls: 5, otherReceipts: 2, coverage: "unknown" }).activity, /5 calls · 2 other receipts/);
 
@@ -317,7 +324,7 @@ test("ToolsView gives non-admins a direct button to their personal accounts in Y
   assert.match(await screen.text(), /You can still connect your own Google or Microsoft 365 account/);
   await screen.click("Open your accounts");
   assert.deepEqual(opened, [["you", { businessId: "meadowlark" }]]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ businessId: "meadowlark", permissions: [] }] }, "meadowlark", "you"), true);
+  assert.equal(workspaceCanSee({ kind: "customer", screens: { meadowlark: { views: ["you"], can: [] } } }, "meadowlark", "you"), true);
 });
 
 test("ToolDetail renders IT handoff copy button, destructive effects, honest spend, and disconnect widening guard", async () => {
@@ -1940,8 +1947,8 @@ test("ToolDetail handles cleanup_pending ahead of disconnected pause: refreshes 
   assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
 });
 
-test("SharePoint and Google Drive folders both open Black 4's one folder screen from Tools", async () => {
-  const opened = [], calls = [];
+test("SharePoint and Google Drive folders both open Buzz's one folder screen from Tools", async () => {
+  const opened = [], web = [], calls = [];
   const row = (id, name, displayName, extra = {}) => ({ id, businessId: "harbor", catalogId: `catalog-${name}`, connectorName: name, displayName, status: "active",
     access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" }, connectionView: { version: 1, slot: "business", standing: "ready", reasonMessage: "This account is connected." }, ...extra });
   const drive = row("conn-drive", "google-drive-folders", "Google Drive");
@@ -1966,22 +1973,25 @@ test("SharePoint and Google Drive folders both open Black 4's one folder screen 
     });
     await store.load("harbor", { manage });
     return drawn((react) => toolsTabScreens(react, store, { permissions: { view: true, manage, people: false } }).ToolsView,
-      { businessId: "harbor", params, openExternal: (url) => opened.push(url), openTab: () => {} });
+      { businessId: "harbor", params, openExternal: (url) => web.push(url), openTab: (...to) => opened.push(to) });
   };
-  const at = (from) => `https://app.black4.ai/businesses/harbor/context?inbox=${from}`;
-  for (const [connection, from] of [[drive, "google-drive"], [sharepoint, "sharepoint"]]) {
+  const folderScreen = ["context", { businessId: "harbor", params: { mode: "source" } }];
+  for (const connection of [drive, sharepoint]) {
     const screen = await screenFor([connection], { tool: connection.id });
     assert.doesNotMatch(await screen.text(), connection === drive ? /Read and edit|Platform Control brokers|Check now|Disconnect|sign in again/i : /Read and edit/);
     assert.doesNotMatch(await screen.text(), /Payer|Pricing unknown|guardrails|Who can use it/, "each folder says who can use it, on that one screen");
     await screen.click("Choose folders");
-    assert.equal(opened.pop(), at(from));
+    assert.deepEqual(opened.pop(), folderScreen);
     const viewer = await screenFor([connection], { tool: connection.id }, false);
     assert.doesNotMatch(await viewer.text(), /Choose folders/);
   }
   const add = await screenFor([], { view: "add" });
-  assert.match(await add.text(), /Google Drive/);
+  await add.click("Google Drive");
+  await add.click("Choose folders");
+  assert.deepEqual(opened.pop(), folderScreen);
   const broken = await screenFor([{ ...sharepoint, status: "disconnected", connectionView: { version: 1, slot: "business", standing: "attention", nextIntent: { kind: "open_setup", label: "Reconnect" }, reasonMessage: "Sign in again." } }], { tool: "conn-sp" });
   await broken.click("Reconnect");
-  assert.equal(opened.pop(), at("sharepoint"));
+  assert.deepEqual(opened.pop(), folderScreen);
+  assert.deepEqual(web, [], "nobody is sent to the website for folders");
   assert.ok(!calls.includes("start_connection"), "Buzz never starts a sign-in of its own for folders");
 });

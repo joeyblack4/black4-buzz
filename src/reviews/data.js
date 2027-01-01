@@ -102,6 +102,15 @@ function reviewLink({ assetId, businessId, itemKey, version } = {}) {
   return url.href;
 }
 
+/** The version a link names, as a page's address carries it (`v`), on the entry it opens. Nothing for one from a list. */
+const reviewLinkedAt = (v) => { const version = Number(v); return Number.isInteger(version) && version > 0 ? { kind: "review", version } : {}; };
+/** The version shown, when the link that opened it names an older one; else null. A decision its agent left alone keeps
+ * its own version while its review moves on, so a link to one decision goes by that decision. */
+function reviewSinceLink(link, review, item) {
+  const now = link?.itemKey ? item?.version : review?.version;
+  return link?.kind === "review" && link.version && now > link.version ? now : null;
+}
+
 const reviewItemId = (businessId, assetId, key) => `${businessId}/${assetId}/${key}`;
 const reviewAssetKey = (businessId, assetId) => `${businessId}/${assetId}`;
 
@@ -320,11 +329,45 @@ function reviewServes(entry, goal) {
   if (goal === REVIEW_NO_GOAL) return !entry.goals?.length;
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
+/** Whether a waiting or follow-up entry matches a free-text search query
+ * (title, question, review title, brief, business, job, goals, maker, assignee,
+ * waiting-on note, or target tool). */
+function reviewMatchesSearch(entry, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  if (!entry) return false;
+  const destination = reviewDestination(entry);
+  const madeBy = typeof entry.madeBy === "string"
+    ? entry.madeBy
+    : [entry.madeBy?.name, entry.madeBy?.agent].filter(Boolean).join(" ");
+  const job = entry.producer?.job ?? entry.job ?? null;
+  const haystack = [
+    entry.title,
+    entry.question,
+    entry.reviewTitle,
+    entry.brief,
+    entry.businessName,
+    entry.workType,
+    entry.assigneeName,
+    entry.requestedBy,
+    madeBy,
+    entry.producer?.agent,
+    entry.producer?.requestedBy,
+    job?.jobName,
+    entry.waitingOn,
+    entry.why,
+    destination?.name,
+    destination?.shortLabel,
+    ...(Array.isArray(entry.goals) ? entry.goals.map((g) => `${g?.title ?? ""} ${g?.path ?? ""}`) : []),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return haystack.includes(q);
+}
+
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
- * approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
+ * goal (or all), one assignee scope (all or mine), and an optional search query.
+ * Next, previous, bulk approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
 }
 
 /** Why approved work sits in "Approved, not finished": the line under its
@@ -335,8 +378,16 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
  * to rerun it. */
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
+  const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
+  if (serverText) return [serverText, who].filter(Boolean).join(" · ");
+  if (entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "waiting") return `Not started · ${who ?? "nobody has picked it up"}`;
+  if (entry.changeState === "unsure") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
+  if (entry.changeState === "failed") return `Couldn't finish · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "done") return `Done · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
-  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
   if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
@@ -345,27 +396,37 @@ function reviewStalledWhy(entry) {
  * it waits for a decision. Work an agent reported it could not finish comes
  * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
  * only the newest), else what is shown. */
-function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  const searching = Boolean(String(search ?? "").trim());
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
-      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+      && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
-      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
-      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+      why: stuck ? [typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180)
+        : { ran: "Ran", uncertain: "We're not sure it went out", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
+      total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
   const open = lane(queue?.stalled, queue?.stalledTotal, false);
   return { stuck, open, total: stuck.total + open.total };
 }
 
-/** What an approved item's state means, in one plain sentence: approving
- * gives permission, and an agent still has to make the change. `follow` is
- * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+/** What a decided item's state means, in one plain sentence. When the server
+ * sends `resultText`, show that exact customer-safe sentence without computing
+ * anything locally. `follow` is the item's Follow-up entry when it has one. */
 function reviewAfterApproval(decision, follow = null) {
-  if (decision?.verdict !== "approved") return null;
+  if (!decision) return null;
+  const serverText = typeof decision.resultText === "string" ? decision.resultText.trim() : "";
+  if (serverText) {
+    const who = decision.verdict === "approved" && decision.changeState !== "done" && follow?.waitingOn
+      ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+    return `${serverText}${who}`;
+  }
+  if (decision.verdict !== "approved") return null;
   const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
   const status = decision.executionStatus;
   if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
@@ -376,7 +437,6 @@ function reviewAfterApproval(decision, follow = null) {
         : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
   }
   if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
-  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
   if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
   return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
 }
@@ -862,9 +922,19 @@ function reviewState(item, receipt) {
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
-  const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
-  return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
+  const stateRun = {
+    waiting: decision.executionStatus === "not_applicable" ? "nothing to run" : "waiting to run",
+    doing: "running",
+    done: decision.releaseOutcome === "went_live" ? "live" : "done",
+    failed: "couldn't finish",
+    unsure: "we're not sure it went out",
+  };
+  const hasState = typeof decision.changeState === "string" && Object.hasOwn(stateRun, decision.changeState);
+  const run = hasState ? stateRun[decision.changeState]
+    : ({ pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+      blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run");
+  const done = hasState ? decision.changeState === "done" : decision.executionStatus === "completed";
+  return { tone: done ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
 /** Whether a review opened from `open_review` is a read-only report (marked
@@ -979,6 +1049,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
+  const undoStates = new Map(); // `${businessId}/${attemptId}` -> undo check/create state
+  const undoFlights = new Map(); // `${businessId}/${attemptId}` or `create:${businessId}/${attemptId}` -> Promise
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const missingRead = new Set(); // `${item id}@${version}` missing from the queue and already read again for it
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -1189,7 +1261,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   })();
 
   /** Keeps a review's tokens and previews here and returns its data. */
-  const keep = (data, meta) => {
+  const keep = (data, meta, startedAt = now()) => {
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
     const mintedVoid = meta?.voidToken;
@@ -1214,11 +1286,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const searchCapture = shot(meta?.searchCaptures?.[item.key]);
       const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
       if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
-      // A decision the server now shows replaces a receipt still unsure of it.
+      // A decision the server now shows replaces a receipt still unsure of it, and updates a
+      // locally saved receipt once execution completes (e.g. changeState -> "done", undoAttemptId).
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
-      else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      else if (receipt && item.decision && ["saved", "unknown", "conflict"].includes(receipt.state)
+        && (!Number.isInteger(item.version) || !Number.isInteger(receipt.version) || item.version >= receipt.version)) {
+        receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      }
+      // Fresh review data invalidates any older cached undo availability check so reopen rechecks live.
+      const undoAttemptId = typeof item.decision?.undoAttemptId === "string" ? item.decision.undoAttemptId.trim() : "";
+      if (undoAttemptId) {
+        const uKey = undoKey(data.businessId, undoAttemptId);
+        const existingUndo = undoStates.get(uKey);
+        if (existingUndo && !["creating", "created"].includes(existingUndo.state) && (existingUndo.checkedAt ?? 0) < startedAt) {
+          undoStates.delete(uKey);
+        }
+      }
     }
     setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
@@ -1233,6 +1318,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       && (review.items ?? []).some((item) => Number.isInteger(item.version)
         && !(data.items ?? []).some((known) => known.key === item.key && known.version >= item.version))));
   const ask = async (args, again = true) => {
+    const startedAt = now();
     const { data, meta } = answer(await read("open_review", args));
     if (data?.kind !== "black4_review" || data.assetId !== args.assetId || (args.businessId && data.businessId !== args.businessId)) {
       throw new Error("The review Black 4 sent does not match this link.");
@@ -1244,7 +1330,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (again) return ask(args, false);
       throw Object.assign(new Error("A newer version arrived while this was loading. Try again to read it."), { code: "newer_version" });
     }
-    return keep(data, meta);
+    return keep(data, meta, startedAt);
   };
   /** Which business a review belongs to, without asking when it is known. */
   const businessOf = (locator) => locator.businessId || businesses.get(locator.assetId)
@@ -1290,6 +1376,103 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
+  const undoStatus = (businessId, attemptId) => (businessId && attemptId ? undoStates.get(undoKey(businessId, attemptId)) ?? null : null);
+
+  /** Lazily checks whether a succeeded change can be undone right now. Never called while listing Reviews. */
+  const checkUndo = async (businessId, attemptId, { force = false } = {}) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const existing = undoStates.get(key);
+    if (existing && ["creating", "created"].includes(existing.state)) return existing;
+    if (!force && existing && existing.state !== "failed" && now() - (existing.checkedAt ?? 0) < REVIEW_FRESH_MS) return existing;
+    if (undoFlights.has(key)) return undoFlights.get(key);
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "checking" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        const checkedAt = now();
+        let next;
+        if (data?.canUndo === true) {
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), checkedAt };
+        } else if (data?.code === "undo_disabled") {
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), checkedAt };
+        } else {
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", checkedAt };
+        }
+        // Never overwrite an active creation or already-created undo Review with a late check.
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } catch (error) {
+        if (stale()) return null;
+        const checkedAt = now();
+        const next = error?.serverCode === "undo_disabled"
+          ? { state: "disabled", code: "undo_disabled", reason: "", checkedAt }
+          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone.", checkedAt };
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } finally {
+        if (mine === epoch) undoFlights.delete(key);
+      }
+    })();
+    undoFlights.set(key, flight);
+    return flight;
+  };
+
+  /** Opens a brand-new undo Review that someone has to approve. Guarded against double-presses. */
+  const createUndo = async (businessId, attemptId) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const flightKey = `create:${key}`;
+    if (undoFlights.has(flightKey)) return null;
+    const existing = undoStates.get(key);
+    if (existing?.state === "creating") return null;
+    if (existing?.state === "created") return { ok: true, businessId, assetId: existing.assetId, version: existing.version, itemKey: existing.itemKey, summary: existing.summary, reviewUrl: existing.reviewUrl };
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "creating", summary: existing?.summary ?? "" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("create_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        if (typeof data?.assetId !== "string" || !data.assetId) throw new Error("Black 4 didn't return the new undo review.");
+        const created = {
+          state: "created",
+          assetId: data.assetId,
+          version: Number.isInteger(data.version) ? data.version : 1,
+          itemKey: typeof data.itemKey === "string" && data.itemKey ? data.itemKey : "undo",
+          summary: plain(data.summary, 240),
+          reviewUrl: typeof data.reviewUrl === "string" ? data.reviewUrl : null,
+        };
+        undoStates.set(key, created);
+        changed();
+        Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+        return { ok: true, businessId, assetId: created.assetId, version: created.version, itemKey: created.itemKey, summary: created.summary, reviewUrl: created.reviewUrl };
+      } catch (error) {
+        if (stale()) return null;
+        const code = error?.serverCode ?? null;
+        const message = plain(error?.message ?? error, 280) || "Couldn't open an undo review.";
+        if (code === "undo_disabled") undoStates.set(key, { state: "disabled", code, reason: message });
+        else if (code === "already_undone") undoStates.set(key, { state: "unavailable", code, reason: message });
+        else undoStates.set(key, { state: "failed", code, message });
+        changed();
+        return { ok: false, error, code, message };
+      } finally {
+        if (mine === epoch) undoFlights.delete(flightKey);
+      }
+    })();
+    undoFlights.set(flightKey, flight);
+    return flight;
+  };
 
   /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
    * Never records a decision and never triggers an approval wake in chat. */
@@ -1746,6 +1929,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     setReceipt(id, receipt);
     return receipt;
   };
+  /** Buzz or the browser tab is closing: whatever still waits goes now, or it would be lost without a word. */
+  const flush = () => {
+    for (const [id, timer] of timers) { clearTimer(timer); waiting.push(id); }
+    timers.clear();
+    while (waiting.length && !disposed) void send(waiting.shift());
+  };
   /** Stops a decision still in its Undo window: nothing was sent. */
   const undo = (id) => {
     if (receipts.get(id)?.state !== "pending") return false;
@@ -1775,7 +1964,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -1813,7 +2002,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** What kind of file such a link is ("text/html", "application/pdf"), or undefined. */
+    previewType: (businessId, assetId, key, which = "after") => previews.get(reviewItemId(businessId, assetId, key))?.[which]?.contentType,
     receipt: (id) => receipts.get(id) ?? null,
+    /** How many decisions haven't left yet. */
+    unsent: () => timers.size + waiting.length,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
     reset() {
@@ -1822,7 +2015,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1833,6 +2026,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
+    undoStatus, checkUndo, createUndo,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
@@ -1846,6 +2040,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       assignStates.clear();
       reviewers.clear();
       reportStates.clear();
+      undoStates.clear();
+      undoFlights.clear();
       listeners.clear();
       decisionListeners.clear();
       reportListeners.clear();

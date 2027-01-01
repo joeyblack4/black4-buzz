@@ -348,8 +348,10 @@ async function run() {
     res.writeHead(ref ? 200 : 404, { "cache-control": "no-store", "content-type": "application/json" });
     res.end(JSON.stringify(ref || null));
   });
-  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
-  state = broker(policy, "http://127.0.0.1:" + server.address().port, env.BUZZ_ACP_MCP_COMMAND);
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", () => resolve(undefined)));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  state = broker(policy, "http://127.0.0.1:" + port, env.BUZZ_ACP_MCP_COMMAND);
   const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "inherit"] });
   const stop = () => {
     state.clear();
@@ -361,7 +363,7 @@ async function run() {
   child.once("error", fail);
   child.stdin.on("error", fail);
   child.once("close", code => { stop(); process.exitCode ||= code ?? 1; });
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { stop(); child.kill(signal); });
+  for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) process.once(signal, () => { stop(); child.kill(signal); });
   async function pipe(input, output, inspect) {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
       if (!line.trim()) continue;

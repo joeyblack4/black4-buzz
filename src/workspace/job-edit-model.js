@@ -88,14 +88,8 @@ export function jobScheduleSaid(schedule, own = jobOwnZone()) {
 
 /** What the signed-in person may do with this business's jobs. `people`: they may read who works there. */
 export function jobsAccess(account, businessId) {
-  const staff = account?.kind === "staff";
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
-  }
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
 /** Who may open the editor: Platform Control checks every save again. */
@@ -105,6 +99,79 @@ export function jobMayEdit(job, businessId, access) {
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
   if (access.staff) return access.manage !== false;
   return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+}
+
+/** Who may change who approves a job for this business: matches `assign_owner` on the server.
+ * Unlike `jobMayEdit`, a customer Admin can set their own business's approver on a shared job. */
+export function jobMaySetApprover(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
+  if (access.staff) return access.manage !== false;
+  return Boolean(access.manage);
+}
+
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
+export function jobApprover(job, businessId) {
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
+  if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
+    return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
+  }
+  const id = String(raw.id ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
+}
+
+/** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
+export function jobApproverOptions(approver, peopleData = null) {
+  const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
+  const seen = new Set(["anyone"]);
+  const groups = (Array.isArray(peopleData?.toolAccess?.groups) ? peopleData.toolAccess.groups : [])
+    .filter((group) => group?.groupId && String(group.name ?? "").trim())
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const group of groups) {
+    const id = String(group.groupId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const count = Array.isArray(group.members) ? group.members.length : null;
+    options.push({
+      id,
+      label: String(group.name).trim(),
+      detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
+    });
+  }
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const people = memberships
+    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
+    .map((m) => ({
+      id: String(m.workosUserId),
+      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
+      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  for (const person of people) {
+    if (seen.has(person.id)) continue;
+    seen.add(person.id);
+    options.push(person);
+  }
+  if (approver && approver.kind !== "anyone" && approver.id) {
+    const existing = options.find((opt) => opt.id === approver.id);
+    if (existing) {
+      if (approver.can === false) existing.detail = "Needs an approver";
+    } else {
+      options.splice(1, 0, {
+        id: approver.id,
+        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
+      });
+    }
+  }
+  if (!people.length && !seen.has("me")) options.push({ id: "me", label: "Me" });
+  options.push({ id: "?", label: "Someone else…" });
+  return options;
 }
 
 /** A job as the form holds it, for the business on screen. */

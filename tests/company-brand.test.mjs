@@ -9,7 +9,7 @@ import { drawn } from "./drawn.mjs";
 
 const copy = join(mkdtempSync(join(tmpdir(), "brand-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { companyTabStore, companyTabScreens, brandStore, brandScreens };`);
-const { companyTabStore, companyTabScreens, brandStore, brandScreens, companyPermissions, brandColorOk, brandSwatch, brandParts, brandMissing, brandLocked, brandDraftProblem, brandEdit, brandWebsite, brandFound, brandProblem, workspaceCall } = await import(pathToFileURL(copy));
+const { companyTabStore, companyTabScreens, brandStore, brandScreens, companyPermissions, brandColorOk, brandSwatch, brandParts, brandMissing, brandLocked, brandDraftProblem, brandEdit, brandWebsite, brandFound, brandProblem, brandLogoFor, brandPicture, workspaceCall } = await import(pathToFileURL(copy));
 
 const entry = (id, over = {}) => ({ id, status: "suggested", evidence: [], channels: [], ...over });
 const moss = entry("moss", { status: "approved", name: "Moss", value: "#2d7a58", role: "Primary", usage: "" });
@@ -33,12 +33,12 @@ function draw({ manage = true, staff = false, ...params } = {}, answers) {
 }
 
 test("who may change the brand comes from Platform Control", () => {
-  const account = (over) => ({ kind: "customer", businesses: [{ businessId: "larkfield", permissions: [], ...over }] });
-  assert.deepEqual(companyPermissions(account({ permissions: ["business:view"] }), "larkfield"), { staff: false, brand: false });
-  assert.deepEqual(companyPermissions(account({ permissions: ["business:manage"] }), "larkfield"), { staff: false, brand: true });
-  assert.deepEqual(companyPermissions(account({ admin: true }), "larkfield"), { staff: false, brand: true });
-  assert.equal(companyPermissions(account({ admin: true }), "wren").brand, false, "another business");
-  assert.equal(companyPermissions({ kind: "staff" }, "larkfield").brand, true);
+  const account = (can, kind = "customer") => ({ kind, screens: { larkfield: { views: ["company"], can } } });
+  assert.deepEqual(companyPermissions(account(["business:view"]), "larkfield"), { staff: false, brand: false });
+  assert.deepEqual(companyPermissions(account(["business:manage"]), "larkfield"), { staff: false, brand: true });
+  assert.equal(companyPermissions(account(["business:manage"]), "wren").brand, false, "another business");
+  assert.deepEqual(companyPermissions(account(["business:manage"], "staff"), "larkfield"), { staff: true, brand: true });
+  assert.deepEqual(companyPermissions({ kind: "staff" }, "larkfield"), { staff: true, brand: false }, "missing screens fails closed");
   assert.equal(companyPermissions(null, "larkfield").brand, false);
 });
 
@@ -70,6 +70,8 @@ test("an entry is checked before it is sent, and sends only what the form shows"
   assert.deepEqual(brandEdit("color", draft, gold), { colors: [{ id: "gold", name: "Fern", value: "#2D7A58", role: "Links", usage: "" }] });
   assert.deepEqual(brandEdit("rule", { category: "voice", title: "Warm", guidance: "Be warm.", appliesWhen: "" }), { rules: [{ category: "voice", title: "Warm", guidance: "Be warm.", appliesWhen: "" }] });
   assert.equal(brandLocked("color", moss), "approved");
+  assert.equal(brandLocked("color", moss, true), null, "whoever approves may change it");
+  assert.equal(brandLocked("rule", { status: "observed" }, true), "seen", "a reading cut short is nobody's to save");
   assert.equal(brandLocked("rule", { status: "observed" }), "seen");
   assert.equal(brandLocked("color", gold), null);
 });
@@ -188,13 +190,125 @@ test("removing asks first", async () => {
   assert.match(await screen.text(), /Removed Marigold\. Agents no longer use it\./);
 });
 
-test("what a person approved is never offered for change here", async () => {
-  const customer = draw({ item: "moss" }), text = await customer.text();
-  assert.match(text, /only your Black 4 team can change it/);
-  await assert.rejects(customer.click("Edit"), /a Edit button/); await assert.rejects(customer.click("Remove"), /a Remove button/);
+test("what a person approved is changed only by Black 4's own people, and stays approved", async () => {
+  const customer = draw({ item: "moss" });
+  assert.match(await customer.text(), /only your Black 4 team can change it/);
+  for (const button of ["Edit", "Remove", "Approve"]) await assert.rejects(customer.click(button), new RegExp(`a ${button} button`));
   const staff = draw({ item: "moss", staff: true });
-  await staff.click("Change it on the web");
-  assert.deepEqual(staff.went, ["https://app.black4.ai/businesses/larkfield/context/brand"]);
+  await assert.rejects(staff.click("Approve"), /a Approve button/, "it is approved already");
+  await staff.click("Edit"); await staff.type("Name", "Deep moss"); await staff.click("Continue"); await staff.click("Save");
+  assert.deepEqual(staff.named("save_brand_kit").map((args) => [args.kitRevision, args.colors[0].id, args.colors[0].name]), [[4, "moss", "Deep moss"]]);
+  const reader = draw({ item: "moss", staff: true, manage: false });
+  await assert.rejects(reader.click("Edit"), /a Edit button/);
+});
+
+test("one press approves a suggestion, on the kit that was read, and a failure stays beside the button", async () => {
+  const screen = draw({ item: "gold", staff: true });
+  await screen.click("Approve");
+  assert.deepEqual(screen.named("approve_brand_entries"), [{ businessId: "larkfield", kitRevision: 4, ids: ["gold"] }]);
+  assert.match(await screen.text(), /Approved Marigold\./);
+  const refused = draw({ item: "gold", staff: true }, { approve_brand_entries: refuse("brand_kit_changed") });
+  await refused.click("Approve");
+  assert.match(await refused.text(), /Someone changed this/);
+  for (const who of [{}, { staff: true, manage: false }]) await assert.rejects(draw({ item: "gold", ...who }).click("Approve"), /a Approve button/);
+});
+
+test("everything agents suggested is approved in one go, after it is listed", async () => {
+  const warm = entry("warm", { category: "voice", title: "Warm", guidance: "Sound like a neighbor." }), seen = entry("seen", { status: "observed", name: "Gray", value: "#eee", role: "Lines" }), off = entry("off", { name: "Ink", value: "#111", role: "Text", palette: false });
+  const all = { get_brand_context: kit({ colors: [moss, gold, seen, off], rules: [warm] }) };
+  const screen = draw({ staff: true }, all);
+  await screen.click("Approve 2 suggestions");
+  const text = await screen.text();
+  assert.match(text, /Marigold.*Warm|Warm.*Marigold/); assert.match(text, /Sound like a neighbor\./); assert.doesNotMatch(text, /Moss|Gray|Ink/);
+  assert.deepEqual(screen.named("approve_brand_entries"), []);
+  await screen.click("Approve all 2");
+  assert.deepEqual(screen.named("approve_brand_entries")[0].ids.sort(), ["gold", "warm"]);
+  assert.doesNotMatch(await draw({}, all).text(), /Approve \d/, "a company's own admin isn't asked to approve");
+});
+
+test("approving a logo asks one thing: where it is used", async () => {
+  const fresh = entry("fresh", { kind: "logo", name: "fresh.svg", role: "Logo candidate", usage: "" }), main = { ...logo, status: "approved" };
+  const answers = { get_brand_context: kit({ assets: [main, fresh] }) };
+  const second = draw({ item: "fresh", staff: true }, answers);
+  await second.click("Approve");
+  assert.match(await second.text(), /Where is this logo used\?.*It's the main logo.*Takes the place of Primary logo, which stays in the kit/s);
+  assert.doesNotMatch(await second.text(), /Nobody has approved it yet/, "only the question is asked");
+  assert.deepEqual(second.named("approve_brand_entries"), []);
+  await second.click("Approve");
+  assert.deepEqual(second.named("approve_brand_entries").at(-1), { businessId: "larkfield", kitRevision: 4, ids: ["fresh"] }, "it replaces the main logo only when a person says so");
+  const chosen = draw({ item: "fresh", staff: true }, answers);
+  await chosen.click("Approve"); await chosen.pick("It's the main logo"); await chosen.click("Approve");
+  assert.equal(chosen.named("approve_brand_entries")[0].logoFor, "light");
+  const first = draw({ item: "fresh", staff: true }, { get_brand_context: kit({ assets: [fresh] }) });
+  await first.click("Approve"); await first.click("Approve");
+  assert.equal(first.named("approve_brand_entries")[0].logoFor, "light", "a kit with no main logo gets this one");
+  const moved = draw({ item: "logo", staff: true }, answers);
+  await moved.click("Change where it's used");
+  await assert.rejects(moved.click("Save"), /can be pressed/, "nothing changed yet");
+  await moved.pick("On dark backgrounds"); await moved.click("Save");
+  assert.equal(moved.named("approve_brand_entries")[0].logoFor, "dark");
+});
+
+test("a replaced logo opens with nothing chosen, and a guess never takes another logo's place", async () => {
+  const sun = { ...logo, id: "sun", status: "approved", role: "Primary logo", name: "sun.svg" }, stars = { ...sun, id: "stars", role: "Logo for dark backgrounds (reversed)", name: "stars-white.svg" };
+  const moon = { ...sun, id: "moon", role: "Alternate logo for dark backgrounds", name: "moon-white.svg" }, comet = { ...sun, id: "comet", status: "suggested", role: "Logo candidate", name: "comet-white.svg" };
+  const answers = { get_brand_context: kit({ assets: [sun, stars, moon, comet] }) };
+  const chosen = async (screen) => (await screen.settle()).filter((n) => (n.props?.["aria-checked"] ?? n.props?.["aria-pressed"]) === true).length;
+  for (const [item, count] of [["moon", 0], ["stars", 1], ["sun", 1]]) {
+    const screen = draw({ item, staff: true }, answers);
+    await screen.click("Change where it's used");
+    assert.equal(await chosen(screen), count, item);
+    await assert.rejects(screen.click("Save"), /can be pressed/, `${item}: nobody chose anything yet`);
+    assert.deepEqual(screen.named("approve_brand_entries"), []);
+  }
+  const back = draw({ item: "moon", staff: true }, answers);
+  await back.click("Change where it's used"); await back.pick("On dark backgrounds"); await back.click("Save");
+  assert.deepEqual(back.named("approve_brand_entries"), [{ businessId: "larkfield", kitRevision: 4, ids: ["moon"], logoFor: "dark" }], "it takes the place back once a person says so");
+  const fresh = draw({ item: "comet", staff: true }, answers);
+  await fresh.click("Approve"); await fresh.click("Approve");
+  assert.equal(fresh.named("approve_brand_entries")[0].logoFor, undefined, "its name says white, but Stars is the dark logo");
+});
+
+test("a chosen logo is known by what a person chose, a replaced one is not, and each stands on its own background", () => {
+  const as = (role, over = {}) => ({ ...logo, status: "approved", role, name: "mark.svg", ...over });
+  const said = [["Primary logo", "light"], ["Logo for dark backgrounds (reversed)", "dark"], ["Alternate logo", null], ["Alternate logo for dark backgrounds", null], ["Site icon", null]];
+  for (const [role, slot] of said) assert.equal(brandLogoFor(as(role)), slot, role);
+  assert.equal(brandLogoFor(as("Primary logo", { status: "suggested" })), null, "agents don't choose");
+  const dark = (asset) => decodeURIComponent(brandPicture("data:,x", asset)).includes("#18181b");
+  assert.deepEqual([as("Alternate logo for dark backgrounds"), as("Logo for dark backgrounds (reversed)"), as("Primary logo", { name: "logo-white.svg" }), as("Logo candidate", { name: "logo-white.svg" })].map(dark), [true, true, false, true]);
+});
+
+const picked = (name, type, bytes = [1, 2, 3]) => ({ name, type, size: bytes.length, arrayBuffer: async () => new Uint8Array(bytes).buffer });
+const SHA = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
+test("a logo is added as a file of the kit's own, then opened", async () => {
+  let saved = false;
+  const screen = draw({}, { save_brand_kit: () => { saved = true; return {}; }, get_brand_context: () => kit({ assets: saved ? [{ ...logo, id: "new", status: "observed", name: "sun.svg", role: "Logo candidate", preview: undefined, original: { sha256: SHA } }] : [] }) });
+  const drop = async (file) => (await screen.settle()).find((n) => n.type === "input" && n.props.type === "file").props.onChange({ target: { files: [file], value: "" } });
+  await screen.click("Add a logo or file");
+  await drop(picked("notes.docx", "application/msword"));
+  assert.match(await screen.text(), /Use an SVG, PNG, JPG, WebP, GIF or PDF file\./);
+  await drop(picked("empty.png", "image/png", []));
+  assert.match(await screen.text(), /nonempty/);
+  await drop(picked("sun.svg", "image/svg+xml"));
+  await assert.rejects(screen.click("Add to Brand Kit"), /can be pressed/, "it first says what it is");
+  await screen.pick("A logo"); await screen.click("Add to Brand Kit");
+  while (!saved) await new Promise((done) => setTimeout(done, 1));
+  const path = `brand/asset-${SHA}.svg`, [doc] = screen.named("save_context_document"), [sent] = screen.named("save_brand_kit");
+  assert.deepEqual([doc.path, doc.title, doc.file], [path, "sun.svg", { name: "sun.svg", contentType: "image/svg+xml", contentBase64: "AQID" }]);
+  assert.deepEqual([sent.kitRevision, sent.files], [4, [{ path, kind: "logo" }]]);
+  assert.match(await screen.text(), /Added sun\.svg\. Agents can use it from now on\..*From a source/);
+  assert.doesNotMatch(await screen.text(), /Logo candidate/, "Black 4's own word for it");
+});
+
+test("a file Black 4 already keeps is used as it is; any other refusal adds nothing", async () => {
+  const file = { name: "guide.pdf", contentType: "application/pdf", bytes: new Uint8Array([1, 2, 3]) };
+  const kept = rig({ save_context_document: refuse("context_document_exists") });
+  await kept.store.loadKit("larkfield", "wren");
+  const done = await kept.store.addFile("larkfield", "wren", { file, kind: "guide" });
+  assert.deepEqual([done.ok, done.value, kept.named("save_brand_kit")[0].brand], [true, SHA, "wren"]);
+  const refused = rig({ save_context_document: refuse("customer_admin_required") });
+  assert.equal((await refused.store.addFile("larkfield", null, { file, kind: "guide" })).ok, false);
+  assert.deepEqual(refused.named("save_brand_kit"), []);
 });
 
 test("someone who can't change the brand reads it, is told who can, and is offered nothing to change", async () => {
@@ -258,6 +372,7 @@ test("the sign-in page changes only after a confirmation, and only where there i
   assert.match(await draw({ view: "signin" }, { get_workspace_branding: signIn({ signInPath: null }) }).text(), /isn't set up yet/);
   const plain = draw({ view: "signin" });
   assert.match(await plain.text(), /ask your Black 4 team to approve a main logo/);
+  assert.match(await draw({ view: "signin", staff: true }).text(), /approve a main logo in the Brand Kit first/);
   await plain.click("Continue"); await plain.click("Save");
   assert.deepEqual(plain.named("save_workspace_branding"), [{ businessId: "larkfield", displayName: "Larkfield", expectedRevision: 3, logoKitRevision: null }]);
   const screen = draw({ view: "signin" }, { get_workspace_branding: signIn({ primaryLogo: { assetId: "logo", kitRevision: 4 }, branding: { displayName: "Larkfield", logoUrl: "/logo.png" } }) });

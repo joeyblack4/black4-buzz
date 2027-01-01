@@ -92,9 +92,10 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
+  "confirm_warehouse_definition", "change_my_profile", "change_job_settings", "approve_brand_entries",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
   "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
+  "check_review_undo", "create_review_undo",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -557,7 +558,7 @@ export const CLIENT_CAPABILITIES = Object.freeze({ extensions: Object.freeze({ "
 /** Which Core is asking, on every request: what it expects of Black 4, then its build.
  * Raise the number when Core starts to need something an older Black 4 doesn't have, or stops needing something
  * Black 4 can then drop. Black 4 answers the oldest number it still works with (bootstrap `plugin.oldest`). */
-export const CORE_CONTRACT = 2;
+export const CORE_CONTRACT = 3;
 export const pluginHeader = (revision) => ({ "black4-plugin": `core/${CORE_CONTRACT} ${String(revision ?? "unknown").replace(/[^\w.-]/g, "").slice(0, 12) || "unknown"}` });
 /** Whether Black 4 has moved past this Core. A server that doesn't say hasn't. */
 export const coreOutdated = (plugin) => Number(plugin?.oldest) > CORE_CONTRACT;
@@ -675,6 +676,14 @@ export function readAnswer(result) {
   return result?.structuredContent?.data ?? body;
 }
 
+/** The reads Black 4 answers whole to a screen (`SCREEN_READS` in its lib/client-sync-api.ts). Reads only. */
+/** @type {Record<string, (input: any) => boolean>} */
+const SCREEN_READS = {
+  inspect_warehouse: ({ operation }) => ["semantics", "schema", "describe", "object_rows", "object_record"].includes(operation),
+  list_integration_catalog: () => true,
+  get_my_work: () => true,
+};
+
 /** ETag/304 conditional GET client for Platform Control's `/api/v1/client/*`
  * composite endpoints using the same WorkOS AuthKit Bearer token as `/mcp`.
  * Returns `null` on 404 (older servers without `/api/v1/client/*`) so callers
@@ -686,13 +695,15 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
   let unsupportedUntil = 0;
 
   // `optional`: an address an older Black 4 may lack while it has the others, so its 404 says nothing about them.
-  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false } = {}) => {
-    if (typeof request !== "function" || !session || now() < unsupportedUntil) return null;
+  // `answers`: a 404 here can also be the answer, such as a table that's gone. Only a missing address says "not_found".
+  // `force`: bypasses any cached ETag and 404 backoff (e.g. explicit user-initiated bootstrap retry).
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false, answers = false, force = false } = {}) => {
+    if (typeof request !== "function" || !session || (!force && now() < unsupportedUntil)) return null;
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
       throw Object.assign(new Error(error.message), { code: error?.code === "offline" ? "offline" : "signin" });
     }
-    const cached = cache.get(path);
+    const cached = force ? null : cache.get(path);
     const headers = {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,
@@ -703,15 +714,19 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
       throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional });
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional, answers, force });
     if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
-    if (response.status === 404) { if (!optional) unsupportedUntil = now() + BACKOFF_MS; return null; }
     if (response.status === 304 && cached) return { data: cached.data, notModified: true };
     if (response.status < 200 || response.status >= 300) {
       let parsed;
       try { parsed = JSON.parse(response.body || "{}"); } catch {}
+      if (response.status === 404 && !(answers && (parsed?.code ?? "not_found") !== "not_found")) {
+        if (!optional) unsupportedUntil = now() + BACKOFF_MS;
+        return null;
+      }
       throw Object.assign(new Error(parsed?.error || `Black 4 answered HTTP ${response.status}.`), { code: parsed?.code || `http_${response.status}`, status: response.status });
     }
+    if (force) unsupportedUntil = 0;
     const data = JSON.parse(response.body || "null");
     const etag = headerOf(response, "etag");
     if (etag) {
@@ -720,6 +735,23 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
       while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
     }
     return { data, notModified: false };
+  };
+
+  /** One read a screen makes, as Black 4 answers a person: whole. The same tool over `/mcp` is held to what fits in a
+   * model's context, which a busy business's numbers can pass. Null when `/mcp` should be asked instead: it isn't
+   * one of those reads, this Black 4 has no such address, or the sign-in needs something, which `/mcp` tells the person.
+   * @param {string} name @param {any} [args] @param {{ timeoutMs?: number }} [options] */
+  const read = async (name, args, { timeoutMs } = {}) => {
+    const { businessId, ...input } = args ?? {};
+    if (!businessId || !Object.hasOwn(SCREEN_READS, name) || !SCREEN_READS[name](input)) return null;
+    const path = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/read/${name}`;
+    try {
+      return await get(Object.keys(input).length ? `${path}?input=${encodeURIComponent(JSON.stringify(input))}` : path, { timeoutMs, optional: true, answers: true });
+    } catch (error) {
+      if (["signin", "signin_idle", "no_black4_access"].includes(error?.code)) return null;
+      if (error?.code === "offline") throw Object.assign(new Error("Couldn't reach Black 4. Check your connection and try again."), { code: "offline" });
+      throw Object.assign(new Error((error?.status && error.message) || "Black 4 couldn't do this just now. Try again."), { serverCode: error?.code, status: error?.status });
+    }
   };
 
   /** The form a tool's key is typed into, and saving it. A key never goes through a tool call, which an agent's
@@ -749,8 +781,33 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     throw Object.assign(new Error(body?.error || "Black 4 couldn't do this just now. Try again."), { serverCode: body?.code });
   };
 
+  /** Replaces a business's saved Buzz invite link via PUT /api/v1/client/businesses/:id/buzz-invite.
+   * Never sent through an MCP tool call, never cached, and no error repeats the link. */
+  const replaceBuzzInvite = async (businessId, { inviteUrl = "", inviteExpiresAt = null } = {}, retried = false) => {
+    if (typeof request !== "function" || !session) throw Object.assign(new Error("This Buzz can't reach Black 4."), { code: "unavailable" });
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch (error) {
+      throw Object.assign(new Error(error.message), { code: error?.code === "offline" ? "offline" : "signin" });
+    }
+    const path = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/buzz-invite`;
+    let response;
+    try {
+      response = await request({ url: `${origin}${path}`, method: "PUT",
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...identify },
+        body: JSON.stringify({ inviteUrl, inviteExpiresAt }),
+        timeoutMs: 20_000 });
+    } catch { throw Object.assign(new Error("Black 4 didn't answer, so the invite link may or may not be saved. Try again."), { code: "offline" }); }
+    if (response.status === 401 && !retried) return replaceBuzzInvite(businessId, { inviteUrl, inviteExpiresAt }, true);
+    if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
+    let body;
+    try { body = JSON.parse(response.body || "null"); } catch { body = null; }
+    if (response.status >= 200 && response.status < 300 && body) return body;
+    if (body?.code === "not_found" || body?.code === "method_not_allowed") throw Object.assign(new Error("Update the invite link in your browser for now."), { code: "unavailable" });
+    throw Object.assign(new Error(body?.error || "Black 4 couldn't save that invite link. Try again."), { serverCode: body?.code });
+  };
+
   return {
-    get, toolKey,
+    get, read, toolKey, replaceBuzzInvite,
     reset() { cache.clear(); unsupportedUntil = 0; },
   };
 }
@@ -2144,6 +2201,7 @@ export function apply(ctx) {
       } : undefined,
       community: () => scope.origin,
       session: () => scope.session,
+      account: () => scope.account,
     }));
   };
   listeners.add(syncTeams);
@@ -2290,18 +2348,16 @@ export function apply(ctx) {
     retryTimer = setTimeout(start, delay);
   };
 
-  // Bootstrap and whoami carry the same viewer. Staff visibility across
-  // businesses is separate from the optional grants for individual businesses.
+  // Bootstrap and whoami carry the same viewer. Screen visibility and permissions
+  // come strictly from bootstrap.screens.
   function accountFromViewer(me, rawScreens) {
     const name = [me?.name, me?.displayName].find(value => typeof value === "string" && value.trim())?.trim();
-    const grants = me?.kind === "staff" && me.businesses === "all" ? me.businessPermissions : null;
     const screens = normalizeScreens(rawScreens);
     return {
       kind: me?.kind,
       email: me?.email,
       ...(name ? { name } : {}),
       ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
-      ...(grants && typeof grants === "object" && !Array.isArray(grants) ? { businessPermissions: grants } : {}),
       ...(screens ? { screens } : {}),
     };
   }
@@ -2338,7 +2394,7 @@ export function apply(ctx) {
       let bootstrapped = false;
       let outdated = false;
       try {
-        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
+        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS, force: true });
         if (boot?.data && typeof boot.data === "object") {
           const me = boot.data.viewer?.data ?? boot.data.viewer;
           if (me && typeof me === "object") {
@@ -2421,6 +2477,47 @@ export function apply(ctx) {
     generation += 1;
     starting = false;
     start();
+  };
+
+  // Retries bootstrap in place when initial bootstrap failed after connect
+  // (leaving a connected account without server screens) without tearing down
+  // active MCP tools or sessions; falls back to reconnect() if disconnected.
+  let bootRetrying = null;
+  const retryBootstrap = () => {
+    if (stopped) return Promise.resolve(false);
+    if (state.status !== "connected") {
+      reconnect();
+      return Promise.resolve(false);
+    }
+    if (bootRetrying) return bootRetrying;
+    const attempt = generation;
+    const run = (async () => {
+      try {
+        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS, force: true });
+        if (attempt !== generation || stopped || state.status !== "connected") return false;
+        if (!boot?.data || typeof boot.data !== "object") return false;
+        const me = boot.data.viewer?.data ?? boot.data.viewer;
+        if (!me || typeof me !== "object") return false;
+        const nextAccount = accountFromViewer(me, boot.data.screens);
+        const businessesAnswer = boot.data.businesses?.data ?? boot.data.businesses;
+        const rows = businessesAnswer?.businesses;
+        if (Array.isArray(rows)) seedListBusinesses(attempt, businessesAnswer);
+        if (boot.data.reviewQueue?.kind === "black4_review_queue") noteQueue(boot.data.reviewQueue);
+        // The same person, now with their screens: Agents and the team list move to this account too, on the hosts already found.
+        if (hostAccount === state.account) hostAccount = nextAccount;
+        update({
+          account: nextAccount,
+          outdated: coreOutdated(boot.data.plugin),
+          ...(Array.isArray(rows) ? { businesses: rows } : {}),
+        });
+        syncHardware();
+        return hasServerScreens(nextAccount);
+      } catch {
+        return false;
+      }
+    })().finally(() => { if (bootRetrying === run) bootRetrying = null; });
+    bootRetrying = run;
+    return run;
   };
 
   /** Settings → Black 4 → Sign in: the device sign-in, then connect and link. */
@@ -2789,11 +2886,11 @@ export function apply(ctx) {
     try {
       const account = () => !stopped && !signingOut && state.status === "connected" ? state.account : null;
       const call = async (name, args) => {
-        if (name !== "open_review") return callBlack4(name, args, {
-          unavailable: featureMissing(state.outdated),
-          // These wait on someone else (Google, Shopify, Stripe, a website), which can take longer than Black 4 itself.
-          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
-        });
+        // These wait on someone else (Google, Shopify, Stripe, a website), which can take longer than Black 4 itself.
+        const timeoutMs = /^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? CALL_TIMEOUT_MS : LINK_TIMEOUT_MS;
+        const whole = state.status === "connected" ? await clientSync.read(name, args, { timeoutMs }) : null;
+        if (whole) return whole.data;
+        if (name !== "open_review") return callBlack4(name, args, { unavailable: featureMissing(state.outdated), timeoutMs });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", screenCall(name, args), { timeoutMs: LINK_TIMEOUT_MS });
         const data = readAnswer(result);
@@ -2805,7 +2902,7 @@ export function apply(ctx) {
         // A key removed on the You screen may be this Buzz's own: Settings says so at once.
         keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
-        sections, lookup: reflected, account, call, reconnect: () => reconnect(),
+        sections, lookup: reflected, account, call, reconnect: () => reconnect(), retryBootstrap: () => retryBootstrap(),
         // Whoever posted a question from Google hears the person's answer, on this computer or on a Black 4 machine.
         hosted: teams, reportWake: (error) => console.warn("[black4]", String(error?.message ?? error).slice(0, 200)),
         bridgeStatus: () => state.status,
@@ -2814,6 +2911,7 @@ export function apply(ctx) {
         NoAccess,
         sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
         toolKey: (...args) => (state.status === "connected" ? clientSync.toolKey(...args) : Promise.reject(Object.assign(new Error("Black 4 is reconnecting. Try again in a moment."), { code: "offline" }))),
+        replaceBuzzInvite: (...args) => (state.status === "connected" ? clientSync.replaceBuzzInvite(...args) : Promise.reject(Object.assign(new Error("Black 4 is reconnecting. Try again in a moment."), { code: "offline" }))),
         getReviews: () => reviews?.part,
         legacyStaff: () => !!staffExtension && !staffExtension.workspaceVersion,
         legacySaveToContext: () => !!staffExtension && (staffExtension.workspaceVersion ?? 0) < 2,
@@ -2829,7 +2927,7 @@ export function apply(ctx) {
     openJob: (businessId, jobId) => businessWorkspace?.jobOpener?.(businessId, jobId) ?? null,
     openBeside: (url, open) => (businessWorkspace?.openBeside ? void businessWorkspace.openBeside(url, open) : void open?.()),
     use: () => { const current = useBridgeState(); return { status: current.status, detail: current.detail, waiting: current.waiting, connect: reconnect,
-      account: current.account?.email ? { email: String(current.account.email) } : null }; },
+      account: current.account?.email ? { email: String(current.account.email), ...(current.account.kind ? { kind: current.account.kind } : {}), ...(current.account.screens ? { screens: current.account.screens } : {}) } : null }; },
     // The person's own Sign out, the same one Settings → Black 4 runs: on every Reviews surface, not only there.
     signOut: () => void signOut(),
     call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
@@ -2958,10 +3056,9 @@ export function apply(ctx) {
           return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
             ? JSON.stringify([viewer, email.toLowerCase()]) : null;
         },
-        canSaveSubscriptionAccount: () => allowed() && listedNames.has("save_staff_subscription_account"),
         async deviceReporting(name, args = {}) {
           staffOnly();
-          if (!["list_staff_fleet_devices", "report_staff_fleet_device", "save_staff_subscription_account"].includes(name) || !listedNames.has(name))
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device"].includes(name) || !listedNames.has(name))
             throw new Error("Staff device reporting is unavailable.");
           const started = generation;
           const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });
@@ -3011,6 +3108,11 @@ export function apply(ctx) {
     subscribeState: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
     subscribeWorkspace: listener => businessWorkspace?.subscribe(listener),
     invokeRequest: request,
+    refreshAccount: async () => {
+      const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
+      const me = boot?.data?.viewer?.data ?? boot?.data?.viewer;
+      return me && typeof me === "object" ? accountFromViewer(me, boot.data.screens) : null;
+    },
     formatCall: screenCall,
     unwrapAnswer: readAnswer,
     readTimeoutMs: LINK_TIMEOUT_MS,
@@ -3026,9 +3128,7 @@ export function apply(ctx) {
         ? (!businessId || workspaceCanSee(state.account, businessId))
         : businessId
           ? workspaceCanSee(state.account, businessId, tab)
-          : hasServerScreens(state.account)
-            ? screenUnionViews(state.account).has(tab)
-            : (!UNRELEASED_VIEWS.has(tab) || state.account?.kind === "staff");
+          : Boolean(screenUnionViews(state.account)?.has(tab));
       if (!allowed) return false;
       try {
         const nav = navigation();
@@ -5554,9 +5654,11 @@ export const NATIVE_SELECT = false;
 //
 // It must run at a module's top level and inside a plugin's apply(), so it
 // stores no state on React. Cordis exposes optional services via reflect.
+/** @param {BuzzContext} ctx */
 function bindBuzzUi(ctx) {
   const controls = ctx.reflect?.get?.("ui");
-  if (controls && ctx.react) (buzzUi.hosts ??= new WeakMap()).set(ctx.react, controls);
+  const ui = /** @type {any} */ (buzzUi);
+  if (controls && ctx.react) (ui.hosts ??= new WeakMap()).set(ctx.react, controls);
 }
 
 /** Each part takes what Buzz's component takes, in Buzz's names.
@@ -5609,9 +5711,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
     user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
+    photo: ["M15 8h.01", "M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12z", "M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5", "M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
-  const buzzControls = buzzUi.hosts?.get(React) ?? {};
+  const uiState = /** @type {any} */ (buzzUi);
+  const buzzControls = uiState.hosts?.get(React) ?? {};
   // The public API filters unknown props. Preserve DOM-only behavior (refs,
   // keyboard shortcuts, focus and event handlers) on the compatibility path.
   const accepts = (props, keys) => Object.keys(props).every(key => props[key] == null || keys.includes(key));
@@ -5619,7 +5723,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const isolated = child => h("span", { onClick: stop, onDoubleClick: stop, onPointerDown: stop, onKeyDown: stop }, child);
   const Fragment = React.Fragment;
   // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
-  const frames = (buzzUi.frames ??= new WeakMap());
+  const frames = (uiState.frames ??= new WeakMap());
   if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
   const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -6076,7 +6180,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
       background: transparent ? "transparent" : undefined,
       borderBottom: "1px solid var(--border-standard)" } },
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(children)) : each(children),
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
@@ -6704,12 +6808,59 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * optional quiet metadata chips beside it, both beneath the subtitle;
    * `trailing`: one quick action beside the row, outside its button.
    * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  /** Fixed-size leading media tile for SelectRow (`media: { src, glyph }`):
+   * shows a centred cover picture or the same-sized fallback icon tile when missing
+   * or failed, and retries whenever a refreshed URL arrives (ignoring stale errors). */
+  const MediaThumb = ({ src, glyph = "photo" }) => {
+    const url = typeof src === "string" && src.trim() ? src.trim() : null;
+    const [failedSrc, setFailedSrc] = React.useState(null);
+    const activeUrl = React.useRef(url);
+    activeUrl.current = url;
+    const showImg = Boolean(url && failedSrc !== url);
+    return h("span", {
+      "aria-hidden": true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        flex: "none",
+        boxSizing: "border-box",
+        width: "4.5rem",
+        height: "3.5rem",
+        overflow: "hidden",
+        borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)",
+        color: "var(--text-subtle)",
+        border: "1px solid var(--border-standard)",
+        alignSelf: "center",
+        marginBlock: "var(--space-row-gap)",
+      },
+    }, showImg
+      ? h("img", {
+          key: url,
+          src: url,
+          alt: "",
+          loading: "lazy",
+          decoding: "async",
+          referrerPolicy: "no-referrer",
+          onError: () => {
+            if (activeUrl.current === url) setFailedSrc(url);
+          },
+          style: {
+            display: "block",
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+          },
+        })
+      : icon(ICON[glyph] ?? ICON.photo, 20));
+  };
   const OpenRow = ({ selected, onOpen, children }) => buzzControls.NavigationItem
     ? h(buzzControls.NavigationItem, { selected, current: "true", multiline: true, onClick: onOpen,
         label: h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } }, children) })
     : h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen }, children);
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+  const SelectRow = ({ title, subtitle, meta, avatar, media, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
@@ -6718,6 +6869,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(OpenRow, { selected, onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
             avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
+            media ? h(MediaThumb, media) : null,
             h("span", buzzControls.NavigationItem ? { style: { flex: 1, minWidth: 0 } } : { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -6855,7 +7007,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * report those arrows look like "next report" and do nothing, so the bar is
    * hidden while the page shown is the one given. It comes back when a link leads
    * to another page (Back is needed then) or when the page fails (Reload retries). */
-  const LivePage = ({ View, url, label }) => {
+  const LivePage = ({ View, url, label, type }) => {
     const id = `b4-live-${React.useId()}`;
     let home = url;
     try { home = new URL(url).href; } catch {}
@@ -6867,7 +7019,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
     return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
       h("style", null, `${rule} { display: none; }`),
-      h(View, { key: url, url, storage: "black4-review-work", label }));
+      // Buzz shows any file by itself. A browser tab has to know what it is (browser/README.md).
+      h(View, { key: url, url, storage: "black4-review-work", label, contentType: type }));
   };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
@@ -7088,7 +7241,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** Lines stacked inside a row's label. */
   const Lines = (...lines) => h("span", { className: "grid gap-1" }, ...lines);
   /** A status or alert line, as Builderlab's sign-in writes it. */
-  const Line = (text, { role, id, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
+  const Line = (text, { role = undefined, id = undefined, danger = false } = {}) => h("p", { role, id, className: danger ? "m-0 text-body-sm text-danger" : "m-0 text-body-sm text-secondary" }, text);
   /** Pre-formatted text (the file viewer's). */
   const Pre = (text) => h("pre", { style: { margin: 0, fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)",
     whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "18rem", overflow: "auto" } }, text);
@@ -7283,6 +7436,8 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   const appleWebKit = () => typeof navigator !== "undefined" && /^(Mac|iPhone|iPad|iPod)/.test(navigator.platform ?? "")
     && /AppleWebKit/.test(navigator.userAgent ?? "") && !/Chrome|Chromium|Edg/.test(navigator.userAgent ?? "");
+  /** Keys are worth naming where there are keys: not on a phone. */
+  const keyHint = (text) => typeof matchMedia === "function" && matchMedia("(hover: none)").matches ? null : Caption(text);
   const stillMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   /** Buzz's avatar pack for a picture (its poster URL), if it is one. */
   const packOf = (picture) => AVATARS.find((avatar) => avatar.url === String(picture ?? "").split("#", 1)[0]);
@@ -8571,7 +8726,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
-    Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
+    Title, Heading, Paragraph, Caption, keyHint, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
 // ---- end buzz-ui kit ----
@@ -8721,6 +8876,15 @@ function reviewLink({ assetId, businessId, itemKey, version } = {}) {
   if (itemKey) url.searchParams.set("item", itemKey);
   if (businessId) url.searchParams.set("business", businessId);
   return url.href;
+}
+
+/** The version a link names, as a page's address carries it (`v`), on the entry it opens. Nothing for one from a list. */
+const reviewLinkedAt = (v) => { const version = Number(v); return Number.isInteger(version) && version > 0 ? { kind: "review", version } : {}; };
+/** The version shown, when the link that opened it names an older one; else null. A decision its agent left alone keeps
+ * its own version while its review moves on, so a link to one decision goes by that decision. */
+function reviewSinceLink(link, review, item) {
+  const now = link?.itemKey ? item?.version : review?.version;
+  return link?.kind === "review" && link.version && now > link.version ? now : null;
 }
 
 const reviewItemId = (businessId, assetId, key) => `${businessId}/${assetId}/${key}`;
@@ -8941,11 +9105,45 @@ function reviewServes(entry, goal) {
   if (goal === REVIEW_NO_GOAL) return !entry.goals?.length;
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
+/** Whether a waiting or follow-up entry matches a free-text search query
+ * (title, question, review title, brief, business, job, goals, maker, assignee,
+ * waiting-on note, or target tool). */
+function reviewMatchesSearch(entry, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  if (!entry) return false;
+  const destination = reviewDestination(entry);
+  const madeBy = typeof entry.madeBy === "string"
+    ? entry.madeBy
+    : [entry.madeBy?.name, entry.madeBy?.agent].filter(Boolean).join(" ");
+  const job = entry.producer?.job ?? entry.job ?? null;
+  const haystack = [
+    entry.title,
+    entry.question,
+    entry.reviewTitle,
+    entry.brief,
+    entry.businessName,
+    entry.workType,
+    entry.assigneeName,
+    entry.requestedBy,
+    madeBy,
+    entry.producer?.agent,
+    entry.producer?.requestedBy,
+    job?.jobName,
+    entry.waitingOn,
+    entry.why,
+    destination?.name,
+    destination?.shortLabel,
+    ...(Array.isArray(entry.goals) ? entry.goals.map((g) => `${g?.title ?? ""} ${g?.path ?? ""}`) : []),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return haystack.includes(q);
+}
+
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
- * approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
+ * goal (or all), one assignee scope (all or mine), and an optional search query.
+ * Next, previous, bulk approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
 }
 
 /** Why approved work sits in "Approved, not finished": the line under its
@@ -8956,8 +9154,16 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
  * to rerun it. */
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
+  const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
+  if (serverText) return [serverText, who].filter(Boolean).join(" · ");
+  if (entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "waiting") return `Not started · ${who ?? "nobody has picked it up"}`;
+  if (entry.changeState === "unsure") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
+  if (entry.changeState === "failed") return `Couldn't finish · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "done") return `Done · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
-  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
   if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
@@ -8966,27 +9172,37 @@ function reviewStalledWhy(entry) {
  * it waits for a decision. Work an agent reported it could not finish comes
  * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
  * only the newest), else what is shown. */
-function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL, search = "" } = {}) {
+  const searching = Boolean(String(search ?? "").trim());
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
       // The server narrows approved work by the goal asked for and doesn't list each one's goals.
-      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+      && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       // Reported as not finished, though its change ran or may have run: the row says so, since it can't be removed.
-      why: stuck ? [{ ran: "Ran", uncertain: "May have run", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
-      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+      why: stuck ? [typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180)
+        : { ran: "Ran", uncertain: "We're not sure it went out", running: "Being sent" }[entry.attempt], entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null].filter(Boolean).join(" · ") || null : reviewStalledWhy(entry) })),
+      total: !searching && shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
   };
   const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
   const open = lane(queue?.stalled, queue?.stalledTotal, false);
   return { stuck, open, total: stuck.total + open.total };
 }
 
-/** What an approved item's state means, in one plain sentence: approving
- * gives permission, and an agent still has to make the change. `follow` is
- * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+/** What a decided item's state means, in one plain sentence. When the server
+ * sends `resultText`, show that exact customer-safe sentence without computing
+ * anything locally. `follow` is the item's Follow-up entry when it has one. */
 function reviewAfterApproval(decision, follow = null) {
-  if (decision?.verdict !== "approved") return null;
+  if (!decision) return null;
+  const serverText = typeof decision.resultText === "string" ? decision.resultText.trim() : "";
+  if (serverText) {
+    const who = decision.verdict === "approved" && decision.changeState !== "done" && follow?.waitingOn
+      ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+    return `${serverText}${who}`;
+  }
+  if (decision.verdict !== "approved") return null;
   const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
   const status = decision.executionStatus;
   if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
@@ -8997,7 +9213,6 @@ function reviewAfterApproval(decision, follow = null) {
         : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
   }
   if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
-  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
   if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
   return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
 }
@@ -9483,9 +9698,19 @@ function reviewState(item, receipt) {
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
-  const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
-  return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
+  const stateRun = {
+    waiting: decision.executionStatus === "not_applicable" ? "nothing to run" : "waiting to run",
+    doing: "running",
+    done: decision.releaseOutcome === "went_live" ? "live" : "done",
+    failed: "couldn't finish",
+    unsure: "we're not sure it went out",
+  };
+  const hasState = typeof decision.changeState === "string" && Object.hasOwn(stateRun, decision.changeState);
+  const run = hasState ? stateRun[decision.changeState]
+    : ({ pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+      blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run");
+  const done = hasState ? decision.changeState === "done" : decision.executionStatus === "completed";
+  return { tone: done ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
 /** Whether a review opened from `open_review` is a read-only report (marked
@@ -9600,6 +9825,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
+  const undoStates = new Map(); // `${businessId}/${attemptId}` -> undo check/create state
+  const undoFlights = new Map(); // `${businessId}/${attemptId}` or `create:${businessId}/${attemptId}` -> Promise
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const missingRead = new Set(); // `${item id}@${version}` missing from the queue and already read again for it
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -9810,7 +10037,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   })();
 
   /** Keeps a review's tokens and previews here and returns its data. */
-  const keep = (data, meta) => {
+  const keep = (data, meta, startedAt = now()) => {
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
     const mintedVoid = meta?.voidToken;
@@ -9835,11 +10062,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const searchCapture = shot(meta?.searchCaptures?.[item.key]);
       const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
       if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
-      // A decision the server now shows replaces a receipt still unsure of it.
+      // A decision the server now shows replaces a receipt still unsure of it, and updates a
+      // locally saved receipt once execution completes (e.g. changeState -> "done", undoAttemptId).
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
-      else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      else if (receipt && item.decision && ["saved", "unknown", "conflict"].includes(receipt.state)
+        && (!Number.isInteger(item.version) || !Number.isInteger(receipt.version) || item.version >= receipt.version)) {
+        receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      }
+      // Fresh review data invalidates any older cached undo availability check so reopen rechecks live.
+      const undoAttemptId = typeof item.decision?.undoAttemptId === "string" ? item.decision.undoAttemptId.trim() : "";
+      if (undoAttemptId) {
+        const uKey = undoKey(data.businessId, undoAttemptId);
+        const existingUndo = undoStates.get(uKey);
+        if (existingUndo && !["creating", "created"].includes(existingUndo.state) && (existingUndo.checkedAt ?? 0) < startedAt) {
+          undoStates.delete(uKey);
+        }
+      }
     }
     setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
@@ -9854,6 +10094,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       && (review.items ?? []).some((item) => Number.isInteger(item.version)
         && !(data.items ?? []).some((known) => known.key === item.key && known.version >= item.version))));
   const ask = async (args, again = true) => {
+    const startedAt = now();
     const { data, meta } = answer(await read("open_review", args));
     if (data?.kind !== "black4_review" || data.assetId !== args.assetId || (args.businessId && data.businessId !== args.businessId)) {
       throw new Error("The review Black 4 sent does not match this link.");
@@ -9865,7 +10106,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (again) return ask(args, false);
       throw Object.assign(new Error("A newer version arrived while this was loading. Try again to read it."), { code: "newer_version" });
     }
-    return keep(data, meta);
+    return keep(data, meta, startedAt);
   };
   /** Which business a review belongs to, without asking when it is known. */
   const businessOf = (locator) => locator.businessId || businesses.get(locator.assetId)
@@ -9911,6 +10152,103 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
+  const undoStatus = (businessId, attemptId) => (businessId && attemptId ? undoStates.get(undoKey(businessId, attemptId)) ?? null : null);
+
+  /** Lazily checks whether a succeeded change can be undone right now. Never called while listing Reviews. */
+  const checkUndo = async (businessId, attemptId, { force = false } = {}) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const existing = undoStates.get(key);
+    if (existing && ["creating", "created"].includes(existing.state)) return existing;
+    if (!force && existing && existing.state !== "failed" && now() - (existing.checkedAt ?? 0) < REVIEW_FRESH_MS) return existing;
+    if (undoFlights.has(key)) return undoFlights.get(key);
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "checking" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        const checkedAt = now();
+        let next;
+        if (data?.canUndo === true) {
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), checkedAt };
+        } else if (data?.code === "undo_disabled") {
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), checkedAt };
+        } else {
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", checkedAt };
+        }
+        // Never overwrite an active creation or already-created undo Review with a late check.
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } catch (error) {
+        if (stale()) return null;
+        const checkedAt = now();
+        const next = error?.serverCode === "undo_disabled"
+          ? { state: "disabled", code: "undo_disabled", reason: "", checkedAt }
+          : { state: "failed", code: error?.serverCode ?? null, message: plain(error?.message ?? error, 240) || "Couldn't check whether this change can be undone.", checkedAt };
+        const current = undoStates.get(key);
+        if (!current || !["creating", "created"].includes(current.state)) undoStates.set(key, next);
+        changed();
+        return undoStates.get(key);
+      } finally {
+        if (mine === epoch) undoFlights.delete(key);
+      }
+    })();
+    undoFlights.set(key, flight);
+    return flight;
+  };
+
+  /** Opens a brand-new undo Review that someone has to approve. Guarded against double-presses. */
+  const createUndo = async (businessId, attemptId) => {
+    if (disposed || !businessId || !attemptId) return null;
+    const key = undoKey(businessId, attemptId);
+    const flightKey = `create:${key}`;
+    if (undoFlights.has(flightKey)) return null;
+    const existing = undoStates.get(key);
+    if (existing?.state === "creating") return null;
+    if (existing?.state === "created") return { ok: true, businessId, assetId: existing.assetId, version: existing.version, itemKey: existing.itemKey, summary: existing.summary, reviewUrl: existing.reviewUrl };
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    undoStates.set(key, { state: "creating", summary: existing?.summary ?? "" });
+    changed();
+    const flight = (async () => {
+      try {
+        const { data } = answer(await call("create_review_undo", { businessId, attemptId }, { timeoutMs }));
+        if (stale()) return null;
+        if (typeof data?.assetId !== "string" || !data.assetId) throw new Error("Black 4 didn't return the new undo review.");
+        const created = {
+          state: "created",
+          assetId: data.assetId,
+          version: Number.isInteger(data.version) ? data.version : 1,
+          itemKey: typeof data.itemKey === "string" && data.itemKey ? data.itemKey : "undo",
+          summary: plain(data.summary, 240),
+          reviewUrl: typeof data.reviewUrl === "string" ? data.reviewUrl : null,
+        };
+        undoStates.set(key, created);
+        changed();
+        Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+        return { ok: true, businessId, assetId: created.assetId, version: created.version, itemKey: created.itemKey, summary: created.summary, reviewUrl: created.reviewUrl };
+      } catch (error) {
+        if (stale()) return null;
+        const code = error?.serverCode ?? null;
+        const message = plain(error?.message ?? error, 280) || "Couldn't open an undo review.";
+        if (code === "undo_disabled") undoStates.set(key, { state: "disabled", code, reason: message });
+        else if (code === "already_undone") undoStates.set(key, { state: "unavailable", code, reason: message });
+        else undoStates.set(key, { state: "failed", code, message });
+        changed();
+        return { ok: false, error, code, message };
+      } finally {
+        if (mine === epoch) undoFlights.delete(flightKey);
+      }
+    })();
+    undoFlights.set(flightKey, flight);
+    return flight;
+  };
 
   /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
    * Never records a decision and never triggers an approval wake in chat. */
@@ -10367,6 +10705,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     setReceipt(id, receipt);
     return receipt;
   };
+  /** Buzz or the browser tab is closing: whatever still waits goes now, or it would be lost without a word. */
+  const flush = () => {
+    for (const [id, timer] of timers) { clearTimer(timer); waiting.push(id); }
+    timers.clear();
+    while (waiting.length && !disposed) void send(waiting.shift());
+  };
   /** Stops a decision still in its Undo window: nothing was sent. */
   const undo = (id) => {
     if (receipts.get(id)?.state !== "pending") return false;
@@ -10396,7 +10740,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -10434,7 +10778,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** What kind of file such a link is ("text/html", "application/pdf"), or undefined. */
+    previewType: (businessId, assetId, key, which = "after") => previews.get(reviewItemId(businessId, assetId, key))?.[which]?.contentType,
     receipt: (id) => receipts.get(id) ?? null,
+    /** How many decisions haven't left yet. */
+    unsent: () => timers.size + waiting.length,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
     reset() {
@@ -10443,7 +10791,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -10454,6 +10802,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
+    undoStatus, checkUndo, createUndo,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
@@ -10467,6 +10816,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       assignStates.clear();
       reviewers.clear();
       reportStates.clear();
+      undoStates.clear();
+      undoFlights.clear();
       listeners.clear();
       decisionListeners.clear();
       reportListeners.clear();
@@ -10796,7 +11147,7 @@ function reviewScreens(React, store, bridge) {
       if (!view.link && !picture && !toolbar) return Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.");
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: view.label, toolbar, fit: live, onFull, live: !!view.link, tall: picture && height.of === picture ? height.tall : null },
-        view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label }))
+        view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label, type: store.previewType(...at, shown) }))
           : image ?? Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
     /** An image, large, with Now / After when there is a before. */
@@ -10953,7 +11304,7 @@ function reviewScreens(React, store, bridge) {
    * bar is only its buttons and the work gets the room.
    * `onNext`: after a decision saved here with nothing left in its review or job, the way to the next one.
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
+  function Decide({ review, item, onReload, onItem, onNext, onOpenReview, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
     const notice = useCautions(review, item, onItem), { approve, ready } = useApprove(review, item);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
@@ -10971,6 +11322,20 @@ function reviewScreens(React, store, bridge) {
       onUnsaved?.(true);
       return () => onUnsaved?.(false);
     }, [onUnsaved, unsaved]);
+    const decidedHere = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
+    const undoAttemptId = !hideDecidedStatus && typeof decidedHere?.undoAttemptId === "string" && decidedHere.undoAttemptId.trim()
+      ? decidedHere.undoAttemptId.trim() : null;
+    const activeUndoRef = React.useRef(null);
+    activeUndoRef.current = { id, undoAttemptId };
+    React.useEffect(() => () => { activeUndoRef.current = null; }, []);
+    const checkedUndoRef = React.useRef(null);
+    React.useEffect(() => {
+      if (!undoAttemptId || !review?.businessId) return;
+      const targetKey = `${id}/${undoAttemptId}`;
+      const reopen = checkedUndoRef.current !== targetKey;
+      checkedUndoRef.current = targetKey;
+      void store.checkUndo?.(review.businessId, undoAttemptId, { force: reopen });
+    }, [review, review?.businessId, id, undoAttemptId]);
     useTicking(receipt?.state === "pending");
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
@@ -10992,7 +11357,7 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "retry", variant: "prominent", onClick: () => store.retry(id) }, `Try ${VERDICT_WORDS[receipt.verdict].toLowerCase()} again`),
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
-    const decision = receipt?.decision ?? item.decision;
+    const decision = decidedHere;
     const shelf = store.shelfStatus?.(review) ?? null;
     const canShelve = Boolean(store.canShelve?.(review));
     const shelfLine = review.shelved
@@ -11013,17 +11378,39 @@ function reviewScreens(React, store, bridge) {
       }
       const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
       const after = reviewAfterApproval(decision, follow);
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after) : null,
+      const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
+      const undoState = undoAttemptId ? store.undoStatus?.(review.businessId, undoAttemptId) : null;
+      const undoReason = undoState?.state === "unavailable" && undoState.reason ? Caption(undoState.reason) : null;
+      const undoError = undoState?.state === "failed" && undoState.message ? Line(undoState.message, { danger: true, role: "alert" }) : null;
+      const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
+      const startUndo = async () => {
+        if (!undoAttemptId) return;
+        const started = { id, businessId: review.businessId, undoAttemptId };
+        const created = await store.createUndo?.(started.businessId, started.undoAttemptId);
+        const current = activeUndoRef.current;
+        if (created?.ok && created.assetId && current?.id === started.id && current?.undoAttemptId === started.undoAttemptId) {
+          onOpenReview?.({ businessId: started.businessId, assetId: created.assetId, itemKey: created.itemKey });
+        }
+      };
+      const undoAction = undoAttemptId && (undoState?.state === "ready" || undoState?.state === "creating")
+        ? h(Button, { key: "undo-change", variant: "outline", shape: "capsule", loading: undoState.state === "creating", disabled: undoState.state === "creating", onClick: () => void startUndo() }, "Undo this")
+        : undoAttemptId && undoState?.state === "created" && onOpenReview
+          ? h(Button, { key: "open-undo", variant: "outline", shape: "capsule", onClick: () => onOpenReview({ businessId: review.businessId, assetId: undoState.assetId, itemKey: undoState.itemKey }) }, "Open undo review")
+          : null;
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
+          undoReason, undoError, undoCreatedNote,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
+        undoAction,
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
     if (!store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line("Deciding isn't available on this connection yet."), shelfLine, shelfError) },
-        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
+      const elsewhere = review.decideIn === "reviews" && bridge.outside?.(); // An AI app that can't send decisions: Full view opens it in Black 4.
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line(elsewhere ? "This app can't send your decision. Open Full view to decide it." : "Deciding isn't available on this connection yet."), shelfLine, shelfError) },
+        elsewhere ? null : h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
         shelfButton);
     }
     if (compose) {
@@ -11072,9 +11459,11 @@ function reviewScreens(React, store, bridge) {
   };
 
   // ---- one item --------------------------------------------------------------------
-  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
-  function ReportBar({ review }) {
+  const canMarkReport = (account, review) => (typeof bridge.canMarkReport === "function" ? bridge.canMarkReport(account, review?.businessId) : true);
+  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). Viewers cannot mark reports. */
+  function ReportBar({ review, canMark = true }) {
     useStore();
+    if (!canMark) return h(DecisionBar, { status: Caption("A report: nothing to approve") });
     const report = review.report ?? { read: false, done: false };
     const status = store.reportStatus?.(review) ?? null;
     const saving = status?.state === "saving";
@@ -11093,11 +11482,42 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
+  /** One-click Copy review link button, matching Operations (`reviews-tab/ui.js`). */
+  function CopyLinkButton({ url, large = false }) {
+    const [copied, setCopied] = React.useState(false);
+    const timerRef = React.useRef(null);
+    React.useEffect(() => {
+      setCopied(false);
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+      return () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
+    }, [url]);
+    if (!url) return null;
+    const onClick = async () => {
+      let ok = false;
+      if (typeof bridge.copyLink === "function") {
+        ok = (await bridge.copyLink(url)) !== false;
+      } else {
+        try {
+          const write = globalThis.navigator?.clipboard?.writeText;
+          if (typeof write === "function") {
+            await write.call(globalThis.navigator.clipboard, url);
+            ok = true;
+          }
+        } catch { ok = false; }
+      }
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => { timerRef.current = null; setCopied(false); }, 2000);
+    };
+    return h(IconButton, { label: copied ? "Review link copied" : "Copy review link", glyph: copied ? "check" : "copy", large, onClick });
+  }
+
   function SelectedPreview({ review, item, onItem }) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection to decide only this one.")) });
   }
-  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onOpenReview, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -11133,12 +11553,13 @@ function reviewScreens(React, store, bridge) {
     const item = entry?.itemKey ? review?.items.find(candidate => candidate.key === entry.itemKey)
       : review?.items.find(candidate => candidate.key === review.focusItemKey) ?? review?.items[0];
     const isReport = Boolean(review && item && reviewIsReport(review, item));
+    const canMark = canMarkReport(link.account, review);
     // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
     React.useEffect(() => {
-      if (!bar && isReport && review && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
+      if (!bar && isReport && review && canMark && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
         void store.markReport(review, "read");
       }
-    }, [bar, isReport, review?.businessId, review?.assetId, review?.version]);
+    }, [bar, isReport, canMark, review?.businessId, review?.assetId, review?.version]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
     // A saved decision moves on by itself, only within its own review and job (`step.after`), and only when
@@ -11171,15 +11592,18 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
+    const copyUrl = review ? reviewLink({ assetId: review.assetId, itemKey: item?.key, version: item?.version }) : null;
+    const steps = step?.previous || step?.next; // Nothing else in the list: no arrows, which on a phone take the row's room.
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
       actions: [
         item ? h(Reviewer, { key: "reviewer", review, item }) : null,
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+        copyUrl ? h(CopyLinkButton, { key: "copy-link", url: copyUrl, large: true }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
-        step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
-        step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
+        steps ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
+        steps ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         ...accountActions,
       ].filter(Boolean) });
     // Each decision opens at its top, never as far down as the last one was read, so its question is seen before Approve.
@@ -11202,7 +11626,7 @@ function reviewScreens(React, store, bridge) {
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.
-    const at = review.items.indexOf(item);
+    const at = review.items.indexOf(item), since = reviewSinceLink(entry, review, item);
     const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     // Older cards keep their original renderer when the review marks them as not work-first.
     const older = item.workFirst === false && card.show && card.show.type !== "media";
@@ -11220,12 +11644,14 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         fit ? null : among,
         Question(headline),
+        // Someone who was sent an earlier version is told that this is not it, before they decide.
+        since ? h(ui.Callout, { tone: "attention", title: `Your link is to version ${entry.version}. This is version ${since}, the newest.` }) : null,
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview, onFull }));
-    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review, canMark }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onOpenReview, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -11347,17 +11773,18 @@ function reviewScreens(React, store, bridge) {
     // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
     if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
     const isReport = reviewIsReport(review, item);
+    const canMark = canMarkReport(link.account, review);
     const markReadIfNeeded = () => {
-      if (isReport && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
+      if (isReport && canMark && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
     };
     const onOpenFull = onFullView ? () => { markReadIfNeeded(); onFullView(); } : null;
     const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
-    const decision = receipt?.decision ?? item.decision;
+    const decision = receipt?.state === "saved" ? (item.decision ?? receipt.decision) : (receipt?.decision ?? item.decision);
     const state = reviewState(item, receipt);
     const badgeText = isReport
-      ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report")
+      ? (canMark ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report") : "Report")
       : (!decision && review.shelved ? "Shelved" : state.text);
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
@@ -11392,8 +11819,8 @@ function reviewScreens(React, store, bridge) {
           actions: [
             destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             // Only what waits shows in chat, so a card says its state once there is something to say.
-            isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
-            isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
+            isReport ? h(Badge, { key: "state", tone: !canMark || review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
+            isReport && canMark ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
             // Folding it away never hides the way back while it counts down.
             receipt?.state === "pending" && bar !== "none" ? h(Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(id) }, "Undo") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
@@ -11425,6 +11852,7 @@ function reviewScreens(React, store, bridge) {
         reviewerProblem(review)),
       h(Actions, { key: "controls" },
         h(Reviewer, { key: "reviewer", review, item }),
+        h(CopyLinkButton, { key: "copy-link", url: reviewLink({ assetId: review.assetId, itemKey: item.key, version: item.version }) }),
         onOpenBeside ? h(IconButton, { key: "beside", label: "Open beside the chat", glyph: "columns", onClick: onOpenBeside }) : null,
         onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
         h(IconButton, { key: "collapse", label: "Collapse", glyph: "up", onClick: () => { setCompose(null); setManualExpanded(false); } })),
@@ -11434,7 +11862,7 @@ function reviewScreens(React, store, bridge) {
       label: headline,
       header,
       footer: isReport
-        ? h(ReportBar, { review })
+        ? h(ReportBar, { review, canMark })
         : bar === "none" ? null : bar === "picking" ? h(SelectedPreview, { review, item }) : h(Decide, { review, item, compose, setCompose, progress: grouped ? null : reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
     },
       h(Stack, { gap: 2 },
@@ -11459,9 +11887,9 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+  /** The Search field plus Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
    * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
@@ -11503,9 +11931,15 @@ function reviewScreens(React, store, bridge) {
     // A menu only when there is another business to switch to.
     const customerPicker = onFilter && (businesses.length > 1 || filter) && businesses.some((business) => business.businessId !== filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    // Whose first, then what: each on its own line, so a long job name never splits them up.
+    const hasSearchable = Boolean(String(search).trim()) || reviewOrder(queue).some((entry) => !filter || entry.businessId === filter)
+      || attention.length > 0 || reviewFollowUps(queue, { businessId: filter, goal, assignee }).total > 0;
+    const searchField = onSearch && hasSearchable
+      ? h(ui.SearchField, { key: "search", width: "100%", label: "Search waiting reviews", placeholder: "Search reviews or jobs…", value: search, onChange: onSearch })
+      : null;
+    // Search first, then whose, then what: each on its own line, so a long job name never splits them up.
     const rows = [[assigneePicker, customerPicker].filter(Boolean), narrowers].filter((row) => row.length);
-    return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
+    const hasControls = Boolean(searchField) || rows.length > 0;
+    return { filterName, chosenNames, menus: hasControls ? h(Stack, { key: "menus", gap: 2 }, searchField, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
   /** To decide, Not finished once there is approved work to follow up, and for
@@ -11522,8 +11956,9 @@ function reviewScreens(React, store, bridge) {
 
   /** Approved work that isn't finished. One short line each; opening an item
    * explains where it stands. */
-  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, removal }) {
-    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee, search = "", onSearch = null, removal }) {
+    const query = String(search ?? "").trim();
+    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
     const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
     const able = removal ? stuck.entries.filter(removal.can) : []; // what couldn't finish and can be removed
@@ -11536,7 +11971,13 @@ function reviewScreens(React, store, bridge) {
           onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
       })),
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
-    if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    if (!total) {
+      if (query) {
+        return h(EmptyState, { glyph: "search", title: "Nothing matches", description: `Nothing matched "${query}".`, frame: "none",
+          action: onSearch ? h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search") : undefined });
+      }
+      return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    }
     return h(Stack, { gap: 4 },
       Note(removal && [...stuck.entries, ...open.entries].some(removal.can) ? "Already approved. An agent still has to finish these. Tick any you no longer want, then remove them." : "Already approved. An agent still has to finish these."),
       able.length > 1 && able.some((entry) => !removal.ticked.has(entry.id)) ? h(Actions, null, h(Button, { size: "sm", variant: "outline", onClick: () => removal.pickAll(able) }, able.length === stuck.entries.length ? `Select the ${able.length} that couldn't finish` : `Select the ${able.length} that never ran`)) : null,
@@ -11545,21 +11986,22 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false, removal }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
+    const query = String(search ?? "").trim();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
-    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
-    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee,
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
+    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
     const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
     // The server's count when it is for what is shown (`exact`): the list itself is capped.
     const mineOnly = assignee === REVIEW_ASSIGNEE_MINE, drawn = groups.reduce((sum, group) => sum + group.items.length, 0);
     const known = exact && Number.isInteger(queue.total);
-    const team = mineOnly ? Math.max(known ? queue.total : 0, reviewShown(queue, { businessId: filter, goal }).length) - drawn : 0;
+    const team = mineOnly ? Math.max(known && !query ? queue.total : 0, reviewShown(queue, { businessId: filter, goal, search }).length) - drawn : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
-    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, removal }));
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee, search, onSearch, removal }));
     return h(Stack, { gap: 4 },
       menus,
       // One business chosen: its name and count are already above the list.
@@ -11581,11 +12023,19 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
-        description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
-        action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
+      !groups.length ? (query
+        ? h(EmptyState, { glyph: "search", title: team ? "Nothing assigned to you matches" : "Nothing matches",
+            description: team ? `${team} waiting for the team matched "${query}".` : `Nothing matched "${query}".`, frame: "none",
+            action: showAll && onSearch
+              ? h(Actions, {}, showAll, h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search"))
+              : showAll || (onSearch ? h(Button, { size: "sm", variant: "outline", onClick: () => onSearch("") }, "Clear search") : undefined) })
+        : h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+            description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
+            action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined })) : null,
       // Yours come first in what the server lists, so only a list full of yours leaves some of them out.
-      queue.truncated && (!mineOnly || drawn >= queue.listed) ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
+      queue.truncated && query
+        ? Note(`Searching the first ${queue.listed} of ${queue.total} waiting decisions.`)
+        : queue.truncated && (!mineOnly || drawn >= queue.listed) ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
   /** The menus alone, for a page that keeps them above its scrolling list, or while the list is on its way. */
@@ -12279,7 +12729,7 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
 }
 
 /** The Reports dock page and its badge. `ReviewItem` draws the report's own page; its footer is Done, never Approve. */
-function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {} }) {
+function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {}, canMarkReport = (_account, _businessId) => true }) {
   const h = React.createElement;
   const useReports = () => {
     const [, setTick] = React.useState(0);
@@ -12304,14 +12754,15 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     const connected = link.status === "connected";
     React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
     const now = reports.state(who);
+    const canMark = (report) => canMarkReport(link.account, report?.businessId);
     const all = coreReportsShown(now.lists, { showDone: true });
-    const shown = coreReportsShown(now.lists, { showDone });
-    const doneCount = all.filter((report) => report.done === true).length;
+    const shown = all.filter((report) => !canMark(report) || showDone || report.done !== true);
+    const doneCount = all.filter((report) => canMark(report) && report.done === true).length;
     const several = now.lists.length > 1;
     const open = all.find((report) => report.id === openId) ?? null;
     const openReport = (report) => {
       setOpenId(report.id);
-      if (!report.read && !report.done) markAs(report, "read");
+      if (canMark(report) && !report.read && !report.done) markAs(report, "read");
     };
 
     let list;
@@ -12326,7 +12777,7 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
       subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
       meta: age(report.updatedAt),
       selected: report.id === openId,
-      chips: coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : report.done ? [{ label: "Done" }] : undefined,
+      chips: canMark(report) && coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : canMark(report) && report.done ? [{ label: "Done" }] : undefined,
       onOpen: () => openReport(report),
     })));
 
@@ -12335,14 +12786,19 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
         onChange: (value) => { setWho(value); setOpenId(null); } }),
       doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
 
-    const bar = open ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
-      h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done")) : null;
+    const bar = open
+      ? (canMark(open)
+        ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
+            h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done"))
+        : h(ui.DecisionBar, { status: ui.Caption("A report: nothing to approve") }))
+      : null;
     const detail = open
       ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
       : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
-    const unread = reports.unread();
+    const anyMarkable = now.lists.some((entry) => canMarkReport(link.account, entry.businessId));
+    const unread = coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length;
     return h(ui.Page, { label: "Reports", fill: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox",
-      meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
+      meta: connected && now.loaded && anyMarkable ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
       actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
       h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));
   }
@@ -12352,7 +12808,9 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     useReports();
     const link = useConnection();
     React.useEffect(() => { if (link.status === "connected") void reports.load("me"); }, [link.status]);
-    const unread = link.status === "connected" ? reports.unread() : 0;
+    const unread = link.status === "connected"
+      ? coreReportsShown(reports.state("me").lists).filter((report) => canMarkReport(link.account, report.businessId) && coreReportIsNew(report)).length
+      : 0;
     return unread ? ui.CountBadge({ count: unread, label: `${unread} new Black 4 report${unread === 1 ? "" : "s"}` }) : null;
   }
 
@@ -12376,13 +12834,23 @@ const REVIEW_PAST_START = Object.freeze({ verdict: "", period: "30", search: "" 
 function reviewPastState(decision) {
   if (decision.withdrawn) return { tone: "off", label: "Withdrawn" };
   if (decision.verdict === "rejected") return { tone: "off", label: "Rejected" };
-  if (decision.verdict === "changes_requested") return decision.superseded ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  const newer = decision.superseded || decision.hasNewerVersion;
+  if (decision.verdict === "changes_requested") return newer ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
+  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" } : { tone: "good", label: "Done" };
+  if (decision.changeState === "unsure") return { tone: "attention", label: "We're not sure it went out" };
+  if (decision.changeState === "failed") return { tone: "attention", label: "Couldn't finish" };
+  if (decision.changeState === "doing") return { tone: "moving", label: "Being done" };
+  if (decision.changeState === "waiting") {
+    if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
+    if (newer) return { tone: "ready", label: "New version came" };
+    return { tone: "moving", label: "Approved, not started" };
+  }
   if (decision.status === "completed") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
     : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
   if (decision.status === "blocked") return { tone: "attention", label: "Couldn't finish" };
   if (decision.status === "not_applicable") return { tone: "good", label: "Approved" };
   // Approved, then a newer version came before anyone ran it: this one no longer applies.
-  if (decision.status === "pending" && decision.superseded) return { tone: "ready", label: "New version came" };
+  if (decision.status === "pending" && newer) return { tone: "ready", label: "New version came" };
   return { tone: "moving", label: decision.status === "in_progress" ? "Being done" : "Approved, not started" };
 }
 
@@ -12413,8 +12881,12 @@ function reviewPastEntry(kind, businessId, entry) {
   if (kind === REVIEW_SHELVED) {
     return { ...base, at: entry.shelved?.at, line: [system, reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null)].filter(Boolean).join(" · ") };
   }
-  // What a person said comes first; else the report it ended with, when it couldn't finish; else which work it was.
-  const said = reviewQuoted(entry.feedback) ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
+  // Server's resultText leads on failed/unsure; otherwise what a person said, then resultText, then who it waits on, then which work it was.
+  const quote = reviewQuoted(entry.feedback);
+  const result = typeof entry.resultText === "string" && entry.resultText.trim() ? plain(entry.resultText, 180) : null;
+  const urgentResult = result && (entry.changeState === "unsure" || entry.changeState === "failed");
+  const said = urgentResult ? [result, quote].filter(Boolean).join(" · ")
+    : quote ?? result ?? (entry.status === "blocked" && entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null);
   return { ...base, at: entry.decidedAt, state: reviewPastState(entry), test: entry.test === true, line: said ? [system, said].filter(Boolean).join(" · ") : row.line };
 }
 
@@ -12706,9 +13178,9 @@ const REVIEWS_PAGE = "reviews";
 const INLINE_REPORT_COLLAPSE_THRESHOLD = 3;
 /** How long a message's decisions wait for each other before the ones that are in show as a group. */
 const REVIEW_GROUP_WAIT_MS = 1500;
-/** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
+/** The page's route: { business?, asset?, item?, v? } (a sidebar row, a notification, a link: `v` is the version it names). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
-  && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
+  && Object.entries(params).every(([key, value]) => ["business", "asset", "item", "v"].includes(key) && typeof value === "string" && value.length <= 200) });
 const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
 /** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
 function reviewLinksIn(text) {
@@ -12795,8 +13267,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     ...(bridge.wakeTiming ?? {}),
   });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
-  const closing = () => waker.flush();
+  const closing = () => { store.flush(); waker.flush(); };
   globalThis.window?.addEventListener?.("pagehide", closing);
+  // The server takes a dozen requests at once. In a browser tab, with more decisions than that still here, the browser asks before it closes.
+  const leaving = (event) => { if (store.unsent() > 10 && inBrowserTab(relayNow()?.origin)) event.preventDefault(); };
+  globalThis.window?.addEventListener?.("beforeunload", leaving);
   // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
   const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
@@ -12819,8 +13294,19 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   const carry = reviewCarry(bridge.call);
   const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
-  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
-    businessName: (id) => businessNames.get(id) });
+  const copyLink = async (url) => {
+    if (!url) return false;
+    try {
+      const write = globalThis.navigator?.clipboard?.writeText;
+      if (typeof write !== "function") return false;
+      await write.call(globalThis.navigator.clipboard, url);
+      try { optional("toast")?.({ message: "Review link copied" }); } catch {}
+      return true;
+    } catch { return false; }
+  };
+  const canMarkReport = (account, businessId) => (hasServerScreens(account) ? workspaceCan(account, businessId, "work:request") : account?.kind === "staff");
+  const screens = reviewScreens(React, store, { jobs, jobDetails, problems, openTalk, copyLink, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, outside: () => inBrowserTab(relayNow()?.origin), Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+    businessName: (id) => businessNames.get(id), canMarkReport });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
   const past = reviewPast(bridge.call);
@@ -12833,8 +13319,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
   const useRemoval = reviewRemoval(React, store, { ui, refresh });
   /** Not finished as a surface shows it, with the boxes and bar to take work off it. */
-  const useFollowUps = (work, queue, businessId, assignee, onRemoved) => {
-    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee });
+  const useFollowUps = (work, queue, businessId, assignee, onRemoved, search = "") => {
+    const { stuck, open, total } = reviewFollowUps(work.queue ?? queue, { businessId, goal: work.goal, assignee, search });
     return { total, removal: useRemoval([...stuck.entries, ...open.entries], { onRemoved }) };
   };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
@@ -12844,10 +13330,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   // ---- who is signed in, and Sign out, where Reviews shows ---------------------
   // Signing out lived only in Settings → Black 4 (Joey, 2026-11-28: "extremely hard to sign out of"):
   // every Reviews header carries it. `wide`: the page, with room for the address. `embedded`: a narrow header, where it
-  // waits in More beside Refresh.
+  // waits in More beside Refresh. Outside Buzz the page around these screens has it.
   function accountActions(link, wide, embedded = false) {
     // Connected, or signed in but asked to approve again (idle): either way there is a sign-in to end.
     if (!bridge.signOut || (link.status !== "connected" && link.status !== "idle")) return [];
+    if (inBrowserTab(relayNow()?.origin)) return [];
     const email = link.account?.email ?? "";
     if (embedded) return [h(ui.Menu, { key: "account", variant: "ghost", label: "More",
       items: [{ label: "Refresh", onSelect: refresh }, { label: email ? `Sign out of ${email}` : "Sign out of Black 4", onSelect: () => bridge.signOut() }] })];
@@ -12876,7 +13363,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // business, one for what is chosen. Until that one arrives, what is loaded is
   // narrowed by each review's own goals; a job or label waits for its answer,
   // so a list never shows (or approves) work from outside it.
-  const worked = (businessId, assignee = view.assignee, only = null, linked = null) => {
+  const worked = (businessId, assignee = view.assignee, only = null, linked = null, search = "") => {
     // Named reviews are the whole list: no menu narrows them, and the business's queue never stands in for them.
     // Of those, only the decisions the message linked (`linked`).
     if (only) {
@@ -12902,11 +13389,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
+    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null) => {
-    const work = worked(businessId, assignee, only, linked);
+  const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null, search = "") => {
+    const work = worked(businessId, assignee, only, linked, search);
     React.useEffect(() => {
       if (!connected) return;
       if (only) { store.readScoped(work.scope).catch(() => {}); return; }
@@ -12946,10 +13433,10 @@ function reviewsPart(ctx, bridge, services = {}) {
    * On the Follow-up list (`lane: "follow"`) an item there steps through that
    * list; a decision left open still steps to the next decision. `after(review, item)`: what opens the decision a saved
    * one moves on to by itself, null when its review and job have none left. */
-  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = [], linked = null) {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = [], linked = null, search = "") {
     useStore();
-    const work = worked(businessId, assignee, only, linked);
-    const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee }) : null;
+    const work = worked(businessId, assignee, only, linked, search);
+    const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee, search }) : null;
     // Follow-up and the past lists step through themselves.
     const laneOrder = follow ? [...follow.stuck.entries, ...follow.open.entries] : reviewIsPast(lane) ? pastEntries : [];
     const order = entry && reviewStep(laneOrder, entry).found ? laneOrder : work.order;
@@ -12959,7 +13446,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const go = (target) => target ? () => setEntry({ businessId: target.businessId, assetId: target.assetId, itemKey: target.key }) : null;
     const upcoming = step.next ? { businessId: step.next.businessId, assetId: step.next.assetId, itemKey: step.next.key } : null;
     // Out of as many as the tab counts: the server lists only the first of a long queue.
-    const total = order === work.order && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
+    const total = order === work.order && !String(search).trim() && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
     const after = (review, item) => {
       const target = reviewAfter(review, item, work.order, { jobOf: problems.jobOf, listed: !!only || assignee === REVIEW_ASSIGNEE_MINE || work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY,
         done: (id) => ["pending", "sending", "saved"].includes(store.receipt(id)?.state) });
@@ -13092,15 +13579,16 @@ function reviewsPart(ctx, bridge, services = {}) {
   // a standalone review into a different business or put its contents in a URL.
   function useReviewRoute(registerCommands, businessId, entry, lane, editing) {
     React.useEffect(() => {
-      if (!registerCommands || !businessId) return;
+      if (!registerCommands) return;
       const params = lane === "decide" ? {} : { lane };
-      if (entry?.businessId === businessId && entry.assetId) {
+      if (entry?.assetId && (!businessId || entry.businessId === businessId)) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
+        if (entry.kind === "review" && entry.version) params.v = String(entry.version);
       }
       registerCommands({ editing, getParams: () => params });
       return () => registerCommands(null);
-    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane, editing]);
+    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, entry?.version, lane, editing]);
   }
 
   // Where each list was scrolled to, for coming back from a job, a conversation or a wide view.
@@ -13122,7 +13610,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const visitId = locked ? reviewVisit : pageNavigation?.entryId;
     const visitKey = visitId && params?.asset
       ? JSON.stringify([visitId, locked, params.business, params.asset, params.item]) : null;
-    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item };
+    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item, ...reviewLinkedAt(params.v) };
     const [local, setLocal] = React.useState(() => workspaceParams?.asset ? linkedEntry() : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
     // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
@@ -13144,6 +13632,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
     const [unsaved, setUnsaved] = React.useState(false);
+    const [search, setSearch] = React.useState("");
+    React.useEffect(() => { if (link.status !== "connected") setSearch(""); }, [link.status]);
+    React.useEffect(() => { setSearch(""); }, [locked]);
     const setEntry = (entry) => {
       if (visitKey) {
         selections.delete(visitKey);
@@ -13154,7 +13645,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       else setView({ entry });
     };
     // The first waiting item is open from the start: one less click per session.
-    const work = useWorked(current.filter, link.status === "connected", current.assignee);
+    const work = useWorked(current.filter, link.status === "connected", current.assignee, null, null, search);
     const picks = usePicks(work.order, link.status === "connected", { open: current.entry });
     const { live, pick, notes, bar: bulkBar } = picks;
     useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
@@ -13170,28 +13661,33 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [first?.id, current.filter]);
     const openEntry = entry => { setEntry(entry); setOpened(true); };
     const pastList = usePast(lane, current.filter, shared.past, link.status === "connected");
-    const step = useStepping(current.entry, openEntry, current.filter, current.assignee, lane, null, pastList.entries);
+    const step = useStepping(current.entry, openEntry, current.filter, current.assignee, lane, null, pastList.entries, null, search);
     const toggleList = () => { setOpened(false); setFocus(!focused); };
     surface = { kind: "page", hasEntry: !!current.entry, toggleList, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     // Work taken off Not finished closes if it was the one open.
     const { total: following, removal } = useFollowUps(work, queue, current.filter, current.assignee, (gone) => {
       if (gone.some((one) => one.assetId === current.entry?.assetId && one.key === current.entry.itemKey)) { setOpened(false); setEntry(null); }
-    });
+    }, search);
     const order = work.order;
     const here = reviewStep(order, current.entry);
     // A new goal, job or label: its first decision opens, and picks from the old one drop.
     const onNarrow = (kind) => (id) => {
       choose(kind, current.filter, id);
       picks.clear();
-      const next = worked(current.filter, current.assignee).order[0];
+      const next = worked(current.filter, current.assignee, null, null, search).order[0];
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
     const onAssignee = (assignee) => {
       picks.clear();
-      const next = worked(current.filter, assignee).order[0];
+      const next = worked(current.filter, assignee, null, null, search).order[0];
       setView({ assignee });
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
+    };
+    const onSearch = (next) => {
+      picks.clear();
+      removal.clear();
+      setSearch(next);
     };
     const onFilter = locked ? null : (filter) => { picks.clear(); setView({ filter, entry: null }); };
     // Picks belong to the decisions on screen: they don't follow you to the other list.
@@ -13209,13 +13705,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact, removal });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, search, onSearch, filters: false, exact: work.exact, removal });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
-    const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
+    const searching = Boolean(search.trim());
+    const waitingCount = !searching && current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
         h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting, past: !!current.filter }),
-        pastList.on ? h(PastFilters, { lane, filters: shared.past, onFilters }) : h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee })) : null;
+        pastList.on ? h(PastFilters, { lane, filters: shared.past, onFilters }) : h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, search, onSearch, lane })) : null;
     // With nothing to open, the list says so once; this side stays quiet.
     const empty = pastList.on ? (pastList.entries.length ? h(ui.EmptyState, { glyph: lane === REVIEW_SHELVED ? "inbox" : "decisions", title: lane === REVIEW_SHELVED ? "Choose a shelved review" : "Choose a decision", frame: "none" }) : null)
       : lane === "follow" ? (following ? h(ui.EmptyState, { glyph: "clock", title: "Choose an item", description: "See what was approved and what's left to finish.", frame: "none" }) : null)
@@ -13224,7 +13721,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
       // With the list open, putting it away is what makes the work bigger; the open decision stays as it is.
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onOpenReview: (target) => { setLane("decide"); openEntry(target); }, onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
       : link.status === "connected" && queue ? empty : null;
@@ -13237,7 +13734,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
     const listFooter = picks.pending ? null : lane === "follow" ? removal.bar : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
-      ? ui.Caption("J / K step · A approve · C changes")
+      ? ui.keyHint("J / K step · A approve · C changes")
       : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
@@ -13283,15 +13780,19 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [linked, setLinked] = React.useState(locator?.picks ?? null);
     const [lane, setLane] = React.useState(laneOf(params?.lane));
     const [unsaved, setUnsaved] = React.useState(false);
+    const [search, setSearch] = React.useState("");
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
       setOnly(next?.only ?? null);
       setLinked(next?.picks ?? null);
+      setSearch("");
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
+    // Whose to start on, where the place that opens it says so (the card in an AI app).
+    React.useEffect(() => { if (params?.assignee) setView({ assignee: params.assignee }); }, [params?.assignee]);
     // Opening another community moves the panel's queue with it.
     // Only a community the panel saw change: on mount, the link's business or the page's choice stands.
     const seenHost = React.useRef(current.community?.host);
@@ -13303,21 +13804,22 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
-    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
-    const work = useWorked(filter, link.status === "connected", assignee, only, linked);
+    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked, search);
+    const work = useWorked(filter, link.status === "connected", assignee, only, linked, search);
     const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
     React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
-    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee);
+    const { total: follow, removal } = useFollowUps(work, queue, filter, assignee, undefined, search);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); removal.clear(); change(value); };
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
+    const onSearch = relist(setSearch);
     let body;
     // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
     const toFull = () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey });
     const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: toFull }) : null;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onOpenReview: (target) => { setLane("decide"); setEntry(target); }, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -13330,10 +13832,11 @@ function reviewsPart(ctx, bridge, services = {}) {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
-        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
+        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), search, onSearch, lane }), narrowing(work));
+      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), search, onSearch, picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact, removal });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
+      const searching = Boolean(search.trim());
+      const waiting = !searching && (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : lane === "follow" ? removal.bar : null },
@@ -13366,7 +13869,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
   const reportsData = coreReportsData(bridge.call);
   own(store.onReportMarked(({ businessId, assetId, as }) => reportsData.syncMark(businessId, assetId, as)));
-  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
+  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions, canMarkReport,
     say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
   ctx.pages.register({ id: "reports", title: "Reports", conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
   // New reports arrive with the queue's poll, at most every five minutes.
@@ -13417,14 +13920,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     const business = param(review?.businessId ?? locator?.businessId);
     const asset = param(review?.assetId ?? locator?.assetId);
     const itemKey = param(item?.key ?? locator?.itemKey);
+    const version = asset && asset === locator?.assetId ? locator.version : undefined;
     const nav = optional("navigation");
     if (typeof nav?.open === "function" && asset) {
       const params = {
         ...(business ? { business } : {}),
         asset,
         ...(itemKey ? { item: itemKey } : {}),
+        ...(version ? { v: String(version) } : {}),
       };
-      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey, ...reviewLinkedAt(version) }, focus: true });
       try {
         Promise.resolve(nav.open(pageTarget(params))).then(
           (result) => {
@@ -13441,6 +13946,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   /** Beside the conversation on screen, as the job and document cards open. */
   const openBeside = (url, open) => (bridge.openBeside ? bridge.openBeside(url, () => open?.(url)) : open?.(url));
+  /** Opens it beside the chat. Outside Buzz there is no beside, so there is no button for it. */
+  const beside = (url, open) => (inBrowserTab(relayNow()?.origin) ? undefined : () => openBeside(url, open));
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
@@ -13449,7 +13956,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: false,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
-      openBeside: () => openBeside(url, open),
+      openBeside: beside(url, open),
     });
   }
   /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
@@ -13536,7 +14043,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.MessageCard, { label: `${all.length} decisions` },
         h(ui.NumberStrip, { label: togo === all.length ? `${all.length} decisions` : `${togo} of ${all.length} left`, items, value: shown.url, onChange: setChosen,
           action: free.length > 1 && !picks.pending && (picks.every.ready || checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: checking, onClick: picks.pickAll }, "Select all") : null,
-          tools: togo > 1 ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: () => openBeside(together, open) })] : null }),
+          tools: togo > 1 && beside(together, open) ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: beside(together, open) })] : null }),
         free.length > 1 && !checking && left.length ? h(ui.MessageNote, null, `${takes ? "Select all leaves out" : "Decide one at a time:"} ${left.join(", ")}.`) : null,
         careful.length ? h(ui.MessageNote, null, `Look at ${careful.length === 1 ? "this" : "these"} before you approve: ${care.join(", ")}.`) : null,
         ...notes,
@@ -13547,7 +14054,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         picks.bar),
       shown.done ? null : h(InlineReviewCard, { key: shown.url, url: shown.url, grouped: true,
         bar: picks.undoing.has(shown.id) ? "none" : picks.live.size && !shown.receipt ? "picking" : "own", open: () => open?.(shown.url),
-        openFullView: (review, item) => openFullView(shown.url, () => open?.(shown.url), review, item), openBeside: () => openBeside(shown.url, open) }));
+        openFullView: (review, item) => openFullView(shown.url, () => open?.(shown.url), review, item), openBeside: beside(shown.url, open) }));
   }
   /** Reads every review a message links, so its decisions can be drawn as one card. `ready`: they are all in, or it has
    * been long enough that the ones that are shouldn't wait. `failed`: why one couldn't be read. */
@@ -13610,7 +14117,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: kept.current.reportsCollapsed && isReport(url),
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
-      openBeside: () => openBeside(url, open),
+      openBeside: beside(url, open),
     })));
   }
   /** Buzz-native decision cards for pending `/r/...` review links (unless opted
@@ -13758,6 +14265,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       offDecided();
       for (const off of offPast) off();
       globalThis.window?.removeEventListener?.("pagehide", closing);
+      globalThis.window?.removeEventListener?.("beforeunload", leaving);
       waker.dispose();
       store.dispose();
       viewListeners.clear();
@@ -13806,7 +14314,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewMatchesSearch, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------
@@ -15409,6 +15917,12 @@ function bindingWho(email, { people = [], viewerEmail = null, displayName = null
     works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
 }
 
+/** Single display name for a personal agent's owner, shared by "Works for" on the agent's profile and 1h private hints. */
+function bindingOwnerDisplayName(worksFor, you = Boolean(worksFor?.you)) {
+  if (you) return "you";
+  return worksFor?.person?.name ?? worksFor?.chip ?? null;
+}
+
 /** Who the agent works for, in words: { kind, chip, sentence }. */
 function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
   const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
@@ -15798,39 +16312,28 @@ const BINDING_ROLE_LABELS = Object.freeze({
   "business-viewer": "Viewer",
 });
 
-/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
- * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+/** Derives the viewer role and build-agent permission strictly from `account.screens` for one business.
+ * Fails closed when `account.screens` or `businessId` is absent; never falls back to Admin in another business. */
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
-  if (typeof hasServerScreens === "function" && hasServerScreens(account)) {
-    if (businessId) {
-      return {
-        email: account.email ?? null,
-        name: account.name ?? null,
-        staff,
-        admin: workspaceCan(account, businessId, "users:manage"),
-        canBuild: workspaceCan(account, businessId, "agents:build"),
-      };
-    }
-    const ids = Object.keys(account.screens);
+  if (businessId) {
     return {
       email: account.email ?? null,
       name: account.name ?? null,
       staff,
-      admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
-      canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+      admin: workspaceCan(account, businessId, "users:manage"),
+      canBuild: workspaceCan(account, businessId, "agents:build"),
     };
   }
-  const rows = Array.isArray(account.businesses) ? account.businesses : [];
-  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
-  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
-  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
-  if (businessId) {
-    const active = rows.find((b) => b.businessId === businessId) ?? null;
-    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
-  }
-  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+  const ids = hasServerScreens(account) ? Object.keys(account.screens) : [];
+  return {
+    email: account.email ?? null,
+    name: account.name ?? null,
+    staff,
+    admin: ids.some((id) => workspaceCan(account, id, "users:manage")),
+    canBuild: ids.some((id) => workspaceCan(account, id, "agents:build")),
+  };
 }
 
 /** Delegated assistants waiting on this viewer to accept. */
@@ -15844,19 +16347,34 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
+  const empty = { supported: false, businessBindingsFailed: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
-  const client = bindingsClient(call);
+  const listStrict = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    if (!Array.isArray(result?.bindings)) {
+      throw Object.assign(new Error("list_agent_bindings returned no bindings array."), { code: "invalid_response" });
+    }
+    return result.bindings;
+  };
   let bindings = [];
+  let businessBindingsFailed = false;
   try {
     if (viewer.staff) {
-      bindings = await client.listAll(businessId ? { businessId } : {});
+      bindings = await listStrict(businessId ? { businessId, includeRevoked: true } : { includeRevoked: true });
     } else {
-      const queries = [client.list({})];
-      if (businessId && viewer.admin) queries.push(client.list({ businessId }).catch(() => []));
-      const lists = await Promise.all(queries);
+      const ownPromise = listStrict({});
+      let businessPromise = null;
+      if (businessId && viewer.admin) {
+        businessPromise = listStrict({ businessId }).then(
+          (rows) => ({ ok: true, rows }),
+          () => ({ ok: false, rows: [] }),
+        );
+      }
+      const ownRows = await ownPromise;
+      const businessResult = businessPromise ? await businessPromise : null;
+      if (businessResult) businessBindingsFailed = !businessResult.ok;
       const seen = new Map();
-      for (const rows of lists) {
+      for (const rows of [ownRows, ...(businessResult?.ok ? [businessResult.rows] : [])]) {
         for (const row of rows) {
           if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
         }
@@ -15940,6 +16458,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
     : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
+    businessBindingsFailed,
     bindings,
     people: [...peopleByEmail.values()],
     tools,
@@ -15963,7 +16482,7 @@ function bindingShouldUpdate(prev, next) {
   return true;
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingOwnerDisplayName, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
 
 // ---- Who an agent works for: the screens -------------------------------------
 // Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
@@ -16300,7 +16819,7 @@ function agentBuilderScreens(React, sourceInput) {
     const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Works for Black 4 staff"
       : view.worksFor.kind === "team" ? (view.worksFor.places[0] ? `Works for ${view.worksFor.places[0]}` : "Works for the team")
-      : `Works for ${you ? "you" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
+      : `Works for ${bindingOwnerDisplayName(view.worksFor, you)}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
     return h(Stack, { gap: 4 },
       h(InfoCard, { glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user", tone: view.revoked ? undefined : view.worksFor.kind === "team" ? "green" : view.worksFor.kind === "staff" ? "blue" : "purple",
         title, badge: view.status.id === "working" ? undefined : h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },
@@ -16320,6 +16839,158 @@ function agentBuilderScreens(React, sourceInput) {
 }
 
 export { agentBuilderScreens };
+
+// ---- 1h: Private hint when mentioning someone else's personal or staff agent ----
+// Uses the same live bindings + bindingWorksFor/bindingOwnerDisplayName source as
+// "Works for" on the agent's profile (src/fleet/builder.js) — no second source.
+// Rules (Q2, Q3):
+//   - Only the message author ever sees the hint (private viewer-local accessory).
+//   - Speak ONLY when the server's own fresh answer holds an active, in-effect binding
+//     for that exact agent key (`!revokedAt && inEffect === true`, and accepted if
+//     delegated), for a person or for Black 4 staff.
+//   - Never draw a conclusion from an absent row or a laptop NIP-OA signature; anything
+//     else shows nothing.
+//   - Black 4 team members may work with Black 4 staff agents (Q2); customers cannot.
+//   - Inside the same company, a coworker's personal agent may name its owner and
+//     suggest an active team agent to ask instead (Q3); outsiders never see the name.
+
+function personalHintMentionKeys(message) {
+  const keys = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const key = String(raw ?? "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(key) || seen.has(key)) return;
+    seen.add(key);
+    keys.push(key);
+  };
+  for (const m of Array.isArray(message?.mentions) ? message.mentions : []) {
+    if (typeof m === "string") add(m);
+    else if (m && typeof m === "object") add(m.pubkey ?? m.id ?? m.key);
+  }
+  for (const ref of Array.isArray(message?.mentionReferences) ? message.mentionReferences : []) {
+    add(ref?.pubkey ?? ref?.id ?? ref?.key);
+  }
+  return keys;
+}
+
+function personalHintTeamSuggestion(bindings, { businessIds = [], excludeKeys = new Set(), profileName = (/** @type {string} */ _key) => null } = {}) {
+  const bizSet = new Set((businessIds ?? []).filter(Boolean));
+  const candidates = (Array.isArray(bindings) ? bindings : []).filter((b) => {
+    if (!b || b.revokedAt || b.inEffect !== true || b.worksFor !== "team") return false;
+    const key = String(b.agentKey ?? "").toLowerCase();
+    if (!key || excludeKeys.has(key)) return false;
+    if (!bizSet.size) return true;
+    return Array.isArray(b.businessIds) && b.businessIds.some((id) => bizSet.has(id));
+  });
+  if (!candidates.length) return null;
+  const named = candidates
+    .map((b) => {
+      const key = String(b.agentKey ?? "").toLowerCase();
+      const label = (typeof b.label === "string" && b.label.trim()) || profileName(key) || null;
+      return label ? { key, label } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return named[0]?.label ?? null;
+}
+
+/**
+ * Pure 1h evaluator: returns one private hint line per mentioned agent whose fresh
+ * server binding is in effect for another person or for Black 4 staff (or [] otherwise).
+ */
+function personalAgentMentionHints({
+  mentions = [],
+  bindings = [],
+  people = [],
+  businesses = [],
+  viewer = null,
+  viewerPubkey = null,
+  communityBusinessId = null,
+  profileName = (/** @type {string} */ _key) => null,
+} = {}) {
+  const meKey = String(viewerPubkey ?? "").toLowerCase();
+  if (!meKey || !viewer) return [];
+  const targets = mentions
+    .map((k) => String(k ?? "").toLowerCase())
+    .filter((k) => /^[0-9a-f]{64}$/.test(k) && k !== meKey);
+  if (!targets.length) return [];
+
+  const mentionedSet = new Set(targets);
+  const byKey = new Map();
+  for (const b of Array.isArray(bindings) ? bindings : []) {
+    const key = String(b?.agentKey ?? "").toLowerCase();
+    if (!key) continue;
+    const prior = byKey.get(key);
+    if (!prior || (prior.revokedAt && !b.revokedAt)) byKey.set(key, b);
+  }
+
+  const isStaff = Boolean(viewer.staff);
+  const viewerBizIds = new Set(
+    (Array.isArray(viewer.businesses) ? viewer.businesses : [])
+      .map((b) => (typeof b === "string" ? b : b?.businessId ?? b?.id))
+      .filter(Boolean),
+  );
+  const viewerOrgIds = new Set([
+    ...(viewer.organizationId ? [viewer.organizationId] : []),
+    ...(Array.isArray(viewer.businesses) ? viewer.businesses.map((b) => b?.organizationId).filter(Boolean) : []),
+  ]);
+  const fallbackBizScope = communityBusinessId && (isStaff || viewerBizIds.has(communityBusinessId))
+    ? [communityBusinessId]
+    : [...viewerBizIds];
+
+  const hints = [];
+  for (const key of targets) {
+    const binding = byKey.get(key) ?? null;
+    if (!binding || binding.revokedAt || binding.inEffect !== true) continue;
+    if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) continue;
+    if (binding.worksFor !== "person" && binding.worksFor !== "staff") continue;
+
+    const agentName = (typeof binding.label === "string" && binding.label.trim()) || profileName(key) || "That agent";
+
+    if (binding.worksFor === "staff") {
+      // Q2: Black 4 teammates may work with Black 4 agents; customers cannot.
+      if (isStaff) continue;
+      const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: fallbackBizScope, excludeKeys: mentionedSet, profileName });
+      hints.push(teamAgent
+        ? `${agentName} works only for Black 4 staff. Ask ${teamAgent} instead.`
+        : `${agentName} works only for Black 4 staff. Ask a team agent instead.`);
+      continue;
+    }
+
+    // Reuse exact "Works for" source from src/fleet/bindings.js / src/fleet/builder.js.
+    const wf = bindingWorksFor(binding, { people, businesses, viewerEmail: viewer.email ?? null });
+    if (wf.you) continue;
+
+    const bindingBizIds = Array.isArray(binding.businessIds) ? binding.businessIds.filter(Boolean) : [];
+    const sharedBizIds = bindingBizIds.filter((id) => viewerBizIds.has(id));
+    const sameOrg = Boolean(binding.organizationId && viewerOrgIds.has(binding.organizationId));
+    const sameCompany = sharedBizIds.length > 0 || sameOrg;
+    const suggestScope = sharedBizIds.length ? sharedBizIds : fallbackBizScope;
+    const teamAgent = personalHintTeamSuggestion(bindings, { businessIds: suggestScope, excludeKeys: mentionedSet, profileName });
+
+    if (sameCompany) {
+      const ownerName = bindingOwnerDisplayName(wf, false);
+      if (ownerName) {
+        hints.push(teamAgent
+          ? `${agentName} works only for ${ownerName}. Ask ${teamAgent} instead.`
+          : `${agentName} works only for ${ownerName}. Ask ${ownerName} directly or use a team agent instead.`);
+      } else {
+        hints.push(teamAgent
+          ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
+          : `${agentName} works only for its owner. Ask a team agent instead.`);
+      }
+    } else {
+      // Q3: People outside the company never see the owner's name.
+      hints.push(teamAgent
+        ? `${agentName} works only for its owner. Ask ${teamAgent} instead.`
+        : `${agentName} works only for its owner. Ask a team agent instead.`);
+    }
+  }
+
+  return hints;
+}
+
+export { personalHintMentionKeys, personalHintTeamSuggestion, personalAgentMentionHints };
 
 // ---- Personal cloud assistants: assign & accept (stock Buzz DM + Bestie) ----
 // Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
@@ -17031,12 +17702,17 @@ async function fleetAgentOwner(event) {
  * origin and `session()` its relay session (to read an agent's profile for its owner attestation).
  */
 function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = () => null, session = () => null,
+  account = () => null,
   now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
   const listeners = new Set();
   let version = 0;
-  let remote = null; // { at, community, available, hostAgents, hostsComplete, audience, names, communityBusiness }
+  let remote = null; // { at, community, available, businessesKnown, hostAgents, hostsComplete, audience, names, communityBusiness }
   let reading = null;
   let failedAt = 0;
+  let bindingsCache = null; // { at, community, businessId, data }
+  let readingBindings = null;
+  let bindingsFailed = null; // { at, community, businessId }
+  let wantBindings = false;
   const owners = new Map(); // agent key -> verified owner key, or null for none
   // agent key -> ms its newest profile was published. A host list read before an agent's profile
   // existed can't say the agent isn't on a host: it was likely just created there.
@@ -17047,7 +17723,8 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   const ownerFailed = new Map(); // agent key -> ms of a read that failed
   const bump = () => { version += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
   const hostList = () => { try { const list = hosts(); return Array.isArray(list) ? list : []; } catch { return []; } };
-  const answer = async (name, args) => { try { return fleetAnswer(await call(name, args)); } catch { return null; } };
+  const callDecoded = async (name, args) => fleetAnswer(await call(name, args));
+  const answer = async (name, args) => { try { return await callDecoded(name, args); } catch { return null; } };
 
   const readHosts = async () => {
     const list = hostList();
@@ -17091,9 +17768,14 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       // Staff see only staff keys unless they name a business: name the one that holds this community.
       if (held && audience && !(audience.keys ?? []).some((entry) => entry?.businessId === held.id)) take(await answer("get_buzz_audience", { businessId: held.id }));
       const available = Boolean(audience || machines.hostAgents.size);
-      remote = { at: now(), community: where, available, ...machines, audience: keys, names, communityBusiness: held };
+      remote = {
+        at: now(), community: where, available,
+        businessesKnown: Boolean(businesses),
+        ...machines, audience: keys, names, communityBusiness: held,
+      };
       if (!available) failedAt = now();
       reading = null;
+      if (wantBindings) freshBindings();
       bump();
     })().catch(() => { reading = null; failedAt = now(); });
     return reading;
@@ -17101,7 +17783,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   const fresh = () => {
     const where = fleetHost(community());
     if (reading) return;
-    if (remote && remote.community === where && now() - remote.at < (remote.available ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (remote && remote.community === where && now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
     if (!remote && failedAt && now() - failedAt < FLEET_TEAM_RETRY_MS) return;
     void readRemote();
   };
@@ -17149,11 +17831,85 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     return true;
   };
 
+  const readBindings = () => {
+    if (readingBindings) return readingBindings;
+    const where = fleetHost(community());
+    // Wait until list_businesses has resolved this community's business before asking for
+    // business-scoped bindings, so cold starts never cache a business-less list.
+    if (!remote || remote.community !== where || !remote.businessesKnown) return null;
+    const bizId = remote.communityBusiness?.id ?? null;
+    const person = account();
+    const viewer = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
+    if (!viewer || typeof loadLiveBindings !== "function") return null;
+    readingBindings = (async () => {
+      const data = await loadLiveBindings(callDecoded, /** @type {any} */ ({ viewer, businessId: bizId }));
+      const currentWhere = fleetHost(community());
+      const currentBiz = remote?.community === currentWhere && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : undefined;
+      if (currentWhere === where && currentBiz === bizId) {
+        bindingsCache = { at: now(), community: where, businessId: bizId, data };
+        if (!data?.supported || data?.businessBindingsFailed) bindingsFailed = { at: now(), community: where, businessId: bizId };
+        else bindingsFailed = null;
+      }
+      readingBindings = null;
+      bump();
+    })().catch(() => {
+      readingBindings = null;
+      if (bindingsCache && bindingsCache.community === where && bindingsCache.businessId === bizId) bindingsCache = null;
+      bindingsFailed = { at: now(), community: where, businessId: bizId };
+      bump();
+    });
+    return readingBindings;
+  };
+  const remoteFresh = (where) => {
+    if (!remote || remote.community !== where) return false;
+    return now() - remote.at < (remote.available && remote.businessesKnown ? maxAgeMs : FLEET_TEAM_RETRY_MS);
+  };
+  const freshBindings = () => {
+    const where = fleetHost(community());
+    if (readingBindings) return;
+    if (!remote || remote.community !== where || !remote.businessesKnown) return;
+    const bizId = remote.communityBusiness?.id ?? null;
+    const validCache = Boolean(bindingsCache && bindingsCache.community === where && bindingsCache.businessId === bizId);
+    const ttl = validCache && bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
+    if (validCache && now() - bindingsCache.at < ttl) return;
+    if (bindingsFailed && bindingsFailed.community === where && bindingsFailed.businessId === bizId && now() - bindingsFailed.at < FLEET_TEAM_RETRY_MS) return;
+    void readBindings();
+  };
+
   return {
     version: () => version,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    refresh() { remote = null; failedAt = 0; return readRemote(); },
+    refresh() { remote = null; failedAt = 0; bindingsCache = null; bindingsFailed = null; wantBindings = false; return readRemote(); },
     ownerOf,
+    viewer() {
+      const person = account();
+      const where = fleetHost(community());
+      const bizId = remote?.community === where && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : null;
+      const base = typeof bindingViewerOf === "function" ? bindingViewerOf(person, bizId) : null;
+      if (!base) return null;
+      return {
+        ...base,
+        organizationId: person?.organizationId ?? null,
+        businesses: Array.isArray(person?.businesses) ? person.businesses : [],
+      };
+    },
+    communityBusinessId() {
+      fresh();
+      const where = fleetHost(community());
+      return remote?.community === where && remote.businessesKnown ? (remote.communityBusiness?.id ?? null) : null;
+    },
+    bindingsSnapshot() {
+      wantBindings = true;
+      fresh();
+      freshBindings();
+      const where = fleetHost(community());
+      if (!remoteFresh(where) || !remote.businessesKnown) return null;
+      const bizId = remote.communityBusiness?.id ?? null;
+      if (!bindingsCache || bindingsCache.community !== where || bindingsCache.businessId !== bizId) return null;
+      const ttl = bindingsCache.data?.supported && !bindingsCache.data?.businessBindingsFailed ? maxAgeMs : FLEET_TEAM_RETRY_MS;
+      if (now() - bindingsCache.at >= ttl) return null;
+      return bindingsCache.data ?? null;
+    },
     /** What Black 4 says of an owner key: { staff, businessId } or null. */
     ownerTeam(ownerKey) {
       fresh();
@@ -17246,6 +18002,9 @@ function fleetTeamSession() {
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
     hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
+    viewer: (...args) => current?.viewer?.(...args) ?? null,
+    communityBusinessId: (...args) => current?.communityBusinessId?.(...args) ?? null,
+    bindingsSnapshot: (...args) => current?.bindingsSnapshot?.(...args) ?? null,
   };
 }
 
@@ -17331,6 +18090,58 @@ function fleetTeamMarks(ctx, teams) {
         h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));
     },
   });
+
+  /** 1h: Private one-line hint under the author's own message when they @mention
+   * someone else's personal agent (Q3) or a Black 4 staff agent as a customer (Q2).
+   * Zero-hook fast path for messages authored by anyone else or with no @mentions. */
+  function PersonalAgentHintBody({ mentionKeys, viewerPubkey, session }) {
+    useTeams();
+    const viewer = teams.viewer?.();
+    if (!viewer) return null;
+    const snap = teams.bindingsSnapshot?.();
+    if (!snap || snap.supported !== true) return null;
+    const profiles = session?.profiles?.snapshot?.();
+    const profileName = (key) => {
+      try {
+        const p = profiles?.get?.(key);
+        return (typeof p?.name === "string" && p.name.trim()) ? p.name.trim() : null;
+      } catch {
+        return null;
+      }
+    };
+    const hints = personalAgentMentionHints({
+      mentions: mentionKeys,
+      bindings: snap.bindings ?? [],
+      people: snap.people ?? [],
+      businesses: (viewer.businesses ?? []).map((b) => ({ id: b.businessId ?? b.id, name: b.name })),
+      viewer,
+      viewerPubkey,
+      communityBusinessId: teams.communityBusinessId?.() ?? null,
+      profileName,
+    });
+    if (!hints.length) return null;
+    return h(ui.Stack, { gap: 1 }, ...hints.map((line, i) => h(ui.QuietLine, { key: `hint-${i}`, glyph: "lock" }, line)));
+  }
+
+  function PersonalAgentHint({ message, session }) {
+    if (!message || message.agentEnvelope === true) return null;
+    const mentionKeys = personalHintMentionKeys(message);
+    if (!mentionKeys.length) return null;
+    let viewerPubkey = null;
+    try { viewerPubkey = ctx.relay?.snapshot?.()?.viewer ?? null; } catch {}
+    if (!viewerPubkey || String(message.authorId ?? "").toLowerCase() !== String(viewerPubkey).toLowerCase()) return null;
+    return h(PersonalAgentHintBody, { mentionKeys, viewerPubkey, session });
+  }
+
+  if (typeof conversation.registerAccessory === "function") {
+    conversation.registerAccessory({
+      id: "black4-personal-agent-hint",
+      title: "Personal agent hint",
+      order: -5,
+      placement: "message",
+      component: PersonalAgentHint,
+    });
+  }
 }
 
 const FLEET_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -18590,7 +19401,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       .filter((b) => !dismissedRequests.has(String(b.agentKey).toLowerCase()));
     const extraBindings = eligibleBindings.filter(b => !knownAgentByKey.has(String(b.agentKey).toLowerCase()));
     const canBindAgent = (agent) => Boolean(liveBindings.supported && bindingScreens && viewer
-      && (viewer.staff || viewer.admin || (viewer.canBuild && agent?.yours)));
+      && (viewer.admin || (viewer.canBuild && agent?.yours)));
     const startBindingFor = (agent) => {
       const staffHost = viewer?.staff && agent.team?.kind === "staff";
       const hostBusinessId = agent.machine?.businessId ?? (agent.team?.kind === "customer" ? agent.team.business?.id : null);
@@ -18962,7 +19773,8 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
   let offerGen = 0;
   let disposing = null;
   const fail = (error) => { failed = true; report(error); onChange?.(); };
-  const keyOf = (hosts, account) => JSON.stringify([account?.kind ?? "staff", hosts ?? MACHINES]);
+  // What a person may do is part of it: the pages keep the account they were made with.
+  const keyOf = (hosts, account) => JSON.stringify([account?.kind ?? "staff", hosts ?? MACHINES, account?.screens ?? null]);
   const mount = (hosts, account, nextSig) => {
     signature = nextSig;
     try {
@@ -19023,10 +19835,9 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
 }
 
 // ---- workspace: stamped from src/workspace/ by `npm run build`; edit it there ----
-// ---- Server-controlled screen visibility and permissions (Core/2) -----------
-// When Platform Control supplies `bootstrap.screens`, it is authoritative for
-// which screens and controls Core shows. Legacy local rules run only when an
-// older server (or `whoami` fallback) omits `screens`.
+// ---- Server-controlled screen visibility and permissions (2f) ---------------
+// Platform Control supplies `bootstrap.screens` on sign-in, and Core relies on
+// it exclusively: no local role, staff, admin, or unreleased-view shortcuts.
 
 /** Normalize raw `bootstrap.screens` into a clean map, or `null` when absent.
  * A valid empty `{}` stays `{}` so an account with no listed businesses gets nothing. */
@@ -19056,7 +19867,7 @@ export function screenEntry(account, businessId) {
   return entry;
 }
 
-/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when legacy. */
+/** Union of all `views` across `account.screens` when no business is selected yet, or `null` when absent. */
 export function screenUnionViews(account) {
   if (!hasServerScreens(account)) return null;
   const views = new Set();
@@ -19068,17 +19879,22 @@ export function screenUnionViews(account) {
   return views;
 }
 
-/** Whether `account` holds `permission` for `businessId`.
- * With `account.screens`, only `screens[businessId].can` counts (no `staff` or `admin` shortcuts).
- * Without `account.screens` (older server or `whoami` fallback), falls back to the legacy local check. */
+/** Navigation policy for a selected business, strictly from `account.screens[businessId].views`.
+ * Fails closed when `account.screens` or `businessId` is absent. The API authorizes every call independently. */
+export function workspaceCanSee(account, businessId, view) {
+  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
+  if (view === "money-map") return false;
+  const entry = screenEntry(account, businessId);
+  const views = Array.isArray(entry?.views) ? entry.views : [];
+  if (!views.length) return false;
+  return view == null ? true : views.includes(view);
+}
+
+/** Whether `account` holds `permission` for `businessId`, strictly from `account.screens[businessId].can`.
+ * Fails closed when `account.screens` or `businessId` is absent (no `staff`, `admin`, or local permission fallbacks). */
 export function workspaceCan(account, businessId, permission) {
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
-  }
-  if (account?.kind === "staff") return true;
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  return row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  const entry = screenEntry(account, businessId);
+  return Boolean(Array.isArray(entry?.can) && entry.can.includes(permission));
 }
 
 // ---- Black 4 Home & Jobs: pure model for goals, jobs and skills --------------
@@ -19151,9 +19967,18 @@ function workHealth(job) {
   return WORK_HEALTH[job?.health] ?? WORK_HEALTH.never_run;
 }
 
+/** The goals and jobs of a business with every goal's jobs in place. Black 4 may write each job once and let the goals
+ * name it by id, so a job that serves three goals isn't sent three times. An answer with the jobs in place stays as it is. */
+function workGoalsWhole(data) {
+  if (!Array.isArray(data?.jobs)) return data;
+  const { jobs, unlinkedJobIds, ...rest } = data, byId = new Map(jobs.filter((job) => job?.id).map((job) => [job.id, job]));
+  const named = (ids) => (Array.isArray(ids) ? ids : []).map((id) => byId.get(id)).filter(Boolean);
+  return { ...rest, goals: (Array.isArray(rest.goals) ? rest.goals : []).map(({ jobIds, ...goal }) => ({ ...goal, jobs: goal.jobs ?? named(jobIds) })), unlinkedJobs: rest.unlinkedJobs ?? named(unlinkedJobIds) };
+}
+
 /** Every job covering the business once, goal jobs first (a job can serve several goals). */
-function workAllJobs(data) {
-  const seen = new Map();
+function workAllJobs(answer) {
+  const seen = new Map(), data = workGoalsWhole(answer);
   for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
     for (const job of Array.isArray(goal?.jobs) ? goal.jobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
   }
@@ -19436,21 +20261,38 @@ function workWebUrl(businessId, { area, jobId, goalId, skills = false } = {}) {
   return base;
 }
 
-/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs area / Skills page. */
+/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs / Skills / Activity pages. */
 function workMatchUrl(url) {
   let parsed;
   try { parsed = new URL(String(url ?? "")); } catch { return null; }
   if (parsed.origin !== WORK_ORIGIN) return null;
   const path = parsed.pathname.replace(/\/+$/, "");
+  const queryBiz = () => {
+    const raw = (parsed.searchParams.get("businessId") ?? parsed.searchParams.get("business") ?? "").trim();
+    return raw && !raw.includes("/") ? raw : null;
+  };
+  const standing = /^\/standing-work(?:\/([^/]+))?$/.exec(path);
+  if (standing) {
+    const businessId = queryBiz();
+    if (!businessId) return null;
+    if (!standing[1]) return { tab: "jobs", businessId, params: { view: "list" } };
+    let job;
+    try { job = decodeURIComponent(standing[1]); } catch { return null; }
+    return job ? { tab: "jobs", businessId, params: { job } } : null;
+  }
+  if (path === "/agent-activity") {
+    const businessId = queryBiz();
+    return businessId ? { tab: "jobs", businessId, params: { view: "activity" } } : null;
+  }
   const business = /^\/businesses\/([^/]+)(\/skills|\/roadmap)?$/.exec(path);
   if (!business) return null;
   let businessId;
   try { businessId = decodeURIComponent(business[1]); } catch { return null; }
   if (business[2] === "/skills") return { tab: "jobs", businessId, params: { view: "skills" } };
-  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
+  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: { view: "list" } };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
-  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };
   if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
   return null;
 }
@@ -20067,6 +20909,11 @@ function workErrorText(error) {
   return String(error?.message ?? error ?? "Black 4 didn't answer.").slice(0, 260);
 }
 
+function workErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
 /** The store for this bridge, created once and shared by every tab that asks. */
 function workStoreFor(call) {
   if (typeof call !== "function") return workStore(call);
@@ -20092,7 +20939,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const skills = new Map();
   const jobs = new Map();
   const inflight = new Map();
-  const blank = () => ({ data: null, loading: false, error: null, loadedAt: 0 });
+  const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
     if (!map.has(key)) map.set(key, blank());
     return map.get(key);
@@ -20131,20 +20978,25 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       if (!silent) {
         state.loading = true;
         state.error = null;
+        state.errorCode = null;
         emit();
       }
       let changed = !silent;
       try {
-        const data = (await invoke(name, args)) ?? null;
+        const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -20166,7 +21018,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
     const silent = quiet && Boolean(state.data);
     return dedup(flight, async () => {
-      if (!silent) { state.loading = true; state.error = null; emit(); }
+      if (!silent) { state.loading = true; state.error = null; state.errorCode = null; emit(); }
       let changed = !silent;
       try {
         const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
@@ -20177,17 +21029,19 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           const ts = now();
           if (synced.notModified && state.data) {
             state.error = null;
+            state.errorCode = null;
             state.loadedAt = ts;
             const sk = entry(skills, businessId);
             if (sk.data) sk.loadedAt = ts;
             return state.data;
           }
-          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          const nextGoals = workGoalsWhole(synced.data?.goalsAndJobs ?? null);
           if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
           }
           state.error = null;
+          state.errorCode = null;
           state.loadedAt = ts;
           if (synced.data?.skills !== undefined) {
             const sk = entry(skills, businessId);
@@ -20196,20 +21050,25 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
               changed = true;
             }
             sk.error = null;
+            sk.errorCode = null;
             sk.loadedAt = ts;
           }
           return state.data;
         }
-        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        const data = workGoalsWhole((await invoke("get_goals_and_jobs", { businessId })) ?? null);
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -20348,6 +21207,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
+  async function setJobApprover(businessId, jobId, approver) {
+    const value = String(approver ?? "").trim();
+    if (!businessId || !jobId || !value) throw new Error("Choose who approves this job.");
+    const answer = await invoke("assign_owner", { approver: value, jobIds: [jobId], businessId });
+    const result = Array.isArray(answer?.results) ? answer.results.find((row) => row?.id === jobId) ?? answer.results[0] : null;
+    if (result?.status === "refused" || (Number(answer?.refused) > 0 && result?.status !== "changed" && result?.status !== "unchanged")) {
+      throw new Error(String(result?.reason || "Black 4 couldn't change who approves this job."));
+    }
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return result ?? answer ?? null;
+  }
+
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
     const answer = await invoke("record_job_activity", {
@@ -20416,7 +21291,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     saveJob,
     setJobStatus,
     graduateJob,
-    setJobSendTo, setJobPrivate,
+    setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
     changeSkills,
     invalidate,
@@ -22215,14 +23090,8 @@ export function jobScheduleSaid(schedule, own = jobOwnZone()) {
 
 /** What the signed-in person may do with this business's jobs. `people`: they may read who works there. */
 export function jobsAccess(account, businessId) {
-  const staff = account?.kind === "staff";
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
-  }
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
 /** Who may open the editor: Platform Control checks every save again. */
@@ -22232,6 +23101,79 @@ export function jobMayEdit(job, businessId, access) {
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
   if (access.staff) return access.manage !== false;
   return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+}
+
+/** Who may change who approves a job for this business: matches `assign_owner` on the server.
+ * Unlike `jobMayEdit`, a customer Admin can set their own business's approver on a shared job. */
+export function jobMaySetApprover(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
+  if (access.staff) return access.manage !== false;
+  return Boolean(access.manage);
+}
+
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
+export function jobApprover(job, businessId) {
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
+  if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
+    return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
+  }
+  const id = String(raw.id ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
+}
+
+/** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
+export function jobApproverOptions(approver, peopleData = null) {
+  const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
+  const seen = new Set(["anyone"]);
+  const groups = (Array.isArray(peopleData?.toolAccess?.groups) ? peopleData.toolAccess.groups : [])
+    .filter((group) => group?.groupId && String(group.name ?? "").trim())
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const group of groups) {
+    const id = String(group.groupId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const count = Array.isArray(group.members) ? group.members.length : null;
+    options.push({
+      id,
+      label: String(group.name).trim(),
+      detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
+    });
+  }
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const people = memberships
+    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
+    .map((m) => ({
+      id: String(m.workosUserId),
+      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
+      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  for (const person of people) {
+    if (seen.has(person.id)) continue;
+    seen.add(person.id);
+    options.push(person);
+  }
+  if (approver && approver.kind !== "anyone" && approver.id) {
+    const existing = options.find((opt) => opt.id === approver.id);
+    if (existing) {
+      if (approver.can === false) existing.detail = "Needs an approver";
+    } else {
+      options.splice(1, 0, {
+        id: approver.id,
+        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
+      });
+    }
+  }
+  if (!people.length && !seen.has("me")) options.push({ id: "me", label: "Me" });
+  options.push({ id: "?", label: "Someone else…" });
+  return options;
 }
 
 /** A job as the form holds it, for the business on screen. */
@@ -23099,7 +24041,19 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
+    const [approverBusy, setApproverBusy] = React.useState(false);
+    const [approverTyping, setApproverTyping] = React.useState(false);
+    const [approverDraft, setApproverDraft] = React.useState("");
+    const [approverError, setApproverError] = React.useState("");
+    const [, setPeopleTick] = React.useState(0);
+    // An older Platform Control says nothing about approvers: no line then, and no promise.
+    const approver = jobApprover(full, businessId);
+    const maySetApprover = Boolean(approver && jobMaySetApprover(full, businessId, helpers.access));
+    React.useEffect(() => helpers.peopleStore?.subscribe?.(() => setPeopleTick((n) => n + 1)), [helpers.peopleStore]);
+    React.useEffect(() => {
+      if (maySetApprover && helpers.access?.people && businessId) void helpers.peopleStore?.loadPeople?.(businessId);
+    }, [maySetApprover, helpers.access?.people, helpers.peopleStore, businessId]);
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim() || (approverTyping && approverDraft.trim())));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -23113,6 +24067,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
+      setApproverTyping(false);
+      setApproverDraft("");
+      setApproverError("");
       setShowBrief(!!talked?.showBrief);
       setHistoryOpen(!!talked?.historyOpen);
       setAllThreads(Boolean(talked?.all));
@@ -23223,7 +24180,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (fullState.loading) return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) }, h(ui.PanelBody, { narrow: !compact }, h(ui.Skeleton, { layout: "item" })));
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) },
         h(ui.PanelBody, { narrow: !compact },
-          fullState.error && !/not[ _]found|no such|doesn.t exist|does not exist|no longer/i.test(fullState.error)
+          fullState.error && fullState.errorCode !== "standing_work_not_found"
             ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
             : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it belongs to another business.", frame: "none",
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
@@ -23611,6 +24568,60 @@ function jobsScreens(React, store, helpers = {}) {
     // Who answers for it and who does the work, each called what it is: a person or an agent.
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
+    const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
+    const saveApprover = async (next) => {
+      const value = String(next ?? "").trim();
+      if (!value || approverBusy) return;
+      setApproverBusy(true);
+      setApproverError("");
+      try {
+        await store.setJobApprover(businessId, jobId, value);
+        setApproverTyping(false);
+        setApproverDraft("");
+      } catch (err) {
+        setApproverError(String(err?.message ?? err ?? "Black 4 couldn't change who approves this job."));
+      } finally { setApproverBusy(false); }
+    };
+    const onPickApprover = (value) => {
+      setApproverError("");
+      if (value === "?") { setApproverTyping(true); return; }
+      setApproverTyping(false);
+      setApproverDraft("");
+      if (value === approver?.id) return;
+      void saveApprover(value);
+    };
+    const approverChip = !approver ? undefined
+      : needsApprover
+        ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
+        : approver.kind === "team"
+          ? { label: "Team", glyph: "people" }
+          : approver.kind === "person"
+            ? { label: "Person", glyph: "user" }
+            : undefined;
+    const approverFact = approver ? {
+      label: "Who approves",
+      value: maySetApprover
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+      chip: approverChip,
+      more: maySetApprover && (approverTyping || approverError)
+        ? h(ui.Stack, { gap: 2 },
+            approverTyping ? h(ui.Actions, null,
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+                onChange: (event) => setApproverDraft(event.target.value),
+                onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
+              h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: approverBusy, onClick: () => { setApproverTyping(false); setApproverDraft(""); setApproverError(""); } }, "Cancel")) : null,
+            approverError ? ui.ErrorLine(approverError) : null)
+        : undefined,
+      note: approverBusy
+        ? "Saving…"
+        : needsApprover
+          ? `${approver.name || "The named approver"} can no longer approve here, so anyone who can may approve.${maySetApprover ? " Name somebody else, or choose Anyone." : ""}`
+          : undefined,
+    } : null;
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const openReferenceLink = (item) => {
       const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
@@ -23656,6 +24667,7 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
+      approverFact,
       // Keep the newest output when it differs from the pending Review above.
       pending && newest?.item === pending ? null : { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
@@ -23851,7 +24863,7 @@ function jobsScreens(React, store, helpers = {}) {
                 // Its finding, never the agent's version note.
                 subtitle: reportsTakeaway(latest) || undefined,
                 meta: reviewsTabFormatAge(latest.updatedAt),
-                chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
+                chips: canLog && reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
               })))
         : null,
@@ -24236,7 +25248,7 @@ function jobsScreens(React, store, helpers = {}) {
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
       });
       return () => registerCommands(null);
-    }, [registerCommands, view, routeParamsFor, editing]);
+    }, [registerCommands, view, routeParamsFor, editing, jobId, filter]);
 
     // Query only the selected business and only when opening Jobs from a
     // thread. Summaries carry a count, but only the detail has all roots.
@@ -24605,6 +25617,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "activity") {
+      title = "Activity";
+      subtitle = "Recent agent work for this business";
     }
     const project = job && workIsProject(job);
     const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
@@ -24660,6 +25675,38 @@ async function contextFileSha256(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** The file a person picked, read into memory. Throws the words to show when it can't be sent. */
+async function contextReadFile(rawFile) {
+  const sizeBytes = Number(rawFile.size ?? 0);
+  if (!sizeBytes) throw new Error("Choose a nonempty file.");
+  if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
+  const bytes = new Uint8Array(await rawFile.arrayBuffer());
+  return { name: String(rawFile.name || "document"), contentType: String(rawFile.type || "application/octet-stream"), sizeBytes: bytes.byteLength, sizeLabel: contextFormatBytes(bytes.byteLength), bytes };
+}
+/** A file as save_context_document takes it: with the save when it's small, else sent ahead in pieces small enough for Buzz. */
+async function contextFilePayload(invoke, { businessId, path, file, onProgress = (_share) => {} }) {
+  const { name, bytes } = file, contentType = file.contentType || "application/octet-stream";
+  if (bytes.length <= CONTEXT_INLINE_FILE_BYTES) return { name, contentType, contentBase64: contextFileBase64(bytes) };
+  const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
+  const uploadId = prepared?.uploadId;
+  if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
+  const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
+  let next = 0, sent = 0, failed = false;
+  onProgress(0);
+  const send = async () => {
+    while (next < parts && !failed) {
+      const part = next++;
+      const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
+      // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
+      try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
+      sent++;
+      onProgress(sent / parts);
+    }
+  };
+  await Promise.all([send(), send(), send()]);
+  return { name, contentType, uploadId };
+}
+
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
   { id: "Customers & market", label: "Customers & market", folder: "context", description: "Customers, competitors, common questions and online presence." },
@@ -24689,7 +25736,7 @@ function contextUnwrap(result) {
 }
 
 /** Parse a Platform Control Context URL or internal Context panel target.
- * Brand Kit URLs (/context/brand) stay on Platform Control web and return null. */
+ * Brand Kit URLs (/context/brand) open Company > Brand and return null here. */
 function contextUrlParse(target) {
   if (typeof target !== "string") return null;
   const raw = target.trim();
@@ -24699,12 +25746,12 @@ function contextUrlParse(target) {
   if (url.origin !== CONTEXT_ORIGIN) return null;
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/context") {
-    const businessId = url.searchParams.get("business")?.trim() || null;
+    const businessId = (url.searchParams.get("business") ?? url.searchParams.get("businessId"))?.trim() || null;
     const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
     const mode = url.searchParams.get("mode")?.trim() || null;
     return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
   }
-  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  const match = pathname.match(/^\/businesses\/([^/]+)\/(?:context|brain)$/);
   if (!match) return null;
   let businessId;
   try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }
@@ -24726,35 +25773,17 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
   return query ? `${base}?${query}` : base;
 }
 
-/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, folder linking). */
-function contextPlatformUrl(businessId, { docId, brand = false, folders = null } = {}) {
+/** Black 4's one folder screen, opened for "sharepoint" or "google-drive": linking a folder is the only part of Context that stays on the web. */
+function contextFoldersUrl(businessId, from) {
   if (!businessId) return CONTEXT_HOME;
-  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
-  if (brand) return `${base}/brand`;
-  // Black 4's one folder screen, opened for "sharepoint" or "google-drive".
-  if (folders) return `${base}?inbox=${encodeURIComponent(folders)}`;
-  if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
-  return base;
+  return `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context?inbox=${encodeURIComponent(from)}`;
 }
 
 /** Who may see the Link a folder screen, and who may link one for this business. */
 function contextSourcePermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    return {
-      view: typeof hasServerScreens === "function" && hasServerScreens(account)
-        ? workspaceCanSee(account, businessId, "context")
-        : true,
-      connect: workspaceCan(account, businessId, "business:manage"),
-    };
-  }
-  if (account?.kind === "staff") return { view: true, connect: true };
-  const row = Array.isArray(account?.businesses)
-    ? account.businesses.find((b) => b?.businessId === businessId)
-    : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
   return {
-    view: true,
-    connect: row?.admin === true || held.includes("business:manage"),
+    view: workspaceCanSee(account, businessId, "context"),
+    connect: workspaceCan(account, businessId, "business:manage"),
   };
 }
 
@@ -25080,9 +26109,10 @@ function contextDraftFromMessage(message, { channelName = "", isPublic = false, 
 
 /** Check whether an error looks like an optimistic-concurrency revision conflict. */
 function contextIsRevisionConflict(error) {
-  const code = String(error?.serverCode ?? "").toLowerCase();
+  const code = String(error?.serverCode ?? error?.code ?? "").toLowerCase();
+  const status = Number(error?.status ?? error?.httpStatus ?? 0);
   const msg = String(error?.message ?? error ?? "").toLowerCase();
-  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+  return status === 409 || code.includes("revision") || code.includes("conflict") || /expectedrevision|revision (?:mismatch|conflict)|stale revision|changed since you read/i.test(msg);
 }
 
 /** Look up a plain-English description for a Context group (from defaults or canonical table). */
@@ -25322,6 +26352,8 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   const docsCache = new Map();
   // Revision history keyed by `${businessId}|${path.toLowerCase()}`
   const historyCache = new Map();
+  // One earlier version with its text, keyed by `${businessId}|${path}|${revision}`. A version never changes.
+  const versionCache = new Map();
   // Bundle previews keyed by `${businessId}|${docId}`
   const bundleCache = new Map();
   // Inflight dedup map
@@ -25505,6 +26537,29 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
+  /** What a document said at one revision. */
+  async function loadVersion(businessId, path, revision) {
+    if (!businessId || !path || !revision) return null;
+    const key = `${docKey(businessId, path)}|${revision}`, cached = versionCache.get(key);
+    if (cached?.data) return cached.data;
+    return dedup(`version:${key}`, async () => {
+      const pending = { data: null, loading: true, error: null };
+      const settle = (state) => { if (versionCache.get(key) === pending) { setBounded(versionCache, key, state, CONTEXT_HISTORY_CACHE_MAX); emit(); } };
+      setBounded(versionCache, key, pending, CONTEXT_HISTORY_CACHE_MAX);
+      emit();
+      try {
+        const answer = await invoke("get_context_history", { businessId, path, revision });
+        const data = answer?.revisions?.find((row) => row.revision === revision && typeof row.body === "string");
+        if (!data) throw new Error("Black 4 didn't send that version. Try again.");
+        settle({ data, loading: false, error: null });
+        return data;
+      } catch (error) {
+        settle({ data: null, loading: false, error: contextErrorText(error) });
+        throw error;
+      }
+    });
+  }
+
   async function loadReferences(businessId, { force = false } = {}) {
     if (!businessId) return null;
     const entry = ensureBiz(businessId);
@@ -25544,10 +26599,73 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** What Black 4 has saved about linking a folder; Buzz never links or discards one itself. */
+  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
-    return invoke("connect_context_sharepoint", { businessId, read: String(input.read ?? "links").trim() });
+    const read = String(input.read ?? "links").trim();
+    return invoke("connect_context_sharepoint", {
+      businessId,
+      read,
+      ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
+      ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Browse and link permitted Google Drive folders shared with this business. */
+  async function connectGoogleDrive(businessId, input = {}) {
+    if (!businessId) return null;
+    return invoke("connect_google_drive", {
+      businessId,
+      action: String(input.action ?? "status").trim(),
+      ...(typeof input.url === "string" && input.url.trim() ? { url: input.url.trim() } : {}),
+      ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+    });
+  }
+
+  /** Search the active business's photo/media library via search_assets (enforces business:view on server). */
+  async function searchAssets(businessId, input = {}) {
+    if (!businessId) return { businessId: "", assets: [], total: 0, closest: false };
+    const args = {
+      businessId,
+      ...(input.query ? { query: String(input.query) } : {}),
+      ...(input.kind ? { kind: String(input.kind) } : {}),
+      ...(input.status ? { status: String(input.status) } : {}),
+      ...(input.source ? { source: String(input.source) } : {}),
+      ...(input.orientation ? { orientation: String(input.orientation) } : {}),
+      ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
+      ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
+      ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
+    };
+    const data = await invoke("search_assets", args);
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned photos for a different business.");
+    }
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    if (assets.some((item) => typeof item?.assetId !== "string" || !item.assetId.trim())) {
+      throw new Error("Black 4 returned a photo without an id.");
+    }
+    return {
+      businessId,
+      assets,
+      total: Number(data?.total ?? assets.length),
+      closest: data?.closest === true,
+    };
+  }
+
+  /** Load one photo/media asset with signed preview/original URLs via get_asset. */
+  async function getAsset(businessId, assetId, { image = false } = {}) {
+    if (!businessId || !assetId) return null;
+    const data = await invoke("get_asset", { businessId, assetId, image: Boolean(image) });
+    if (data?.businessId !== businessId) {
+      throw new Error("Black 4 returned a photo for a different business.");
+    }
+    const asset = data?.asset ?? null;
+    if (!asset || asset.assetId !== assetId) {
+      throw new Error("Black 4 returned a different photo than requested.");
+    }
+    return asset;
   }
 
   async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
@@ -25612,28 +26730,6 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     return saved;
   }
 
-  /** Sends a file ahead of its save, in pieces small enough for Buzz, and says which upload it is. */
-  async function sendFile({ businessId, path, name, contentType, bytes, onProgress }) {
-    const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
-    const uploadId = prepared?.uploadId;
-    if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
-    const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
-    let next = 0, sent = 0, failed = false;
-    onProgress?.(0);
-    const send = async () => {
-      while (next < parts && !failed) {
-        const part = next++;
-        const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
-        // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
-        try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
-        sent++;
-        onProgress?.(sent / parts);
-      }
-    };
-    await Promise.all([send(), send(), send()]);
-    return uploadId;
-  }
-
   /** A link that downloads a document's original for the next few minutes. A plugin can't save a file itself. */
   async function fileLink(businessId, documentId) {
     const link = await invoke("get_context_file_link", { businessId, documentId });
@@ -25649,10 +26745,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
     if (!bytes.length) throw new Error("Choose a nonempty file.");
     if (bytes.length > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB or smaller.`);
-    const contentType = file.contentType || "application/octet-stream";
-    const filePayload = { name: file.name, contentType, ...(bytes.length <= CONTEXT_INLINE_FILE_BYTES
-      ? { contentBase64: contextFileBase64(bytes) }
-      : { uploadId: await sendFile({ businessId, path, name: file.name, contentType, bytes, onProgress }) }) };
+    const filePayload = await contextFilePayload(invoke, { businessId, path, file: { ...file, bytes }, onProgress });
     return saveDocument({
       businessId,
       path,
@@ -25729,6 +26822,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     }
     docsCache.clear();
     historyCache.clear();
+    versionCache.clear();
     bundleCache.clear();
     emit();
   }
@@ -25744,16 +26838,21 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     businessState(businessId) { return businessId ? byBusiness.get(businessId) ?? null : null; },
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
+    versionState(businessId, path, revision) { return businessId && path && revision ? versionCache.get(`${docKey(businessId, path)}|${revision}`) ?? null : null; },
     bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
     changed: (businessId) => changes?.(businessId, "context") ?? null,
     loadBusinesses,
     loadBusiness,
     loadDocument,
     loadHistory,
+    loadVersion,
     loadReferences,
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    connectGoogleDrive,
+    searchAssets,
+    getAsset,
     recall,
     saveDocument,
     uploadDocument,
@@ -25764,10 +26863,46 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   };
 }
 
-// ---- Black 4 Context: Link a folder (Buzz UI kit) ---------------------------
+// ---- Black 4 Context: Pick & link a folder (Buzz UI kit, 6d.1) --------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
-// Buzz only opens Black 4's folder screen and shows who a saved setup waits on;
-// it reads `connect_context_sharepoint` with `read: "links"` and nothing else.
+// Only folders returned by Platform Control (`connect_context_sharepoint` with `read`
+// and `connect_google_drive`) are selectable; files are shown read-only and never
+// linkable. Legacy whole-Context folder sync is never used.
+
+function contextFolderItemUrl(parentUrl, item) {
+  if (typeof item?.url === "string" && item.url.trim()) return item.url.trim();
+  const base = String(parentUrl ?? "").replace(/\/+$/, "");
+  const name = String(item?.name ?? "").trim();
+  if (!base || !name) return null;
+  return `${base}/${encodeURIComponent(name)}`;
+}
+
+function contextFolderName(url) {
+  try {
+    const u = new URL(String(url ?? ""));
+    const parts = u.pathname.split("/").filter(Boolean);
+    const tail = parts[parts.length - 1];
+    return tail ? decodeURIComponent(tail) : u.host;
+  } catch {
+    return String(url ?? "Folder");
+  }
+}
+
+/** Case-sensitive Google Drive folder identifier (Drive IDs are case-sensitive). */
+function contextDriveFolderKey(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    const match = u.pathname.match(/\/folders\/([^/?#]+)/);
+    if (match?.[1]) return decodeURIComponent(match[1]);
+    const idParam = u.searchParams.get("id");
+    if (idParam) return idParam;
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
+}
 
 function contextSourceScreens(React, store) {
   const h = React.createElement;
@@ -25785,42 +26920,491 @@ function contextSourceScreens(React, store) {
     return small(copied ? "Copied" : label, copy, { variant: "ghost" });
   }
 
-  /**
-   * Linking a folder is one screen, on Black 4's own page (Joey, 2026-12-22: it can't be two components doing two
-   * different things). Buzz opens it, and says who a saved setup is waiting on; it never links or discards one itself.
-   */
   function LinkFolder({ businessId, openExternal, onCopy }) {
     const [saved, setSaved] = React.useState(null);
+    const [spLinks, setSpLinks] = React.useState([]);
+    const [spAccess, setSpAccess] = React.useState(null);
+    const [picker, setPicker] = React.useState(null); // null | "sharepoint" | "google-drive"
+    const [loading, setLoading] = React.useState(false);
+    const [busyUrl, setBusyUrl] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+
+    // SharePoint browse state (populated strictly from server responses)
+    const [spSites, setSpSites] = React.useState([]);
+    const [spBrowse, setSpBrowse] = React.useState(null); // { url, parent, drive, items }
+    const [spGrantUrl, setSpGrantUrl] = React.useState(null);
+
+    // Google Drive browse state (populated strictly from server responses)
+    const [driveStatus, setDriveStatus] = React.useState(null);
+    const [driveShared, setDriveShared] = React.useState([]);
+    const [driveSharedError, setDriveSharedError] = React.useState("");
+    const [drivePlace, setDrivePlace] = React.useState(null); // { url, name, path, items }
+
+    const loadSpLinks = async () => {
+      const res = await store.connectSharePoint(businessId, { read: "links" });
+      setSaved(res?.read?.resumableSetup ?? null);
+      setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+      setSpAccess(res?.read?.access ?? null);
+      return res;
+    };
+
     React.useEffect(() => {
       let alive = true;
       setSaved(null);
+      setSpLinks([]);
+      setSpAccess(null);
+      setPicker(null);
+      setSpSites([]);
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setDriveStatus(null);
+      setDriveShared([]);
+      setDriveSharedError("");
+      setDrivePlace(null);
+      setError("");
+      setNotice("");
       void store.connectSharePoint(businessId, { read: "links" })
-        .then((res) => { if (alive) setSaved(res?.read?.resumableSetup ?? null); })
+        .then((res) => {
+          if (!alive) return;
+          setSaved(res?.read?.resumableSetup ?? null);
+          setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+          setSpAccess(res?.read?.access ?? null);
+        })
         .catch(() => {});
       return () => { alive = false; };
     }, [businessId]);
-    const open = (from) => openExternal(contextPlatformUrl(businessId, { folders: from }));
+
+    const openWeb = (from) => openExternal?.(contextFoldersUrl(businessId, from));
+
+    const openSharePointPicker = async () => {
+      setPicker("sharepoint");
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "sites" });
+        const sites = Array.isArray(res?.read?.sites) ? res.read.sites : [];
+        setSpSites(sites);
+        if (res?.step === "grant" && res?.consentUrl) setSpGrantUrl(res.consentUrl);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not list SharePoint sites."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const browseSharePoint = async (siteUrl) => {
+      if (!siteUrl) return;
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "browse", siteUrl });
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet.");
+          return;
+        }
+        setSpBrowse({
+          url: res?.read?.url || siteUrl,
+          parent: res?.read?.parent || null,
+          drive: res?.drive ?? null,
+          items: Array.isArray(res?.read?.items) ? res.read.items : [],
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not open SharePoint folder."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const normalizeLinkUrl = (u) => String(u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+
+    const linkSharePointFolder = async (folderUrl) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
+        if (Array.isArray(res?.read?.links)) setSpLinks(res.read.links);
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not linked.");
+          return;
+        }
+        const refreshed = await loadSpLinks();
+        const linksAfter = Array.isArray(refreshed?.read?.links)
+          ? refreshed.read.links
+          : Array.isArray(res?.read?.links) ? res.read.links : [];
+        const target = normalizeLinkUrl(folderUrl);
+        if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
+          setError(`Could not confirm ${contextFolderName(folderUrl)} was linked. Refresh and try again.`);
+          return;
+        }
+        setNotice(`Linked ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not link SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const unlinkSharePointFolder = async (folderUrl) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        await store.connectSharePoint(businessId, { read: "unlink", siteUrl: folderUrl });
+        await loadSpLinks();
+        setNotice(`Unlinked ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not unlink SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const openDrivePicker = async () => {
+      setPicker("google-drive");
+      setDrivePlace(null);
+      setError("");
+      setDriveSharedError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const statusRes = await store.connectGoogleDrive(businessId, { action: "status" });
+        setDriveStatus(statusRes ?? null);
+        if (!statusRes?.address) {
+          setDriveShared([]);
+          return;
+        }
+        try {
+          const sharedRes = await store.connectGoogleDrive(businessId, { action: "shared" });
+          if (sharedRes) setDriveStatus((prev) => ({ ...(prev ?? {}), ...sharedRes }));
+          setDriveShared(Array.isArray(sharedRes?.shared) ? sharedRes.shared : Array.isArray(statusRes?.shared) ? statusRes.shared : []);
+        } catch (sharedErr) {
+          setDriveShared([]);
+          setDriveSharedError(String(sharedErr?.message ?? sharedErr ?? "Could not load shared Google Drive folders."));
+        }
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not load Google Drive folders."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const getDriveAddress = async () => {
+      if (busyUrl) return;
+      setBusyUrl("__drive_address__");
+      setError("");
+      setDriveSharedError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "address" });
+        if (res) setDriveStatus(res);
+        setNotice(res?.next || "Business Drive address is ready. Share a folder with it as Viewer, then refresh here.");
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not create a Google Drive address."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const browseDriveFolder = async (url) => {
+      if (!url) return;
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "browse", url });
+        setDrivePlace(res?.place ?? null);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not open Google Drive folder."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const linkDriveFolder = async (url, label) => {
+      if (!url || busyUrl) return;
+      setBusyUrl(url);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "use", url });
+        if (res) setDriveStatus(res);
+        const targetKey = contextDriveFolderKey(url);
+        const foldersAfter = Array.isArray(res?.folders) ? res.folders : [];
+        if (!targetKey || !foldersAfter.some((f) => contextDriveFolderKey(f?.url) === targetKey)) {
+          setError(`Could not confirm ${label || contextFolderName(url)} was linked. Refresh and try again.`);
+          return;
+        }
+        setNotice(`Linked ${label || contextFolderName(url)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not link Google Drive folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const removeDriveFolder = async (url, label) => {
+      if (!url || busyUrl) return;
+      setBusyUrl(url);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectGoogleDrive(businessId, { action: "remove", url });
+        if (res) setDriveStatus(res);
+        setNotice(`Removed ${label || contextFolderName(url)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not remove Google Drive folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
     const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
-    const drive = h(ui.Row, {
-      title: "Link a Google Drive folder",
-      description: "Read only. Share the folder with your business's own Black 4 address, then choose who can use it. Opens Black 4 in your browser.",
-      trailing: small("Link a Drive folder", () => open("google-drive"), { variant: saved ? "outline" : "prominent" }),
+
+    if (picker === "sharepoint") {
+      const linkedSet = new Set(spLinks.map((u) => normalizeLinkUrl(u)));
+      const items = spBrowse?.items ?? [];
+      const folders = items.filter((item) => item?.folder === true);
+      const files = items.filter((item) => item?.folder !== true);
+      const inLibrary = Boolean(spBrowse?.drive);
+      return h(ui.Stack, { gap: 3 },
+        h(ui.Actions, null,
+          small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
+          spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
+            : spBrowse ? small("All sites", () => { setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
+          spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
+            ? small("Link this folder", () => void linkSharePointFolder(spBrowse.url), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
+            : null,
+          openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+        notice ? h(ui.Notice, { title: notice }) : null,
+        error ? ui.ErrorLine(error) : null,
+        spGrantUrl && openExternal
+          ? h(ui.Callout, {
+              tone: "attention",
+              title: "Microsoft approval needed",
+              detail: "Approve Black 4 on this SharePoint site, then come back and pick the folder.",
+              action: small("Open approval link", () => openExternal(spGrantUrl), { variant: "prominent" }),
+            })
+          : null,
+        loading ? ui.Status("Loading permitted SharePoint folders") : null,
+        !loading && !spBrowse
+          ? (spSites.length
+              ? h(ui.Group, null, ...spSites.map((site) => h(ui.Row, {
+                  key: site.url,
+                  title: site.name || contextFolderName(site.url),
+                  description: site.url,
+                  trailing: small("Open", () => void browseSharePoint(site.url)),
+                })))
+              : h(ui.EmptyState, {
+                  glyph: "link",
+                  title: "No SharePoint sites available yet",
+                  description: spAccess?.approvalUrl || openExternal
+                    ? "Sign in with Microsoft or approve a SharePoint site first, then return here to pick a folder."
+                    : "Ask your SharePoint administrator to approve a site for Black 4.",
+                  action: openExternal ? small("Set up in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : undefined,
+                  frame: "none",
+                }))
+          : null,
+        !loading && spBrowse
+          ? h(ui.Stack, { gap: 3 },
+              ui.Caption(inLibrary
+                ? `Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be linked.`
+                : `Choose a library in ${contextFolderName(spBrowse.url)} to browse its folders.`),
+              folders.length
+                ? h(ui.Group, null, ...folders.map((item) => {
+                    const url = contextFolderItemUrl(spBrowse.url, item);
+                    const isLinked = url ? linkedSet.has(normalizeLinkUrl(url)) : false;
+                    return h(ui.Row, {
+                      key: url || item.name,
+                      title: item.name,
+                      description: isLinked ? "Already linked" : inLibrary ? "Permitted folder" : "Document library",
+                      trailing: url ? h(ui.Actions, null,
+                        small("Open", () => void browseSharePoint(url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkSharePointFolder(url), { variant: "prominent", loading: busyUrl === url, disabled: Boolean(busyUrl) })) : null,
+                    });
+                  }))
+                : h(ui.EmptyState, {
+                    glyph: "link",
+                    title: inLibrary ? "No subfolders here" : "No libraries here",
+                    description: inLibrary ? "You can link this folder above, or go up one level." : "Go back to all sites to pick another SharePoint site.",
+                    frame: "none",
+                  }),
+              files.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    h(ui.Group, null, ...files.slice(0, 10).map((file) => h(ui.Row, {
+                      key: file.name,
+                      title: file.name,
+                      description: "File (not selectable)",
+                    }))))
+                : null)
+          : null);
+    }
+
+    if (picker === "google-drive") {
+      const linkedFolders = Array.isArray(driveStatus?.folders) ? driveStatus.folders : [];
+      const linkedSet = new Set(linkedFolders.map((f) => contextDriveFolderKey(f.url)).filter(Boolean));
+      const placeItems = drivePlace?.items ?? [];
+      const placeFolders = placeItems.filter((item) => item?.folder === true);
+      const placeFiles = placeItems.filter((item) => item?.folder !== true);
+      const parentStep = Array.isArray(drivePlace?.path) && drivePlace.path.length > 1 ? drivePlace.path[drivePlace.path.length - 2] : null;
+      return h(ui.Stack, { gap: 3 },
+        h(ui.Actions, null,
+          small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
+          parentStep ? small("Up one level", () => void browseDriveFolder(parentStep.url), { disabled: loading })
+            : drivePlace ? small("Shared folders", () => { setDrivePlace(null); setError(""); }, { disabled: loading }) : null,
+          drivePlace?.url && !linkedSet.has(contextDriveFolderKey(drivePlace.url))
+            ? small("Link this folder", () => void linkDriveFolder(drivePlace.url, drivePlace.name), { variant: "prominent", loading: busyUrl === drivePlace.url, disabled: Boolean(busyUrl) })
+            : null,
+          openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
+        notice ? h(ui.Notice, { title: notice }) : null,
+        error ? (driveStatus ? ui.ErrorLine(error) : h(ui.Failure, { message: error, retry: () => void openDrivePicker() })) : null,
+        driveStatus?.address
+          ? h(ui.Group, null, h(ui.Row, {
+              title: "Share folders with this address",
+              description: driveStatus.address,
+              trailing: h(CopyAction, { text: driveStatus.address, label: "Copy address", onCopy }),
+            }))
+          : null,
+        loading ? ui.Status("Loading shared Google Drive folders") : null,
+        !loading && driveStatus && !drivePlace
+          ? h(ui.Stack, { gap: 3 },
+              driveSharedError
+                ? h(ui.Failure, { message: driveSharedError, retry: () => void openDrivePicker() })
+                : driveShared.length
+                ? h(ui.Group, null, ...driveShared.map((folder) => {
+                    const isLinked = linkedSet.has(contextDriveFolderKey(folder.url));
+                    return h(ui.Row, {
+                      key: folder.url,
+                      title: folder.name || contextFolderName(folder.url),
+                      description: [folder.sharedBy ? `Shared by ${folder.sharedBy}` : "Shared with this business", isLinked ? "Linked" : null].filter(Boolean).join(" · "),
+                      trailing: h(ui.Actions, null,
+                        small("Open", () => void browseDriveFolder(folder.url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Remove", () => void removeDriveFolder(folder.url, folder.name), { loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkDriveFolder(folder.url, folder.name), { variant: "prominent", loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })),
+                    });
+                  }))
+                : driveStatus?.address
+                  ? h(ui.EmptyState, {
+                      glyph: "link",
+                      title: "No shared Drive folders yet",
+                      description: driveStatus.next || `Share a Google Drive folder with ${driveStatus.address}, then refresh to pick it here.`,
+                      action: small("Refresh", () => void openDrivePicker()),
+                      frame: "none",
+                    })
+                  : driveStatus?.available
+                    ? h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Get this business’s Drive address",
+                        description: driveStatus.next || "Create a dedicated sharing address for this business, then share Google Drive folders with it as Viewer.",
+                        action: small("Get address", () => void getDriveAddress(), { variant: "prominent", loading: busyUrl === "__drive_address__", disabled: Boolean(busyUrl) }),
+                        frame: "none",
+                      })
+                    : h(ui.EmptyState, {
+                        glyph: "link",
+                        title: "Google Drive folders unavailable",
+                        description: "Google Drive folder sharing is not enabled for this business yet.",
+                        frame: "none",
+                      }),
+              linkedFolders.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Linked Drive folders"),
+                    h(ui.Group, null, ...linkedFolders.map((f) => h(ui.Row, {
+                      key: f.url,
+                      title: f.name || contextFolderName(f.url),
+                      description: `Visible to ${f.audience === "everyone" ? "everyone" : f.audience === "teams" ? `${(f.teams ?? []).length} team(s)` : "managers only"}`,
+                      trailing: small("Remove", () => void removeDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
+                    }))))
+                : null)
+          : null,
+        !loading && drivePlace
+          ? h(ui.Stack, { gap: 3 },
+              ui.Caption(`Browsing ${drivePlace.name || contextFolderName(drivePlace.url)} · Only permitted folders can be linked.`),
+              placeFolders.length
+                ? h(ui.Group, null, ...placeFolders.map((item) => {
+                    const isLinked = linkedSet.has(contextDriveFolderKey(item.url));
+                    return h(ui.Row, {
+                      key: item.url || item.name,
+                      title: item.name,
+                      description: isLinked ? "Already linked" : "Permitted folder",
+                      trailing: item.url ? h(ui.Actions, null,
+                        small("Open", () => void browseDriveFolder(item.url), { disabled: Boolean(busyUrl) }),
+                        isLinked
+                          ? small("Remove", () => void removeDriveFolder(item.url, item.name), { loading: busyUrl === item.url, disabled: Boolean(busyUrl) })
+                          : small("Link folder", () => void linkDriveFolder(item.url, item.name), { variant: "prominent", loading: busyUrl === item.url, disabled: Boolean(busyUrl) })) : null,
+                    });
+                  }))
+                : h(ui.EmptyState, { glyph: "link", title: "No subfolders here", description: "You can link this folder above, or go back.", frame: "none" }),
+              placeFiles.length
+                ? h(ui.Stack, { gap: 1 },
+                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    h(ui.Group, null, ...placeFiles.slice(0, 10).map((file) => h(ui.Row, {
+                      key: file.url || file.name,
+                      title: file.name,
+                      description: "File (not selectable)",
+                    }))))
+                : null)
+          : null);
+    }
+
+    const hasDrivePicker = typeof store.connectGoogleDrive === "function";
+    const driveRow = h(ui.Row, {
+      title: "Pick a Google Drive folder",
+      description: "Read only. Choose from folders shared with your business's Black 4 address.",
+      trailing: h(ui.Actions, null,
+        hasDrivePicker
+          ? small("Pick a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
+          : null,
+        openExternal
+          ? small(hasDrivePicker ? "Open in browser" : "Link a Drive folder", () => openWeb("google-drive"), { variant: hasDrivePicker ? "ghost" : "outline" })
+          : null),
     });
-    if (saved) return h(ui.Stack, { gap: 2 }, h(ui.Callout, {
-      tone: "attention",
-      eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
-      title: handoff?.headline || "Finish linking your SharePoint folder",
-      detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
-      action: h(ui.Actions, null,
-        small("Continue", () => open("sharepoint"), { variant: "prominent" }),
-        handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
-    }), h(ui.Group, null, drive));
-    return h(ui.Group, null,
-      h(ui.Row, {
-        title: "Link a SharePoint folder",
-        description: "Read only. Sign in with Microsoft or approve one site, then choose the folder. Opens Black 4 in your browser.",
-        trailing: small("Link a folder", () => open("sharepoint"), { variant: "prominent" }),
-      }), drive);
+
+    const sharePointRow = h(ui.Row, {
+      title: "Pick a SharePoint folder",
+      description: "Read only. Browse permitted SharePoint sites and choose a folder right in Buzz.",
+      trailing: h(ui.Actions, null,
+        small("Pick a folder", () => void openSharePointPicker(), { variant: "prominent" }),
+        openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+    });
+
+    return h(ui.Stack, { gap: 3 },
+      notice ? h(ui.Notice, { title: notice }) : null,
+      error ? ui.ErrorLine(error) : null,
+      saved
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
+            title: handoff?.headline || "Finish linking your SharePoint folder",
+            detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
+            action: h(ui.Actions, null,
+              openExternal ? small("Continue", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
+              handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
+          })
+        : null,
+      h(ui.Group, null, ...(saved ? [driveRow] : [sharePointRow, driveRow])),
+      spLinks.length
+        ? h(ui.Stack, { gap: 1 },
+            ui.Caption("Linked SharePoint folders"),
+            h(ui.Group, null, ...spLinks.map((url) => h(ui.Row, {
+              key: url,
+              title: contextFolderName(url),
+              description: url,
+              trailing: small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
+            }))))
+        : null);
   }
 
   function ContextSourceView({
@@ -25836,7 +27420,7 @@ function contextSourceScreens(React, store) {
       title: "Link a folder",
       glyph: "link",
     });
-    const body = permissions.connect && openExternal
+    const body = permissions.connect
       ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
       : h(ui.EmptyState, {
           glyph: "link", title: "An administrator links folders", frame: "none",
@@ -25848,6 +27432,449 @@ function contextSourceScreens(React, store) {
   return { ContextSourceView };
 }
 
+// ---- Black 4 Context: Photos library inside Buzz (6d.3) --------------------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function contextSafePhotoUrl(raw) {
+  try {
+    const parsed = new URL(String(raw ?? "").trim());
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function contextPhotoErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
+function contextPhotoErrorText(error) {
+  const code = contextPhotoErrorCode(error);
+  if (error?.status === 403 || code === "forbidden" || code === "customer_permission_required") {
+    return "You don't have permission to view photos for this business.";
+  }
+  return contextErrorText(error);
+}
+
+function contextPhotoSourceLabel(source) {
+  const key = String(source ?? "").trim().toLowerCase();
+  if (key === "shopify") return "Shopify";
+  if (key === "instagram") return "Instagram";
+  if (key === "sharepoint") return "SharePoint";
+  if (key === "gmail") return "Email";
+  if (key === "agent") return "Agent";
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+}
+
+function contextPhotoDate(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+}
+
+function contextPhotoCleanTitle(raw, maxLen = 80) {
+  const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  if (!firstLine) return "";
+  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+    return "";
+  }
+  if (withoutTags.length <= maxLen) return withoutTags;
+  const cut = withoutTags.slice(0, maxLen - 1);
+  const space = cut.lastIndexOf(" ");
+  const trimmed = (space >= Math.floor(maxLen * 0.5) ? cut.slice(0, space) : cut).replace(/[\s,;:.·|—–-]+$/, "");
+  return `${trimmed || cut.trim()}…`;
+}
+
+function contextPhotoHumanUpdater(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return null;
+  if (/^[a-z0-9_-]+:/i.test(name)) return null;
+  if (/^(?:agent|system|worker|bot|service|cron|import|sync|describer)(?:[_-][a-z0-9_-]+)?$/i.test(name)) return null;
+  if (/^(?:acct|usr|user|actor|op)_[a-z0-9_-]+$/i.test(name)) return null;
+  if (name.includes("@")) return null;
+  return name;
+}
+
+function contextPhotoUseLabel(use) {
+  const key = String(use ?? "").trim().toLowerCase();
+  if (key === "paid_ads") return "Paid ads";
+  if (key === "proposal") return "Proposal";
+  if (key === "website") return "Website";
+  if (key === "social") return "Social";
+  if (key === "print") return "Print";
+  return key;
+}
+
+function contextPhotoStatusMeta(status) {
+  if (status === "keep") return { tone: "good", label: "Keep" };
+  if (status === "archive") return { tone: "off", label: "Archived" };
+  return { tone: "moving", label: "Candidate" };
+}
+
+function contextPhotoTitle(asset, summary = null) {
+  if (summary) return contextPhotoTitle({ ...summary, kind: summary.kind ?? asset?.kind });
+  const fromAsset = contextPhotoCleanTitle(asset?.title);
+  if (fromAsset) return fromAsset;
+  const occurrences = Array.isArray(asset?.occurrences) ? asset.occurrences : [];
+  const fromFirstOcc = contextPhotoCleanTitle(occurrences[0]?.title);
+  if (fromFirstOcc) return fromFirstOcc;
+  const fromCaption = contextPhotoCleanTitle(asset?.caption);
+  if (fromCaption) return fromCaption;
+  const isVideo = asset?.kind === "video";
+  const rawSource = occurrences[0]?.source
+    || (Array.isArray(asset?.sources) && asset.sources[0])
+    || "";
+  const sourceLabel = contextPhotoSourceLabel(rawSource);
+  const noun = isVideo ? "Video" : "Photo";
+  return sourceLabel ? `${noun} from ${sourceLabel}` : noun;
+}
+
+function contextPhotoDimensions(asset) {
+  const w = Number(asset?.width ?? 0);
+  const h = Number(asset?.height ?? 0);
+  return w > 0 && h > 0 ? `${w} × ${h}` : null;
+}
+
+function contextPhotoDuration(asset) {
+  const sec = Number(asset?.durationSeconds);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const rounded = Math.round(sec);
+  const mins = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function contextPhotosScreens(React, store) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+
+  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
+    const [query, setQuery] = React.useState("");
+    const [submittedQuery, setSubmittedQuery] = React.useState("");
+    const [kind, setKind] = React.useState("image");
+    const [results, setResults] = React.useState(null);
+    const [loading, setLoading] = React.useState(true);
+    const [loadingMore, setLoadingMore] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [selectedId, setSelectedId] = React.useState(null);
+    const [detail, setDetail] = React.useState(null);
+    const [detailLoading, setDetailLoading] = React.useState(false);
+    const [detailError, setDetailError] = React.useState("");
+    const [detailErrorCode, setDetailErrorCode] = React.useState(null);
+
+    const searchSeq = React.useRef(0);
+    const detailSeq = React.useRef(0);
+    const prevBusinessRef = React.useRef(businessId);
+
+    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false } = {}) => {
+      const seq = ++searchSeq.current;
+      const effectiveQuery = String(nextQuery ?? "");
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setSubmittedQuery(effectiveQuery);
+        setLoading(true);
+        setLoadingMore(false);
+      }
+      setError("");
+      try {
+        const res = await store.searchAssets(businessId, {
+          ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
+          ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
+          limit: 40,
+          ...(offset > 0 ? { offset } : {}),
+        });
+        if (searchSeq.current !== seq) return;
+        if (append) {
+          setResults((prev) => {
+            const existing = Array.isArray(prev?.assets) ? prev.assets : [];
+            const seen = new Set(existing.map((item) => item.assetId));
+            const added = (Array.isArray(res?.assets) ? res.assets : []).filter((item) => !seen.has(item.assetId));
+            return {
+              ...res,
+              assets: [...existing, ...added],
+              total: Number(res?.total ?? (existing.length + added.length)),
+            };
+          });
+        } else {
+          setResults(res);
+        }
+      } catch (err) {
+        if (searchSeq.current !== seq) return;
+        if (!append) setResults(null);
+        setError(contextPhotoErrorText(err));
+      } finally {
+        if (searchSeq.current === seq) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    };
+
+    const openPhoto = async (assetId) => {
+      if (!assetId) return;
+      const seq = ++detailSeq.current;
+      setSelectedId(assetId);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(true);
+      try {
+        const asset = await store.getAsset(businessId, assetId, { image: false });
+        if (detailSeq.current !== seq) return;
+        if (!asset) {
+          setDetailErrorCode("asset_not_found");
+          return;
+        }
+        setDetail(asset);
+      } catch (err) {
+        if (detailSeq.current !== seq) return;
+        setDetail(null);
+        const code = contextPhotoErrorCode(err);
+        setDetailErrorCode(code);
+        setDetailError(code === "asset_not_found" ? "" : contextPhotoErrorText(err));
+      } finally {
+        if (detailSeq.current === seq) setDetailLoading(false);
+      }
+    };
+
+    // Reset all state on business change so photos and search terms never leak across businesses.
+    React.useEffect(() => {
+      searchSeq.current += 1;
+      detailSeq.current += 1;
+      const businessChanged = prevBusinessRef.current !== businessId;
+      prevBusinessRef.current = businessId;
+      const activeQuery = businessChanged ? "" : submittedQuery;
+      if (businessChanged && query) setQuery("");
+      if (businessChanged && submittedQuery) setSubmittedQuery("");
+      setResults(null);
+      setError("");
+      setSelectedId(null);
+      setDetail(null);
+      setDetailError("");
+      setDetailErrorCode(null);
+      setDetailLoading(false);
+      void runSearch(activeQuery, kind);
+    }, [businessId, kind]);
+
+    const selectedSummary = selectedId && Array.isArray(results?.assets)
+      ? results.assets.find((item) => item.assetId === selectedId) ?? null
+      : null;
+
+    if (selectedId) {
+      const shown = detail ?? selectedSummary;
+      const title = contextPhotoTitle(shown, selectedSummary);
+      const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
+      const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
+      const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
+      const isVideo = detail?.kind === "video";
+      const videoUrl = playbackUrl || originalUrl;
+      const openUrl = isVideo
+        ? (videoUrl || previewUrl)
+        : (originalUrl || playbackUrl || previewUrl);
+      const previewOnly = Boolean(openUrl && (isVideo ? !videoUrl : !(originalUrl || playbackUrl)));
+      const headerOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open original");
+      const imageOpenLabel = previewOnly ? "Open preview" : (isVideo ? "Open video" : "Open full photo");
+      const dims = contextPhotoDimensions(detail ?? selectedSummary);
+      const duration = contextPhotoDuration(detail ?? selectedSummary);
+      const sizeText = detail?.sizeBytes ? contextFormatBytes(detail.sizeBytes) : null;
+      const statusMeta = shown?.status ? contextPhotoStatusMeta(shown.status) : null;
+      const clearedUses = Array.isArray(detail?.clearedUses) ? detail.clearedUses : [];
+      const tags = Array.isArray(detail?.tags) ? detail.tags : [];
+      const occurrences = Array.isArray(detail?.occurrences) ? detail.occurrences : [];
+
+      const closeDetail = () => {
+        detailSeq.current += 1;
+        setSelectedId(null);
+        setDetail(null);
+        setDetailError("");
+        setDetailErrorCode(null);
+        setDetailLoading(false);
+      };
+
+      const header = h(ui.PanelHeader, {
+        title,
+        navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
+        actions: openExternal && openUrl
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, headerOpenLabel))
+          : undefined,
+      });
+
+      const body = detailLoading
+        ? h(ui.Skeleton, { layout: "detail" })
+        : detailErrorCode === "asset_not_found"
+          ? h(ui.EmptyState, {
+              title: "This photo isn't here",
+              description: "It may have been removed, or it belongs to another business.",
+              frame: "none",
+              action: h(ui.Button, { size: "sm", variant: "outline", onClick: closeDetail }, "Back to Photos"),
+            })
+        : detailError
+          ? h(ui.Failure, { message: detailError, retry: () => void openPhoto(selectedId) })
+          : !detail
+            ? h(ui.EmptyState, { title: "This photo isn't here", description: "Choose another photo from the library.", frame: "none" })
+            : h(ui.Stack, { gap: 4 },
+                previewUrl
+                  ? h(ui.CanvasImage, {
+                      src: previewUrl,
+                      alt: title,
+                      onOpen: openExternal && openUrl ? () => openExternal(openUrl) : undefined,
+                      openLabel: imageOpenLabel,
+                    })
+                  : h(ui.Notice, { title: "Preview unavailable" },
+                      ui.Line("Black 4 did not return a secure preview image for this asset.")),
+                detail.caption ? ui.Paragraph(detail.caption) : null,
+                h(ui.Group, null,
+                  statusMeta ? h(ui.Row, {
+                    title: "Status",
+                    description: detail.statusReason || undefined,
+                    trailing: h(ui.SignalPill, { tone: statusMeta.tone }, statusMeta.label),
+                  }) : null,
+                  dims || duration || sizeText ? h(ui.Row, {
+                    title: detail.kind === "video" ? "Video details" : "Photo details",
+                    description: [dims, duration, sizeText, detail.contentType || null].filter(Boolean).join(" · "),
+                  }) : null,
+                  detail.score != null ? h(ui.Row, {
+                    title: "Quality score",
+                    trailing: ui.Caption(`${detail.score}/100`),
+                  }) : null,
+                  detail.updatedAt ? h(ui.Row, {
+                    title: "Updated",
+                    description: [contextPhotoHumanUpdater(detail.updatedBy), contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
+                  }) : null),
+                clearedUses.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Cleared for" }),
+                      h(ui.ChipRow, null, ...clearedUses.map((use) => h(ui.Chip, { key: use, label: contextPhotoUseLabel(use), tone: "good" }))))
+                  : null,
+                tags.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Tags" }),
+                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, { key: `${tag.key}:${tag.value}:${idx}`, label: `${tag.key}: ${tag.value}` }))))
+                  : null,
+                occurrences.length
+                  ? h(ui.Stack, { gap: 2 },
+                      h(ui.SectionTitle, { title: "Where it appears" }),
+                      h(ui.Group, null, ...occurrences.map((occ, idx) => {
+                        const occUrl = contextSafePhotoUrl(occ.url);
+                        const sourceLabel = contextPhotoSourceLabel(occ.source) || "Library";
+                        const occDate = contextPhotoDate(occ.publishedAt || occ.lastSeenAt);
+                        return h(ui.Row, {
+                          key: `${occ.source}:${occ.locator}:${idx}`,
+                          title: contextPhotoCleanTitle(occ.title) || sourceLabel,
+                          description: [sourceLabel, occDate].filter(Boolean).join(" · "),
+                          trailing: openExternal && occUrl
+                            ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(occUrl) }, "Open source")
+                            : undefined,
+                        });
+                      })))
+                  : null);
+
+      return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, body));
+    }
+
+    const assets = Array.isArray(results?.assets) ? results.assets : [];
+    const total = Number(results?.total ?? assets.length);
+    const submitSearch = (event) => {
+      event?.preventDefault?.();
+      void runSearch(query, kind);
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: "Photos",
+      meta: businessName ? ui.Caption(businessName) : undefined,
+      navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : undefined,
+      actions: h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(submittedQuery, kind) }, "Refresh")),
+    });
+
+    const listBody = loading
+      ? h(ui.Skeleton, { layout: "list" })
+      : error
+        ? h(ui.Failure, { message: error, retry: () => void runSearch(submittedQuery, kind) })
+        : !assets.length
+          ? h(ui.EmptyState, {
+              glyph: "bulb",
+              title: submittedQuery.trim() ? "No matching photos" : "No photos yet",
+              description: submittedQuery.trim()
+                ? "Try another search term or switch to All media."
+                : "Photos imported from your store, social accounts, or folders will appear here.",
+              frame: "none",
+            })
+          : h(ui.Stack, { gap: 3 },
+              results?.closest ? ui.Caption("No exact match for every word — showing closest matches first.") : null,
+              h(ui.ListGroup, { label: submittedQuery.trim() ? "Matches" : "Library", count: total },
+                ...assets.map((asset) => {
+                  const dims = contextPhotoDimensions(asset);
+                  const duration = contextPhotoDuration(asset);
+                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).filter(Boolean).join(", ") : "";
+                  const published = contextPhotoDate(asset.firstPublishedAt);
+                  const subtitle = [dims, duration, sources, published].filter(Boolean).join(" · ") || undefined;
+                  const status = asset.status === "keep" || asset.status === "archive"
+                    ? contextPhotoStatusMeta(asset.status)
+                    : undefined;
+                  const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
+                    ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
+                    : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail);
+                  return h(ui.SelectRow, {
+                    key: asset.assetId,
+                    title: contextPhotoTitle(asset),
+                    subtitle,
+                    media: { src: thumbnail, glyph: "photo" },
+                    meta: asset.score != null ? `${asset.score}/100` : undefined,
+                    status,
+                    chips,
+                    onOpen: () => void openPhoto(asset.assetId),
+                  });
+                })),
+              assets.length < total
+                ? h(ui.Actions, null,
+                    h(ui.Button, {
+                      size: "sm",
+                      variant: "outline",
+                      loading: loadingMore,
+                      disabled: loading || loadingMore,
+                      onClick: () => void runSearch(submittedQuery, kind, { offset: assets.length, append: true }),
+                    }, `Load more (${assets.length} of ${total})`))
+                : null);
+
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
+            h(ui.SearchField, {
+              label: "Search photos",
+              placeholder: "Search by caption, product, or scene…",
+              value: query,
+              onChange: setQuery,
+            }),
+            h(ui.Actions, null,
+              h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
+              query.trim() || submittedQuery.trim()
+                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
+                : null)),
+          h(ui.Tabs, {
+            variant: "segmented",
+            label: "Media kind",
+            fullWidth: true,
+            value: kind,
+            items: [
+              { value: "image", label: "Photos" },
+              { value: "video", label: "Videos" },
+              { value: "all", label: "All" },
+            ],
+            onChange: setKind,
+          }),
+          listBody)));
+  }
+
+  return { ContextPhotosView };
+}
+
 // ---- Black 4 Context: Buzz UI kit screens -----------------------------------
 // Drawn strictly with kit/buzz-ui.js + Buzz's native Markdown, DocumentEditor and Dialog.
 // Zero className, zero inline style, zero raw HTML controls.
@@ -25857,6 +27884,9 @@ function contextScreens(React, store, helpers = {}) {
   const ui = buzzUi(React);
   const ContextSourceView = typeof contextSourceScreens === "function"
     ? contextSourceScreens(React, store).ContextSourceView
+    : null;
+  const ContextPhotosView = typeof contextPhotosScreens === "function"
+    ? contextPhotosScreens(React, store).ContextPhotosView
     : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
@@ -25900,20 +27930,23 @@ function contextScreens(React, store, helpers = {}) {
     onCancel,
     onReloadLatest,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
   }) {
-    const isCreate = !existingDoc;
+    const [baseDoc] = React.useState(existingDoc);
+    const isCreate = !baseDoc;
     const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
     const [group, setGroup] = React.useState(
-      initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
+      initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
     );
     const [pickedGroup, setPickedGroup] = React.useState(Boolean(initial.group));
-    const [path, setPath] = React.useState(initial.path ?? existingDoc?.path ?? "");
-    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || existingDoc?.path));
-    const [title, setTitle] = React.useState(initial.title ?? existingDoc?.title ?? "");
-    const [body, setBody] = React.useState(initial.body ?? existingDoc?.body ?? "");
+    const [path, setPath] = React.useState(initial.path ?? baseDoc?.path ?? "");
+    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || baseDoc?.path));
+    const [title, setTitle] = React.useState(initial.title ?? baseDoc?.title ?? "");
+    const [body, setBody] = React.useState(initial.body ?? baseDoc?.body ?? "");
     const [note, setNote] = React.useState(initial.note ?? "");
     const [audience, setAudience] = React.useState(
-      initial.audience ?? (contextIsInternal(existingDoc) ? "internal" : "customer"),
+      initial.audience ?? (contextIsInternal(baseDoc) ? "internal" : "customer"),
     );
     const [summary, setSummary] = React.useState("");
     const [pickedFile, setPickedFile] = React.useState(null); // { name, contentType, sizeBytes, sizeLabel, bytes }
@@ -25925,12 +27958,12 @@ function contextScreens(React, store, helpers = {}) {
     const [conflict, setConflict] = React.useState(false);
     const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
-    const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
+    const initialGroup = initial.group ?? (baseDoc ? contextDocGroup(baseDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
       || group !== initialGroup
-      || title !== (initial.title ?? existingDoc?.title ?? "")
-      || body !== (initial.body ?? existingDoc?.body ?? "")
-      || path !== (initial.path ?? existingDoc?.path ?? "")
+      || title !== (initial.title ?? baseDoc?.title ?? "")
+      || body !== (initial.body ?? baseDoc?.body ?? "")
+      || path !== (initial.path ?? baseDoc?.path ?? "")
       || note !== (initial.note ?? ""));
 
     const derivedPath = isCreate && !pathEdited
@@ -25947,48 +27980,26 @@ function contextScreens(React, store, helpers = {}) {
     // or when the user explicitly chose the Meetings section. An untouched auto-derived
     // draft switching Customer -> Staff only -> Customer must switch back freely.
     const pathLockedInternal = Boolean(
-      (existingDoc && (isRestrictedPath(existingDoc.path || "") || contextDocGroup(existingDoc) === "Meetings"))
+      (baseDoc && (isRestrictedPath(baseDoc.path || "") || contextDocGroup(baseDoc) === "Meetings"))
       || (pathEdited && isRestrictedPath(path.trim()))
       || (isCreate && group === "Meetings"),
     );
     const effectiveAudience = pathLockedInternal ? "internal" : audience;
 
-    const metadata = contextWithGroup(existingDoc?.contextMetadata, group);
+    const metadata = contextWithGroup(baseDoc?.contextMetadata, group);
     const destination = [helpers.businessName, group, helpers.staff ? (effectiveAudience === "internal" ? "Staff only" : "Shared with business") : null].filter(Boolean).join(" · ");
-    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file || pickedFile);
+    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || baseDoc?.file || pickedFile);
     const ready = valid && !!effectivePath && (!isCreate || !!title.trim() || pathEdited);
     const changeBody = next => { setBody(next); setError(""); };
     const handleFilePick = async (rawFile) => {
       setFileError("");
       setError("");
       if (!rawFile) return;
-      const sizeBytes = Number(rawFile.size ?? 0);
-      if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
-      if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
-        return;
-      }
       try {
-        const buffer = typeof rawFile.arrayBuffer === "function"
-          ? await rawFile.arrayBuffer()
-          : await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result);
-              reader.onerror = () => reject(new Error("Could not read file."));
-              reader.readAsArrayBuffer(rawFile);
-            });
-        const bytes = new Uint8Array(buffer);
-        const fileName = String(rawFile.name || "document");
-        const contentType = String(rawFile.type || "application/octet-stream");
-        setPickedFile({
-          name: fileName,
-          contentType,
-          sizeBytes: bytes.byteLength,
-          sizeLabel: contextFormatBytes(bytes.byteLength),
-          bytes,
-        });
+        const picked = await contextReadFile(rawFile);
+        setPickedFile(picked);
         if (!title.trim()) {
-          setTitle(fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+          setTitle(picked.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
         }
       } catch (err) {
         setFileError(String(err?.message ?? err ?? "Could not read file."));
@@ -26000,6 +28011,14 @@ function contextScreens(React, store, helpers = {}) {
       if (saving) return;
       if (isCreate && !title.trim() && !pathEdited) { setError("Give this document a title."); return; }
       if (!effectivePath) { setError("Enter a title or document path before saving."); return; }
+      if (isCreate) {
+        const existing = (store.businessState(businessId)?.documents ?? [])
+          .find((d) => String(d.path ?? "").toLowerCase() === effectivePath.toLowerCase());
+        if (existing) {
+          setError(`A document already exists at ${existing.path}. Open it to edit, or choose a different title or path.`);
+          return;
+        }
+      }
       if (isCreate && createMode === "upload") {
         if (!pickedFile) { setError("Choose a file to upload (PDF, Word, Markdown, CSV, or text)."); return; }
         setSaving(true);
@@ -26027,7 +28046,7 @@ function contextScreens(React, store, helpers = {}) {
         }
         return;
       }
-      if (!body.trim() && !existingDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
+      if (!body.trim() && !baseDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
       const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : pickedFile ? `Attached ${pickedFile.name} in Buzz` : `Updated ${effectivePath} in Buzz`);
       setSaving(true);
       setError("");
@@ -26035,15 +28054,15 @@ function contextScreens(React, store, helpers = {}) {
       try {
         let saved;
         if (!isCreate && pickedFile) {
-          const bodyChanged = body !== (existingDoc?.body ?? "");
+          const bodyChanged = body !== (baseDoc?.body ?? "");
           saved = await store.uploadDocument({
             businessId,
-            path: existingDoc.path,
-            expectedRevision: existingDoc.revision,
-            ...(effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            path: baseDoc.path,
+            expectedRevision: baseDoc.revision,
+            ...(effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
             ...(title.trim() ? { title: title.trim() } : {}),
             ...(bodyChanged ? { body } : {}),
-            audience: effectiveAudience,
+            ...(helpers.staff ? { audience: effectiveAudience } : {}),
             contextMetadata: metadata,
             note: trimmedNote,
             file: pickedFile,
@@ -26052,14 +28071,14 @@ function contextScreens(React, store, helpers = {}) {
         } else {
           const payload = {
             businessId,
-            path: existingDoc ? existingDoc.path : effectivePath,
+            path: baseDoc ? baseDoc.path : effectivePath,
             body,
             note: trimmedNote,
             ...(title.trim() ? { title: title.trim() } : {}),
-            audience: effectiveAudience,
+            ...(helpers.staff ? { audience: effectiveAudience } : {}),
             ...(group && (isCreate || group !== initialGroup) ? { contextMetadata: metadata } : {}),
-            ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
-            ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            ...(baseDoc ? { expectedRevision: baseDoc.revision } : {}),
+            ...(baseDoc && effectivePath !== baseDoc.path ? { newPath: effectivePath } : {}),
           };
           saved = await store.saveDocument(payload);
         }
@@ -26084,6 +28103,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const formBody = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         conflict
           ? h(ui.Notice, { title: "This document changed while you were editing" },
               h(ui.Stack, { gap: 2 },
@@ -26201,9 +28228,9 @@ function contextScreens(React, store, helpers = {}) {
                   onChange: changeBody,
                 })),
         !isCreate
-          ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
+          ? h(ui.Disclosure, { title: baseDoc?.file ? `Replace attached file (${baseDoc.file.name})` : "Attach original file", defaultOpen: false },
               h(ui.FileDropZone, {
-                label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
+                label: baseDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
                 description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
                 file: pickedFile,
                 disabled: saving,
@@ -26276,8 +28303,11 @@ function contextScreens(React, store, helpers = {}) {
     openTab,
     openExternal,
     onArchived,
+    onDocSaved,
     onEditRequested,
     onUnsaved,
+    leaveWarning = null,
+    onDismissLeaveWarning = null,
     editRequestTick = 0,
     session,
   }) {
@@ -26290,6 +28320,7 @@ function contextScreens(React, store, helpers = {}) {
       }
     }, [businessId]);
     const [tab, setTab] = React.useState("document");
+    const [version, setVersion] = React.useState(null);
     const [editing, setEditing] = React.useState(false);
     const [copyStatus, setCopyStatus] = React.useState("");
     const [archiving, setArchiving] = React.useState(false);
@@ -26312,6 +28343,7 @@ function contextScreens(React, store, helpers = {}) {
 
     React.useEffect(() => {
       setTab("document");
+      setVersion(null);
       setEditing(false);
       setArchiving(false);
       setArchiveError("");
@@ -26326,6 +28358,7 @@ function contextScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (!businessId || !doc?.path) return;
       void store.loadHistory(businessId, doc.path, { revision: doc.revision }).catch(() => {});
+      if (tab === "history" && version) void store.loadVersion(businessId, doc.path, version).catch(() => {});
       if (tab === "links") {
         void store.loadReferences(businessId).catch(() => {});
         void store.loadDeliveries(businessId).catch(() => {});
@@ -26333,23 +28366,32 @@ function contextScreens(React, store, helpers = {}) {
       if (tab === "preview") {
         void store.loadBundle?.(businessId, { documentId: doc.id, path: doc.path })?.catch?.(() => {});
       }
-    }, [businessId, doc?.id, doc?.path, doc?.revision, tab]);
+    }, [businessId, doc?.id, doc?.path, doc?.revision, tab, version]);
 
     if (editing && doc) {
       return h(ContextDocEditor, {
-        key: `edit:${businessId}:${doc.path}:${doc.revision}`,
+        key: `edit:${businessId}:${doc.path}`,
         businessId,
         existingDoc: doc,
         onUnsaved,
+        leaveWarning,
+        onDismissLeaveWarning,
         compact,
         onSaved: (saved) => {
           setEditing(false);
-          if (saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
+          onDocSaved?.(saved);
+          if (!onDocSaved && saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
         },
-        onCancel: () => setEditing(false),
+        onCancel: () => {
+          setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
+        },
         onReloadLatest: async () => {
           await store.loadDocument(businessId, doc.path, { force: true }).catch(() => {});
           setEditing(false);
+          onUnsaved?.(false);
+          onDismissLeaveWarning?.();
         },
       });
     }
@@ -26414,10 +28456,6 @@ function contextScreens(React, store, helpers = {}) {
       { label: "Copy link", onSelect: handleCopy },
       ...(compact && onOpenFull ? [{ label: "Open full workspace", onSelect: () => onOpenFull(doc?.path ?? path) }] : []),
       { label: "Refresh document", onSelect: () => void store.loadDocument(businessId, doc?.path ?? path, { force: true }).catch(() => {}) },
-      ...(openExternal ? [
-        { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
-        { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
-      ] : []),
       ...(canEdit && doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
     ];
 
@@ -26426,8 +28464,9 @@ function contextScreens(React, store, helpers = {}) {
       hideTrailing: archiving,
       navigation: reading
         ? onBack && h(ui.BackButton, { label: "All documents", onClick: onBack })
-        : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
-      title: reading ? undefined : tab === "history" ? "History" : tab === "preview" ? "Agent preview" : "Links",
+        : version ? h(ui.BackButton, { label: "History", onClick: () => setVersion(null) })
+          : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
+      title: reading ? undefined : version ? `Version ${version}` : tab === "history" ? "History" : tab === "preview" ? "Agent preview" : "Links",
       actions: reading && !archiving ? h(ui.Actions, null,
         canEdit && doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
         h(ui.Menu, { label: "Document actions", items: menuItems })) : null,
@@ -26544,6 +28583,17 @@ function contextScreens(React, store, helpers = {}) {
                 onOpen: () => onOpenDoc?.(rel.path),
               })))
           : null);
+    } else if (tab === "history" && version) {
+      const opened = store.versionState(businessId, doc.path, version), then = opened?.data, text = contextStripLeadingTitle(then?.body, then?.title);
+      tabBody = opened?.error ? h(ui.Failure, { message: opened.error, retry: () => void store.loadVersion(businessId, doc.path, version).catch(() => {}) })
+        : !then ? h(ui.Skeleton, { layout: "item" })
+          : h(ui.DocCanvas, {
+              title: then.title,
+              properties: h(ui.Stack, { gap: 2 },
+                h(ui.QuietLine, { glyph: "clock" }, [`Saved ${contextFormatAge(then.changedAt)} by ${contextRevisionByline(then).actor}`, then.changeNote].filter(Boolean).join(" · ")),
+                ui.Note("This is how it read then. Your agents use the newest version.")),
+            }, text.trim() ? h(ContextMarkdown, { content: text, session })
+              : h(ui.EmptyState, { title: "No text in this version", description: "It was saved without any text to read.", frame: "none" }));
     } else if (tab === "history") {
       const revisions = histState?.data?.revisions ?? [];
       tabBody = histState?.loading && !revisions.length
@@ -26552,38 +28602,21 @@ function contextScreens(React, store, helpers = {}) {
           ? h(ui.Failure, { message: histState.error, retry: () => void store.loadHistory(businessId, doc.path, { force: true }).catch(() => {}) })
           : !revisions.length
             ? h(ui.EmptyState, { glyph: "clock", title: "No revision history", frame: "none" })
-            : compact
-              ? h(ui.ListGroup, { label: "Revisions", count: revisions.length },
-                  ...revisions.map((rev) => {
-                    const by = contextRevisionByline(rev);
-                    const size = Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null;
-                    const sub = [by.detail, size, rev.changeNote].filter(Boolean).join(" · ");
-                    return h(ui.SelectRow, {
-                      key: rev.revision,
-                      title: `${by.actor} · v${rev.revision}${rev.archived ? " (archived)" : ""}`,
-                      subtitle: sub || undefined,
-                      meta: contextFormatAge(rev.changedAt),
-                      chips: [
-                        { label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" },
-                        ...(rev.audience === "internal" ? [{ label: "Staff only" }] : []),
-                      ],
-                    });
-                  }))
-              : h(ui.Group, null,
-                  ...revisions.map((rev) => {
-                    const by = contextRevisionByline(rev);
-                    const size = Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null;
-                    const descParts = [by.detail, size, rev.origin?.provider ? `Synced (${rev.origin.provider})` : null, rev.changeNote].filter(Boolean);
-                    return h(ui.Row, {
-                      key: rev.revision,
-                      title: `${by.actor} · v${rev.revision}${rev.archived ? " (archived)" : ""}`,
-                      description: descParts.join(" · "),
-                      trailing: h(ui.ChipRow, null,
-                        h(ui.Badge, { tone: by.badge === "Agent" ? "success" : "neutral" }, by.badge),
-                        rev.audience === "internal" ? h(ui.Chip, { label: "Staff only" }) : null,
-                        ui.Caption(contextFormatAge(rev.changedAt))),
-                    });
-                  }));
+            : h(ui.ListGroup, { label: "Versions", count: revisions.length },
+                ...revisions.map((rev) => {
+                  const by = contextRevisionByline(rev), now = rev.revision === doc.revision;
+                  return h(ui.SelectRow, {
+                    key: rev.revision,
+                    title: `${by.actor} · v${rev.revision}${rev.archived ? " (archived)" : ""}`,
+                    subtitle: [by.detail, Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null, rev.origin?.provider ? `Synced (${rev.origin.provider})` : null, rev.changeNote].filter(Boolean).join(" · ") || undefined,
+                    meta: now ? "Now" : contextFormatAge(rev.changedAt),
+                    chips: [
+                      { label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" },
+                      ...(rev.audience === "internal" ? [{ label: "Staff only" }] : []),
+                    ],
+                    onOpen: () => (now ? setTab("document") : setVersion(rev.revision)),
+                  });
+                }));
     } else if (tab === "preview") {
       const bundle = bundleState?.data ?? null;
       const deliveredDocs = Array.isArray(bundle?.documents) ? bundle.documents : [];
@@ -26819,6 +28852,14 @@ function contextScreens(React, store, helpers = {}) {
 
     const body = h(ui.PanelBody, { fit: !compact },
       h(ui.Stack, { gap: 3 },
+        leaveWarning
+          ? h(ui.Notice, { title: "Unsaved draft" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(leaveWarning),
+                onDismissLeaveWarning
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onDismissLeaveWarning }, "Keep editing"))
+                  : null))
+          : null,
         copyStatus ? h(ui.QuietLine, { glyph: "link" }, copyStatus) : null,
         savedTo && tab === "document" && !archiving ? h(ui.QuietLine, { glyph: "circleCheck" }, savedTo) : null,
         archiving
@@ -26837,7 +28878,7 @@ function contextScreens(React, store, helpers = {}) {
                   h(ui.Button, { variant: "destructive", size: "sm", loading: archiveBusy, onClick: confirmArchive }, "Confirm archive"),
                   h(ui.Button, { variant: "outline", size: "sm", disabled: archiveBusy, onClick: () => setArchiving(false) }, "Cancel"))))
           : null,
-        !reading ? ui.Heading(doc.title || path) : null,
+        !reading && !version ? ui.Heading(doc.title || path) : null,
         tabBody));
 
     return h(ui.Subview, { header }, body);
@@ -27176,6 +29217,8 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
+    const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
+    const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -27183,7 +29226,11 @@ function contextScreens(React, store, helpers = {}) {
     const [search, setSearch] = React.useState("");
     const [listCollapsed, setListCollapsed] = React.useState(false);
     const [editingDoc, setEditingDoc] = React.useState(false);
+    const [leaveWarning, setLeaveWarning] = React.useState(null);
     const [editRequestTick, setEditRequestTick] = React.useState(0);
+    React.useEffect(() => {
+      if (!editingDoc) setLeaveWarning(null);
+    }, [editingDoc]);
 
     React.useEffect(() => {
       if (!embedded || !requestedBusinessId) void store.loadBusinesses().catch(() => {});
@@ -27194,12 +29241,14 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); setPhotosOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") setSourceOpen(true);
-    }, [initialMode]);
+      if (initialMode === "source") { setSourceOpen(true); setCreating(false); setPhotosOpen(false); }
+      else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
+    }, [initialMode, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
       requestedId: selectedBusinessId,
@@ -27221,6 +29270,9 @@ function contextScreens(React, store, helpers = {}) {
         if (!active || !initialDocRef) return;
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
+        setSourceOpen(false);
+        setCreating(false);
+        setPhotosOpen(false);
         setSelectedPath(found.path);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
@@ -27244,37 +29296,84 @@ function contextScreens(React, store, helpers = {}) {
       });
     }, [businessId], () => store.changed?.(businessId));
 
+    const guardUnsaved = (actionLabel, proceed) => {
+      if (editingDoc) {
+        setLeaveWarning(`Save or cancel your draft before ${actionLabel}.`);
+        return;
+      }
+      setLeaveWarning(null);
+      proceed();
+    };
+
     const switchBusiness = (nextId) => {
-      setSelectedBusinessId(nextId);
-      store.rememberBusiness(nextId);
-      setSelectedPath(null);
-      setSourceOpen(false);
+      if (nextId === selectedBusinessId) return;
+      guardUnsaved("switching businesses", () => {
+        setSelectedBusinessId(nextId);
+        store.rememberBusiness(nextId);
+        setSelectedPath(null);
+        setSourceOpen(false);
+        setCreating(false);
+        setPhotosOpen(false);
+      });
     };
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      setSourceOpen(true);
+      guardUnsaved("linking a folder", () => {
+        setCreating(false);
+        setPhotosOpen(false);
+        setSourceOpen(true);
+      });
+    };
+    const openPhotos = () => {
+      guardUnsaved("opening Photos", () => {
+        setCreating(false);
+        setSourceOpen(false);
+        setPhotosOpen(true);
+      });
+    };
+    const openCreate = () => {
+      if (!canEdit) return;
+      guardUnsaved("starting a new document", () => {
+        setSourceOpen(false);
+        setPhotosOpen(false);
+        setCreating(true);
+      });
+    };
+    const handleDocSaved = (saved) => {
+      const savedPath = saved?.path ?? null;
+      setCreating(false);
+      setPhotosOpen(false);
+      setEditingDoc(false);
+      setLeaveWarning(null);
+      if (savedPath) {
+        setLastSave({ path: savedPath, group: contextDocGroup(saved), revision: saved?.revision ?? null });
+        setSelectedPath(savedPath);
+        if (saved?.body == null) void store.loadDocument(businessId, savedPath, { force: true }).catch(() => {});
+      }
     };
 
     const refreshAll = () => {
-      if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
-      if (businessId) {
-        void store.loadBusiness(businessId, { force: true }).catch(() => {});
-        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
-      }
+      guardUnsaved("refreshing Context", () => {
+        if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
+        if (businessId) {
+          void store.loadBusiness(businessId, { force: true }).catch(() => {});
+          if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+        }
+      });
     };
 
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({
-        editing: editingDoc,
+        editing: editingDoc || creating,
         getParams: () => selectedPath ? { path: selectedPath } : {},
         edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
       return () => registerCommands(null);
-    }, [selectedPath, businessId, registerCommands, editingDoc]);
+    }, [selectedPath, businessId, registerCommands, editingDoc, creating]);
 
     const businessOptions = store.businesses.map((b) => ({
       id: b.businessId,
@@ -27298,9 +29397,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setSourceOpen(false); setSelectedPath(docPath); },
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setPhotosOpen(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && !creating && !photosOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -27328,32 +29427,61 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
-    const detailNode = sourceOpen && ContextSourceView
-      ? h(ContextSourceView, {
-          key: `source:${businessId}`,
+    const shownDoc = selectedPath ? store.docState(businessId, selectedPath)?.doc : null;
+    const savedNoticeMatches = Boolean(
+      lastSave
+      && lastSave.path === selectedPath
+      && (!lastSave.revision || !shownDoc?.revision || shownDoc.revision === lastSave.revision),
+    );
+    // Too narrow for both, the document stands alone, so it needs its own way back to the list.
+    const detailNode = (alone) => creating && canEdit
+      ? h(ContextDocEditor, {
+          key: `create:${businessId}`,
+          businessId,
+          compact,
+          onSaved: handleDocSaved,
+          onCancel: () => { setCreating(false); setEditingDoc(false); setLeaveWarning(null); },
+          onUnsaved: setEditingDoc,
+          leaveWarning,
+          onDismissLeaveWarning: () => setLeaveWarning(null),
+        })
+      : photosOpen && ContextPhotosView
+      ? h(ContextPhotosView, {
+          key: `photos:${businessId}`,
           businessId,
           businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          permissions: sourcePermissions,
-          onBack: () => setSourceOpen(false),
+          onBack: () => setPhotosOpen(false),
           openExternal,
-          onCopyLink,
         })
-      : selectedPath
+      : sourceOpen && ContextSourceView
+        ? h(ContextSourceView, {
+            key: `source:${businessId}`,
+            businessId,
+            businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            permissions: sourcePermissions,
+            onBack: () => setSourceOpen(false),
+            openExternal,
+            onCopyLink,
+          })
+        : selectedPath
         ? h(ContextDocView, {
             key: `doc:${businessId}:${selectedPath}`,
             businessId,
             path: selectedPath,
-            savedTo: lastSave?.path === selectedPath
-              ? `Saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
+            savedTo: savedNoticeMatches
+              ? `Saved${lastSave.revision ? ` rev ${lastSave.revision}` : ""} to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
             compact,
-            onBack: compact ? () => setSelectedPath(null) : null,
-            onOpenDoc: (nextPath) => { setSelectedPath(nextPath); },
+            onBack: alone ? () => setSelectedPath(null) : null,
+            onOpenDoc: (nextPath) => guardUnsaved("opening another document", () => { setSelectedPath(nextPath); }),
             onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
             onCopyLink,
             openTab,
             openExternal,
             onArchived: () => setSelectedPath(null),
+            onDocSaved: handleDocSaved,
             onUnsaved: setEditingDoc,
+            leaveWarning,
+            onDismissLeaveWarning: () => setLeaveWarning(null),
             editRequestTick,
             session,
           })
@@ -27361,23 +29489,25 @@ function contextScreens(React, store, helpers = {}) {
             h(ui.EmptyState, {
               glyph: "bulb",
               title: activeBusiness?.name ? `${activeBusiness.name} Context` : "Business Context",
-              description: "Choose a document on the left to read or edit it.",
+              description: canEdit
+                ? "Choose a document on the left to read or edit it, or write a new document right here."
+                : "Choose a document on the left to read it.",
+              action: canEdit ? h(ui.Button, { variant: "prominent", size: "sm", onClick: openCreate }, "New document") : undefined,
               frame: "none",
             }));
 
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
+      canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        ...(sourcePermissions.connect && openExternal ? [{ label: "Link a folder", onSelect: openSource }] : []),
+        ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
+        ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
-        ...(openExternal ? [
-          { label: "Open Context on web", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
-          { label: "Brand Kit", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
-        ] : []),
+        ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
       ] }));
     if (compact) {
-      if (sourceOpen || selectedPath) return detailNode;
+      if (creating || photosOpen || sourceOpen || selectedPath) return detailNode(true);
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -27395,7 +29525,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(sourceOpen || selectedPath),
+      showing: Boolean(creating || photosOpen || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -28166,12 +30296,13 @@ function reportsStore(call, { sync, changes = null } = {}) {
     if (!item || (report.latestVersion && item.version < report.latestVersion)) {
       throw new Error("This version is unavailable. Refresh Reports to get the latest version.");
     }
-    const preview = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key]?.url;
+    const { url: preview, contentType: type } = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key] ?? {};
     const show = item.card?.show;
     const text = (show?.type === "text" && show.after) || item.brief?.after;
     const takeaway = reportsTakeaway(report) || (typeof item.takeaway === "string" ? item.takeaway.replace(/\s+/g, " ").trim() : "");
     return {
       url: typeof preview === "string" && /^https:\/\//.test(preview) ? preview : null,
+      ...(typeof type === "string" ? { type } : {}),
       text: typeof text === "string" ? text.trim() : "",
       takeaway: takeaway || "",
     };
@@ -28293,7 +30424,7 @@ function reportsStore(call, { sync, changes = null } = {}) {
 function reportsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null } = helpers;
+  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null, canMark = true } = helpers;
   const say = (message) => { try { toast?.({ message }); } catch {} };
   function useStoreTick() {
     const [, setTick] = React.useState(0);
@@ -28378,7 +30509,7 @@ function reportsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "ghost", disabled: sharing === "saving", onClick: () => setSharing(null) }, "Keep private")))
       : h(ui.Stack, { gap: 1 },
           h(ui.QuietLine, { glyph: "lock" }, keptTo),
-          report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
+          canMark && report.private === "you" ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: !workState || Boolean(workState.error), onClick: () => setSharing("asking") }, "Share with everyone")) : null);
     const titleBlock = h(ui.TitleBlock, {
       title: report.title || "Report",
       subtitle: metaText || undefined,
@@ -28409,20 +30540,26 @@ function reportsScreens(React, store, helpers = {}) {
       : done ? ui.Caption("Moved to Done")
       : null;
     const buttonSize = compact ? "sm" : "md";
-    const footer = h(ui.Stack, { gap: 1 },
-      warning,
-      undoNotice,
-      markFailure,
-      navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
-      h(ui.DecisionBar, { stacked: false, status: statusNode },
-        h(ui.Button, {
-          key: "done",
-          size: buttonSize,
-          variant: done ? "outline" : "prominent",
-          disabled: saving,
-          title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
-          onClick: () => markReport(done ? "new" : "done"),
-        }, done ? "Restore to inbox" : "Done")));
+    const footer = canMark
+      ? h(ui.Stack, { gap: 1 },
+          warning,
+          undoNotice,
+          markFailure,
+          navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
+          h(ui.DecisionBar, { stacked: false, status: statusNode },
+            h(ui.Button, {
+              key: "done",
+              size: buttonSize,
+              variant: done ? "outline" : "prominent",
+              disabled: saving,
+              title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
+              onClick: () => markReport(done ? "new" : "done"),
+            }, done ? "Restore to inbox" : "Done")))
+      : (warning || navError
+        ? h(ui.Stack, { gap: 1 },
+            warning,
+            navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null)
+        : undefined);
 
     const showTakeaway = Boolean(takeaway && !reportsBodyStartsWithTakeaway(workState?.text, takeaway));
 
@@ -28431,7 +30568,7 @@ function reportsScreens(React, store, helpers = {}) {
         !workState ? h(ui.PanelBody, null, h(ui.Stack, { gap: 3 }, headingBlock, h(ui.Skeleton, { layout: "item" })))
           : preview ? h(React.Fragment, null,
               h(ui.Toolbar, null, headingBlock),
-              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report" })))
+              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report", type: workState.type })))
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,
@@ -28514,18 +30651,20 @@ function reportsScreens(React, store, helpers = {}) {
 
     const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
     const all = (state?.reports ?? []).filter((r) => !r.voided);
-    const doneCount = all.filter(reportsIsDone).length;
-    const filtered = reportsFilter(all, { showDone, query: search });
-    const shown = pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
+    const doneCount = canMark ? all.filter(reportsIsDone).length : 0;
+    const filtered = reportsFilter(all, { showDone: !canMark || showDone, query: search });
+    const shown = canMark && pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
     const shownKey = shown.map((r) => r.id).join("\u0000");
-    const sections = reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 });
+    const sections = canMark
+      ? reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 })
+      : (shown.length ? [{ id: "all", label: null, items: shown }] : []);
     const searching = Boolean(search.trim());
     const picked = all.find((r) => r.id === reportId);
     const visiblePicked = searching ? (shown.find((r) => r.id === reportId) ?? null) : picked;
     // A missing deep link must never silently open a different report; while actively searching,
     // preview the first matching report in wide view (or empty state when nothing matches).
     const report = visiblePicked ?? ((!reportId || searching) && !compact ? shown[0] ?? null : null);
-    const hiddenDoneMatches = searching && !shown.length && !showDone && doneCount > 0
+    const hiddenDoneMatches = canMark && searching && !shown.length && !showDone && doneCount > 0
       ? reportsFilter(all, { showDone: true, query: search }).filter(reportsIsDone).length
       : 0;
     // Wide view opens the first report before a row is clicked. Keep that
@@ -28542,7 +30681,7 @@ function reportsScreens(React, store, helpers = {}) {
     const autoReadMarkedRef = React.useRef(new Set());
     const autoReadInflightRef = React.useRef(new Map());
     const markReadOnOpen = (target) => {
-      if (!businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !businessId || !target || !reportsIsNew(target) || store.saving?.(businessId, target.id)) return;
       const versionKey = `${businessId}:${target.id}:${target.latestVersion ?? 0}`;
       if (autoReadMarkedRef.current.has(versionKey)) return;
       autoReadMarkedRef.current.add(versionKey);
@@ -28607,7 +30746,7 @@ function reportsScreens(React, store, helpers = {}) {
 
     // `fromList`: cleared from its row, so the list stays and the report doesn't open.
     const performMark = (target, as, { fromList = false } = {}) => {
-      if (!businessId || !target || userSavingId === target.id) return;
+      if (!canMark || !businessId || !target || userSavingId === target.id) return;
       const inflightAuto = autoReadInflightRef.current.get(target.id);
       if (!inflightAuto && store.saving?.(businessId, target.id)) return;
       setMarkError(null);
@@ -28664,7 +30803,7 @@ function reportsScreens(React, store, helpers = {}) {
     };
 
     const undoDone = (target = undoItem) => {
-      if (!target || !businessId || store.saving?.(businessId, target.id)) return;
+      if (!canMark || !target || !businessId || store.saving?.(businessId, target.id)) return;
       setMarkError(null);
       setUndoItem(null);
       const restoreAs = target.wasRead ? "read" : "new";
@@ -28761,10 +30900,10 @@ function reportsScreens(React, store, helpers = {}) {
         } else if (key === "k") {
           event.preventDefault();
           stepReport(-1);
-        } else if (key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, reportsIsDone(report) ? "new" : "done");
-        } else if (key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
+        } else if (canMark && key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
           performMark(report, "read");
         }
@@ -28860,13 +30999,13 @@ function reportsScreens(React, store, helpers = {}) {
         subtitle: reportsRowSubtitle(r),
         meta: reviewsTabFormatAge(r.updatedAt),
         selected: !compact && report?.id === r.id,
-        quiet: !reportsIsNew(r),
+        quiet: canMark ? !reportsIsNew(r) : false,
         onOpen: () => openReport(r.id),
-        trailing: compact && !reportsIsDone(r)
+        trailing: canMark && compact && !reportsIsDone(r)
           ? h(ui.IconButton, { label: `Mark "${r.title || "Report"}" done`, title: "Done", glyph: "check", disabled: userSavingId === r.id, onClick: () => performMark(r, "done", { fromList: true }) })
           : undefined,
       });
-      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox";
+      const showSectionHeadings = canMark && (sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox");
       listNode = h(ui.Stack, { gap: 3 },
         ...sections.map((section) => h(ui.ListGroup, {
           key: section.id,
@@ -28964,7 +31103,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption("J / K step · D done") : undefined,
+        listFooter: shown.length ? ui.keyHint(canMark ? "J / K step · D done" : "J / K step") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,
@@ -29139,9 +31278,10 @@ export function connectionNextIntent(view) {
   };
 }
 
-/** Structured IT handoff view-model from `nextAction.handoff`, `resumableSetup.handoff`, or `setupSpec.setupGuide.handoff`. */
+/** Structured IT handoff view-model from `nextAction.handoff` or `resumableSetup.handoff`: what this connection needs now.
+ * `setupSpec.setupGuide.handoff` is general advice that comes with every connection, working or not, so it counts only before anyone has connected it. */
 export function connectionHandoff(view) {
-  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? view?.setupSpec?.setupGuide?.handoff ?? null;
+  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? (view?.standing === "disconnected" ? view.setupSpec?.setupGuide?.handoff : null) ?? null;
   if (!raw || typeof raw !== "object") return null;
   const steps = Array.isArray(raw.adminSteps) ? raw.adminSteps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
   const headline = String(raw.plainHeadline ?? "").trim();
@@ -29398,6 +31538,149 @@ const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram
 /** What an account is, since a page and an Instagram account often share a name. */
 export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
 const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** Whether a social/ads action family is a live write/publish that requires an approved Review through call_provider. */
+export const toolsSocialActionRequiresReview = (action) => action !== "read" && action !== "ads_read";
+/** Honest per-row explanation for a social/ads action policy matching server enforcement. */
+export function toolsSocialActionHint(row) {
+  if (!row) return undefined;
+  if (row.locked) return row.locked;
+  if (toolsSocialActionRequiresReview(row.action)) {
+    if (row.mode === "disabled") return "Blocked — even an approved Review cannot run this.";
+    if (row.mode === "approval_required") return "Always asks in Reviews first.";
+    return "Policy allows this action; live changes still ask in Reviews first.";
+  }
+  if (row.mode === "disabled") return "Blocked.";
+  if (row.mode === "approval_required") return "Blocked while set to Ask first — reads cannot run through Reviews. Choose Allowed or Never.";
+  return "Look action — allowed by this setting when reading is on above.";
+}
+/** Plain-English completion notice after a browser sign-in finishes, agreeing with the actual publish/Review gate. */
+export function toolsConnectNotice(signIn, connection) {
+  const label = signIn?.label || toolsName(connection?.displayName);
+  const connectionId = connection?.id;
+  const missingScope = connection?.scopeStatus?.status === "missing_scope"
+    || connection?.connectionView?.standingReason === "missing_scope";
+  if (missingScope) {
+    return {
+      tone: "problem",
+      text: `${label} is connected, but some permissions weren't granted. Reconnect it if agents need them.`,
+      connectionId,
+      choose: false,
+      missingScope: true,
+    };
+  }
+  const choose = Boolean(!signIn?.connectionId && toolsSettingsKind(connection) === "social" && connection?.access?.writes === true);
+  return {
+    tone: "done",
+    text: `${label} is connected.`,
+    ...(choose ? { detail: "Choose which accounts agents can use and which actions are on. Publishing or changing anything live still asks in Reviews first." } : {}),
+    connectionId,
+    choose,
+  };
+}
+const TOOL_CARD_BUCKET_META = Object.freeze([
+  { kind: "look", title: "Look", subtitle: "Reads or measures data." },
+  { kind: "draft", title: "Draft", subtitle: "Creates or edits an unpublished draft." },
+  { kind: "publish", title: "Publish", subtitle: "Changes or publishes live data." },
+]);
+/** Resolve a connector's canonical 3b toolCard from the catalog by connector name (or catalogId), keeping direct toolCard compatible. */
+export function toolsCatalogCard(record, catalog = null) {
+  if (record?.toolCard && typeof record.toolCard === "object") return record.toolCard;
+  if (!record || !Array.isArray(catalog) || !catalog.length) return null;
+  const name = String(record.connectorName ?? record.name ?? "").trim().toLowerCase();
+  const catalogId = String(record.catalogId ?? "").trim();
+  const match = catalog.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (name && String(entry.name ?? "").trim().toLowerCase() === name) return true;
+    return Boolean(catalogId && String(entry.catalogId ?? "").trim() === catalogId);
+  });
+  return match?.toolCard && typeof match.toolCard === "object" ? match.toolCard : null;
+}
+/** Canonical 3b Look / Draft / Publish card normalized for Buzz Tools (both connected tools and catalog entries).
+ * Describes only what each action kind is (never predicts server runtime outcome).
+ * Unknown action kinds fail closed to Publish. Returns null when the server did not include a toolCard. */
+export function toolsCardSummary(record, { catalog = null } = {}) {
+  const raw = toolsCatalogCard(record, catalog) ?? (Array.isArray(record?.actions) && typeof record?.what === "string" ? record : null);
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.actions)) return null;
+  const what = String(raw.what ?? "").trim();
+  const unproven = raw.unproven === true;
+  const grouped = { look: [], draft: [], publish: [] };
+  let hasMoney = false;
+  for (const item of raw.actions) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id ?? "").trim();
+    const name = String(item.name ?? id).trim();
+    if (!name) continue;
+    const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
+    const money = item.money === true;
+    if (money) hasMoney = true;
+    grouped[kind].push({ id: id || name, name, kind, money });
+  }
+  const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
+  if (!counts.total && !what) return null;
+  const readOnly = !unproven && counts.look > 0 && counts.draft === 0 && counts.publish === 0;
+  const buckets = TOOL_CARD_BUCKET_META
+    .filter(({ kind }) => grouped[kind].length > 0)
+    .map((meta) => ({
+      ...meta,
+      items: grouped[meta.kind],
+    }));
+  const summaryParts = readOnly
+    ? ["Look only"]
+    : [
+        counts.look ? `Look (${counts.look})` : null,
+        counts.draft ? `Draft (${counts.draft})` : null,
+        counts.publish ? `Publish (${counts.publish})` : null,
+      ].filter(Boolean);
+  return {
+    what,
+    unproven,
+    readOnly,
+    hasMoney,
+    counts,
+    buckets,
+    summaryLine: summaryParts.join(" · "),
+  };
+}
+/** Plain-English explanation shown on a read-only connection so people with Edit access know why agents still cannot write. */
+export function toolsReadOnlyExplanation(connection, catalog = null) {
+  if (!connection || toolsCanWrite(connection, catalog)) return null;
+  const label = toolsName(connection.displayName);
+  return `${label} only connects read only in Black 4. Even people with Edit access can only look things up here — agents cannot make changes.`;
+}
+/** Distinguishes connected, verified, and permitted states for one tool connection. */
+export function toolsConnectionFacts(connection, { catalog = null, canWrite = toolsCanWrite(connection, catalog), standing = connectionStanding(connection) } = {}) {
+  if (!connection) return null;
+  const accountLabel = String(connection.connectedAccountLabel ?? "").trim() || null;
+  const owner = connection.connectionView?.accountOwner === "black4"
+    ? "Black 4's sign-in"
+    : connection.connectionView?.accountOwner === "customer"
+      ? "Your company's sign-in"
+      : null;
+  const connected = connection.status === "disconnected"
+    ? "Disconnected"
+    : [accountLabel || "Signed in", owner].filter(Boolean).join(" · ");
+  const verifiedAt = connection.connectionView?.checkedAt ?? connection.lastVerifiedAt ?? null;
+  const verified = connection.authFailure
+    ? "Last sign-in failed"
+    : standing.reason === "verification_failed"
+      ? "Last check did not pass"
+      : !verifiedAt || standing.reason === "unverified"
+        ? "Not verified yet"
+        : `Verified ${reviewsTabFormatAge(verifiedAt)}`;
+  const missingScope = connection.scopeStatus?.status === "missing_scope" || standing.reason === "missing_scope";
+  const permittedParts = [
+    toolsAccessWords(connection.access),
+    !canWrite ? "Read-only tool" : null,
+    missingScope ? "Some permissions missing" : null,
+  ].filter(Boolean);
+  return {
+    connected,
+    verified,
+    permitted: permittedParts.join(" · "),
+    isVerified: Boolean(verifiedAt && !connection.authFailure && standing.reason !== "verification_failed" && standing.reason !== "unverified"),
+    missingScope,
+  };
+}
 /** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
 export function toolsModeCounts(actions) {
   return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
@@ -29417,16 +31700,9 @@ const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
 const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** What this person may do with the business's tools. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may do with the business's tools, strictly from `screens[businessId].can`. */
 export function toolsPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
-  }
-  if (account?.kind === "staff") return { view: true, manage: true, people: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
+  const has = (permission) => workspaceCan(account, businessId, permission);
   return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
 }
 
@@ -29692,11 +31968,12 @@ export function toolsIsManagedInternal(connection) {
 }
 
 /** False for connectors that only support read access (never offer Read and edit / writes:true). */
-export function toolsCanWrite(connection) {
+export function toolsCanWrite(connection, catalog = null) {
   if (toolsIsManagedInternal(connection)) return false;
   const name = String(connection?.connectorName ?? "").trim().toLowerCase();
   if (TOOLS_READ_ONLY_CONNECTORS.has(name)) return false;
   if (connection?.connectionView?.catalogCapabilitySummary?.draftStatus === "read_only") return false;
+  if (toolsCardSummary(connection, { catalog })?.readOnly === true) return false;
   return true;
 }
 
@@ -29935,6 +32212,7 @@ export function toolsAddable(catalog, connections = []) {
     .map((c) => ({
       ...c,
       label: toolsName(c.displayName),
+      what: c.what ?? c.toolCard?.what ?? undefined,
       group: TOOLS_CATEGORIES[c.category] ?? "More",
       way: toolsConnectWay(c),
       another: active.has(c.catalogId),
@@ -29977,6 +32255,31 @@ export function toolsPeople(access, connectionId) {
   return [...byPerson.values()].sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
 }
 
+/** Which named teams can use one tool, with all-tools teams listed first. */
+export function toolsTeams(access, connectionId) {
+  const saved = access?.toolAccess;
+  if (!saved) return null;
+  const groups = Array.isArray(saved.groups) ? saved.groups : [];
+  const levelIds = ["none", "reports", "read", "edit"];
+  const levelWords = ["No access", "Reports only", "Read only", "Read and edit"];
+  return groups
+    .filter((g) => g?.groupId)
+    .map((g) => {
+      const level = toolsLevel(g, connectionId);
+      return {
+        groupId: g.groupId,
+        name: g.name,
+        all: Boolean(g.all),
+        memberCount: Array.isArray(g.members) ? g.members.length : 0,
+        level,
+        levelId: levelIds[level],
+        words: g.all ? "Every connected tool" : levelWords[level],
+        group: g,
+      };
+    })
+    .sort((a, b) => Number(b.all) - Number(a.all) || b.level - a.level || String(a.name ?? "").localeCompare(String(b.name ?? "")));
+}
+
 /** A failed call as one sentence a person can act on. */
 export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
@@ -29995,8 +32298,8 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
-function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
-  let revision = 0, stopped = false;
+function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChange = (_businessId) => {}, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  let revision = 0, stopped = false, attemptSeq = 0;
   const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
@@ -30044,7 +32347,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const load = (businessId, { manage = false, force = false } = {}) => {
     const s = stateOf(businessId), left = pending.get(businessId);
-    if (manage && left && !s.signIn) { s.signIn = { ...left, checking: false, problem: null }; pending.set(businessId, s.signIn); follow(businessId, s.signIn, 0); }
+    if (manage && left && !s.signIn) {
+      // Cancel any superseded store's timer before resuming the same attempt here.
+      left.cancel?.();
+      s.signIn = { ...left, businessId, checking: false, problem: null };
+      pending.set(businessId, s.signIn);
+      follow(businessId, s.signIn, 0);
+    }
     return Promise.all([loadConnections(businessId, { force }), manage ? loadGoogle(businessId, { force }) : null]);
   };
 
@@ -30115,8 +32424,14 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     finally { s.busy = null; emit(); }
   };
 
+  const ownsAttempt = (s, businessId, signIn) => Boolean(
+    signIn
+    && s.signIn === signIn
+    && signIn.businessId === businessId
+    && (!pending.has(businessId) || pending.get(businessId) === signIn),
+  );
   const endSignIn = (s, signIn, notice = null) => {
-    if (s.signIn !== signIn) return;
+    if (!ownsAttempt(s, signIn?.businessId, signIn)) return;
     signIn.cancel?.(); s.signIn = null;
     if (pending.get(signIn.businessId) === signIn) pending.delete(signIn.businessId);
     if (notice) s.notice = notice;
@@ -30127,28 +32442,30 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
    * answer the person sees what happened, because asking again could repeat a change already made. */
   async function check(businessId, signIn = stateOf(businessId).signIn) {
     const s = stateOf(businessId);
-    if (stopped || !signIn || s.signIn !== signIn || signIn.checking) return;
+    if (stopped || !ownsAttempt(s, businessId, signIn) || signIn.checking) return;
     if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
     signIn.checking = true; emit();
     try {
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
+      const returnedBiz = typeof data?.connection?.businessId === "string" ? data.connection.businessId.trim() : "";
+      if (returnedBiz && returnedBiz !== businessId) {
+        throw new Error("Black 4 couldn't match this sign-in to the business you started it for. Try again.");
+      }
       if (signIn.googleTool) {
         await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
-        if (s.signIn !== signIn) return;
+        if (!ownsAttempt(s, businessId, signIn)) return;
         // A person can finish on Google with an account that doesn't open this tool, or leave its box unticked.
         const works = !!s.googleError || toolsGoogleCards(s.google).some((card) => card.tool === signIn.googleTool && card.status === "active");
         return endSignIn(s, signIn, works ? { tone: "done", text: `Signed in to ${signIn.label}.` }
           : { tone: "problem", text: `That Google account doesn't open ${signIn.label}, or its box wasn't ticked. Sign in again with the account that opens it, and tick every box.` });
       }
-      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
-        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
-        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
+      endSignIn(s, signIn, toolsConnectNotice(signIn, data?.connection));
       s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
-      if (s.signIn !== signIn) return;
+      if (!ownsAttempt(s, businessId, signIn)) return;
       const code = error?.serverCode ?? error?.code;
       if (code === "connect_session_pending") return follow(businessId, signIn);
       if (code === "provider_signin_unavailable") return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
@@ -30158,11 +32475,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   }
   const begin = (businessId, signIn) => {
     const s = stateOf(businessId);
-    s.signIn?.cancel?.(); s.signIn = signIn;
-    signIn.businessId = businessId; pending.set(businessId, signIn);
-    follow(businessId, signIn);
+    s.signIn?.cancel?.();
+    const attempt = { ...signIn, businessId, attemptId: `${businessId}:${++attemptSeq}` };
+    s.signIn = attempt;
+    pending.set(businessId, attempt);
+    follow(businessId, attempt);
     emit();
-    return signIn.link;
+    return attempt.link;
   };
   const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
@@ -30345,6 +32664,32 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       // Said beside the setting, which can be far below where the screen's own messages are.
       return result.ok && result.value ? { ok: true } : { ok: false, problem };
     },
+    /** Grants or updates one named selected-tool team's access level for a connected tool. */
+    setTeamToolAccess: (businessId, group, connectionId, levelId) => change(businessId, `team-tool:${group.groupId}:${connectionId}`, async (s) => {
+      const next = companySetLevel({
+        all: false,
+        allowed: Array.isArray(group.allowed) ? group.allowed : [],
+        readOnly: Array.isArray(group.readOnly) ? group.readOnly : [],
+        warehouseOnly: Array.isArray(group.warehouseOnly) ? group.warehouseOnly : [],
+      }, connectionId, levelId);
+      try {
+        await ask("set_access_group", {
+          businessId,
+          groupId: group.groupId,
+          name: group.name,
+          all: false,
+          allowed: next.allowed,
+          readOnly: next.readOnly,
+          warehouseOnly: next.warehouseOnly,
+          members: Array.isArray(group.members) ? group.members : [],
+          ...(Array.isArray(group.labels) ? { labels: group.labels } : {}),
+        });
+      } finally {
+        await loadPeople(businessId, { force: true });
+        try { await onPeopleChange(businessId); } catch {}
+      }
+      s.notice = { tone: "done", text: `Updated ${group.name}'s access.` };
+    }),
     disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }
@@ -30376,10 +32721,10 @@ function toolsSettingsParts(React, ui, store) {
     const flip = (row) => row.active && !social.canTurnBackOn ? setLeaving(row) : send({ accounts: [account(row, !row.active)] }, "accounts");
     return h(React.Fragment, null,
       h(ui.Stack, { gap: 3 },
-        heading("What they can do by themselves", "Ask first means someone approves the exact change in Reviews."),
-        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "What agents can do by themselves", items: counts }) : null,
+        heading("Allowed actions on this account", "Publishing or changing anything live still asks in Reviews first. Choose Never to block an action completely."),
+        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "Allowed actions on this account", items: counts }) : null,
         access?.writes ? null : ui.Caption(access?.reads ? "Agents can only look things up right now. Choose Read and edit above for the rest to apply." : "This tool is paused, so none of this applies until you turn it back on above."),
-        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: row.locked ?? undefined,
+        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: toolsSocialActionHint(row),
           trailing: h(ui.Popup, { label: toolsActionName(row), value: row.mode, disabled: frozen || !!row.locked,
             options: TOOLS_MODES.map(({ id, label }) => ({ id, label })), onChange: (mode) => send({ actions: [{ action: row.action, mode }] }, row.action) }) }))),
         problemAt((part) => part !== "accounts")),
@@ -30513,6 +32858,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
+  /** Folders are picked, linked and unlinked on one screen, in Context. */
+  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -30520,6 +32867,32 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         explanation.reason ? ui.Paragraph(explanation.reason) : null,
         explanation.nextStep ? ui.Caption(`Next step: ${explanation.nextStep}`) : null,
         explanation.responsibleRoleLabel ? ui.Caption(`Owner: ${explanation.responsibleRoleLabel}`) : null));
+  }
+  /** Canonical 3b Look / Draft / Publish tool card, shared across connected tools and Add Tool.
+   * Shows only what each action kind is (never predicts runtime allow/review/paused outcomes). */
+  function ToolCardPanel({ record, catalog = null, defaultOpen = false }) {
+    const card = toolsCardSummary(record, { catalog });
+    if (!card) return null;
+    const actionDescription = (item) => (item.money ? "Spends credits or money" : undefined);
+    const kindPill = (bucket) => h(ui.SignalPill, {
+      tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention",
+    }, bucket.title);
+    return h(ui.Disclosure, {
+      title: "Look, Draft, and Publish",
+      summary: card.summaryLine || undefined,
+      defaultOpen,
+    }, h(ui.Stack, { gap: 3 },
+      card.what ? ui.Paragraph(card.what) : null,
+      card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet.") : null,
+      card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
+      ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
+        h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
+        h(ui.Group, null, ...bucket.items.map((item) => h(ui.Row, {
+          key: item.id,
+          title: item.name,
+          description: actionDescription(item),
+          trailing: kindPill(bucket),
+        })))))));
   }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
   function EffectsPanel({ effects }) {
@@ -30612,7 +32985,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     return h(React.Fragment, null,
       state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
-        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: "Agents can already post and make changes with it. Choose what needs a yes first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
+        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: notice.detail || "Choose which accounts agents can use and which actions are on. Publishing or changing anything live still asks in Reviews first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
         : ui.Line(notice.text, { role: "status" }));
   }
 
@@ -30752,7 +33125,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => picked.way !== "signin" ? openExternal(folders ? contextPlatformUrl(businessId, { folders }) : toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -30767,7 +33140,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
+          description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : picked.toolCard?.what ?? caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
           h(ui.Row, {
             title: "For this business",
             description: scopeHint,
@@ -30775,6 +33148,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }),
           !folders && (capabilityLine || caps.publishBoundary) ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
           guide?.whoCanCreate && !folders ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
+        !folders && picked.toolCard ? h(ToolCardPanel, { record: picked }) : null,
         folders ? null : h(React.Fragment, null,
           h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
           h(ExplanationNote, { explanation: caps.spendExplanation, title: "Why spend is shown this way" }),
@@ -30792,7 +33166,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -30806,19 +33180,59 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
   }
 
-  function People({ businessId, state, connection, openTab }) {
+  function People({ businessId, state, connection, openTab, canWrite = true }) {
     React.useEffect(() => { if (permissions.people) void store.loadPeople(businessId); }, [businessId]);
     if (!permissions.people) return null;
+    const teams = toolsTeams(state.people, connection.id);
     const people = toolsPeople(state.people, connection.id);
-    return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: "Who can use it", subtitle: "Each person's agents get the same access they do." }),
+    const busy = !!state.busy;
+    const toolEntry = companyTools(state.people)?.find((t) => t.id === connection.id)
+      ?? { id: connection.id, provider: connection.connectorName, label: toolsName(connection.displayName) };
+    const subtitle = canWrite
+      ? "Each person's agents get the same access they do."
+      : "Each person's agents get their access, capped to read only because this connection is read only.";
+    return h(ui.Stack, { gap: 3 },
+      h(ui.SectionTitle, { title: "Who can use it", subtitle }),
       state.peopleError ? h(ui.Failure, { message: state.peopleError, retry: () => store.loadPeople(businessId, { force: true }) })
         : !state.people ? h(ui.Skeleton, { layout: "list" })
         : !people && state.people.memberships?.length ? ui.Line("Black 4 couldn't read who can use it just now.")
-        : !people?.length ? ui.Line("Nobody at the company has a sign-in yet.")
-        : h(ui.ListGroup, null, ...people.map((person) => h(ui.SelectRow, { key: person.id, title: person.name,
-            subtitle: person.name === person.email ? undefined : person.email, meta: person.words, onOpen: () => openTab?.("company", { businessId, params: { person: person.id, view: "tools" } }) }))),
-      people?.length ? ui.Line("Open someone to change what they can use.") : null);
+        : h(ui.Stack, { gap: 3 },
+            teams?.length
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Teams" }),
+                  h(ui.Group, null, ...teams.map((team) => {
+                    const teamLevelOptions = companyLevelOptions(toolEntry, team.levelId, null).filter((o) => canWrite || o.id !== "edit");
+                    const levelValue = (!canWrite || toolEntry.provider === COMPANY_FINANCE) && team.levelId === "edit" ? "read" : team.levelId;
+                    return h(ui.Row, {
+                      key: team.groupId,
+                      icon: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: team.name }),
+                      title: team.name,
+                      description: `${toolsPlural(team.memberCount, "person", "people")}${team.all ? " · Automatically included" : ""}`,
+                      trailing: team.all
+                        ? h(ui.Actions, null,
+                            h(ui.Chip, { label: "Every connected tool", tone: "blue" }),
+                            openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null)
+                        : h(ui.Actions, null,
+                            h(ui.Pill, {
+                              label: `Access for ${team.name}`,
+                              value: levelValue,
+                              options: teamLevelOptions,
+                              disabled: busy,
+                              onChange: (next) => { void store.setTeamToolAccess(businessId, team.group, connection.id, next); },
+                            }),
+                            openTab ? small("Manage", () => openTab("company", { businessId, params: { team: team.groupId } }), { variant: "ghost", disabled: busy }) : null),
+                    });
+                  })))
+              : null,
+            !people?.length
+              ? ui.Line("Nobody at the company has a sign-in yet.")
+              : h(ui.Stack, { gap: 2 },
+                  teams?.length ? h(ui.SectionTitle, { title: "People" }) : null,
+                  h(ui.ListGroup, null, ...people.map((person) => h(ui.SelectRow, { key: person.id, title: person.name,
+                    subtitle: person.name === person.email ? undefined : person.email,
+                    meta: !canWrite && person.level === 3 ? "Edit role (read only here)" : person.words,
+                    onOpen: () => openTab?.("company", { businessId, params: { person: person.id, view: "tools" } }) }))),
+                  ui.Line("Open someone to change what they can use."))));
   }
 
   const ACCESS = [
@@ -30878,7 +33292,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
     const managedInternal = toolsIsManagedInternal(connection);
     const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
-    const canWrite = toolsCanWrite(connection);
+    const canWrite = toolsCanWrite(connection, state.catalog);
+    const readOnlyNote = toolsReadOnlyExplanation(connection, state.catalog);
+    const facts = toolsConnectionFacts(connection, { catalog: state.catalog, canWrite, standing });
+    const hasToolCard = Boolean(toolsCardSummary(connection, { catalog: state.catalog }));
     const cleanupPending = toolsIsCleanupPending(connection);
     const disconnectedPause = toolsIsDisconnectedPause(connection);
     const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
@@ -30939,8 +33356,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           }) : null,
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
-        description: "Read only. Agents read just the folders chosen here, for the people let into each one. Opens Black 4 in your browser.",
-        trailing: permissions.manage ? small("Choose folders", () => openExternal(contextPlatformUrl(businessId, { folders })), { variant: "prominent" }) : undefined,
+        description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -30954,7 +33371,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             })) : null,
             h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
         : null,
-      effects && !folders ? h(EffectsPanel, { effects }) : null,
+      !folders && status !== "off" && !cleanupPending && !managedInternal && facts ? h(ui.Group, null,
+        h(ui.Row, { title: "Connected", description: facts.connected }),
+        h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
+        h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
+      !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, defaultOpen: false }) : null,
+      effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
@@ -30965,6 +33387,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: accessOptions.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = accessOptions.find((choice) => choice.id === id); if (!next) return; void store.setAccess(businessId, connection, { reads: next.reads, writes: canWrite ? next.writes : false }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`),
+        readOnlyNote && !folders ? ui.Caption(readOnlyNote) : null,
         canWrite && draftCap ? h(ui.Group, null,
           h(ui.SwitchRow, {
             label: "Create drafts without review",
@@ -31031,7 +33454,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
       folders || status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab, canWrite }),
       !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
@@ -31050,9 +33473,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal }) {
     const ads = card.tool === "ads", tone = card.status === "active" ? "good" : card.status === "attention" ? "attention" : "off";
     const connection = state.connections?.find((c) => c.id === card.connectionId) ?? null;
+    React.useEffect(() => { if (permissions.manage && !state.catalog && !state.catalogError) void store.loadCatalog(businessId); }, [businessId, permissions.manage, state.catalog, state.catalogError]);
+    const googleCard = toolsCatalogCard(connection, state.catalog);
     // While its sign-in is open, the card above is what to do next.
     const action = state.signIn?.googleTool === card.tool ? undefined : ads
-      ? card.status === "active" ? undefined : small("See how to link it", () => openExternal(toolsWebUrl(businessId, card.provider)), { variant: "prominent" })
+      ? card.status === "active" ? undefined : small("Check again", () => store.load(businessId, { manage: permissions.manage, force: true }), { variant: "prominent", disabled: !!state.busy || state.loading, loading: state.loading })
       : small(card.own ? "Sign in again" : card.status === "active" ? "Sign in instead" : "Sign in", () => connectGoogle(card),
           { variant: card.status === "active" ? "outline" : "prominent", disabled: !!state.busy, loading: state.busy === `google:${card.tool}` });
     return h(ui.Stack, { gap: 4 },
@@ -31066,6 +33491,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       card.chosen.length ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents use", subtitle: card.what }),
         h(ui.Group, null, ...card.chosen.map((item) => h(ui.Row, { key: item.id, title: item.name })))) : ui.Paragraph(card.what),
+      ads && card.status !== "active" ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "How to link Google Ads" }),
+        ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
+        ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
+        ui.Paragraph("3. Return here and press Check again.")) : null,
+      googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
         description: `${toolsAccessWords(connection.access)}, in all of this business's Google.`,
@@ -31078,6 +33509,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
+    const seenBusinessRef = React.useRef(businessId);
+    React.useEffect(() => {
+      if (seenBusinessRef.current === businessId) return;
+      seenBusinessRef.current = businessId;
+      setPlace(start());
+    }, [businessId]);
     // A tool can stop working while this is open, so it keeps looking.
     useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
     React.useEffect(() => {
@@ -31102,7 +33539,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return openExternal(contextPlatformUrl(businessId, { folders }));
+      if (folders) return chooseFolders(openTab, businessId);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
@@ -31191,13 +33628,7 @@ const NUMBERS_PER_READ = 20;
 /** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for.
  * Single orders and customers are for the people who run the business, as in the web app. */
 export function numbersPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
-  }
-  if (account?.kind === "staff") return { view: true, answer: true, dispute: true, records: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  const has = (permission) => workspaceCan(account, businessId, permission);
   return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
 }
 
@@ -31227,7 +33658,23 @@ export function numbersReads(metrics) {
 export const numbersBusy = (error) => error?.status === 429 || ["rate_limited", "too_many_requests"].includes(error?.serverCode ?? error?.code);
 /** Nothing is wrong with the number itself: Black 4 was busy, out of reach or took too long. */
 export const numbersAway = (error) => numbersBusy(error) || ["offline", "timeout", "retry"].includes(error?.code) || error?.status >= 500 || error?.serverCode === "warehouse_not_connected";
-const numbersProblem = (error) => (numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error));
+/** The data was reached and wouldn't count it: the definition or what's behind it has to change, so asking again doesn't help. */
+const numbersRefused = (error) => (error?.serverCode ?? error?.code) === "warehouse_request_refused";
+/** Why a number has no figure, in a person's words. `said`: what the data itself answered, for whoever fixes it. */
+export function numbersProblem(error, metric) {
+  if (!numbersRefused(error)) return { problem: numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error) };
+  const said = String(error?.message ?? "").replace(/^MDW request failed \(\d+\):\s*/, "").replace(/^validation:\s*/, "").replace(/^Warehouse query failed:\s*/, "").trim().slice(0, 1200);
+  return { problem: metric?.type === "external" ? "The connected warehouse this number comes from didn't let Black 4 read it." : "Black 4 can't count this number until its definition or its data is fixed.", ...(said ? { said } : {}) };
+}
+/** Whether an answer is for the number's own days instead of a period someone picked. */
+export const numbersOwnDays = (answer) => answer?.result?.metric?.queryable === false && !answer.result.window;
+/** Some numbers always cover their own days, whatever period is picked. Says which, in the definition's own words when they aren't known. */
+export function numbersOwnPeriod(window) {
+  const said = String(window ?? "").trim(), days = /^(?:trailing|last)[ _](\d+)[ _]days$/i.exec(said)?.[1], final = /^(\d+) final days/i.exec(said)?.[1];
+  if (days) return `Always the last ${days} days`;
+  if (final) return `Always the last ${final} days that are complete`;
+  return /^(current|now|latest\b.*)$/i.test(said) ? "Always the latest count" : "Always its own period";
+}
 
 /** Whether this is Black 4's last answer, with a newer one being counted. */
 export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
@@ -31236,7 +33683,7 @@ export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer) };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(numbersOwnDays(answer) ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.
@@ -31388,10 +33835,11 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), records: new Map(), run: null, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), own: new Set(), records: new Map(), run: null, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const metricOf = (s, key) => s.model?.metrics.find((metric) => metric.key === key);
   let calling = 0;
   const inLine = [];
   /** Every figure is asked for here, so quick changes of period can't pile up calls. `wanted`: whether anyone still waits for it. */
@@ -31416,7 +33864,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.own.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -31439,6 +33887,21 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     if (s.run?.done !== false && held.some((value) => value.soon != null && !value.reading && now() - value.soon >= NUMBERS_RETRY_MS)) await loadValues(businessId, { failed: "soon" });
   }
 
+  /** What some numbers come to over a period. One written as its own query may answer only for its own days: refused for
+   * this period it's asked for those, and from then on straight away. Only an answer that says it's for its own days
+   * counts: any other number asked without a period answers for 30 days, which nobody picked. */
+  async function figure(s, businessId, keys, window, wanted) {
+    const key = keys[0], picked = () => count({ businessId, name: key, ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, wanted);
+    const own = async () => { const answer = await count({ businessId, name: key }, wanted); if (numbersOwnDays(answer)) { s.own.add(key); return answer; } s.own.delete(key); return null; };
+    if (s.own.has(key)) return (await own()) ?? picked();
+    try { return await picked(); }
+    catch (error) {
+      const answer = numbersRefused(error) && keys.length === 1 && metricOf(s, key)?.type === "sql" ? await own() : null;
+      if (!answer) throw error;
+      return answer;
+    }
+  }
+
   /** Values for one period, a few reads at a time so each number shows as soon as it's known.
    * If a group is refused its numbers are read one by one: one broken definition never hides the rest.
    * Read again, a figure stays on screen until its newer one is known.
@@ -31459,7 +33922,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     emit();
     /** A group's total. True when Black 4 is still counting a newer one. */
     const total = async (keys) => {
-      const answer = await count({ businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, current);
+      const answer = await figure(s, businessId, keys, window, current);
       for (const [key, value] of numbersFrom(keys, answer)) {
         const last = held.get(key), same = last?.shaped && last.from === value.from && last.to === value.to;
         held.set(key, same ? { ...last, soon: undefined, ...value } : value);
@@ -31475,7 +33938,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
         const away = numbersAway(error);
         // Asking for each number alone can't help when it's Black 4 that is busy or out of reach.
         if (keys.length > 1 && !away) queue.push(...keys.map((key) => [key]));
-        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, problem: numbersProblem(error), ...(away ? { soon: now() } : {}) }); }
+        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, ...numbersProblem(error, metricOf(s, key)), ...(away ? { soon: now() } : {}) }); }
       }
     };
     const draw = async (keys) => { if (await shape(businessId, keys, held, current)) old.add(keys); };
@@ -31517,7 +33980,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     for (let turn = 0; turn <= NUMBERS_AGAIN && current(); turn += 1) {
       let answer;
       try { answer = await count({ businessId, name: metric.key, window, grain: "total", by: [by] }, current); }
-      catch (error) { if (!held.rows) done({ problem: numbersProblem(error) }); return; }
+      catch (error) { if (!held.rows) done(numbersProblem(error, metric)); return; }
       const rows = numbersParts(by, answer, metric);
       done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
       if (!rows || !numbersAgain(answer)) return;
@@ -31725,6 +34188,10 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       problem ? ui.Line(problem, { danger: true, role: "alert" }) : null);
   }
 
+  /** Why a figure couldn't be read. What the data itself said waits behind a click, for whoever fixes it. */
+  const Unread = ({ held, retry }) => h(ui.Stack, { gap: 2 }, h(ui.Failure, { message: held.problem, retry }),
+    held.said ? h(ui.Disclosure, { title: "What the data said" }, ui.Caption(held.said)) : null);
+
   /** What the number is made of, by whichever of its parts the person picks. */
   function Parts({ businessId, state, metric }) {
     const choices = numbersSplits(metric, state.model.objects), [by, setBy] = React.useState(choices[0]?.id ?? null);
@@ -31734,7 +34201,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     return h(ui.Stack, { gap: 3 },
       h(ui.Actions, null, ui.Strong("Split by"), choices.length > 1 ? h(ui.Pill, { label: "Split by", value: by, options: choices, onChange: setBy }) : ui.Strong(name.toLowerCase())),
       !held || held.reading ? h(ui.Skeleton, { layout: "list" })
-        : held.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.split(businessId, metric, by, { force: true }) })
+        : held.problem ? h(Unread, { held, retry: () => void store.split(businessId, metric, by, { force: true }) })
         : !held.rows.length ? ui.Caption("Nothing was counted in this period.")
         : h(ui.BarList, { key: `${by} ${state.window}`, label: `${numbersName(metric)} by ${name.toLowerCase()}`, items: held.rows }),
       held?.cut ? ui.Caption("There are more than Black 4 can list here, so some are missing.") : null);
@@ -31744,7 +34211,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const tile = (state, metric, open) => {
     const held = valueOf(state, metric), standing = numbersStanding(metric), read = held && !held.reading && typeof held.value === "number";
     return h(ui.StatTile, { key: metric.key, label: numbersName(metric), value: read ? numbersShort(held.value, metric) : shown(held, metric), quiet: !read, trend: held?.points,
-      change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
+      note: held?.own, change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
   };
 
   function List({ businessId, state, open, openTab }) {
@@ -31796,16 +34263,16 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
-    const quiet = [range ? `${range}.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
+    const quiet = [range ? `${range}.` : held?.own ? `${held.own}, whatever period you pick.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
       read && held.again ? "Checking for a newer count." : "",
-      known && held.shaped && !change ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
+      known && held.shaped && !change && !held.own ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
     const say = standing.tone === "good" ? "Someone at your business said this is how you count it." : standing.tone === "bad" ? metric.dispute_note || "Agents that look it up see this." : "Is this how your business counts it?";
     return h(ui.Stack, { gap: 4 },
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
-        held?.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
-        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
+        held?.problem ? h(Unread, { held, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
+        known && !held.own ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
         permissions.records ? h(rows.Things, { state, metric, open }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
@@ -31814,7 +34281,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
         permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
-        permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
+        permissions.answer && ready && !held?.own ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
         permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
       comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
@@ -31886,6 +34353,36 @@ const EXPLORER_WORDS = Object.freeze({ ga4: "GA4", gsc: "Search Console", seo: "
 function explorerTableName(d) { return String(d?.table || d?.name || ""); }
 /** Cleaned up and meant to be read, rather than as a tool sent it. */
 function explorerIsReady(d) { return EXPLORER_READY.has(String(d?.layer ?? "").toLowerCase()); }
+
+/** Find a dataset referenced by a legacy `/data/datasets/:layer/:name` bookmark. */
+function explorerFindDataset(datasets, { table = "", layer = "" } = {}) {
+  const wanted = String(table ?? "").trim().toLowerCase();
+  const wantedLayer = String(layer ?? "").trim().toLowerCase();
+  if (!wanted || !Array.isArray(datasets)) return null;
+  const rows = datasets.filter((d) => d && explorerTableName(d));
+  const qualified = wantedLayer ? `${wantedLayer}.${wanted}` : "";
+  const exactOf = (d) => {
+    const full = explorerTableName(d).toLowerCase();
+    const name = String(d.name ?? "").toLowerCase();
+    return full === wanted || name === wanted || (qualified && full === qualified);
+  };
+  const bareOf = (d) => explorerTableName(d).toLowerCase().replace(/^.*\./, "") === wanted;
+  if (wantedLayer) {
+    const inLayer = rows.filter((d) => String(d.layer ?? "").toLowerCase() === wantedLayer);
+    const layerExact = inLayer.filter(exactOf);
+    if (layerExact.length === 1) return layerExact[0];
+    if (layerExact.length > 1) return null;
+    const layerBare = inLayer.filter(bareOf);
+    if (layerBare.length === 1) return layerBare[0];
+    if (layerBare.length > 1) return null;
+    const qualifiedHits = rows.filter((d) => explorerTableName(d).toLowerCase() === qualified);
+    return qualifiedHits.length === 1 ? qualifiedHits[0] : null;
+  }
+  const exact = rows.filter(exactOf);
+  if (exact.length === 1) return exact[0];
+  const bare = rows.filter(bareOf);
+  return bare.length === 1 ? bare[0] : null;
+}
 
 /** The tool a table came from: `id` finds its logo, and one tool the warehouse names two ways is one `label`. */
 function explorerSource(d, sources = []) {
@@ -32108,7 +34605,7 @@ function explorerStore(call, { now } = {}) {
       if ((error?.serverCode ?? error?.code) === "warehouse_not_provisioned") {
         patch(businessId, { datasets: [], dataAccess: null, loading: false, error: null });
       } else {
-        patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+        patch(businessId, { loading: false, error: dataProblem(error) });
       }
     }
   }
@@ -32226,19 +34723,49 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [view, setView] = React.useState("ready");
+    const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
+    const initialMatch = initialTable && Array.isArray(state.datasets)
+      ? explorerFindDataset(state.datasets, { table: initialTable, layer: initialLayer })
+      : null;
+    const [view, setView] = React.useState(() => (initialMatch ? (explorerIsReady(initialMatch) ? "ready" : "tools") : "ready"));
     const [query, setQuery] = React.useState("");
-    const [selectedName, setSelectedName] = React.useState(null);
+    const [selectedName, setSelectedName] = React.useState(() => (initialMatch ? explorerTableName(initialMatch) : null));
     // Back from a table finds the list as it was left: the tools opened, and how far down.
     const kept = React.useRef({ open: {}, places: {} }).current;
+    const prevBusiness = React.useRef(businessId);
+    const applied = React.useRef(initialMatch ? targetKey : "");
 
     React.useEffect(() => {
-      setSelectedName(null);
+      if (prevBusiness.current !== businessId) {
+        prevBusiness.current = businessId;
+        setSelectedName(null);
+      }
       void store.load(businessId);
     }, [businessId]);
+
+    React.useEffect(() => {
+      if (!targetKey || applied.current === targetKey) return;
+      if (!Array.isArray(state.datasets) && !state.error) return;
+      applied.current = targetKey;
+      const hit = Array.isArray(state.datasets)
+        ? explorerFindDataset(state.datasets, { table: initialTable, layer: initialLayer })
+        : null;
+      if (hit) {
+        setView(explorerIsReady(hit) ? "ready" : "tools");
+        setSelectedName(explorerTableName(hit));
+      } else {
+        onTableMissing?.();
+      }
+    }, [targetKey, state.datasets, state.error, initialTable, initialLayer]);
+
+    const selectTable = (name) => {
+      applied.current = typeof name === "string" ? `${businessId}||${name}` : "";
+      setSelectedName(name);
+      onTableChange?.(typeof name === "string" ? name : null);
+    };
 
     const datasets = state.datasets ?? [], wanted = query.trim();
     const all = explorerGroups(datasets, sources), fromTools = datasets.length - all.ready.length;
@@ -32247,19 +34774,20 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const both = all.ready.length > 0 && fromTools > 0, side = both ? view : all.ready.length ? "ready" : "tools";
     const selected = typeof selectedName === "string" ? datasets.find((d) => explorerTableName(d) === selectedName) ?? null : null;
     const detail = selected ? state.details.get(selectedName) : null;
+    const waitingBookmark = Boolean(targetKey && applied.current !== targetKey && !Array.isArray(state.datasets) && !state.error);
 
-    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); setSelectedName(QUERY); } : undefined;
+    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
     const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
 
-    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => setSelectedName(null));
-    if (compact && selected) return table(() => setSelectedName(null));
+    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
+    if (compact && selected) return table(() => selectTable(null));
 
     const controls = h(ui.Stack, { gap: 3 },
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search your data, like orders or visits", value: query, onChange: setQuery }),
-        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null,
+        mayQuery ? small("Write a query", () => selectTable(QUERY)) : null,
         h(ui.IconButton, { label: "Refresh", glyph: "refresh", onClick: () => void store.load(businessId, { force: true }), disabled: state.loading })),
       both && !wanted ? h(ui.FilterPills, { label: "Which tables", value: side, onChange: setView,
         items: [{ value: "ready", label: `Ready to use (${all.ready.length})` }, { value: "tools", label: `Straight from your tools (${fromTools})` }] }) : null);
@@ -32272,7 +34800,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       quiet: d.row_count === 0,
       avatar: source && wanted ? mark(source) : undefined,
       selected: selectedName === explorerTableName(d),
-      onOpen: () => setSelectedName(explorerTableName(d)),
+      onOpen: () => selectTable(explorerTableName(d)),
     });
     const few = fromTools <= 12;
     const toolGroups = found.tools.map((group) => wanted || few
@@ -32280,7 +34808,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       : h(ui.Disclosure, { key: group.label, title: group.label, summary: toolsPlural(group.tables.length, "table", "tables"), defaultOpen: !!kept.open[group.label], onToggle: (open) => { kept.open[group.label] = open; } }, h(ui.ListGroup, null, ...group.tables.map((d) => rowOf(d)))));
     const readyList = found.ready.length ? h(ui.ListGroup, wanted && found.tools.length ? { label: "Ready to use", count: found.ready.length } : null, ...found.ready.map((d) => rowOf(d))) : null;
 
-    const listBody = state.loading && !state.datasets
+    const listBody = (state.loading || waitingBookmark) && !state.datasets
       ? h(ui.Skeleton, { layout: "list" })
       : state.error && !state.datasets
         ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
@@ -32302,7 +34830,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       listHeader: controls,
       list: listBody,
       showing: Boolean(selected) || (mayQuery && selectedName === QUERY),
-      detail: (narrow) => { const back = narrow ? () => setSelectedName(null) : undefined; return mayQuery && selectedName === QUERY ? queryPage(back) : selected ? table(back)
+      detail: (narrow) => { const back = narrow ? () => selectTable(null) : undefined; return mayQuery && selectedName === QUERY ? queryPage(back) : selected ? table(back)
         : h(ui.PanelBody, { narrow: true },
             h(ui.EmptyState, {
               glyph: "database",
@@ -32330,17 +34858,10 @@ const DATA_SNOWFLAKE_FIELDS = Object.freeze([
 ]);
 const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
 
-/** What this person may see and do with the business's data. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may see and do with the business's data, strictly from `screens[businessId].can`. */
 export function dataPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
-  }
-  if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
-  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
 }
 
 /** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. One that
@@ -32459,6 +34980,8 @@ export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace
 export function dataProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  // The server names a page of the website; in Buzz an agent switches it on.
+  if (code === "warehouse_reads_disabled") return "This business's data isn't switched on in Black 4 yet. Someone at Black 4 can ask their agent to switch it on.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }
 
@@ -32795,7 +35318,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
-      : explorer && params.section === "explorer" ? { section: "explorer" }
+      : explorer && params.section === "explorer"
+        ? { section: "explorer", ...(params.table ? { table: params.table } : {}), ...(params.layer ? { layer: params.layer } : {}) }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
@@ -32828,7 +35352,13 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
-        ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, sources: state.loading?.sources, compact }))
+        ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
+            businessId, copyText, sources: state.loading?.sources, compact,
+            initialTable: place.table ?? null,
+            initialLayer: place.layer ?? null,
+            onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),
+            onTableMissing: () => open({}),
+          }))
         : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
@@ -33054,7 +35584,9 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null,
     // What came of each question answered here, by its id, and the question about reading that is out.
-    answers: {}, reading: null };
+    answers: {}, reading: null,
+    // Last AI app connection check for a business (`{ businessId, loading, result, error }`).
+    connectionCheck: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
   /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
@@ -33135,8 +35667,40 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     } finally { signIn.checking = false; emit(); }
   }
 
+  let checkSeq = 0;
+  /** Checks whether an external AI app read this business's context in the last 30 minutes. */
+  async function checkConnection(businessId) {
+    if (!businessId) return null;
+    const seq = ++checkSeq;
+    const prev = state.connectionCheck?.businessId === businessId ? state.connectionCheck.result : null;
+    state.connectionCheck = { businessId, loading: true, result: prev, error: null };
+    emit();
+    try {
+      const data = await ask("get_agent_connection_status", { businessId });
+      if (seq !== checkSeq) return null;
+      if (!data || typeof data.connected !== "boolean") throw new Error("Black 4 couldn't check your AI app connection.");
+      const result = {
+        businessId: typeof data.businessId === "string" && data.businessId ? data.businessId : businessId,
+        email: typeof data.email === "string" ? data.email : "",
+        connected: data.connected === true,
+        hasUsedAgent: data.hasUsedAgent === true,
+        contextReadAt: typeof data.contextReadAt === "string" ? data.contextReadAt : null,
+        harness: typeof data.harness === "string" && data.harness.trim() ? data.harness.trim() : null,
+        checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : null,
+      };
+      state.connectionCheck = { businessId, loading: false, result, error: null };
+      emit();
+      return result;
+    } catch (error) {
+      if (seq !== checkSeq) return null;
+      state.connectionCheck = { businessId, loading: false, result: null, error: youProblem(error) };
+      emit();
+      return null;
+    }
+  }
+
   return {
-    state, load, lookFor, check,
+    state, load, lookFor, check, checkConnection,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */
@@ -33239,6 +35803,7 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
 // ---- Black 4 You: who you are here, the agents that act for you, and your own accounts ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
+/** `openSettings` is null outside Buzz, where there is no key to link. */
 function youTabScreens(React, store, { viewer = () => null, nameOf = () => null, openSettings = () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
@@ -33445,18 +36010,56 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 
+  /** Checks whether an external AI app recently read this business's context (`get_agent_connection_status`). */
+  function ConnectionCheck({ businessId, businessName, inSetup = false }) {
+    if (!businessId) return null;
+    const entry = store.state.connectionCheck?.businessId === businessId ? store.state.connectionCheck : null;
+    const loading = Boolean(entry?.loading);
+    const result = entry?.result ?? null;
+    const error = entry?.error ?? null;
+    const label = businessName || "this business";
+    const run = () => { void store.checkConnection(businessId); };
+    if (error) {
+      return h(ui.Failure, { message: error, retry: run, retryLabel: "Check again" });
+    }
+    if (result?.connected) {
+      const readWhen = result.contextReadAt ? reviewsTabFormatAge(result.contextReadAt) : null;
+      const detail = readWhen
+        ? `Business context read ${readWhen}${result.harness ? ` from ${result.harness}` : ""}.`
+        : result.harness ? `Connected from ${result.harness}.` : "Business context read recently.";
+      return h(ui.Callout, {
+        tone: "good",
+        title: `Connected${result.email ? ` as ${result.email}` : ""}${businessName ? ` · ${businessName}` : ""}`,
+        detail,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    if (result && !result.connected) {
+      return h(ui.Callout, {
+        tone: "attention",
+        title: `Waiting for your AI app to read ${label}`,
+        detail: inSetup
+          ? `Send the message above from your AI app with the same Black 4 sign-in, then check again.`
+          : `Open one of the apps above, send its starter message with the same Black 4 sign-in, then check again.`,
+        action: small(loading ? "Checking…" : "Check again", run, { loading, disabled: loading }),
+      });
+    }
+    return h(ui.Actions, null, small(loading ? "Checking…" : "Check my connection", run, { loading, disabled: loading }));
+  }
+
   const setupFace = (app) => h(ui.InitialTile, { label: app.name, size: 32 });
-  function Setups({ setups, open }) {
+  function Setups({ setups, open, businessId, businessName }) {
     if (!setups) return null;
     const row = (app) => h(ui.SelectRow, { key: app.id, avatar: setupFace(app), title: app.name, onOpen: () => open({ setup: app.id }) });
     const coding = setups.apps.filter((app) => app.developer);
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Use Black 4 in other AI apps", subtitle: "Ask about your work there too. It signs in as you." }),
       h(ui.ListGroup, null, ...setups.apps.filter((app) => !app.developer).map(row)),
-      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null);
+      coding.length ? h(ui.Disclosure, { title: "For developers" }, h(ui.ListGroup, null, ...coding.map(row))) : null,
+      h(ConnectionCheck, { businessId, businessName }));
   }
 
-  function SetupDetail({ app, setups, openExternal, copyText }) {
+  function SetupDetail({ app, setups, openExternal, copyText, businessId, businessName }) {
     const [copied, setCopied] = React.useState(null);
     const take = (text, id) => Promise.resolve(copyText?.(text)).then(() => setCopied(id)).catch(() => {});
     const copyable = (text, id, label, shown = ui.Pre(text)) => h(ui.Stack, { gap: 2 }, shown, copyText ? h(ui.Actions, null, small(copied === id ? "Copied" : label, () => { void take(text, id); })) : null);
@@ -33469,7 +36072,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => { void (filled ? Promise.resolve() : take(setups.address, "address")).then(() => openExternal(app.open.href)); } }, filled || !copyText ? app.open.label : `Copy address and ${app.open.label.replace(/^O/, "o")}`)),
         filled ? ui.Line(app.open.note) : null) : null,
       filled ? h(ui.Disclosure, { title: "Do it by hand" }, steps) : steps,
-      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage))),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage)),
+        h(ConnectionCheck, { businessId, businessName, inSetup: true })),
       app.notes.length ? h(ui.Disclosure, { title: "If something doesn't work" }, h(ui.Stack, { gap: 2 }, ...app.notes.map((note, at) => h(React.Fragment, { key: at }, ui.Line(note))))) : null);
   }
 
@@ -33517,7 +36121,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
   }
 
-  function Overview({ businessId, agents, keys, accounts, apps, asks, setups, open }) {
+  function Overview({ businessId, businessName, agents, keys, accounts, apps, asks, setups, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
     const brokenAccounts = accounts.filter((a) => a.status === "attention");
@@ -33579,9 +36183,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             meta: key.here ? h(ui.SignalPill, { tone: "good" }, "This Buzz") : undefined,
             onOpen: () => open({ key: key.id }) })))
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
-          keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
+          keys.some((key) => key.here) ? null : openSettings ? h(ui.Actions, null, small("Link my agents", openSettings)) : ui.Line("You link your agents in Buzz, on this same screen.")))),
       h(Accounts, { accounts, apps, open }),
-      h(Setups, { setups, open }));
+      h(Setups, { setups, open, businessId, businessName }));
   }
 
   function AgentDetail({ agent, app, open }) {
@@ -33646,6 +36250,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const setups = youSetups(state.profile), setup = place.setup ? setups?.apps.find((a) => a.id === place.setup) : null;
     const ofProfile = !!(place.account || place.app || place.setup || place.title), inside = !!(place.agent || place.key || ofProfile);
     const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    const businessName = business?.name || businesses.find((b) => (b.businessId ?? b.id) === businessId)?.name || null;
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
@@ -33653,12 +36258,12 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
           : place.title ? h(Titles, { titles: youTitles(state.profile), done: () => setPlace({}), onDraft: setDraft })
           : account ? h(AccountDetail, { key: account.provider, account, openExternal, copyText, onDraft: setDraft })
-          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText })
+          : setup ? h(SetupDetail, { key: setup.id, app: setup, setups, openExternal, copyText, businessId, businessName })
           : app ? h(AppDetail, { key: app.id, app })
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
           : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
-          : h(Overview, { businessId, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
+          : h(Overview, { businessId, businessName, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView, AskInChat };
 }
@@ -33750,7 +36355,7 @@ function installGoogleAsks(ctx, { useScope, storeFor, waker }) {
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "buzz", label: "Buzz" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -33821,7 +36426,7 @@ export function companyPeople(access, viewerEmail = null) {
       status: m.status,
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
     };
     const prevMemberships = prev ? prev.memberships.filter((entry) => entry.id !== m.id) : [];
     const isYou = Boolean((me && companyEmail(m.email) === me) || prev?.you);
@@ -33873,7 +36478,7 @@ export function companyPeople(access, viewerEmail = null) {
       roleName: companyRoleName(m.roleSlug),
       jobTitle: m.jobTitle?.trim() || null,
       ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
-      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
+      buildAgents: m.buildAgents === true,
       you,
       leaving,
       onlyAdmin: admins.length === 1 && admins[0].id === m.id,
@@ -33984,15 +36589,77 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
   return null;
 }
 
+/** Named teams this person belongs to, sorted by name. */
+export function companyPersonTeams(access, userId) {
+  if (!userId) return [];
+  const groups = Array.isArray(access?.toolAccess?.groups) ? access.toolAccess.groups : [];
+  return [...groups]
+    .filter((g) => g?.groupId && Array.isArray(g.members) && g.members.includes(userId))
+    .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+}
+
+/** Nameless selected-tool teams: active people with their own selected tool set, grouped by identical tool choice. */
+export function companyNamelessTeams(access, people = []) {
+  const tools = companyTools(access);
+  const savedPeople = Array.isArray(access?.toolAccess?.people) ? access.toolAccess.people : [];
+  if (!tools || !savedPeople.length) return [];
+  const byUser = new Map();
+  for (const p of Array.isArray(people) ? people : []) {
+    if (!p || p.leaving) continue;
+    for (const uid of Array.isArray(p.userIds) && p.userIds.length ? p.userIds : [p.userId]) {
+      if (uid && !byUser.has(uid)) byUser.set(uid, p);
+    }
+  }
+  const bySig = new Map();
+  for (const entry of savedPeople) {
+    if (!entry?.workosUserId || entry.all !== false) continue;
+    const person = byUser.get(entry.workosUserId);
+    if (!person) continue;
+    const selection = companyToolSelection(entry, tools);
+    if (!selection.allowed.length) continue;
+    const sig = JSON.stringify([
+      [...selection.allowed].sort(),
+      [...selection.readOnly].sort(),
+      [...selection.warehouseOnly].sort(),
+    ]);
+    const bucket = bySig.get(sig) ?? { key: sig, members: [], names: [], selection };
+    if (!bucket.members.includes(entry.workosUserId)) {
+      bucket.members.push(entry.workosUserId);
+      bucket.names.push(person.name || person.email || entry.workosUserId);
+    }
+    bySig.set(sig, bucket);
+  }
+  const labelFor = (names) => {
+    const sorted = [...names].sort((a, b) => a.localeCompare(b));
+    if (sorted.length === 1) return `Only ${sorted[0]}`;
+    if (sorted.length === 2) return `${sorted[0]} & ${sorted[1]}`;
+    return `${sorted[0]}, ${sorted[1]} & ${sorted.length - 2} more`;
+  };
+  return [...bySig.values()]
+    .map((bucket) => ({
+      key: bucket.key,
+      label: labelFor(bucket.names),
+      members: [...bucket.members].sort(),
+      selection: bucket.selection,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, agent, brand, item, group } = params;
-  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
+  const { section, view, person, invitation, request, agent, brand, item, group, team } = params;
+  if (section === "access") {
+    if (!manage) return { section: "roles" };
+    if (group) return { team: group };
+    if (view === "new-group") return { view: "new-team" };
+    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
+  }
+  if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "details") return { section };
   if (section === "roles" || !manage) return { section: "roles" };
-  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
+  return team ? { team } : view === "new-team" ? { view } : person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
 
 /** A failed call as one sentence a person can act on. */
@@ -34074,7 +36741,7 @@ export function companyValidPersonAccess(value, businessId, userId) {
   }
   if (!a.data || typeof a.data.known !== "boolean") return false;
   if (a.data.known) {
-    const validAreas = a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
+    const validAreas = a.data.areas === undefined || a.data.areas === "all" || (Array.isArray(a.data.areas) && a.data.areas.every((area) => typeof area === "string"));
     if (!validAreas || typeof a.data.records !== "boolean" || typeof a.data.why !== "string") return false;
   } else if (typeof a.data.why !== "string") {
     return false;
@@ -34098,7 +36765,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -34130,17 +36797,6 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     else s.bindingsError = null;
     emit();
     return { accessOk, stale: false, access: accessOk ? access.value : null };
-  }
-
-  /** Which data areas there are and who is limited to some. Read by the screen that changes them, and by a person's page to name the ones they're limited to. */
-  async function loadDataAccess(businessId, { force = false } = {}) {
-    const s = stateOf(businessId);
-    if (s.dataAccess && !force) return;
-    const read = ++s.readingData;
-    s.dataError = null; emit();
-    try { const value = await ask("get_data_access", { businessId }); if (read === s.readingData) s.dataAccess = value; }
-    catch (error) { if (read === s.readingData) s.dataError = companyProblem(error) || "Black 4 couldn't read data access. Try again."; }
-    emit();
   }
 
   /** What one person sees in Black 4 and why (`get_person_access`). Stale/mismatched answers are dropped; errors clear prior data. */
@@ -34190,7 +36846,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   }
 
   return {
-    stateOf, load, loadDataAccess, loadPersonAccess,
+    stateOf, load, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
@@ -34263,8 +36919,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       s.notice = { tone: "done", text: "Your Business Map access has changed." };
     }),
     setMoneyMapAccess: (businessId, person, moneyMapAccess) => change(businessId, `money-map:${person.id}`, async (s) => {
-      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess) ||
-          (moneyMapAccess === "edit" && person.role === "business-viewer")) throw new Error("This access change is unavailable.");
+      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess)) throw new Error("This access change is unavailable.");
       await ask("set_customer_role", { businessId, membershipId: person.id, moneyMapAccess });
       s.notice = { tone: "done", text: `Business Map access updated for ${person.name}.` };
     }),
@@ -34294,12 +36949,58 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
       s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
     }),
-    /** Tools go as the whole choice, data areas with them or alone, and never with a role: Platform Control takes them that way. */
-    setAccess: (businessId, person, { tools, dataAccess }) => change(businessId, `access:${person.id}`, async (s) => {
-      try { await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}), ...(dataAccess ? { dataAccess } : {}) }); }
-      finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
+    /** Tools go as the whole choice, never with a role: Platform Control takes them that way. */
+    setAccess: (businessId, person, { tools }) => change(businessId, `access:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}) });
       s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
+    /** Creates, updates or removes a team (set_access_group), optionally clearing converted direct grants, and refreshes people. */
+    saveTeam: async (businessId, input) => {
+      let created = false;
+      const clearFailed = [];
+      const result = await change(businessId, input.remove ? `remove-team:${input.groupId}` : `team:${input.groupId ?? "new"}`, async (s) => {
+        const args = { businessId };
+        if (input.groupId) args.groupId = input.groupId;
+        if (input.remove) {
+          args.remove = true;
+        } else {
+          if (input.name != null) args.name = String(input.name).trim();
+          if (typeof input.all === "boolean") args.all = input.all;
+          for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
+          if (Array.isArray(input.members)) args.members = input.members;
+          if (Array.isArray(input.labels)) args.labels = input.labels;
+        }
+        await ask("set_access_group", args);
+        if (!input.remove && !input.groupId) created = true;
+        const toClear = !input.remove && !input.groupId && Array.isArray(input.clearDirectMembers) ? input.clearDirectMembers : [];
+        if (toClear.length) {
+          const seen = new Set();
+          const targets = (s.access?.memberships ?? []).filter((m) =>
+            m?.id && m.workosUserId && toClear.includes(m.workosUserId)
+            && !companyIsAgentMembership(m)
+            && m.status !== "inactive" && m.status !== "removal_pending"
+            && !seen.has(m.id) && seen.add(m.id));
+          for (const member of targets) {
+            try {
+              await ask("set_customer_role", {
+                businessId,
+                membershipId: member.id,
+                tools: { all: false, allowed: [], readOnly: [], warehouseOnly: [] },
+              });
+            } catch (error) {
+              clearFailed.push({ label: member.name?.trim() || member.email || member.id, text: companyProblem(error) });
+            }
+          }
+        }
+        if (clearFailed.length) {
+          const who = clearFailed.map((f) => f.label).join(", ");
+          s.notice = { tone: "problem", text: `Team created, but couldn't clear direct tool grants for ${who}. Clear them from their Tools screen.` };
+        } else {
+          s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
+        }
+      });
+      return clearFailed.length ? { ...result, ok: false, created, clearFailed } : { ...result, created };
+    },
     async remove(businessId, person) {
       const rawTargets = Array.isArray(person.memberships) && person.memberships.length
         ? person.memberships.filter((m) => m?.id && m.status !== "inactive" && m.status !== "removal_pending")
@@ -34394,7 +37095,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   };
 }
 
-// ---- Black 4 Company: which tools and data one person, group or invitation gets ----
+// ---- Black 4 Company: which tools one person, team or invitation gets --------
 // Zero React, zero network. Platform Control checks every change; this keeps a choice
 // whole while it's edited, and says up front what it would refuse.
 
@@ -34447,6 +37148,64 @@ const companyLevelOf = (value, tool) => {
 /** Tools in a choice that go further than the Admin's own. A choice is saved whole, so Platform Control refuses it while one is there. */
 export const companyBeyondMine = (value, tools, mine) => !mine ? [] : (tools ?? []).filter((tool) => toolsLevel(value, tool.id) > mine(tool.id));
 
+/** Copies a named team's tools into a single agent-seat tool scope.
+ * Fails closed: drops reports-only (`warehouseOnly`) tools because agent tool caps cannot represent them,
+ * and caps or drops anything above the signed-in Admin's own levels (`mine`). */
+export function companyAgentTeamPreset(team, tools, mine = null) {
+  const known = Array.isArray(tools) ? tools : [];
+  const labelOf = (id) => known.find((t) => t.id === id)?.label ?? id;
+  const preset = companyToolSelection(team, known);
+  const skippedReportsOnly = [];
+  const cappedByMine = [];
+  if (preset.all) {
+    if (!mine) {
+      return { tools: { all: true, allowed: [], readOnly: [], warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+    }
+    const allowed = [];
+    const readOnly = [];
+    for (const tool of known) {
+      const myLevel = mine(tool.id);
+      const teamLevel = tool.provider === COMPANY_FINANCE ? 2 : 3;
+      if (myLevel === 1) {
+        skippedReportsOnly.push(tool.label);
+        continue;
+      }
+      if (myLevel < 2) {
+        cappedByMine.push(tool.label);
+        continue;
+      }
+      const level = Math.min(teamLevel, myLevel);
+      if (level < teamLevel) cappedByMine.push(tool.label);
+      allowed.push(tool.id);
+      if (level === 2) readOnly.push(tool.id);
+    }
+    return { tools: { all: false, allowed, readOnly, warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+  }
+  const warehouseSet = new Set(preset.warehouseOnly ?? []);
+  const readOnlySet = new Set(preset.readOnly ?? []);
+  const allowed = [];
+  const readOnly = [];
+  for (const id of preset.allowed ?? []) {
+    if (warehouseSet.has(id)) {
+      skippedReportsOnly.push(labelOf(id));
+      continue;
+    }
+    const tool = known.find((t) => t.id === id);
+    const teamLevel = readOnlySet.has(id) || tool?.provider === COMPANY_FINANCE ? 2 : 3;
+    const myLevel = mine ? mine(id) : 3;
+    if (myLevel < 2) {
+      if (myLevel === 1) skippedReportsOnly.push(labelOf(id));
+      else cappedByMine.push(labelOf(id));
+      continue;
+    }
+    const level = Math.min(teamLevel, myLevel);
+    if (level < teamLevel) cappedByMine.push(labelOf(id));
+    allowed.push(id);
+    if (level === 2) readOnly.push(id);
+  }
+  return { tools: { all: false, allowed, readOnly, warehouseOnly: [] }, skippedReportsOnly, cappedByMine };
+}
+
 /** What a person's groups already give them for one tool, in words, or null. */
 export function companyThroughGroups(groups, tool) {
   const giving = groups.map((group) => ({ name: group.name, level: toolsLevel(group, tool.id) })).filter((group) => group.level);
@@ -34455,27 +37214,7 @@ export function companyThroughGroups(groups, tool) {
   return `${COMPANY_LEVELS[level].label} through ${giving.map((group) => group.name).join(", ")}`;
 }
 
-/** A person's data areas: their own setting if they have one, and what they get without it. */
-export function companyPersonData(dataAccess, access, userId) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  const own = policies.find((p) => p?.subject?.kind === "person" && p.subject.workosUserId === userId)?.selection ?? null;
-  const groups = companyGroupsOf(access, userId).map((group) => accessGroupPolicy(dataAccess, group.groupId)).filter(Boolean);
-  const inherited = !groups.length ? accessCompanyPolicy(dataAccess) ?? { all: true, areas: [] }
-    : groups.some((group) => group.all) ? { all: true, areas: [] } : { all: false, areas: [...new Set(groups.flatMap((group) => group.areas ?? []))].sort() };
-  return { own, inherited, from: groups.length ? "groups" : "company" };
-}
-const COMPANY_UNSORTED = "other.unclassified", COMPANY_MARKETING = { "google-marketing": ["google_ads", "ga4", "gsc"], "meta-ads": ["meta_ads"], ahrefs: ["ahrefs"] };
-/** The areas worth asking about: those of a connected tool, any already chosen, and data nobody has sorted yet. */
-export function companyDataAreas(areas, tools, chosen = []) {
-  const providers = new Set((tools ?? []).map((tool) => tool.provider));
-  const marketing = new Set([...providers].flatMap((provider) => COMPANY_MARKETING[provider] ?? []).map((key) => `marketing.${key}`));
-  return (Array.isArray(areas) ? areas : []).filter((area) => providers.has(area.source) || marketing.has(area.id) || area.source === "other" || chosen.includes(area.id));
-}
-/** Picking areas starts from what they can read now, less unsorted data, and never with more than the Admin holds. */
-export const companyStartAreas = (selection, areas, mine) => (selection.all ? (areas ?? []).map((area) => area.id).filter((id) => id !== COMPANY_UNSORTED) : selection.areas ?? []).filter((id) => accessCanGrantArea(mine, id));
-const companySameData = (a, b) => (!a || !b) ? a === b : a.all === b.all && (a.all || [...(a.areas ?? [])].sort().join("\n") === [...(b.areas ?? [])].sort().join("\n"));
-
-// ---- Black 4 Company: choosing tools and data, the same way for a person, a group and an invitation ----
+// ---- Black 4 Company: choosing tools, the same way for a person, a team and an invitation ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
 /** Every tool or chosen ones, and how far each goes. `mine`: what the Admin holds (`companyMyLevels`); `groups`: what already comes another way. */
@@ -34496,60 +37235,40 @@ function companyToolPicker(React) {
           const opts = allowReports ? rawOpts : rawOpts.filter((o) => o.id !== "reports");
           return h(ui.Row, { key: tool.id, icon: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }), title: tool.label,
             description: (everything ? null : companyThroughGroups(groups, tool)) ?? undefined,
-            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "read" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
+            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "none" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
         })), allowReports ? ui.Line("Reports only means loaded data, never the live tool.") : null));
   };
 }
 
-/** One person's tools and data areas on their own screen, saved together. */
+/** One person's tools on their own screen. */
 function companyPersonAccess(React, store, { staff = false, viewerEmail = null } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Problem } = companyParts(React), ToolPicker = companyToolPicker(React);
 
-  function DataPicker({ person, data, tools, dataAccess, value, onChange, disabled }) {
-    const mine = dataAccess.ownAccess ?? { all: true, areas: [] };
-    const way = !value ? "inherit" : value.all ? "all" : "areas";
-    const shown = companyDataAreas(dataAccess.areas, tools, value?.areas);
-    const choose = (id) => onChange(id === "inherit" ? null : id === "all" ? { all: true, areas: [] } : { all: false, areas: companyStartAreas(value ?? data.inherited, dataAccess.areas, mine) });
-    const toggle = (id) => { if (!disabled && accessCanGrantArea(mine, id)) onChange({ all: false, areas: value.areas.includes(id) ? value.areas.filter((other) => other !== id) : [...value.areas, id] }); };
-    return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: person.you ? "Data you can read" : "Data they can read", subtitle: "Only from the tools above." }),
-      h(ui.ChoiceCards, { label: "Data they can read", value: way, disabled, onChange: choose, options: [
-        { id: "inherit", title: data.from === "groups" ? "What their groups get" : "Same as the company", description: accessDataSelectionWords(data.inherited, dataAccess.areas), disabled: !mine.all && way !== "inherit" },
-        { id: "areas", title: "Only the areas you pick", description: "Choose them below." },
-        { id: "all", title: "All data", description: mine.all ? "Including data nobody has sorted yet." : "Only someone who can read all data can choose this.", disabled: !mine.all && way !== "all" }] }),
-      way !== "areas" ? null : h(ui.Stack, { gap: 3 }, ...accessAreasBySource(shown).map((source) => h(ui.ListGroup, { key: source.source, label: source.label }, ...source.areas.map((area) => {
-        const can = accessCanGrantArea(mine, area.id);
-        return h(ui.SelectRow, { key: area.id, title: area.label, subtitle: can ? undefined : "You can't read this yourself", quiet: !can, picked: value.areas.includes(area.id), pickLabel: `Let them read ${area.label}`, onPick: () => toggle(area.id), onOpen: () => toggle(area.id) });
-      })))));
-  }
-
   return function PersonAccess({ businessId, state, person, open, onDraft }) {
-    const tools = companyTools(state.access), dataAccess = state.dataAccess;
-    const [toolDraft, setTools] = React.useState(null), [dataDraft, setData] = React.useState(undefined);
-    React.useEffect(() => { void store.loadDataAccess(businessId); }, [businessId]);
-    const saved = companyToolSelection(companyOwnTools(state.access, person.userId), tools), data = companyPersonData(dataAccess, state.access, person.userId);
-    const chosen = toolDraft ?? saved, area = dataDraft === undefined ? data.own : dataDraft;
-    const toolsChanged = !companySameTools(chosen, saved), dataChanged = !!dataAccess && !companySameData(area, data.own), changed = toolsChanged || dataChanged;
+    const tools = companyTools(state.access);
+    const [toolDraft, setTools] = React.useState(null);
+    const saved = companyToolSelection(companyOwnTools(state.access, person.userId), tools);
+    const chosen = toolDraft ?? saved;
+    const changed = !companySameTools(chosen, saved);
     React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
     const mine = companyMyLevels(state.access, viewerEmail, staff), groups = companyGroupsOf(state.access, person.userId);
     const beyond = saved.all ? (mine ? tools ?? [] : []) : companyBeyondMine(saved, tools, mine);
-    const paused = dataAccess?.enabled === false, busy = !!state.busy;
+    const busy = !!state.busy;
     const save = async () => {
-      const result = await store.setAccess(businessId, person, { ...(toolsChanged ? { tools: chosen } : {}), ...(dataChanged ? { dataAccess: area ?? { inherit: true } } : {}) });
+      const result = await store.setAccess(businessId, person, { tools: chosen });
       if (result.ok) open({ person: person.id }, { keepNotice: true });
     };
     if (!tools) return h(ui.Failure, { message: "Black 4 couldn't read your tools just now.", retry: () => store.load(businessId) });
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: h(ui.Avatar, { name: person.name, size: "compact" }), title: `${person.name}${person.you ? " (you)" : ""}`, description: [person.name === person.email ? null : person.email, person.roleName].filter(Boolean).join(" · ") })),
-      paused ? ui.Line("Black 4 has paused access changes for now. What's saved still applies.") : null,
       person.you && !staff ? ui.Line("If you take something away from yourself, only another Admin can give it back.") : null,
       beyond.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Tools they can use" }), ui.Line(`${person.name} can use tools you can't, so an Admin who has them needs to change this: ${saved.all ? "every connected tool" : beyond.map((tool) => tool.label).join(", ")}.`))
-        : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy || paused, mine, groups }),
-      state.dataError ? h(ui.Failure, { message: state.dataError, retry: () => store.loadDataAccess(businessId, { force: true }) })
-        : !dataAccess ? h(ui.Skeleton, { layout: "list" })
-        : h(DataPicker, { person, data, tools, dataAccess, value: area, onChange: setData, disabled: busy || paused }),
+        : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy, mine, groups }),
       h(Problem, { state }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || paused || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+        !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
+          ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, clearDirectMembers: [person.userId], backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
+          : null,
         small("Cancel", () => open({ person: person.id }), { variant: "ghost", disabled: busy })));
   };
 }
@@ -34609,28 +37328,36 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
     const pendingRequests = companyPending(state.requests);
+    const tools = companyTools(state.access);
+    const teams = accessGroupsList(state.access);
+    const namelessTeams = companyNamelessTeams(state.access, list.people);
+    const totalTeams = teams.length + namelessTeams.length;
     const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
+    const shownTeams = (filter === "all" || filter === "teams") ? teams.filter((t) => match(t.name, companyToolWords(t, tools))) : [];
+    const shownNameless = (filter === "all" || filter === "teams") ? namelessTeams.filter((t) => match(t.label, companyToolWords(t.selection, tools))) : [];
     const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
     const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
-    if (!list.people.length && !list.invited.length && !agents.length) {
+    if (!list.people.length && !list.invited.length && !agents.length && !teams.length) {
       return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
         h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
           action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
     }
-    const showFilters = list.people.length + list.invited.length + agents.length > 0;
+    const showFilters = list.people.length + list.invited.length + agents.length + totalTeams > 0;
     const filterItems = [
       { value: "all", label: "All" },
+      ...(totalTeams ? [{ value: "teams", label: `Teams (${totalTeams})` }] : []),
       { value: "admins", label: `Admins (${list.people.filter((p) => p.role === "business-admin").length})` },
       ...(list.invited.length ? [{ value: "invited", label: `Invited (${list.invited.length})` }] : []),
       ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
     ];
     return h(ui.Stack, { gap: 4 },
       // With only people here, the list's own count says it.
-      !wanted && pendingRequests.length + list.invited.length + agents.length ? h(ui.SignalSummary, {
+      !wanted && pendingRequests.length + list.invited.length + agents.length + totalTeams ? h(ui.SignalSummary, {
         label: "Company directory",
         items: [
           { tone: "attention", label: "Asked to join", count: pendingRequests.length },
           { tone: "good", label: "People", count: list.people.length },
+          { tone: "ready", label: "Teams", count: totalTeams },
           { tone: "moving", label: "Invited", count: list.invited.length },
           { tone: "ready", label: "Agents", count: agents.length },
         ],
@@ -34639,7 +37366,31 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
-      list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
+      list.people.length + list.invited.length + agents.length + totalTeams > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person, team or agent", value: query, onChange: setQuery }) : null,
+      (filter === "all" || filter === "teams") && (!wanted || shownTeams.length || shownNameless.length)
+        ? h(ui.Stack, { gap: 2 },
+            shownTeams.length || shownNameless.length
+              ? h(ui.ListGroup, { label: "Teams", count: shownTeams.length + shownNameless.length },
+                  ...shownTeams.map((t) => h(ui.SelectRow, {
+                    key: t.groupId,
+                    avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: t.name }),
+                    title: t.name,
+                    subtitle: `${toolsPlural((t.members ?? []).length, "person", "people")} · ${companyToolWords(t, tools)}`,
+                    onOpen: () => open({ team: t.groupId }),
+                  })),
+                  ...shownNameless.map((nt) => h(ui.SelectRow, {
+                    key: `nameless:${nt.key}`,
+                    avatar: h(ui.GlyphTile, { glyph: "people", label: nt.label }),
+                    title: nt.label,
+                    subtitle: companyToolWords(nt.selection, tools),
+                    meta: h(ui.Chip, { label: "Name this team" }),
+                    onOpen: () => open({ view: "new-team", prefill: { members: nt.members, tools: nt.selection, clearDirectMembers: nt.members } }),
+                  })))
+              : h(ui.Stack, { gap: 1 },
+                  h(ui.SectionTitle, { title: "Teams", subtitle: "Share tools and job labels across people." }),
+                  ui.Line("No named teams yet.")),
+            !wanted ? h(ui.Actions, null, small("New team", () => open({ view: "new-team" }))) : null)
+        : null,
       people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
         avatar: face(p.name),
         title: p.you ? `${p.name} (you)` : p.name,
@@ -34652,11 +37403,120 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
         avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
         title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-        meta: h(ui.Chip, { label: companyToolWords(a.tools, companyTools(state.access)), tone: a.tools?.all ? "blue" : undefined }),
+        chips: [{ label: companyToolWords(a.tools, tools), tone: a.tools?.all ? "blue" : undefined }],
         onOpen: () => open({ agent: a.agentKey }) }))) : null,
-      wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
-      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
+      wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
+  }
+
+  function TeamForm({ businessId, state, team, prefill = null, open, onDraft }) {
+    const nameId = React.useId();
+    const isNew = !team;
+    const tools = companyTools(state.access) ?? [];
+    const members = accessMembers(state.access);
+    const labels = Array.isArray(state.access?.toolAccess?.labels) ? state.access.toolAccess.labels : [];
+
+    const savedName = String(team?.name ?? "");
+    const savedTools = companyToolSelection(team ?? prefill?.tools ?? { all: false }, tools);
+    const savedMembers = Array.isArray(team?.members) ? team.members : Array.isArray(prefill?.members) ? prefill.members : [];
+    const savedLabels = Array.isArray(team?.labels) ? team.labels : [];
+
+    const [name, setName] = React.useState(savedName);
+    const [picked, setPicked] = React.useState(() => savedTools);
+    const mine = companyMyLevels(state.access, viewerEmail, staff);
+    const [pickedMembers, setPickedMembers] = React.useState(() => savedMembers);
+    const [pickedLabels, setPickedLabels] = React.useState(() => savedLabels);
+    const [confirmDelete, setConfirmDelete] = React.useState(false);
+
+    const busy = !!state.busy;
+    const problem = accessGroupProblem({ name });
+    const sameIds = (a, b) => [...new Set(a)].sort().join("\n") === [...new Set(b)].sort().join("\n");
+    const dirty = isNew
+      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length)
+      : Boolean(
+          name.trim() !== savedName.trim()
+          || !companySameTools(picked, savedTools)
+          || !sameIds(pickedMembers, savedMembers)
+          || (labels.length > 0 && !sameIds(pickedLabels, savedLabels)),
+        );
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+
+    const backTo = prefill?.backTo ?? {};
+    const toggleId = (list, setList, id) => {
+      if (busy) return;
+      setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
+    };
+
+    const save = async () => {
+      if (problem) return;
+      const clearDirectMembers = isNew && Array.isArray(prefill?.clearDirectMembers)
+        ? prefill.clearDirectMembers.filter((uid) => pickedMembers.includes(uid))
+        : [];
+      const res = await store.saveTeam(businessId, {
+        ...(team ? { groupId: team.groupId } : {}),
+        name: name.trim(),
+        ...picked,
+        members: pickedMembers,
+        ...(labels.length ? { labels: pickedLabels } : {}),
+        ...(clearDirectMembers.length ? { clearDirectMembers } : {}),
+      });
+      if (res.ok || res.created) open(backTo, { keepNotice: true });
+    };
+
+    const remove = async () => {
+      if (!team) return;
+      const res = await store.saveTeam(businessId, { groupId: team.groupId, remove: true });
+      if (res.ok) open({}, { keepNotice: true });
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      h(Problem, { state }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "Team name",
+          description: "For example Sales, Marketing, or Operations.",
+          controlId: nameId,
+          trailing: h(ui.Input, { id: nameId, "aria-label": "Team name", value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
+        })),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Members", subtitle: "People in this team inherit its tool access. Agent seats set their own scope." }),
+        members.length
+          ? h(ui.ListGroup, null, ...members.map((m) => h(ui.SelectRow, {
+              key: m.userId,
+              title: m.name,
+              subtitle: m.email !== m.name ? m.email : undefined,
+              picked: pickedMembers.includes(m.userId),
+              pickLabel: `Include ${m.name}`,
+              onPick: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+              onOpen: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+            })))
+          : ui.Line("No active company members yet.")),
+      h(ToolPicker, { title: "Tools this team can use", subtitle: "Added to whatever each person already has.", tools, value: picked, onChange: setPicked, disabled: busy, mine }),
+      labels.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Job labels", subtitle: "Reviews from jobs with these labels route to this team." }),
+            h(ui.ListGroup, null, ...labels.map((label) => h(ui.SelectRow, {
+              key: label.labelId,
+              title: label.name,
+              picked: pickedLabels.includes(label.labelId),
+              pickLabel: `Include ${label.name}`,
+              onPick: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+              onOpen: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+            }))))
+        : null,
+      problem ? ui.ErrorLine(problem) : null,
+      confirmDelete && team
+        ? h(ui.Notice, { title: `Remove ${team.name}?` },
+            h(ui.Stack, { gap: 2 },
+              ui.Line("Members keep their own role and direct tool grants, but lose access that came only from this team."),
+              h(ui.Actions, null,
+                small("Remove team", remove, { variant: "destructive", loading: state.busy === `remove-team:${team.groupId}`, disabled: busy }),
+                small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
+        : h(ui.Actions, null,
+            small(isNew ? "Create team" : "Save team", save, { variant: "prominent", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
+            small("Cancel", () => open(backTo), { variant: "ghost", disabled: busy }),
+            !isNew ? small("Remove team", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
   }
 
   function Invite({ businessId, state, list, request, open, onDraft }) {
@@ -34714,18 +37574,13 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const selectedSignIn = signIns.find((m) => m.userId === inspectUserId) ?? null;
     const editTargetId = selectedSignIn?.id ?? person.id;
     const canEditTools = !person.leaving && selectedSignIn?.status !== "removal_pending";
-    // The answer names data areas by id; their names come from the business's data settings, read only for someone who is limited to some.
-    const areaIds = access?.active && access.data.known && Array.isArray(access.data.areas) ? access.data.areas : [];
-    const areaLabels = new Map(Array.isArray(state.dataAccess?.areas) ? state.dataAccess.areas.filter((a) => a?.id && a.label).map((a) => [a.id, a.label]) : []);
-    const areaTitle = !areaIds.length ? "No data areas" : areaIds.every((id) => areaLabels.has(id)) ? areaIds.map((id) => areaLabels.get(id)).join(", ") : `${areaIds.length} data area${areaIds.length === 1 ? "" : "s"}`;
-    React.useEffect(() => { if (areaIds.length) void store.loadDataAccess(businessId); }, [businessId, areaIds.length > 0]);
 
     if (!inspectUserId || entry?.unsupported) return null;
 
     return h(ui.Stack, { gap: 3 },
       h(ui.SectionTitle, {
         title: person.you ? "What you see in Black 4" : "What they see in Black 4",
-        subtitle: "Every screen, tool and data area, and why.",
+        subtitle: "Every screen and tool, and why.",
       }),
       signIns.length > 1
         ? h(ui.SegmentedField, {
@@ -34780,12 +37635,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                   h(ui.SectionTitle, { title: "Data" }),
                   access.data.known
                     ? h(ui.Group, null, h(ui.Row, {
-                        title: access.data.areas === "all" ? "All data areas" : areaTitle,
+                        title: access.data.records ? "Records and totals" : "Totals only",
                         description: access.data.why,
                         trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
                       }))
                     : h(ui.Group, null, h(ui.Row, {
-                        title: "Data areas",
+                        title: "Data access",
                         description: access.data.why,
                         trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
                       }))),
@@ -34812,7 +37667,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                           trailing: h(ui.Chip, { label: "Unknown", tone: "amber" }),
                         }))),
                 h(ui.Actions, null,
-                  canEditTools ? small("Change tools and data", () => open({ person: editTargetId, view: "tools" })) : null,
+                  canEditTools ? small("Change tools", () => open({ person: editTargetId, view: "tools" })) : null,
                   small("Refresh", () => void store.loadPersonAccess(businessId, inspectUserId, { force: true }), { variant: "ghost", disabled: busy, loading: Boolean(entry?.loading) }))));
   }
 
@@ -34848,8 +37703,17 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       && removePick.memberIds.every((id, idx) => id === activeRemoveIds[idx]),
     );
     const tools = companyMemberTools(state.access, inspected.userId);
+    const knownTools = companyTools(state.access);
+    const personTeams = companyPersonTeams(state.access, inspected.userId);
+    const ownSelection = companyOwnTools(state.access, inspected.userId);
+    const ownPicked = companyToolSelection(ownSelection, knownTools);
+    const canNameOwnTeam = ownPicked.all === false && ownPicked.allowed.length > 0 && Boolean(inspected.userId);
     const personAccessEntry = inspectUserId ? (state.personAccess?.get(inspectUserId) ?? null) : null;
     const showLegacyTools = !inspected.leaving && (!inspectUserId || Boolean(personAccessEntry?.unsupported));
+    // What Black 4 says may be changed for them. Until it answers, nothing here guesses from their role: Black 4 decides on every save.
+    const allowed = personAccessEntry?.data?.access?.active ? personAccessEntry.data.access : null;
+    const mapChange = allowed?.businessMap.known ? allowed.businessMap.change : null;
+    const buildingIsFixed = allowed?.agents.change === false;
     React.useEffect(() => {
       setRolePick(null);
       setRemovePick(null);
@@ -34920,21 +37784,37 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       inspected.leaving ? null : h(ui.Group, null,
         inspected.moneyMapAccess ? h(ui.Row, { title: "Business Map", description: inspectableSignIns.length > 1 ? `Access for ${inspected.email} at this business only.` : "Access for this business only.",
           trailing: h(ui.Native, { label: "Business Map access", value: inspected.moneyMapAccess, disabled: busy || !inspected.editable || !!next,
-            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: inspected.role === "business-viewer" }],
+            options: [["off", "Off"], ["view", "View"], ["edit", "Edit"]].map(([id, label]) => ({ id, label, unavailable: mapChange ? mapChange[id] !== id : false })),
             onChange: value => { void store.setMoneyMapAccess(businessId, inspected, value); } }) }) : null,
         h(ui.SwitchRow, {
           label: "Can build cloud agents",
-          description: inspected.role === "business-admin"
-            ? "Admins can always set up cloud agents. Anyone can make a local agent on their own computer."
-            : "Lets them create their own cloud agent in Buzz. Anyone can make a local agent on their own computer.",
-          checked: inspected.role === "business-admin" || !!inspected.buildAgents,
-          disabled: busy || !inspected.editable || inspected.role === "business-admin",
+          description: `${buildingIsFixed ? allowed.agents.why : "Lets them create their own cloud agent in Buzz."} Anyone can make a local agent on their own computer.`,
+          checked: inspected.buildAgents,
+          disabled: busy || !inspected.editable || buildingIsFixed,
           onCheckedChange: (checked) => { void store.setBuildAgents(businessId, inspected, checked); },
         })),
       !showLegacyTools ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
-        h(ui.Actions, null, small("Change tools and data", () => open({ person: inspected.id, view: "tools" })))),
+        h(ui.Actions, null, small("Change tools", () => open({ person: inspected.id, view: "tools" })))),
+      inspected.leaving || (!personTeams.length && !canNameOwnTeam) ? null : h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Teams", subtitle: person.you ? "Teams that grant you tool access." : "Teams that grant them tool access." }),
+        personTeams.length
+          ? h(ui.ListGroup, null, ...personTeams.map((team) => h(ui.SelectRow, {
+              key: team.groupId,
+              avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: team.name }),
+              title: team.name,
+              subtitle: companyToolWords(team, knownTools),
+              meta: h(ui.Chip, { label: "Manage" }),
+              onOpen: () => open({ team: team.groupId }),
+            })))
+          : null,
+        canNameOwnTeam
+          ? h(ui.Actions, null, small("Name this team", () => open({
+              view: "new-team",
+              prefill: { members: [inspected.userId], tools: ownPicked, clearDirectMembers: [inspected.userId], backTo: { person: person.id } },
+            }), { disabled: busy }))
+          : null),
       next || removing ? null : h(Problem, { state }),
       !person.editable || person.onlyAdmin ? null : removing
         ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${removeTargetText} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
@@ -34966,17 +37846,29 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
 
   function AgentDetail({ businessId, state, agent, open, onDraft }) {
     const tools = companyTools(state.access);
+    const teams = accessGroupsList(state.access);
     const saved = companyToolSelection(agent.tools, tools);
     const [toolDraft, setTools] = React.useState(null);
+    const [presetNote, setPresetNote] = React.useState(null);
     const [removing, setRemoving] = React.useState(false);
     const chosen = toolDraft ?? saved;
     const changed = !companySameTools(chosen, saved);
     const busy = !!state.busy;
     const mine = companyMyLevels(state.access, viewerEmail, staff);
     React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    const applyTeamPreset = (teamId) => {
+      const team = teams.find((t) => t.groupId === teamId);
+      if (!team) return;
+      const { tools: normalized, skippedReportsOnly, cappedByMine } = companyAgentTeamPreset(team, tools, mine);
+      const notes = [];
+      if (skippedReportsOnly.length) notes.push(`Reports-only tools aren't copied to agent seats (${skippedReportsOnly.join(", ")} skipped).`);
+      if (cappedByMine.length) notes.push(`Some tools were capped to your own access (${cappedByMine.join(", ")}).`);
+      setPresetNote(notes.length ? notes.join(" ") : null);
+      setTools(normalized);
+    };
     const save = async () => {
       const result = await store.setAgentTools(businessId, agent, chosen);
-      if (result.ok) setTools(null);
+      if (result.ok) { setPresetNote(null); setTools(null); }
     };
     const removeSeat = async () => {
       const result = await store.unseatAgent(businessId, agent);
@@ -34989,11 +37881,27 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         status: h(ui.SignalPill, { tone: agent.inEffect ? "ready" : "off" }, agent.worksFor === "team" ? "Team seat" : "Person agent"),
         detail: [agent.worksFor === "team" ? "Dedicated team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
       }),
-      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
+      teams.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.Group, null, h(ui.Row, {
+              title: "Copy a team's tools",
+              description: "An agent holds one tool scope. Pick a team to apply its tools here.",
+              trailing: h(ui.Pill, {
+                label: "Copy a team's tools",
+                value: "",
+                placeholder: "Choose a team",
+                disabled: busy,
+                options: teams.map((t) => ({ id: t.groupId, label: t.name })),
+                onChange: applyTeamPreset,
+              }),
+            })),
+            presetNote ? ui.Line(presetNote) : null)
+        : null,
+      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: (next) => { setPresetNote(null); setTools(next); }, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
         h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
-        small("Cancel", () => setTools(null), { variant: "ghost", disabled: busy })) : null,
+        small("Cancel", () => { setPresetNote(null); setTools(null); }, { variant: "ghost", disabled: busy })) : null,
       agent.seated ? (removing
         ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
             loading: state.busy === `unseat:${agent.agentKey}`, onYes: removeSeat, onNo: () => { store.dismiss(businessId); setRemoving(false); } })
@@ -35038,6 +37946,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const shared = { businessId, state, list, open, openExternal };
     const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
     if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
+    if (place.view === "new-team") return h(TeamForm, { key: "new-team", businessId, state, team: null, prefill: place.prefill ?? null, open, onDraft });
+    if (place.team) {
+      const team = accessGroupsList(state.access).find((g) => g.groupId === place.team);
+      return team ? h(TeamForm, { key: team.groupId, businessId, state, team, open, onDraft }) : gone("This team no longer exists");
+    }
     if (place.request) {
       const request = companyPending(state.requests).find((r) => r.id === place.request);
       return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
@@ -35067,7 +37980,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
+    const [place, setPlace] = React.useState(() => {
+      const initial = companyPlace(params, manage);
+      return initial.section && initial.section !== "roles" && !parts[initial.section]
+        ? (manage ? {} : { section: "roles" })
+        : initial;
+    });
     const [draft, setDraft] = React.useState(false);
     const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
@@ -35078,8 +37996,16 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       return () => registerCommands(null);
     }, [registerCommands, place, draft]);
     const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
-    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent
-      ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
+      ? {
+          title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
+          ...(place.person && place.view === "tools"
+            ? { back: "Person", to: { person: place.person } }
+            : place.view === "new-team" && place.prefill?.backTo
+              ? { back: "Back", to: place.prefill.backTo }
+              : { back: "People", to: {} }),
+        }
+      : null;
     const ready = !!state.access?.binding, notice = state.notice;
     const email = companyEmail(viewerEmail);
     const myAccess = staff && manage && email && !state.error && !inside && section === "people"
@@ -35109,9 +38035,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   return { CompanyView };
 }
 
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone -------
+// ---- Black 4 Company Access: teams, audit log & timezone --------------------
 // Zero React, zero network. Platform Control enforces exact admin permissions
-// on every call; this model formats groups, data area policies and log entries.
+// on every call; this model formats teams, log entries and exports.
 
 const ACCESS_COMMON_TIMEZONES = Object.freeze([
   { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
@@ -35150,49 +38076,6 @@ function accessMembers(access) {
     }
   }
   return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name) || a.userId.localeCompare(b.userId));
-}
-
-/** Group data areas by sourceLabel for readable checklists. */
-function accessAreasBySource(areas) {
-  const bySource = new Map();
-  for (const area of Array.isArray(areas) ? areas : []) {
-    if (!area?.id) continue;
-    const key = area.source || "other";
-    if (!bySource.has(key)) bySource.set(key, { source: key, label: area.sourceLabel || key, areas: [] });
-    bySource.get(key).areas.push(area);
-  }
-  return [...bySource.values()];
-}
-
-/** Find the company default policy (or null when unconfigured). */
-function accessCompanyPolicy(dataAccess) {
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "company")?.selection ?? null;
-}
-
-/** Find a group's explicit data-access policy (or null when inheriting company default). */
-function accessGroupPolicy(dataAccess, groupId) {
-  if (!groupId) return null;
-  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
-  return policies.find((p) => p?.subject?.kind === "group" && p.subject.groupId === groupId)?.selection ?? null;
-}
-
-/** Plain-language summary of a data-access selection. */
-function accessDataSelectionWords(selection, areas) {
-  if (!selection) return "Inherits company default";
-  if (selection.all) return "All data areas";
-  const ids = Array.isArray(selection.areas) ? selection.areas : [];
-  if (!ids.length) return "No data areas";
-  const labels = new Map((Array.isArray(areas) ? areas : []).map((a) => [a.id, a.label]));
-  const names = ids.map((id) => labels.get(id) || id);
-  if (names.length <= 3) return names.join(", ");
-  return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
-}
-
-/** Whether the signed-in admin can grant a given data area based on ownAccess. */
-function accessCanGrantArea(ownAccess, areaId) {
-  if (!ownAccess || ownAccess.all) return true;
-  return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
 }
 
 const ACCESS_REFUSAL_CODE = /read_only|readonly|forbidden|denied|not_allowed|not_permitted|unauthori[sz]ed|refused|no_access|requires_approval|review_required/i;
@@ -35315,11 +38198,11 @@ function accessFormatExport(record, format = "json") {
   return { text: JSON.stringify(record, null, 2), mime: "application/json;charset=utf-8", ext: "json", filename: `${slug}-record.json` };
 }
 
-/** Validate a group draft before saving. Returns error string or "". */
+/** Validate a team draft before saving. Returns error string or "". */
 function accessGroupProblem({ name } = {}) {
   const trimmed = String(name ?? "").trim();
-  if (!trimmed) return "Give the group a name, like Sales or Finance.";
-  if (trimmed.length > 80) return "Keep the group name under 80 characters.";
+  if (!trimmed) return "Give the team a name, like Sales or Finance.";
+  if (trimmed.length > 80) return "Keep the team name under 80 characters.";
   return "";
 }
 
@@ -35331,7 +38214,7 @@ function accessTimezoneProblem(tz) {
   return "";
 }
 
-// ---- Black 4 Company Access: reactive store for groups, data areas & log ----
+// ---- Black 4 Company Access: reactive store for teams, audit log & timezone --
 // Uses Core's scoped workspaceCall (`call(name, args)`).
 
 function companyAccessStore(call, { companyStore = null, now } = {}) {
@@ -35350,8 +38233,6 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       businesses.set(businessId, {
         access: null,
         accessError: null,
-        dataAccess: null,
-        dataAccessError: null,
         log: [],
         logNextBefore: null,
         logPerson: "",
@@ -35374,21 +38255,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
   async function load(businessId, { force = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
-    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError && age.current(businessId)) return;
+    if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
     s.accessError = null;
-    s.dataAccessError = null;
     emit();
-    const [accRes, dataRes] = await Promise.allSettled([
-      ask("list_customer_access", { businessId }),
-      ask("get_data_access", { businessId }),
-    ]);
-    if (read !== s.reading) return;
-    if (accRes.status === "fulfilled" && dataRes.status === "fulfilled") age.seen(businessId);
-    if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
-    else s.accessError = errText(accRes.reason);
-    if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }
-    else s.dataAccessError = errText(dataRes.reason);
+    try {
+      const value = await ask("list_customer_access", { businessId });
+      if (read !== s.reading) return;
+      s.access = value;
+      s.accessError = null;
+      age.seen(businessId);
+    } catch (err) {
+      if (read !== s.reading) return;
+      s.accessError = errText(err);
+    }
     emit();
   }
 
@@ -35439,31 +38319,11 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
         if (Array.isArray(input.members)) args.members = input.members;
         if (Array.isArray(input.labels)) args.labels = input.labels;
-        if (input.dataAccess) args.dataAccess = input.dataAccess;
       }
       await ask("set_access_group", args);
       await load(businessId, { force: true });
       if (companyStore?.load) void companyStore.load(businessId, { force: true }).catch(() => {});
-      s.notice = { tone: "done", text: input.remove ? "Group removed." : input.groupId ? "Group updated." : "Group created." };
-      return { ok: true };
-    } catch (err) {
-      s.notice = { tone: "problem", text: errText(err) };
-      return { ok: false };
-    } finally {
-      s.busy = null;
-      emit();
-    }
-  }
-
-  async function saveDefaultDataAccess(businessId, dataAccess) {
-    const s = stateOf(businessId);
-    s.busy = "data-default";
-    s.notice = null;
-    emit();
-    try {
-      await ask("set_data_access_default", { businessId, dataAccess });
-      await load(businessId, { force: true });
-      s.notice = { tone: "done", text: "Saved default data access." };
+      s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
       return { ok: true };
     } catch (err) {
       s.notice = { tone: "problem", text: errText(err) };
@@ -35530,224 +38390,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     load,
     loadLog,
     saveGroup,
-    saveDefaultDataAccess,
     saveTimezone,
     runExport,
     dismiss,
   };
 }
 
-// ---- Black 4 Company Access: groups, data areas, audit log & timezone UI ----
+// ---- Black 4 Company Access: teams, audit log & timezone UI ----------------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function companyAccessScreens(React, store, { manage = false, canTimezone = false, staff = false, viewerEmail = null } = {}) {
+function companyAccessScreens(React, store, { manage = false, canTimezone = false } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const ToolPicker = companyToolPicker(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-
-  function GroupForm({ businessId, state, group, open, onDraft }) {
-    const isNew = !group;
-    const tools = companyTools(state.access) ?? [];
-    const members = accessMembers(state.access);
-    const labels = Array.isArray(state.access?.toolAccess?.labels) ? state.access.toolAccess.labels : [];
-    const dataAccess = state.dataAccess;
-    const initialPolicy = group ? accessGroupPolicy(dataAccess, group.groupId) : null;
-
-    const [name, setName] = React.useState(group?.name ?? "");
-    const [picked, setPicked] = React.useState(() => companyToolSelection(group ?? { all: false }, tools));
-    const mine = companyMyLevels(state.access, viewerEmail, staff);
-    const [pickedMembers, setPickedMembers] = React.useState(Array.isArray(group?.members) ? group.members : []);
-    const [pickedLabels, setPickedLabels] = React.useState(Array.isArray(group?.labels) ? group.labels : []);
-    const [dataMode, setDataMode] = React.useState(initialPolicy ? (initialPolicy.all ? "all" : "areas") : "inherit");
-    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(initialPolicy?.areas) ? initialPolicy.areas : []);
-    const [confirmDelete, setConfirmDelete] = React.useState(false);
-
-    const busy = !!state.busy;
-    const problem = accessGroupProblem({ name });
-    const dirty = isNew
-      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length)
-      : true;
-    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
-
-    const toggleId = (list, setList, id) => {
-      if (busy) return;
-      setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
-    };
-
-    const save = async () => {
-      if (problem) return;
-      const chosen = dataMode === "inherit" ? null : dataMode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
-      // Sent only when it changed: an Admin limited to some data may still rename a group they couldn't reset.
-      const dataChange = dataAccess?.enabled && !companySameData(chosen, initialPolicy) ? chosen ?? { inherit: true } : undefined;
-      const res = await store.saveGroup(businessId, {
-        ...(group ? { groupId: group.groupId } : {}),
-        name: name.trim(),
-        ...picked,
-        members: pickedMembers,
-        ...(labels.length ? { labels: pickedLabels } : {}),
-        ...(dataChange ? { dataAccess: dataChange } : {}),
-      });
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
-    };
-
-    const remove = async () => {
-      if (!group) return;
-      const res = await store.saveGroup(businessId, { groupId: group.groupId, remove: true });
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
-    };
-
-    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
-    const areaGroups = accessAreasBySource(dataAccess?.areas);
-
-    return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
-      h(ui.Group, null,
-        h(ui.Row, {
-          title: "Group name",
-          description: "For example Sales, Marketing, or Operations.",
-          trailing: h(ui.Input, { value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
-        })),
-
-      // Members
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Members", subtitle: "People in this group inherit its tool and data access." }),
-        members.length
-          ? h(ui.ListGroup, null, ...members.map((m) => h(ui.SelectRow, {
-              key: m.userId,
-              title: m.name,
-              subtitle: m.email !== m.name ? m.email : undefined,
-              picked: pickedMembers.includes(m.userId),
-              pickLabel: `Include ${m.name}`,
-              onPick: () => toggleId(pickedMembers, setPickedMembers, m.userId),
-              onOpen: () => toggleId(pickedMembers, setPickedMembers, m.userId),
-            })))
-          : ui.Line("No active company members yet.")),
-
-      // Connected tools
-      h(ToolPicker, { title: "Tools this group can use", subtitle: "Added to whatever each person already has.", tools, value: picked, onChange: setPicked, disabled: busy, mine }),
-
-      // Job labels (when present)
-      labels.length
-        ? h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Job labels", subtitle: "Reviews from jobs with these labels route to this group." }),
-            h(ui.ListGroup, null, ...labels.map((label) => h(ui.SelectRow, {
-              key: label.labelId,
-              title: label.name,
-              picked: pickedLabels.includes(label.labelId),
-              pickLabel: `Include ${label.name}`,
-              onPick: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
-              onOpen: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
-            }))))
-        : null,
-
-      // Group data access (when enabled)
-      dataAccess?.enabled
-        ? h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Data areas", subtitle: "Narrow which data areas this group's members and agents can read." }),
-            h(ui.ChoiceCards, {
-              label: "Group data areas",
-              value: dataMode,
-              disabled: busy,
-              onChange: setDataMode,
-              options: [
-                { id: "inherit", title: "Company default", description: "Follow the company's default data areas." },
-                ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Read every classified and unclassified area." }] : []),
-                { id: "areas", title: "Selected areas only", description: "Pick the specific areas this group can read." },
-              ],
-            }),
-            dataMode === "areas"
-              ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
-                  ...src.areas.map((area) => {
-                    const allowedArea = accessCanGrantArea(ownAccess, area.id);
-                    return h(ui.SelectRow, {
-                      key: area.id,
-                      title: area.label,
-                      subtitle: allowedArea ? undefined : "Not in your own data access",
-                      quiet: !allowedArea,
-                      picked: pickedAreas.includes(area.id),
-                      pickLabel: `Allow ${area.label}`,
-                      onPick: () => { if (allowedArea) toggleId(pickedAreas, setPickedAreas, area.id); },
-                      onOpen: () => { if (allowedArea) toggleId(pickedAreas, setPickedAreas, area.id); },
-                    });
-                  }))))
-              : null)
-        : null,
-
-      problem ? ui.ErrorLine(problem) : null,
-
-      confirmDelete && group
-        ? h(ui.Notice, { title: `Remove ${group.name}?` },
-            h(ui.Stack, { gap: 2 },
-              ui.Line("Members keep their own role and direct tool grants, but lose access that came only from this group."),
-              h(ui.Actions, null,
-                small("Remove group", remove, { variant: "destructive", loading: state.busy === `remove:${group.groupId}`, disabled: busy }),
-                small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
-        : h(ui.Actions, null,
-            small(isNew ? "Create group" : "Save group", save, { variant: "prominent", loading: state.busy === `group:${group?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
-            small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy }),
-            !isNew ? small("Remove group", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
-  }
-
-  function DataDefaultForm({ businessId, state, open, onDraft }) {
-    const dataAccess = state.dataAccess;
-    const current = accessCompanyPolicy(dataAccess);
-    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
-    const [mode, setMode] = React.useState(!current || current.all ? "all" : "areas");
-    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(current?.areas) ? current.areas : []);
-    const busy = !!state.busy;
-
-    React.useEffect(() => { onDraft(true); return () => onDraft(false); }, []);
-
-    const toggleArea = (id) => {
-      if (busy || !accessCanGrantArea(ownAccess, id)) return;
-      setPickedAreas(pickedAreas.includes(id) ? pickedAreas.filter((a) => a !== id) : [...pickedAreas, id]);
-    };
-
-    const save = async () => {
-      const selection = mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
-      const res = await store.saveDefaultDataAccess(businessId, selection);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
-    };
-
-    const areaGroups = accessAreasBySource(dataAccess?.areas);
-    return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
-      h(ui.SectionTitle, {
-        title: "Company default data access",
-        subtitle: "Applies to people who have no explicit group or person data policy.",
-      }),
-      h(ui.ChoiceCards, {
-        label: "Default data access",
-        value: mode,
-        disabled: busy,
-        onChange: setMode,
-        options: [
-          ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Everyone with tool access reads all areas by default." }] : []),
-          { id: "areas", title: "Selected areas only", description: "Restrict default reads to specific areas." },
-        ],
-      }),
-      mode === "areas"
-        ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
-            ...src.areas.map((area) => {
-              const allowed = accessCanGrantArea(ownAccess, area.id);
-              return h(ui.SelectRow, {
-                key: area.id,
-                title: area.label,
-                subtitle: allowed ? undefined : "Not in your own data access",
-                quiet: !allowed,
-                picked: pickedAreas.includes(area.id),
-                pickLabel: `Allow ${area.label}`,
-                onPick: () => toggleArea(area.id),
-                onOpen: () => toggleArea(area.id),
-              });
-            }))))
-        : null,
-      h(ui.Actions, null,
-        small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
-        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
-  }
 
   function AccessLogView({ businessId, state }) {
     const [outcomeFilter, setOutcomeFilter] = React.useState("all");
@@ -35827,6 +38483,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function ExportView({ businessId, state, copyText, openExternal }) {
+    const fromId = React.useId();
+    const toId = React.useId();
     const [from, setFrom] = React.useState("");
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
@@ -35852,12 +38510,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, {
           title: "From date",
           description: "Optional start date (YYYY-MM-DD) for runs and Reviews.",
-          trailing: h(ui.Input, { value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
+          controlId: fromId,
+          trailing: h(ui.Input, { id: fromId, "aria-label": "From date", value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
         }),
         h(ui.Row, {
           title: "To date",
           description: "Optional end date (YYYY-MM-DD).",
-          trailing: h(ui.Input, { value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
+          controlId: toId,
+          trailing: h(ui.Input, { id: toId, "aria-label": "To date", value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
         })),
       h(ui.SegmentedField, {
         label: "Format",
@@ -35888,6 +38548,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function TimezoneView({ businessId, state, open }) {
+    const zoneId = React.useId();
     const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
     const busy = state.busy === "timezone";
     const problem = accessTimezoneProblem(zone);
@@ -35919,7 +38580,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         h(ui.Row, {
           title: "IANA timezone name",
           description: "Exact zone such as America/Los_Angeles or Europe/London.",
-          trailing: h(ui.Input, { value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+          controlId: zoneId,
+          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
@@ -35929,10 +38591,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function Overview({ businessId, state, open }) {
     const groups = accessGroupsList(state.access);
-    const tools = companyTools(state.access);
-    const dataAccess = state.dataAccess;
-    const defaultPolicy = accessCompanyPolicy(dataAccess);
-    const resources = Array.isArray(dataAccess?.resources) ? dataAccess.resources : [];
+    const nameless = companyNamelessTeams(state.access, companyPeople(state.access)?.people ?? []);
+    const totalTeams = groups.length + nameless.length;
+    const teamNote = !totalTeams
+      ? "None yet"
+      : groups.length && nameless.length
+        ? `${groups.length} named · ${nameless.length} unnamed`
+        : nameless.length
+          ? `${nameless.length} without a name`
+          : "Managed on People";
+    const teamStatus = groups.length
+      ? { tone: "good", label: "Configured" }
+      : nameless.length
+        ? { tone: "attention", label: "Needs naming" }
+        : { tone: "off", label: "No teams" };
 
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
@@ -35941,70 +38613,23 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       h(ui.CardGrid, { label: "Access overview", min: "10rem", fit: true },
         h(ui.StatTile, {
           key: "groups",
-          label: "Access groups",
-          value: String(groups.length),
-          note: groups.length ? "Team bundles active" : "None yet",
-          status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No groups" },
-        }),
-        h(ui.StatTile, {
-          key: "areas",
-          label: "Data restrictions",
-          value: dataAccess?.enabled ? "Active" : "All areas",
-          words: true,
-          note: dataAccess ? accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas) : "Loading…",
-          status: { tone: dataAccess?.enabled ? "good" : "off", label: dataAccess?.enabled ? "Restricted" : "Open" },
-          onOpen: dataAccess ? () => open({ section: "access", view: "data-default" }) : undefined,
-        }),
-        h(ui.StatTile, {
-          key: "resources",
-          label: "Classified resources",
-          value: String(resources.length),
-          note: resources.length ? "Warehouse & ERP tables" : "None classified",
+          label: "Teams",
+          value: String(totalTeams),
+          note: teamNote,
+          status: teamStatus,
+          onOpen: () => open({}),
         })),
 
-      // Access groups
+      // Link to Teams on People
       h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Access groups", subtitle: "Share tool access, job labels and data areas across a team." }),
-        groups.length
-          ? h(ui.ListGroup, null, ...groups.map((g) => h(ui.SelectRow, {
-              key: g.groupId,
-              avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: g.name }),
-              title: g.name,
-              subtitle: `${toolsPlural((g.members ?? []).length, "person", "people")} · ${companyToolWords(g, tools)}`,
-              meta: dataAccess?.enabled ? h(ui.Chip, { label: accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas), tone: "blue" }) : undefined,
-              onOpen: () => open({ section: "access", group: g.groupId }),
-            })))
-          : ui.Line("No access groups yet."),
-        h(ui.Actions, null, small("New group", () => open({ section: "access", view: "new-group" }), { variant: "prominent" }))),
-
-      // Data access
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Data access", subtitle: "Control which warehouse and ERP areas people and agents can read." }),
-        state.dataAccessError
-          ? h(ui.Failure, { message: state.dataAccessError, retry: () => void store.load(businessId, { force: true }) })
-          : !dataAccess
-            ? h(ui.Skeleton, { layout: "item" })
-            : h(ui.Stack, { gap: 2 },
-                h(ui.Group, null,
-                  h(ui.Row, {
-                    title: "Area restrictions",
-                    description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
-                    trailing: h(ui.SignalPill, { tone: dataAccess.enabled ? "good" : "off" }, dataAccess.enabled ? "Active" : "All areas"),
-                  }),
-                  h(ui.Row, {
-                    title: "Company default",
-                    description: accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas),
-                    trailing: small("Edit default", () => open({ section: "access", view: "data-default" })),
-                  })),
-                resources.length
-                  ? h(ui.Disclosure, { title: `Classified data resources (${resources.length})` },
-                      h(ui.Group, null, ...resources.map((r, idx) => h(ui.Row, {
-                        key: `${r.kind}:${r.connector}:${r.resource}:${idx}`,
-                        title: `${r.connector} · ${r.resource}`,
-                        description: r.areas.join(", "),
-                        trailing: ui.Caption(r.kind),
-                      }))))
-                  : null)),
+        h(ui.SectionTitle, { title: "Teams", subtitle: "Teams live alongside people on Company › People." }),
+        h(ui.ListGroup, null,
+          h(ui.SelectRow, {
+            avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
+            title: totalTeams ? `Manage ${toolsPlural(totalTeams, "team", "teams")}` : "Set up teams",
+            subtitle: "Create teams, pick their tools, and add people on the People tab.",
+            onOpen: () => open({}),
+          }))),
 
       // Audit log & reporting timezone
       h(ui.Stack, { gap: 2 },
@@ -36034,18 +38659,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const { businessId, place, open, onDraft, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
-      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about teams or the access log." });
     }
     if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
 
-    if (place.view === "new-group") return h(GroupForm, { businessId, state, group: null, open, onDraft });
-    if (place.group) {
-      const group = accessGroupsList(state.access).find((g) => g.groupId === place.group);
-      return group
-        ? h(GroupForm, { key: group.groupId, businessId, state, group, open, onDraft })
-        : h(ui.EmptyState, { title: "This group no longer exists", frame: "none", action: small("Back to Access", () => open({ section: "access" })) });
-    }
-    if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
@@ -36057,9 +38674,6 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   const head = (place) => {
     if (!manage) return null;
-    if (place.view === "new-group") return { title: "New group", back: "Access", to: { section: "access" } };
-    if (place.group) return { title: "Edit group", back: "Access", to: { section: "access" } };
-    if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
     if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
     if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
     if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
@@ -36079,14 +38693,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
 /** What this person may do in Company beside people. Every role can read the Brand Kit. */
 export function companyPermissions(account, businessId) {
-  const staff = account?.kind === "staff";
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { staff, brand: has("business:manage") };
-  }
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { staff, brand: has("business:manage") };
+  return { staff: account?.kind === "staff", brand: workspaceCan(account, businessId, "business:manage") };
 }
 
 const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);
@@ -36103,7 +38710,7 @@ const BRAND_KINDS = Object.freeze({
   rule: { add: "Add guidance", title: "Guidance", list: "rules", fields: [
     { id: "title", label: "Title", max: 200, placeholder: "Sound like a neighbor" }, { id: "guidance", label: "What agents should do", max: 6000, rows: 6 },
     { id: "appliesWhen", label: "Only when", max: 500, optional: true, placeholder: "An order is late", description: "Leave it empty if it always applies." }] },
-  file: { title: "Picture", list: "assets", fields: [
+  file: { add: "Add a logo or file", title: "Picture", list: "assets", fields: [
     { id: "role", label: "What it's for", max: 200, placeholder: "Logo for dark backgrounds" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
 });
 
@@ -36114,19 +38721,36 @@ export function brandSwatch(value) {
   if (!brandColorOk(value)) return null;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x=".5" y=".5" width="23" height="23" rx="5" fill="${String(value).trim()}" stroke="#808080" stroke-opacity=".4"/></svg>`)}`;
 }
-const brandOnDark = (asset) => /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`);
+const brandOnDark = (asset) => brandLogoFor(asset) === "dark" || (!brandLogoFor(asset) && /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`));
 /** A logo on the background it was made for, whatever theme Buzz is in. Other pictures fill their own frame. */
-function brandPicture(src, asset) {
+export function brandPicture(src, asset) {
   if (!src || asset?.kind !== "logo") return src;
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" rx="16" fill="${brandOnDark(asset) ? "#18181b" : "#fff"}"/><image href="${src}" x="40" y="40" width="400" height="160"/></svg>`)}`;
 }
 
 const brandFamily = (type) => String(type?.family ?? "").split(",")[0].replace(/["']/g, "").trim() || "Font";
 const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${type.weight}`].filter(Boolean).join(" · ");
-const brandAssetName = (asset) => {
-  const role = String(asset?.role ?? "").trim();
-  return !role || /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? String(asset?.name ?? "").trim() || "Picture" : role;
-};
+/** What a file's role says it is for, or "" while it only carries Black 4's own word for the kind of file. */
+const brandAssetSays = (asset) => { const role = String(asset?.role ?? "").trim(); return /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? "" : role; };
+const brandAssetName = (asset) => brandAssetSays(asset) || String(asset?.name ?? "").trim() || "Picture";
+
+/** What a person can add as a file: a picture (a logo or not), or a guide to read. Null for anything else. */
+export const BRAND_FILE_ACCEPT = ".svg,.png,.jpg,.jpeg,.webp,.gif,.pdf";
+export function brandFileKind(file) {
+  const type = String(file?.contentType ?? ""), name = String(file?.name ?? "");
+  if (/^image\/(?:svg\+xml|png|jpeg|webp|gif)$/i.test(type) || /\.(?:svg|png|jpe?g|webp|gif)$/i.test(name)) return "picture";
+  return /^application\/pdf$/i.test(type) || /\.pdf$/i.test(name) ? "guide" : null;
+}
+/** The name Black 4 keeps a kit's own files under. Context leaves these out of its list, and the same file is only kept once. */
+const brandFilePath = async (file) => `brand/asset-${await contextFileSha256(file.bytes)}.${file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 10) || "bin"}`;
+/** The background a chosen logo is for, read from its role as Black 4 does, or null. */
+export function brandLogoFor(asset) {
+  if (asset?.kind !== "logo" || asset.status !== "approved" || /alternate/i.test(asset.role ?? "")) return null;
+  return /dark|reversed|inverse/i.test(asset.role ?? "") ? "dark" : /primary/i.test(asset.role ?? "") ? "light" : null;
+}
+/** What agents suggested and nobody has approved yet. */
+export const brandWaiting = (kit) => (kit?.state !== "recorded" ? [] : Object.entries(BRAND_KINDS).flatMap(([kind, { list }]) =>
+  (Array.isArray(kit[list]) ? kit[list] : []).filter((entry) => entry?.id && entry.status === "suggested" && entry.palette !== false).map((entry) => ({ kind, entry }))));
 
 /** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
 export function brandParts(kit) {
@@ -36163,10 +38787,10 @@ function brandFind(kit, id) {
 }
 const brandEntryName = (kind, entry) => (kind === "font" ? brandFamily(entry) : kind === "file" ? brandAssetName(entry) : String((kind === "rule" ? entry.title : entry.name) ?? "").trim() || BRAND_KINDS[kind].title);
 
-/** Why this entry can't be changed here, or null. Black 4 refuses a change to what a person approved,
- * and sends long website readings cut short, so saving one would lose the rest. */
-export function brandLocked(kind, entry) {
-  if (entry?.status === "approved") return "approved";
+/** Why this entry can't be changed here, or null. Only someone who may approve changes what a person approved.
+ * Black 4 sends long website readings cut short, so saving one would lose the rest. */
+export function brandLocked(kind, entry, approver = false) {
+  if (entry?.status === "approved") return approver ? null : "approved";
   return kind === "rule" && entry?.status === "observed" ? "seen" : null;
 }
 
@@ -36211,8 +38835,6 @@ export function brandFound(found) {
 }
 /** Where a website read stands: "none", "running", "ready" to add, "added", or "failed". */
 const brandReadState = (run) => (!run ? "none" : run.status === "running" ? "running" : run.status !== "succeeded" ? "failed" : run.appliedAt ? "added" : "ready");
-
-const brandWebUrl = (businessId, brand) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context/brand${brand ? `?brand=${encodeURIComponent(brand)}` : ""}`;
 
 export function brandProblem(error) {
   const code = error?.serverCode ?? error?.code;
@@ -36376,6 +38998,23 @@ function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms
       await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Removed “${name}” in Buzz.`, retire: [entry.id] });
       s.notice = { tone: "done", text: `Removed ${name}. Agents no longer use it.` };
     }, () => loadKit(businessId, brand)),
+    /** Adds a logo, picture or guide. Its value is the file's fingerprint, which the kit lists it by. */
+    addFile: (businessId, brand, { file, kind }) => change(businessId, "file", async (s) => {
+      const path = await brandFilePath(file);
+      // The name comes from what's in the file, so one that is there already is this same file.
+      await ask("save_context_document", { businessId, path, title: file.name, note: `Added “${file.name}” to the Brand Kit in Buzz.`, file: await contextFilePayload(ask, { businessId, path, file }) })
+        .catch((error) => { if ((error?.serverCode ?? error?.code) !== "context_document_exists") throw error; });
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Added “${file.name}” in Buzz.`, files: [{ path, kind }] });
+      s.notice = { tone: "done", text: `Added ${file.name}. Agents can use it from now on.` };
+      return /asset-([a-f0-9]{64})/.exec(path)[1];
+    }, () => loadKit(businessId, brand)),
+    /** A person's approval of what they opened. `logoFor` makes one logo the kit's logo on "light" or "dark" backgrounds. */
+    approve: (businessId, brand, found, logoFor = null) => change(businessId, "approve", async (s) => {
+      for (const { entry } of found) stillThere(businessId, brand, entry);
+      const name = found.length === 1 ? brandEntryName(found[0].kind, found[0].entry) : toolsPlural(found.length, "thing", "things");
+      await ask("approve_brand_entries", { ...kitArgs(businessId, brand), ids: found.map(({ entry }) => entry.id), ...(logoFor ? { logoFor } : {}) });
+      s.notice = { tone: "done", text: logoFor ? `${name} is ${logoFor === "light" ? "the main logo" : "the logo for dark backgrounds"} now.` : `Approved ${name}. What's approved wins over everything else.` };
+    }, () => loadKit(businessId, brand)),
     /** Starts reading a website. The kit doesn't change until what it found is added. */
     readWebsite: (businessId, brand, website) => change(businessId, "read", async () => {
       await ask("import_brand_from_website", { ...scope(businessId, brand), website });
@@ -36406,6 +39045,8 @@ function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms
 
 function brandScreens(React, store, { manage = false, staff = false, businessName = "your company" } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  // Black 4's own people approve what's in a kit, and change what was approved.
+  const approver = staff && manage;
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const at = (brand, rest = {}) => ({ section: "brand", ...(brand ? { brand } : {}), ...rest });
   const statusWord = (entry) => BRAND_STATUS[entry.status] ?? "";
@@ -36422,7 +39063,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     return src ? h(ui.LogoTile, { src, size: 32, title: brandAssetName(asset) }) : h(ui.GlyphTile, { glyph: "file", label: brandAssetName(asset) });
   };
 
-  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar, subtitle } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
+  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar = undefined, subtitle = undefined } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
 
   function Kit(props) {
     const { businessId, brand, open, openTab } = props;
@@ -36433,6 +39074,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         description: manage ? "Black 4 can read your logo, colors and fonts from your website. Every agent then uses them." : "Ask an admin at your company to set it up. Every agent then uses your logo, colors and voice.",
         action: manage ? h(ui.Button, { variant: "prominent", onClick: website }, waiting === "running" ? "See how it's going" : waiting === "ready" ? "See what it found" : "Read your website") : undefined });
     }
+    const toApprove = brandWaiting(kit).length;
     const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
     const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
     const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
@@ -36453,7 +39095,8 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         title: `Still missing: ${brandList(missing)}`,
         detail: "Add them below or read your website so every agent stays on-brand.",
       }) : null,
-      manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
+      manage ? h(ui.Actions, null, approver && toApprove ? small(`Approve ${toolsPlural(toApprove, "suggestion", "suggestions")}`, () => open(at(brand, { view: "approve" })), { variant: "prominent" }) : null,
+        ...["file", "rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
       parts.logos.length ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: `Logos (${parts.logos.length})` }),
         h(ui.CardGrid, { label: "Logos", min: "13rem" },
@@ -36503,7 +39146,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         : signIn ? h(ui.ListGroup, { label: "Your sign-in page" }, h(ui.SelectRow, { avatar: signIn.branding?.logoUrl ? h(ui.LogoTile, { src: new URL(signIn.branding.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : h(ui.GlyphTile, { glyph: "key", label: "Sign-in" }),
             title: signIn.branding?.displayName ?? "Black 4's own page", subtitle: !signIn.signInPath ? "Available once company sign-in is set up." : signIn.branding ? "The name and logo people see when they sign in." : "Put your company's name and logo on it.",
             onOpen: () => open(at(null, { view: "signin" })) })) : null,
-      !manage || !kit ? null : h(ui.Actions, null, kit.state === "recorded" ? null : small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" }))),
+      !manage || !kit ? null : h(ui.Actions, null, ...(kit.state === "recorded" ? [] : [small("Add a logo or file", () => open(at(brand, { add: "file" }))), small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" })))]),
         state.brands && !brands.length ? small("Add another brand", () => open(at(null, { view: state.brands.length ? "brands" : "brand" }))) : null));
   }
 
@@ -36525,28 +39168,90 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             dirty && problem && !problem.field ? ui.Caption(problem.text) : null)));
   }
 
+  function FileForm({ businessId, brand, state, open, onDraft, onCancel }) {
+    const [file, setFile] = React.useState(null), [kind, setKind] = React.useState(null), [problem, setProblem] = React.useState("");
+    const busy = !!state.busy, what = file ? brandFileKind(file) : null;
+    React.useEffect(() => { onDraft(!!file); return () => onDraft(false); }, [!!file]);
+    const pick = async (raw) => {
+      store.dismiss(businessId); setProblem("");
+      try {
+        const picked = await contextReadFile(raw), is = brandFileKind(picked);
+        if (!is) throw new Error("Use an SVG, PNG, JPG, WebP, GIF or PDF file.");
+        setFile(picked); setKind(is === "guide" ? "guide" : null);
+      } catch (error) { setProblem(error.message); }
+    };
+    const add = async () => {
+      const added = await store.addFile(businessId, brand, { file, kind });
+      if (!added.ok) return;
+      const entry = store.kitOf(businessId, brand).kit?.assets?.find((asset) => asset.original?.sha256 === added.value);
+      open(at(brand, entry ? { item: entry.id } : {}), { keepNotice: true });
+    };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.FileDropZone, { label: "Drop a logo or file, or click to choose", description: "SVG, PNG, JPG, WebP, GIF or PDF, up to 20 MB. For a logo, SVG is best.", accept: BRAND_FILE_ACCEPT, file, disabled: busy, error: problem, onPick: pick, onClear: () => { store.dismiss(businessId); setFile(null); setKind(null); setProblem(""); } }),
+      what === "picture" ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What is it?" }), h(ui.ChoiceCards, { label: "What is it?", value: kind, disabled: busy, onChange: setKind, options: [{ id: "logo", title: "A logo" }, { id: "image", title: "A picture", description: "A photo or drawing agents can use." }] })) : null,
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !file || !kind, loading: state.busy === "file", onClick: add }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel")));
+  }
+
+  /** Everything agents suggested, to read and approve in one go. */
+  function Approve({ businessId, brand, state, open }) {
+    const { kit } = store.kitOf(businessId, brand), found = brandWaiting(kit).slice(0, 100);
+    if (!found.length) return h(ui.EmptyState, { title: "Nothing is waiting", frame: "none", description: "Everything agents suggested is approved.", action: small("Back to Brand", () => open(at(brand))) });
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Agents suggested these and already use them. Once you approve one, it wins over everything else and agents can't change it. Open one to read all of it."),
+      h(ui.ListGroup, { label: "Suggested", count: found.length }, ...found.map(({ kind, entry }) => entryRow({ brand, open }, kind, entry, { meta: BRAND_KINDS[kind].title, avatar: kind === "color" ? swatch(entry) : undefined,
+        subtitle: kind === "rule" ? entry.guidance : kind === "font" ? brandFontLine(entry) : kind === "color" ? [entry.role, entry.value].filter(Boolean).join(" · ") : entry.usage || undefined }))),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, found)).ok) open(at(brand), { keepNotice: true }); } },
+        found.length === 1 ? "Approve it" : `Approve all ${found.length}`), h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => open(at(brand)) }, "Not now")));
+  }
+
+  /** One question before a logo is approved: where it is used. */
+  function LogoChoice({ businessId, brand, state, entry, kit, onDone, onCancel }) {
+    const logos = (kit.assets ?? []).filter((asset) => asset.id !== entry.id), holds = (slot) => logos.find((asset) => brandLogoFor(asset) === slot);
+    const approved = entry.status === "approved", now = brandLogoFor(entry);
+    // An approved logo starts on what a person chose, or on nothing. A guess is only for a new one, and never takes another logo's place.
+    const guess = brandOnDark(entry) ? "dark" : "light";
+    const [slot, setSlot] = React.useState(approved ? now : holds(guess) ? "other" : guess);
+    const replaces = (which) => (holds(which) ? `Takes the place of ${brandAssetName(holds(which))}, which stays in the kit.` : undefined);
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where is this logo used?" }), h(ui.ChoiceCards, { label: "Where is this logo used?", value: slot, disabled: !!state.busy, onChange: (id) => { store.dismiss(businessId); setSlot(id); }, options: [
+        { id: "light", title: "It's the main logo", description: replaces("light") }, { id: "dark", title: "On dark backgrounds", description: replaces("dark") },
+        ...(approved ? [] : [{ id: "other", title: "Somewhere else", description: "Agents go by what it says it's for." }])] })),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!state.busy || !slot || slot === now, loading: state.busy === "approve", onClick: async () => { if ((await store.approve(businessId, brand, [{ kind: "file", entry }], slot === "other" ? null : slot)).ok) onDone(); } }, approved ? "Save" : "Approve"),
+        h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: onCancel }, "Cancel")));
+  }
+
   function Entry(props) {
-    const { businessId, brand, state, open, openExternal, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
+    const { businessId, brand, state, open, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
     const [step, setStep] = React.useState(null);
     const asset = found?.kind === "file" ? found.entry : null, src = usePicture(businessId, brand, asset), back = () => open(at(brand), { keepNotice: true });
     if (!found) return h(ui.EmptyState, { title: "This isn't in the Brand Kit any more", frame: "none", action: small("Back to Brand", () => open(at(brand))) });
-    const { kind, entry } = found, locked = brandLocked(kind, entry), name = brandEntryName(kind, entry);
+    const { kind, entry } = found, locked = brandLocked(kind, entry, approver), name = brandEntryName(kind, entry);
     if (step === "edit") return h(EntryForm, { businessId, brand, state, kind, entry, kit, onDraft, onDone: back, onCancel: () => { store.dismiss(businessId); setStep(null); } });
+    const logo = asset?.kind === "logo", cancel = () => { store.dismiss(businessId); setStep(null); };
+    const approve = async () => { if ((await store.approve(businessId, brand, [found])).ok) back(); };
     const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
-    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && entry.role === name ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
+    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
       ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
       ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
     return h(ui.Stack, { gap: 4 },
       asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
       h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
       kind === "rule" ? ui.Permits(entry.guidance) : null,
-      h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
-      entry.note ? ui.Line(entry.note) : null,
-      locked === "approved" ? h(ui.Stack, { gap: 2 }, ui.Line(staff ? "A person approved this, so it can only be changed in the web app." : "A person approved this, so only your Black 4 team can change it."), staff ? h(ui.Actions, null, small("Change it on the web", () => openExternal(brandWebUrl(businessId, brand)))) : null)
+      // While one question is asked, only the picture and that question are on the page.
+      step === "logo" ? null : h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
+      entry.note && step !== "logo" ? ui.Line(entry.note) : null,
+      locked === "approved" ? ui.Line("A person approved this, so only your Black 4 team can change it.")
         : !manage ? null
+        : step === "logo" ? h(LogoChoice, { businessId, brand, state, entry, kit, onDone: back, onCancel: cancel })
         : step === "remove" ? h(Confirm, { title: `Remove ${name}?`, lines: ["Agents stop using it right away. Black 4 keeps it in the kit's history."], yes: "Remove", no: "Keep it", danger: true, state, loading: state.busy === "remove",
             onYes: async () => { if ((await store.removeEntry(businessId, brand, kind, entry)).ok) back(); }, onNo: () => { store.dismiss(businessId); setStep(null); } })
-        : h(ui.Actions, null, locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy })));
+        : h(ui.Stack, { gap: 2 }, step ? null : h(Problem, { state }), h(ui.Actions, null,
+          !approver ? null : logo ? small(entry.status === "approved" ? "Change where it's used" : "Approve", () => { store.dismiss(businessId); setStep("logo"); }, { variant: entry.status === "approved" ? "outline" : "prominent", disabled: !!state.busy })
+            : entry.status === "approved" ? null : small("Approve", approve, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "approve" }),
+          locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy }))));
   }
 
   function Website({ businessId, brand, state, open, onDraft }) {
@@ -36636,7 +39341,7 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy sign-in link", copyLink)) : null),
       manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
       !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
-        : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
+        : ui.Line(approver ? "It shows Black 4's logo. To use the company's own, approve a main logo in the Brand Kit first." : "It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
       !manage ? null : asking === "save" ? h(Confirm, { title: "Change your sign-in page?", lines: [`Everyone at ${businessName} sees “${name.trim()}” with ${{ keep: "the logo it has now", kit: "your Brand Kit's main logo", black4: "Black 4's logo" }[logo]}.`, "Anyone with the link can see this page."], yes: "Save", no: "Go back", state, loading: state.busy === "signin",
             onYes: () => save({ name, logo }), onNo: () => ask(null) })
         : asking === "reset" ? h(Confirm, { title: "Go back to Black 4's sign-in page?", lines: ["Your name and logo come off it."], yes: "Go back to Black 4's", no: "Keep yours", state, loading: state.busy === "signin", onYes: () => save({ name: null, logo: "keep" }), onNo: () => ask(null) })
@@ -36659,6 +39364,8 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       // The form keeps what it opened with, so it waits for the list it edits.
       : place.view === "brand" && manage ? (state.brands ? h(BrandForm, shared) : h(Brands, shared))
       : place.view === "signin" ? h(SignIn, shared)
+      : place.view === "approve" && approver ? (ready ? h(Approve, shared) : h(ui.Skeleton, { layout: "list" }))
+      : place.add === "file" && manage ? (ready ? h(FileForm, { ...shared, onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
       : place.item ? (ready ? h(Entry, shared) : h(ui.Skeleton, { layout: "item" }))
       : place.add && manage && BRAND_KINDS[place.add]?.add ? (ready ? h(EntryForm, { ...shared, kind: place.add, entry: null, kit, onDone: () => open(at(brand), { keepNotice: true }), onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
       : h(Overview, shared);
@@ -36669,14 +39376,14 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
   const head = (place) => {
     const brand = place.brand ?? null;
     if (place.view === "brand") return { title: place.edit ? "Brand" : "Add a brand", back: "Brands", to: at(null, { view: "brands" }) };
-    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
+    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { approve: "Waiting for approval", website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
     return title ? { title, back: "Brand", to: at(brand) } : null;
   };
   return { View, head, dismiss: store.dismiss, load: (businessId, place) => store.load(businessId, place.brand ?? null, { manage }) };
 }
 
 // ---- Black 4 Company, Details: what the business is called and where it lives online ----
-// An agency's admin also adds the businesses of its clients here. Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
+// Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
 
 const COMPANY_DETAILS = Object.freeze([["name", "Business name", 200], ["legalName", "Legal name", 320], ["website", "Website", 320]]);
 const companyDetailsDraft = (details) => Object.fromEntries(COMPANY_DETAILS.map(([key]) => [key, details?.[key] ?? ""]));
@@ -36698,7 +39405,7 @@ function companyDetailsStore(call) {
   let revision = 0;
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
-  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null, added: null }); return businesses.get(businessId); };
+  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null }); return businesses.get(businessId); };
   const ask = async (name, args) => { const value = panelUnwrap(await call(name, args)); if (!value?.updatedAt || !value.name) throw new Error("Black 4 couldn't read your business's details."); return value; };
   async function load(businessId) {
     const s = stateOf(businessId), read = ++s.reading;
@@ -36710,7 +39417,6 @@ function companyDetailsStore(call) {
     stateOf, load,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    note(businessId, text) { stateOf(businessId).notice = { for: "client", tone: "problem", text }; emit(); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     async save(businessId, draft) {
       const s = stateOf(businessId);
@@ -36720,7 +39426,7 @@ function companyDetailsStore(call) {
       let ok = false;
       try {
         const saved = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
-        s.details = { ...saved, agency: saved?.agency ?? before.agency };
+        s.details = saved;
         ok = true; s.notice = { tone: "done", text: s.details.name === before.name ? "Saved." : "Saved. Buzz shows the new name everywhere after it restarts." };
       } catch (error) {
         const code = error?.serverCode ?? error?.code;
@@ -36731,51 +39437,11 @@ function companyDetailsStore(call) {
       s.busy = null; emit();
       return { ok };
     },
-    /** A client's own business. Asking again with the same name finishes one that stopped halfway, so nothing here makes two. */
-    async addClient(businessId, { name, website }) {
-      const s = stateOf(businessId), site = companyWebsite(website);
-      if (s.busy) return { ok: false };
-      s.busy = "client"; s.notice = null; s.added = null; emit();
-      try {
-        const id = panelUnwrap(await call("add_agency_client", { businessId, name: name.trim(), ...(site ? { website: site } : {}) }))?.clientBusinessId;
-        if (!id) throw new Error("Black 4 couldn't add that client. Try again.");
-        s.added = { businessId: id, name: name.trim() };
-      } catch (error) {
-        s.notice = { for: "client", tone: "problem", text: (error?.serverCode ?? error?.code) === "offline" ? "Black 4 couldn't confirm that. Add it again with the same name: it won't be added twice." : companyProblem(error) };
-      }
-      s.busy = null; emit();
-      return { ok: !!s.added };
-    },
   };
 }
 
-function companyDetailsScreens(React, store, { manage = false, openBusiness = null } = {}) {
+function companyDetailsScreens(React, store, { manage = false } = {}) {
   const h = React.createElement, ui = buzzUi(React);
-
-  function Clients({ businessId, state, onDraft }) {
-    const [typed, setTyped] = React.useState(null), busy = state.busy === "client", { added } = state;
-    const problem = typed?.name.trim() ? companyDetailsProblem(typed) : "", draft = !!typed && !!(typed.name.trim() || typed.website.trim());
-    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
-    const start = () => { store.dismiss(businessId); setTyped({ name: "", website: "" }); };
-    const field = (key, label, rest) => h(ui.TextField, { label, rows: 1, value: typed[key], disabled: !!state.busy, onChange: (text) => setTyped((now) => ({ ...now, [key]: text })), ...rest });
-    const [opening, setOpening] = React.useState(false), alive = React.useRef(true);
-    React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-    // It opens by itself, which takes this screen with it. Still here means it hasn't shown up yet.
-    const openAdded = async () => { store.dismiss(businessId); setOpening(true); const there = await openBusiness(added.businessId);
-      if (!there && alive.current) { setOpening(false); store.note(businessId, `${added.name} isn't ready to open yet. Try again in a minute.`); } };
-    return h(ui.Stack, { gap: 4 }, h(ui.SectionTitle, { title: "Clients", subtitle: "Each client gets a business of its own, with its own people, tools and data." }),
-      added ? h(ui.Callout, { tone: "good", eyebrow: "Client added", title: added.name, detail: opening ? "Opening it. A new business can take a minute to show up here." : "You're its Admin. Open it to connect its tools and invite its people." }) : null,
-      state.notice?.for === "client" ? h(ui.Failure, { message: state.notice.text }) : null,
-      typed ? h(React.Fragment, null,
-        field("name", "Client name", { maxLength: 200, autoFocus: true }),
-        field("website", "Client website", { maxLength: 320, optional: true, placeholder: "larkfield.example", error: problem || undefined })) : null,
-      h(ui.Actions, null,
-        typed ? h(ui.Button, { variant: "prominent", disabled: !!state.busy || !typed.name.trim() || !!problem, loading: busy,
-          onClick: async () => { if ((await store.addClient(businessId, typed)).ok) setTyped(null); } }, "Add client")
-          : added && openBusiness ? h(ui.Button, { variant: "prominent", loading: opening, disabled: opening, onClick: () => void openAdded() }, `Open ${added.name}`) : null,
-        typed ? h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { store.dismiss(businessId); setTyped(null); } }, "Cancel")
-          : h(ui.Button, { variant: "outline", onClick: start }, added ? "Add another" : "Add a client")));
-  }
 
   /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
   function Form({ businessId, state, onDraft }) {
@@ -36784,7 +39450,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
     React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
     const save = async () => { if ((await store.save(businessId, draft)).ok) setEdits({}); };
     return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" && !state.notice.for ? h(ui.Failure, { message: state.notice.text }) : null,
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
       ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
         return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
           description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
@@ -36795,18 +39461,379 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
   }
 
   function View({ businessId, onDraft }) {
-    // Two forms share the page: leaving either half typed is leaving a draft.
-    const drafts = React.useRef({}), drafting = (key) => (value) => { drafts.current[key] = value; onDraft(Object.values(drafts.current).some(Boolean)); };
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
     const state = store.stateOf(businessId), { details, error, notice } = state;
     if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 4 },
       notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
-      manage ? h(Form, { key: businessId, businessId, state, onDraft: drafting("details") })
+      manage ? h(Form, { key: businessId, businessId, state, onDraft })
         : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
-      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."),
-      details.agency ? h(Clients, { key: `clients:${businessId}`, businessId, state, onDraft: drafting("client") }) : null);
+      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }
+  return { View, head: () => null, dismiss: store.dismiss, load: store.load };
+}
+
+// ---- Black 4 Company, Buzz: saved community invite health and replacement ----
+// Customer Admins (users:manage) and staff see whether people can join their
+// Buzz community, replace a saved invite link via PUT /api/v1/client/businesses/:id/buzz-invite
+// (never through an MCP tool), and copy the business setup link.
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+const COMPANY_BUZZ_EXPIRING_SOON_MS = 3 * 24 * 60 * 60 * 1000;
+const COMPANY_BUZZ_EXPIRY_CHOICES = Object.freeze([
+  { value: "never", label: "Never" },
+  { value: "date", label: "On a date" },
+  { value: "unknown", label: "Not sure" },
+]);
+
+/** Human-readable community host from a canonical `relay:wss://host/` ID. */
+export function companyBuzzAddress(communityId) {
+  return String(communityId ?? "").trim().replace(/^relay:/i, "").replace(/^(wss?|https?):\/\//i, "").replace(/\/+$/, "");
+}
+
+/** Extracts `{ host, inviteUrl }` from a pasted Buzz invite link (`https://<host>/invite/<code>` or `buzz://join?relay=...&code=...`). */
+export function companyBuzzParseLink(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return { host: null, inviteUrl: null };
+  if (/^buzz:\/\/join\/?\?/i.test(value)) {
+    try {
+      const url = new URL(value);
+      const relays = url.searchParams.getAll("relay");
+      const codes = url.searchParams.getAll("code");
+      if (relays.length === 1 && codes.length === 1 && codes[0]) {
+        const relayRaw = relays[0].trim().replace(/^relay:/i, "");
+        const relayUrl = new URL(/^[a-z]+:\/\//i.test(relayRaw) ? relayRaw : `wss://${relayRaw}`);
+        if (relayUrl.host) return { host: relayUrl.host, inviteUrl: value };
+      }
+    } catch {}
+    return { host: null, inviteUrl: null };
+  }
+  if (/^https:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      if (/^\/invite\/[^/]+\/?$/.test(url.pathname) && !url.search && !url.hash && url.host) {
+        return { host: url.host, inviteUrl: value };
+      }
+    } catch {}
+  }
+  return { host: null, inviteUrl: null };
+}
+
+/** What PUT /buzz-invite takes for an expiry choice: `"never"`, end-of-day ISO string, or `null`. */
+export function companyBuzzExpiryValue(choice, day) {
+  if (choice === "never") return "never";
+  if (choice === "unknown") return null;
+  const trimmed = String(day ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+  const [year, month, date] = trimmed.split("-").map(Number);
+  const end = new Date(year, month - 1, date, 23, 59, 0, 0);
+  if (Number.isNaN(end.getTime()) || end.getFullYear() !== year || end.getMonth() !== month - 1 || end.getDate() !== date) return null;
+  return end.toISOString();
+}
+
+/** The website setup link people open to sign in to Black 4 and join Buzz. */
+export function companyBuzzSetupLink(businessId) {
+  return `https://app.black4.ai/businesses/${encodeURIComponent(String(businessId ?? ""))}?buzz=setup`;
+}
+
+function companyBuzzDateLabel(iso) {
+  const ms = Date.parse(iso ?? "");
+  if (!Number.isFinite(ms)) return null;
+  const at = new Date(ms);
+  return at.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+}
+
+/**
+ * Health of a business's saved Buzz invite link from `get_business.buzzCommunity`.
+ * Uses `hasInvite` (never needing the raw invite URL).
+ */
+export function companyBuzzInviteHealth(community, now = Date.now()) {
+  if (!community || typeof community !== "object") return null;
+  if (community.dynamicInvitesEnabled === true) {
+    return {
+      status: "dynamic",
+      tone: "good",
+      badge: "Single-use links",
+      title: "Fresh link for each person",
+      detail: "Black 4 makes a single-use invite link when someone joins, so there is no standing link to replace.",
+      canReplace: false,
+    };
+  }
+  const hasInvite = typeof community.hasInvite === "boolean" ? community.hasInvite : Boolean(community.inviteUrl);
+  if (!hasInvite) {
+    return {
+      status: "missing",
+      tone: "off",
+      badge: "Not set",
+      title: "No saved invite link",
+      detail: community.inviteReportedAt ? "Someone is waiting for a link. Add one so people can join." : "Add an invite link so people can join from Black 4.",
+      canReplace: true,
+    };
+  }
+  if (community.inviteReportedAt) {
+    const reported = reviewsTabFormatAge(community.inviteReportedAt);
+    return {
+      status: "reported",
+      tone: "bad",
+      badge: "Not working",
+      title: "Someone says this link doesn't work",
+      detail: `${reported ? `Reported ${reported}. ` : ""}Replace it with a link that never expires.`,
+      canReplace: true,
+    };
+  }
+  if (community.inviteNeverExpires) {
+    return {
+      status: "never",
+      tone: "good",
+      badge: "Never expires",
+      title: "People can join",
+      detail: "This link keeps working until someone turns it off in Buzz.",
+      canReplace: true,
+    };
+  }
+  const expiresAtMs = Date.parse(community.inviteExpiresAt ?? "");
+  if (!Number.isFinite(expiresAtMs)) {
+    return {
+      status: "no_expiry",
+      tone: "attention",
+      badge: "Expiry unknown",
+      title: "This link may stop working",
+      detail: "Nobody said when it expires, and Buzz links last 3 days unless someone picks longer. Replace it with one that never expires.",
+      canReplace: true,
+    };
+  }
+  const remainingMs = expiresAtMs - now;
+  const dateLabel = companyBuzzDateLabel(community.inviteExpiresAt);
+  if (remainingMs <= 0) {
+    const ago = reviewsTabFormatAge(community.inviteExpiresAt);
+    return {
+      status: "expired",
+      tone: "bad",
+      badge: "Expired",
+      title: "The invite link expired",
+      detail: `It expired ${ago || dateLabel || "earlier"}${ago && dateLabel ? ` (${dateLabel})` : ""}. Replace it so people can join.`,
+      canReplace: true,
+    };
+  }
+  const daysLeft = Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+  if (remainingMs <= COMPANY_BUZZ_EXPIRING_SOON_MS) {
+    return {
+      status: "expiring_soon",
+      tone: "attention",
+      badge: "Expiring soon",
+      title: "The invite link expires soon",
+      detail: `Expires in ${daysLeft} ${daysLeft === 1 ? "day" : "days"}${dateLabel ? ` (${dateLabel})` : ""}. Replace it with one that never expires.`,
+      canReplace: true,
+    };
+  }
+  return {
+    status: "healthy",
+    tone: "good",
+    badge: "Active",
+    title: "People can join",
+    detail: dateLabel ? `This link works until ${dateLabel}.` : "This link is active.",
+    canReplace: true,
+  };
+}
+
+function companyBuzzStore(call, { replaceInvite = null } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { loaded: false, community: null, error: null, reading: 0, busy: false, notice: null });
+    return businesses.get(businessId);
+  };
+  async function load(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    try {
+      const value = panelUnwrap(await call("get_business", { businessId }));
+      if (read !== s.reading) return;
+      s.community = value?.buzzCommunity && typeof value.buzzCommunity === "object" ? value.buzzCommunity : null;
+      s.loaded = true;
+      s.error = null;
+    } catch (error) {
+      if (read === s.reading) {
+        s.error = (error?.serverCode ?? error?.code) === "offline"
+          ? "Black 4 couldn't read your Buzz community. Try again."
+          : companyProblem(error);
+      }
+    }
+    emit();
+  }
+  async function replace(businessId, { inviteUrl, inviteExpiresAt }) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    if (typeof replaceInvite !== "function") {
+      s.notice = { tone: "problem", text: "Update the invite link in your browser for now." };
+      emit();
+      return { ok: false };
+    }
+    s.busy = true; s.notice = null; s.reading += 1; emit();
+    let ok = false;
+    try {
+      const saved = await replaceInvite(businessId, { inviteUrl, inviteExpiresAt });
+      if (saved?.community && typeof saved.community === "object") {
+        s.community = { ...(s.community ?? {}), ...saved.community };
+        s.loaded = true;
+      }
+      ok = true;
+      s.notice = { tone: "done", text: "Invite link saved." };
+    } catch (error) {
+      s.notice = { tone: "problem", text: companyProblem(error) };
+    }
+    s.busy = false; emit();
+    if (ok) void load(businessId);
+    return { ok };
+  }
+  return {
+    stateOf, load, replace,
+    canReplace: typeof replaceInvite === "function",
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+  };
+}
+
+function companyBuzzScreens(React, store, { manage = false } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+
+  function ReplaceForm({ businessId, community, state, onCancel, onSaved, onDraft }) {
+    const [link, setLink] = React.useState("");
+    const [choice, setChoice] = React.useState("never");
+    const [day, setDay] = React.useState("");
+    const host = companyBuzzAddress(community.communityId);
+    const parsed = companyBuzzParseLink(link);
+    const typed = link.trim();
+    const invalidFormat = Boolean(typed) && !parsed.inviteUrl;
+    const elsewhere = Boolean(parsed.inviteUrl && parsed.host && host && parsed.host.toLowerCase() !== host.toLowerCase());
+    const dateInvalid = choice === "date" && Boolean(day.trim()) && !companyBuzzExpiryValue("date", day);
+    const dateMissing = choice === "date" && !companyBuzzExpiryValue("date", day);
+    const ready = Boolean(parsed.inviteUrl) && !elsewhere && !dateMissing && !state.busy;
+    const draft = Boolean(typed) || Boolean(day.trim());
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    const save = async () => {
+      if (!ready) return;
+      const result = await store.replace(businessId, { inviteUrl: parsed.inviteUrl, inviteExpiresAt: companyBuzzExpiryValue(choice, day) });
+      if (result.ok) onSaved();
+    };
+    const linkError = elsewhere
+      ? `That link is for ${parsed.host}. This business uses ${host}.`
+      : invalidFormat
+        ? "That doesn't look like a Buzz invite link. Choose Invite to community in Buzz and copy the link."
+        : undefined;
+    return h(ui.Stack, { gap: 3 },
+      ui.Line(`1. In Buzz, open the ${community.name || host} community menu and choose Invite to community.`),
+      ui.Line("2. Set the expiry to Never expires, then copy and paste the link below."),
+      h(ui.TextField, {
+        label: "New invite link", rows: 1, value: link, disabled: state.busy, autoFocus: true,
+        placeholder: `https://${host}/invite/…`,
+        error: linkError,
+        onChange: (value) => { setLink(value); if (state.notice?.tone === "problem") store.dismiss(businessId); },
+      }),
+      h(ui.SegmentedField, {
+        label: "When does this link expire?",
+        value: choice,
+        items: COMPANY_BUZZ_EXPIRY_CHOICES,
+        disabled: state.busy,
+        onChange: setChoice,
+      }),
+      choice === "date"
+        ? h(ui.TextField, {
+            label: "Expires on", rows: 1, value: day, disabled: state.busy,
+            placeholder: "YYYY-MM-DD",
+            description: "Saved as the end of that day in your local time.",
+            error: dateInvalid ? "Use YYYY-MM-DD, for example 2027-02-01." : undefined,
+            onChange: setDay,
+          })
+        : null,
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      h(ui.Actions, null,
+        h(ui.Button, { variant: "prominent", size: "sm", disabled: !ready, loading: state.busy, onClick: () => { void save(); } }, "Save link"),
+        h(ui.Button, { variant: "ghost", size: "sm", disabled: state.busy, onClick: () => { store.dismiss(businessId); onCancel(); } }, "Cancel")));
+  }
+
+  function View({ businessId, copyText, onDraft }) {
+    React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    const [editing, setEditing] = React.useState(false);
+    const [copied, setCopied] = React.useState(false);
+    const timerRef = React.useRef(null);
+    React.useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+    React.useEffect(() => { setEditing(false); setCopied(false); }, [businessId]);
+    const state = store.stateOf(businessId);
+    if (!state.loaded) {
+      return state.error
+        ? h(ui.Failure, { message: state.error, retry: () => { void store.load(businessId); } })
+        : h(ui.Skeleton, { layout: "item" });
+    }
+    const { community, notice } = state;
+    if (!community) {
+      return h(ui.EmptyState, {
+        glyph: "message",
+        title: "No Buzz community yet",
+        description: "Ask Black 4 to connect this business to its Buzz community.",
+        frame: "none",
+      });
+    }
+    const host = companyBuzzAddress(community.communityId);
+    const health = companyBuzzInviteHealth(community);
+    const setupLink = companyBuzzSetupLink(businessId);
+    const hasInvite = typeof community.hasInvite === "boolean" ? community.hasInvite : Boolean(community.inviteUrl);
+    const canEdit = manage && Boolean(health?.canReplace);
+    const copySetup = async () => {
+      if (!copyText) return;
+      try {
+        await copyText(setupLink);
+        setCopied(true);
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => { timerRef.current = null; setCopied(false); }, 2000);
+      } catch {}
+    };
+    return h(ui.Stack, { gap: 4 },
+      notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: community.name || host,
+          description: host,
+          trailing: h(ui.SignalPill, { tone: "good" }, "Connected"),
+        })),
+      health
+        ? h(ui.Callout, {
+            tone: health.tone,
+            eyebrow: health.badge,
+            title: health.title,
+            detail: health.detail,
+            action: canEdit && !editing
+              ? h(ui.Button, {
+                  size: "sm",
+                  variant: health.tone === "good" ? "outline" : "prominent",
+                  onClick: () => { store.dismiss(businessId); setEditing(true); },
+                }, hasInvite ? "Replace link" : "Add a link")
+              : undefined,
+          })
+        : null,
+      editing && canEdit
+        ? h(ReplaceForm, {
+            key: `${businessId}:${community.communityId}`,
+            businessId,
+            community,
+            state,
+            onCancel: () => setEditing(false),
+            onSaved: () => setEditing(false),
+            onDraft,
+          })
+        : null,
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, {
+          title: "Bring someone in",
+          subtitle: "Send this instead of the invite link. They sign in to Black 4 first, then join.",
+        }),
+        ui.Pre(setupLink),
+        copyText
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { void copySetup(); } }, copied ? "Copied" : "Copy setup link"))
+          : null));
+  }
+
   return { View, head: () => null, dismiss: store.dismiss, load: store.load };
 }
 
@@ -37622,7 +40649,7 @@ const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
 const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, feedsHere = () => true, me = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, inBuzz = true, feedsHere = () => true, me = () => null,
   active = () => null, subscribeActive = () => () => {}, staff = true, canRequestWork = true } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -37648,7 +40675,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           h(ui.Group, null,
             h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
             h(ui.Row, { title: "Reviews and job alerts", description: "Always on. Reviews waiting for your decision, and your jobs that have stopped moving." })),
-          !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
+          !inBuzz ? ui.Note("You choose its channels in Buzz, on this same screen.")
+            : !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
             : !channels.length ? ui.Note("Buzz hasn't loaded your channels yet.")
             : h(ui.Disclosure, { title: "Channels", summary: off ? `${off} of ${channels.length} off` : `All ${channels.length} on` }, h(ui.Stack, { gap: 2 },
               ui.Note("Turning one off stops new mentions from there. What's already in Work stays."),
@@ -38024,43 +41052,131 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
 ];
-/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
- * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company"]);
+/** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
+const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
 
-// Only claim canonical business links. Query parameters can identify an item,
-// never supply its title, content, visibility or an editing action.
+// Only claim canonical business links and verified legacy bookmarks. Query parameters
+// can identify an item, never supply its title, content, visibility or an editing action.
+/** @returns {Record<string, string> | null} */
 export function workspaceChatTarget(value) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.origin !== BLACK4_PANEL_ORIGIN || url.username || url.password || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, "") || "/";
   const keys = [...url.searchParams.keys()].sort().join(",");
   const valid = ref => !!ref && ref.trim() === ref && ref.length <= 1024 && !/[\\\x00-\x1f\x7f\uFFFD]/.test(ref);
+  const validBiz = ref => valid(ref) && !ref.includes("/");
+  const singleBizQuery = () => {
+    if (keys !== "businessId" && keys !== "business") return null;
+    const business = url.searchParams.get(keys);
+    return validBiz(business) ? business : null;
+  };
   const context = contextUrlParse(url.href);
-  if (context && /^\/businesses\/[^/]+\/context$/.test(url.pathname)) {
+  if (context && /^\/businesses\/[^/]+\/(?:context|brain)$/.test(path)) {
     const business = context.businessId;
-    if (!valid(business) || business.includes("/")) return null;
+    if (!validBiz(business)) return null;
     if (!url.search) return { tab: "context", business };
     const doc = url.searchParams.get("doc");
     return keys === "doc" && valid(doc) ? { tab: "context", business, doc } : null;
   }
-  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap\/?$/.exec(url.pathname);
+  if (context && path === "/context") {
+    const bizKey = url.searchParams.has("business") ? "business" : url.searchParams.has("businessId") ? "businessId" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "context", business };
+    const doc = url.searchParams.get("doc");
+    const expected = [bizKey, "doc"].sort().join(",");
+    return keys === expected && valid(doc) ? { tab: "context", business, doc } : null;
+  }
+  const brand = /^\/businesses\/([^/]+)\/context\/brand(?:\/(.+))?$/.exec(path);
+  if (brand) {
+    let business, rest;
+    try {
+      business = decodeURIComponent(brand[1]);
+      rest = brand[2] == null ? "" : decodeURIComponent(brand[2]);
+    } catch { return null; }
+    return !url.search && validBiz(business) && (!rest || valid(rest))
+      ? { tab: "company", business, section: "brand" } : null;
+  }
+  const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
     try { business = decodeURIComponent(retiredRoadmap[1]); } catch { return null; }
-    if (!valid(business) || business.includes("/")) return null;
-    if (!url.search) return { tab: "jobs", business };
+    if (!validBiz(business)) return null;
+    if (!url.search) return { tab: "jobs", business, view: "list" };
     const item = url.searchParams.get("item");
-    return keys === "item" && valid(item) ? { tab: "jobs", business } : null;
+    return keys === "item" && valid(item) ? { tab: "jobs", business, view: "list" } : null;
   }
-  if (url.searchParams.size !== 2) return null;
+  const settings = /^\/businesses\/([^/]+)\/settings$/.exec(path);
+  if (settings) {
+    let business;
+    try { business = decodeURIComponent(settings[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "company", business, section: "details" } : null;
+  }
+  const bareBusiness = /^\/businesses\/([^/]+)$/.exec(path);
+  if (bareBusiness && !url.search) {
+    let business;
+    try { business = decodeURIComponent(bareBusiness[1]); } catch { return null; }
+    return validBiz(business) ? { tab: "work", business } : null;
+  }
+  if (path === "/integrations") {
+    const bizKey = url.searchParams.has("businessId") ? "businessId" : url.searchParams.has("business") ? "business" : null;
+    if (!bizKey) return null;
+    const business = url.searchParams.get(bizKey);
+    if (!validBiz(business)) return null;
+    if (keys === bizKey) return { tab: "tools", business };
+    const tool = url.searchParams.get("connection");
+    const expected = [bizKey, "connection"].sort().join(",");
+    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+  }
+  if (path === "/data" || path === "/data/sources") {
+    const business = singleBizQuery();
+    return business ? { tab: "data", business } : null;
+  }
+  const dataset = /^\/data\/datasets(?:\/(.+))?$/.exec(path);
+  if (dataset) {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (!dataset[1]) return { tab: "data", business, section: "explorer" };
+    const decoded = [];
+    for (const seg of dataset[1].split("/")) {
+      let part;
+      try { part = decodeURIComponent(seg); } catch { return null; }
+      if (!valid(part) || part.includes("/")) return null;
+      decoded.push(part);
+    }
+    if (decoded.length === 1) return { tab: "data", business, section: "explorer", table: decoded[0] };
+    if (decoded.length === 2) return { tab: "data", business, section: "explorer", layer: decoded[0], table: decoded[1] };
+    return { tab: "data", business, section: "explorer" };
+  }
+  const bareStandingJob = /^\/standing-work\/([^/]+)$/.exec(path);
+  if (bareStandingJob && !url.search) {
+    let job;
+    try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
+    return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
+  }
   const work = workMatchUrl(url.href);
-  if (keys !== "item,zoom" || !valid(work?.businessId) || work.businessId.includes("/")) return null;
-  if (!valid(work.params.job ?? work.params.goal)) return null;
-  return { tab: work.tab, business: work.businessId, ...work.params };
+  if (!work || !validBiz(work.businessId)) return null;
+  if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
+    const business = singleBizQuery();
+    if (!business) return null;
+    if (work.params.job && !valid(work.params.job)) return null;
+    return { tab: work.tab, business, ...work.params };
+  }
+  if (/^\/businesses\/[^/]+\/skills$/.test(path)) {
+    return !url.search ? { tab: "jobs", business: work.businessId, view: "skills" } : null;
+  }
+  if (keys === "zoom" && !work.params.job && !work.params.goal) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  if (keys === "item,zoom" && valid(work.params.job ?? work.params.goal)) {
+    return { tab: work.tab, business: work.businessId, ...work.params };
+  }
+  return null;
 }
 
 // Resolve thread destinations only from the signed-in business directory.
@@ -38208,28 +41324,12 @@ function workspaceHost(input) {
 // for each business, including for administrators and staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (typeof businessId !== "string" || !businessId.trim()) return null;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const grants = entry?.can;
-    if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
-    if (grants.includes("money-map:edit")) return "edit";
-    if (grants.includes("money-map:view")) return "view";
-    return null;
-  }
-  let grants;
-  if (account?.kind === "staff") {
-    const byId = account.businessPermissions;
-    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
-    grants = byId[businessId];
-  } else {
-    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
-    const rows = account.businesses.filter(row => row?.businessId === businessId);
-    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-    grants = rows[0].permissions;
-  }
-  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
-  return grants.includes("money-map:edit") ? "edit" : "view";
+  const entry = screenEntry(account, businessId);
+  const grants = entry?.can;
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string")) return null;
+  if (grants.includes("money-map:edit")) return "edit";
+  if (grants.includes("money-map:view")) return "view";
+  return null;
 }
 
 function requireMoneyMapAccess(account, businessId, name) {
@@ -38239,27 +41339,13 @@ function requireMoneyMapAccess(account, businessId, name) {
   }
 }
 
-/** Navigation policy for a selected business. The API authorizes each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
-  // Core had its own map screen until Business Map replaced it. An old link or pin, or a server that still lists it, opens nothing.
-  if (view === "money-map") return false;
-  if (hasServerScreens(account)) {
-    const entry = screenEntry(account, businessId);
-    const views = Array.isArray(entry?.views) ? entry.views : [];
-    if (!views.length) return false;
-    return view == null ? true : views.includes(view);
-  }
-  if (!businessId) return false;
-  if (account?.kind === "staff") return true;
-  if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
-  const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
-}
-
 /** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
 export function openBusinessTools(account, businessId, { openPage, openWeb }) {
   return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
 }
+
+/** These screens opened in a browser tab, without Buzz (browser/README.md): Black 4's own address stands where a community's would. */
+const inBrowserTab = origin => workspaceHost(origin) === workspaceHost(BLACK4_PANEL_ORIGIN);
 
 /** A retired or unauthorized match must never turn into another company's workspace.
  * Unmapped staff communities can choose explicitly. A choice only lives for this visit. */
@@ -38269,7 +41355,7 @@ export function workspaceBusinesses(rows, account, origin) {
   const live = all.filter(b => b.status !== "retired");
   const host = workspaceHost(origin);
   const allowed = b => workspaceCanSee(account, b.businessId);
-  const visible = hasServerScreens(account) ? live.filter(allowed) : live;
+  const visible = live.filter(allowed);
   // The shared staff relay intentionally has no customer binding. Default
   // only the local view, and only to our own record from the signed-in list.
   if (host === "black4.communities.buzz.xyz") {
@@ -38277,6 +41363,8 @@ export function workspaceBusinesses(rows, account, origin) {
     const own = visible.filter(b => b.businessId === "business-black4" && b.status === "active");
     return { current: own.length === 1 ? own[0] : null, choices: visible };
   }
+  // There is no community in a browser tab, so every business they may open.
+  if (inBrowserTab(origin)) return { current: visible.length === 1 ? visible[0] : null, choices: visible };
   const matches = b => host && workspaceHost(b.buzzCommunity?.communityId ?? b.buzzCommunity?.host) === host;
   const here = live.filter(matches);
   const eligible = here.filter(allowed);
@@ -38286,7 +41374,7 @@ export function workspaceBusinesses(rows, account, origin) {
   // open an unbound business for this visit, never over a known mapping.
   const choices = !host || all.some(matches) ? [] : live.filter(b =>
     b.buzzCommunity == null && (!b.status || b.status === "active") && allowed(b)
-    && !account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired")));
+    && !(Array.isArray(account?.businesses) && account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired"))));
   return { current: null, choices };
 }
 
@@ -38294,7 +41382,7 @@ export function workspaceBusinesses(rows, account, origin) {
 const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
 
 /** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
-export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, retryScreens = renew, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -38329,20 +41417,37 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
     const id = ++epoch;
     const staff = person?.kind === "staff";
-    const member = hasServerScreens(person)
-      ? Object.keys(person.screens).some(id => workspaceCanSee(person, id))
-      : staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
-    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    const missingScreens = Boolean(person) && !hasServerScreens(person);
+    const member = hasServerScreens(person) && Object.keys(person.screens).some(biz => workspaceCanSee(person, biz));
+    state = { id, origin: selected, account: person, member, staff, missingScreens, retrying: false, loading: !!member, current: null, choices: [], all: [] };
     emit();
-    if (!member) return;
+    if (!member) {
+      if (force && missingScreens) {
+        state = { ...state, retrying: true };
+        emit();
+        const done = () => {
+          if (id === epoch && !stopped && state.retrying) {
+            state = { ...state, retrying: false };
+            emit();
+          }
+        };
+        try {
+          void Promise.resolve(retryScreens()).then(done, done);
+        } catch {
+          done();
+        }
+      }
+      return;
+    }
     void Promise.resolve().then(list).then(rows => {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      const all = rows.filter(b => b?.businessId && b.status !== "retired" && workspaceCanSee(person, b.businessId));
       if (opening && opening.origin !== selected) settle(false);
       const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
       if (made) selection.current = made;
-      state = { ...state, ...selection, loading: false };
+      state = { ...state, ...selection, all, loading: false };
       emit();
       if (made) settle(true); else later();
     }).catch(() => {
@@ -38379,13 +41484,13 @@ export function workspaceSession({ ctx, account, listen, list, renew = () => {},
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "connect_context_sharepoint",
+  "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
   "set_agent_binding", "unseat_agent",
-  "set_access_group", "set_data_access_default", "set_reporting_timezone",
+  "set_access_group", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
@@ -38467,6 +41572,8 @@ export function workspaceCall(scope, current, invoke) {
       if (!jobs.has(args.standingWorkId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
+    } else if (name === "assign_owner") {
+      if (args.businessId !== businessId || !Array.isArray(args.jobIds) || args.jobIds.length !== 1 || !jobs.has(args.jobIds[0]) || args.reviewIds !== undefined) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
@@ -38550,7 +41657,7 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect, retryScreens: options.retryBootstrap ?? options.reconnect,
     busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
@@ -38561,7 +41668,7 @@ export function installWorkspace(ctx, options) {
     const name = business?.name?.trim();
     return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
-  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
+  const workspaceHeading = s => limited(s) || s.missingScreens ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -38582,6 +41689,8 @@ export function installWorkspace(ctx, options) {
   const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
+  /** In a browser tab the address follows what is open on a screen (browser/main.js). Buzz keeps its own, so it has no `showing`. */
+  const follow = (tab, screen, more) => { if (screen?.getParams) lookup("navigation")?.showing?.(target(tab, { ...screen.getParams(), ...more })); };
   const navigate = destination => lookup("navigation")?.open?.(destination);
   // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
   const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
@@ -38647,22 +41756,34 @@ export function installWorkspace(ctx, options) {
       };
       const changes = changeMarks(scopedSync);
       const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
-      // A key goes to the business on screen only, the same as every other change here.
-      const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
+      // A key or Buzz invite goes to the business on screen only, the same as every other change here.
+      const scopedClient = (fn) => typeof fn !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
         here();
-        const answer = await options.toolKey(businessId, ...rest);
+        const answer = await fn(businessId, ...rest);
         here();
         return answer;
       };
-      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
+      const toolKey = scopedClient(options.toolKey);
+      const replaceBuzzInvite = scopedClient(options.replaceBuzzInvite);
+      let company, companyAccess;
+      const tools = toolsTabStore(invoke, {
+        pending: pendingSignIns(s),
+        toolKey,
+        onPeopleChange: async (id) => {
+          await Promise.all([
+            company?.stateOf(id).access ? company.load(id) : null,
+            companyAccess?.stateOf(id).access ? companyAccess.load(id, { force: true }) : null,
+          ]);
+        },
+      });
       // Tools lists who can use each one, so it reads people again once they change here.
-      const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
-      const companyAccess = companyAccessStore(invoke, { companyStore: company });
+      company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess?.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
+      companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
-        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, company, companyAccess, brand: brandStore(invoke), details: companyDetailsStore(invoke), buzz: companyBuzzStore(invoke, { replaceInvite: replaceBuzzInvite }), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: personStore(s, invoke),
         myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -38792,7 +41913,7 @@ export function installWorkspace(ctx, options) {
     return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule", title: "Open Black 4 beside chat",
       onClick: () => launch(s, "jobs") }, "Black 4");
   }
-  function BusinessPicker({ s }) {
+  function BusinessPicker({ s, selected }) {
     if (!s.current && !s.staff && s.choices.length === 1) {
       const business = s.choices[0];
       return h(ui.Button, { size: "sm", variant: "outline", onClick: () => scope.choose(s, business) },
@@ -38805,13 +41926,18 @@ export function installWorkspace(ctx, options) {
         if (s.current?.businessId === id || editing(s)) return;
         const visit = nav?.snapshot?.()?.entry?.target;
         const linked = workspaceChatTarget(visit?.detail?.target);
+        // In a browser tab the address names the business, so it changes first (see `named`).
+        if (inBrowserTab(s.origin)) void navigate(target(selected && !pageFor(selected) && workspaceCanSee(s.account, id, selected) ? selected : "jobs", { business: id }));
         scope.choose(s, s.choices.find(b => b.businessId === id));
         // An intentional picker change leaves the linked item for the new
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
-        if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
-          void launch(next, linked.tab, visit);
+        if (visit?.kind === "conversation" && linked && next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+          if (!linked.business && linked.job) {
+            void beside(visit, { ...linked, business: id });
+          } else if (linked.business === s.current?.businessId) {
+            void launch(next, linked.tab, visit);
+          }
         }
       } });
   }
@@ -38859,7 +41985,7 @@ export function installWorkspace(ctx, options) {
     }, [businessId, sees, s]);
     return { myWork, version, sees };
   }
-  function BusinessRows({ s, conversation, open, showRoster }) {
+  function BusinessRows({ s, conversation, open, showRoster, selected }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const { myWork, sees: seesWork } = useMyWork(s);
     const reviewQueue = options.getReviews?.()?.store;
@@ -38895,7 +42021,7 @@ export function installWorkspace(ctx, options) {
     const counts = { // The same number the Waiting filter shows.
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
-      reports: reports.unreadCount(businessId),
+      reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
     const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
@@ -38905,9 +42031,9 @@ export function installWorkspace(ctx, options) {
       return { id, label, glyph, trailing: count ? String(count) : undefined, ...(title ? { title } : {}) };
     });
     return h(React.Fragment, null,
-      ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
+      ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s, selected })] : []),
       ...(ui.ShortcutMenu ? [h(Shortcuts, { s, conversation, open, showRoster, choices })]
-        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }),
+        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }), selected: id === selected,
           onClick: () => launch(s, id, conversation, open) }))));
   }
   // Reuse the registered, guarded Core pages for the roster and the guide.
@@ -38929,10 +42055,11 @@ export function installWorkspace(ctx, options) {
     const relayOff = ctx.relay?.subscribe?.(notify);
     return () => { pagesOff?.(); relayOff?.(); };
   };
-  function Card({ Row, target: conversation, open }) {
+  /** `selected` is the screen that's open, where the card is the page's own menu (browser/README.md). Buzz never says. */
+  function Card({ Row, target: conversation, open, selected }) {
     const s = useScope();
     const rosterReady = () => {
-      if (!s.account || (!s.current && !limited(s))) return false;
+      if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
       if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
@@ -38942,23 +42069,31 @@ export function installWorkspace(ctx, options) {
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
     const limitedRows = () => {
+      if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return WORKSPACE_ROWS.filter(([id]) => union ? union.has(id) : !UNRELEASED_VIEWS.has(id));
+      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
     };
+    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
+      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), selected: id === selected, onClick: () => launch(s, id, conversation, open) })
+      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
+    // Missing server screens (e.g. bootstrap failed transiently after connect): keep
+    // access closed and offer a single entry to the Workspace retry screen.
+    if (s.missingScreens) {
+      return h(React.Fragment, null,
+        h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
+        pageRow("guide", "How it works", "list"));
+    }
     // Older hosts without a popup keep the complete, directly reachable list.
     if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
     if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
       choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
-    const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
-      ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
-      : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
       limited(s) ? limitedRows().map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id) }))
-      : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open })
-        : s.choices.length ? h(BusinessPicker, { s })
+      : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open, selected })
+        : s.choices.length ? h(BusinessPicker, { s, selected })
         : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
       showRoster ? pageRow("agents", "Team Agents", "robot") : null,
       pageRow("guide", "How it works", "list"));
@@ -38982,10 +42117,12 @@ export function installWorkspace(ctx, options) {
   }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
+      if (tab === "context" && editing(s)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -39022,10 +42159,10 @@ export function installWorkspace(ctx, options) {
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
-        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
+        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
           staff: s.staff, canRequestWork: jobAccess.run,
-          origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),
+          origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s), inBuzz: !inBrowserTab(s.origin),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
@@ -39042,11 +42179,12 @@ export function installWorkspace(ctx, options) {
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
-          openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
+          openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
-          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
-          details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }) } }).CompanyView,
+          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
+          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand }) } : {}),
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -39058,7 +42196,8 @@ export function installWorkspace(ctx, options) {
     const registerCommands = React.useCallback(value => {
       commands.current = value;
       sidebar.setEditing(commands, value?.editing);
-    }, [sidebar]);
+      if (!compact) follow(tab, value, { business: businessId });
+    }, [sidebar, tab, businessId]);
     const warning = () => sidebar.warn(commands);
     const notice = React.useSyncExternalStore(sidebar.subscribe, warning, warning)
       ? h(ui.Toolbar, null, ui.Alert("Save or cancel your changes before switching.")) : null;
@@ -39077,7 +42216,7 @@ export function installWorkspace(ctx, options) {
     const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
-      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
+      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       workspaceBusiness: business };
@@ -39118,13 +42257,120 @@ export function installWorkspace(ctx, options) {
     }, [tab]);
     return h("span", { ref: own });
   }
+  function StandingWorkLookup({ s, params, compact, navigation, openJobIn }) {
+    const inCommunity = s.choices.length ? s.choices : (s.current ? [s.current] : []);
+    const allOpenable = (Array.isArray(s.all) && s.all.length ? s.all : inCommunity).filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const hereOpenable = inCommunity.filter(b => workspaceCanSee(s.account, b.businessId, params.tab));
+    const host = workspaceHost(s.origin);
+    const mappedHere = host && !inBrowserTab(s.origin)
+      ? hereOpenable.filter(b => workspaceHost(b.buzzCommunity?.communityId ?? b.buzzCommunity?.host) === host)
+      : [];
+    const communityBusiness = mappedHere.length === 1 ? mappedHere[0]
+      : host === "black4.communities.buzz.xyz" ? (hereOpenable.find(b => b.businessId === "business-black4" && b.status === "active") ?? null)
+      : null;
+    const soleBusiness = allOpenable.length === 1 ? allOpenable[0] : null;
+    // Try the business of the community they are in first, then the only one they have. Ask only if neither has this job.
+    const probeCandidates = [];
+    if (communityBusiness) probeCandidates.push(communityBusiness);
+    if (soleBusiness && hereOpenable.some(b => b.businessId === soleBusiness.businessId)
+        && !probeCandidates.some(b => b.businessId === soleBusiness.businessId)) {
+      probeCandidates.push(soleBusiness);
+    }
+    const probeKey = probeCandidates.length
+      ? JSON.stringify([s.origin, s.account?.kind ?? "", s.account?.email ?? "", params.job, ...probeCandidates.map(b => b.businessId)])
+      : "";
+    const [probe, setProbe] = React.useState(null);
+    const probeActive = probe && probe.key === probeKey ? probe : null;
+    React.useEffect(() => {
+      if (!probeKey) return undefined;
+      let alive = true;
+      const run = async () => {
+        for (const candidate of probeCandidates) {
+          if (!alive || !scope.valid(s)) return;
+          try {
+            const answer = contextUnwrap(await call("get_standing_work", { standingWorkId: params.job, businessId: candidate.businessId }));
+            if (!alive || !scope.valid(s)) return;
+            if (answer?.job?.id === params.job) {
+              setProbe({ key: probeKey, status: "found", businessId: candidate.businessId });
+              return;
+            }
+          } catch { /* Not in this business; try the next candidate or ask. */ }
+        }
+        if (alive && scope.valid(s)) setProbe({ key: probeKey, status: "missing", businessId: null });
+      };
+      void run();
+      return () => { alive = false; };
+    }, [probeKey, s.account, s.origin]);
+    const matchedBusiness = probeActive?.status === "found"
+      ? hereOpenable.find(b => b.businessId === probeActive.businessId) ?? null
+      : null;
+    const autoSelect = matchedBusiness && s.current?.businessId !== matchedBusiness.businessId ? matchedBusiness : null;
+    React.useEffect(() => {
+      if (autoSelect) scope.choose(s, autoSelect);
+    }, [s, autoSelect]);
+    if (probeKey && !probeActive) return h(ui.Skeleton, { layout: "item" });
+    if (matchedBusiness) {
+      if (s.current?.businessId === matchedBusiness.businessId) {
+        const resolved = { ...params, business: matchedBusiness.businessId };
+        const content = h(WorkspaceContent, { key: s.id, s, params: resolved, compact, reviewVisit: navigation?.entryId });
+        return options.outdated?.()
+          ? h(React.Fragment, null,
+              h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+              content)
+          : content;
+      }
+      return h(ui.Skeleton, { layout: "item" });
+    }
+    if (!hereOpenable.length) {
+      return h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
+    }
+    const pickerAction = hereOpenable.length === 1
+      ? h(ui.Button, { variant: "prominent", onClick: () => openJobIn(hereOpenable[0]) }, "Open in " + businessName(hereOpenable[0]))
+      : h(ui.Popup, { label: "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
+          title: "Select business", value: "", placeholder: "Select business",
+          options: hereOpenable.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+          onChange: id => openJobIn(hereOpenable.find(b => b.businessId === id)) });
+    return h(ui.EmptyState, {
+      title: "Choose a business for this job",
+      description: hereOpenable.length === 1
+        ? (probeActive?.status === "missing"
+            ? "This link doesn’t name a business, and " + businessName(hereOpenable[0]) + " doesn’t have this job."
+            : "This link doesn’t name a business. Only " + businessName(hereOpenable[0]) + " is open in this community.")
+        : "This link doesn’t name a business. Pick one to open the job there.",
+      frame: "none",
+      action: pickerAction,
+    });
+  }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = asked.tab === "team" ? { ...asked, tab: "tools" }
-      : asked.tab === "roadmap" ? { ...asked, tab: "jobs" } : asked;
+      : asked.tab === "roadmap" ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) } : asked;
+    const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
+    // In a browser tab there is no community to say which business this is: the address does.
+    const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
+    React.useEffect?.(() => {
+      if (named) scope.choose(s, named);
+    }, [s, named]);
+    if (named) return h(ui.Skeleton, { layout: "list" });
+    const openJobIn = choice => {
+      if (!choice || !scope.valid(s) || editing(s)) return;
+      const nextParams = { ...params, business: choice.businessId };
+      if (s.current?.businessId !== choice.businessId) scope.choose(s, choice);
+      const dest = target(params.tab, nextParams);
+      if (compact) {
+        void Promise.resolve(beside(nav?.snapshot?.()?.entry?.target, nextParams)).then(ok => {
+          if (!ok && scope.valid(scope.snapshot())) void navigate(dest);
+        });
+      } else {
+        void navigate(dest);
+      }
+    };
+    if (needsBusiness && s.account && !s.loading && !s.error && !s.missingScreens) {
+      return h(StandingWorkLookup, { s, params, compact, navigation, openJobIn });
+    }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
@@ -39132,12 +42378,13 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        // An old tab or link can still ask for a screen this person doesn't have yet.
-        const unreleased = UNRELEASED_VIEWS.has(params.tab) && (!hasServerScreens(s.account) || workspaceCanSee(s.account, s.current.businessId));
-        return h(ui.EmptyState, unreleased
-          ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
-              action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
+      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
+        // An old tab or link can still ask for a screen that isn't listed for them (Data is for a company's Admins).
+        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+        const theirs = knownView && workspaceCanSee(s.account, s.current.businessId);
+        return h(ui.EmptyState, theirs
+          ? { title: "This screen is for your company's Admins", description: "Ask one of them for what you need from here.", frame: "none" }
           : { title: "This view is unavailable.", frame: "none" });
       }
       const content = h(WorkspaceContent, { key: s.id, s, params, compact, reviewVisit: navigation?.entryId });
@@ -39169,8 +42416,15 @@ export function installWorkspace(ctx, options) {
                   onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label))))));
       }
     }
+    // A review's own link names no business. In a browser tab Core's page for every business finds it, with no picking first.
+    const everywhere = inBrowserTab(s.origin) && s.choices.length && ["reviews", "reports"].includes(params.tab) ? ctx.pages.snapshot().find(p => p.id === params.tab) : undefined;
+    if (everywhere) {
+      const { tab: _tab, ...rest } = params;
+      return h(everywhere.component, { route: { version: 1, params: rest }, navigation, registerCommands: value => follow(params.tab, value) });
+    }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
-      h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
+      h(ui.PanelBody, null, s.loading || s.retrying ? h(ui.Skeleton, { layout: "list" })
+        : s.missingScreens ? h(ui.Failure, { message: "Could not load your Black 4 screens.", retry: scope.reload })
         : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })
         : s.choices.length ? h(BusinessPicker, { s })
         : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
@@ -39216,7 +42470,7 @@ export function installWorkspace(ctx, options) {
       const url = new URL(typeof value === "string" ? value : value?.url);
       if (isNewContext(url.href)) return { tab: "context" };
       if (googleAskOf(url.href)) return { tab: "you" };
-      if (url.origin === BLACK4_PANEL_ORIGIN && /^\/roadmap\/?$/.test(url.pathname)) return { tab: "jobs" };
+      if (url.origin === BLACK4_PANEL_ORIGIN && /^\/roadmap\/?$/.test(url.pathname)) return { tab: "jobs", view: "list" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
@@ -39230,11 +42484,16 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { context: "Context", home: "Goal", jobs: "Job" };
+    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
+      : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
+      : ref.tab === "company" ? (ref.section === "brand" ? "Brand" : "Company")
+      : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
     ctx.conversation.registerLink?.({ ...reference,
-      component: ({ url }) => h(ui.LinkChip, { label: labels[workspaceChatTarget(url)?.tab] ?? "Black 4" }) });
+      component: ({ url }) => h(ui.LinkChip, { label: linkLabel(workspaceChatTarget(url)) }) });
     const openCard = (url, open) => {
       // The host's default opener reuses the thread's own tab in Activity.
       // Use it only when there is no conversation to put beside the card.
@@ -39297,7 +42556,7 @@ export function installWorkspace(ctx, options) {
         } else void load();
         return () => { active = false; observer?.disconnect(); };
       }, [s, choice, url, viewer, title]);
-      return h("span", { ref: marker }, title || labels[ref.tab]);
+      return h("span", { ref: marker }, title || linkLabel(ref));
     }
     // Buzz clips link previews to a fixed rail. Its SmallCard reserves one
     // line each for title and caption, even while a document is loading.
@@ -39337,14 +42596,17 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
+      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
-      const choice = s.choices.find(b => b.businessId === ref.business);
+      const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
+      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
-      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
-      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
+      const hereName = ref.business && s.current?.businessId === ref.business && workspaceCanSee(s.account, ref.business, ref.tab) ? businessName(s.current) : null;
+      const subtitle = hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,
@@ -39415,7 +42677,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. Someone who wants to do it by hand opens Black 4 > Context in Buzz and presses New document, which takes text or a file; it is there if they may edit Context. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar
@@ -39510,6 +42772,7 @@ export function createBlack4AppProvider({
   subscribeState,
   subscribeWorkspace,
   invokeRequest,
+  refreshAccount,
   formatCall = (name, args) => ({ name, arguments: args }),
   unwrapAnswer,
   readTimeoutMs = 30_000,
@@ -39660,7 +42923,7 @@ export function createBlack4AppProvider({
       },
       snapshot: () => entry.attached && !providerDisposed ? readSnapshot() : EMPTY_SNAPSHOT,
       SignInPrompt,
-      // Poll only the grant for this visit. Never hand the app the full identity.
+      // Poll only the grant for this visit from server bootstrap `screens`. Never hand the app the full identity.
       async checkMoneyMapAccess() {
         const visit = getWorkspaceVisit?.();
         if (!active() || !visit?.current || visit.account !== getState().account) return null;
@@ -39668,11 +42931,10 @@ export function createBlack4AppProvider({
         const initial = moneyMapAccess(visit.account, id);
         if (!initial) return null;
         const started = getGeneration?.();
-        const result = await invokeRequest("tools/call", formatCall("whoami", {}), { timeoutMs: readTimeoutMs });
+        if (typeof refreshAccount !== "function") return null;
+        const viewer = await refreshAccount();
         if (!active() || started !== getGeneration?.() || visit !== getWorkspaceVisit?.() ||
             visit.account !== getState().account) return null;
-        const answer = unwrapAnswer(result);
-        const viewer = answer?.data ?? answer;
         if (viewer?.kind !== visit.account.kind || viewer.email !== visit.account.email) return null;
         const live = moneyMapAccess(viewer, id);
         return live === "edit" ? initial : live;

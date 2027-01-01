@@ -12,17 +12,10 @@ const DATA_SNOWFLAKE_FIELDS = Object.freeze([
 ]);
 const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
 
-/** What this person may see and do with the business's data. Authoritative `screens[businessId].can` wins when present. */
+/** What this person may see and do with the business's data, strictly from `screens[businessId].can`. */
 export function dataPermissions(account, businessId) {
-  if (typeof workspaceCan === "function") {
-    const has = (permission) => workspaceCan(account, businessId, permission);
-    return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
-  }
-  if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
-  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
-  const held = Array.isArray(row?.permissions) ? row.permissions : [];
-  const has = (permission) => row?.admin === true || held.includes(permission);
-  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: account?.kind === "staff" };
 }
 
 /** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. One that
@@ -141,5 +134,7 @@ export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace
 export function dataProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  // The server names a page of the website; in Buzz an agent switches it on.
+  if (code === "warehouse_reads_disabled") return "This business's data isn't switched on in Black 4 yet. Someone at Black 4 can ask their agent to switch it on.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }

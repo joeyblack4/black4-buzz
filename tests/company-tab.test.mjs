@@ -265,8 +265,9 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
   const { store, named } = rig({
     list_customer_access: access({
       memberships: [
-        member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+        member("pat", { roleSlug: "business-admin", name: "Pat Doe", buildAgents: true }),
         member("sam", { name: "Sam Lee", buildAgents: false }),
+        member("ada", { roleSlug: "business-admin", name: "Ada Cole" }),
         member("bot", { name: "Scout", agent: { agentKey, label: "Scout", linkId: "lnk-1", seatedAt: "2026-12-01T00:00:00Z" } }),
       ],
       invitations: [invitation("new", { roleSlug: "business-reviewer", tools: { all: false, allowed: ["shop"] }, jobTitle: "Ops" })],
@@ -280,6 +281,7 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
   const list = companyPeople(store.stateOf("larkfield").access, "pat@larkfield.example");
   assert.equal(list.people.find((p) => p.id === "om_sam").buildAgents, false);
   assert.equal(list.people.find((p) => p.id === "om_pat").buildAgents, true);
+  assert.equal(list.people.find((p) => p.id === "om_ada").buildAgents, false, "what the server didn't say is never guessed from a role");
 
   await store.setBuildAgents("larkfield", list.people.find((p) => p.id === "om_sam"), true);
   assert.deepEqual(named("set_customer_role"), [{ businessId: "larkfield", membershipId: "om_sam", buildAgents: true }]);
@@ -312,11 +314,29 @@ test("Company shows map access only when supported and changes only this members
   pick.props.onChange({ target: { value: "view" } });
   await screen.settle();
   assert.deepEqual(writes(screen), [["set_customer_role", { businessId: "larkfield", membershipId: "om_sam", moneyMapAccess: "view" }]]);
-  for (const person of [{ editable: false }, { editable: true, role: "business-viewer" }]) {
-    const result = await screen.store.setMoneyMapAccess("larkfield", { ...person, moneyMapAccess: "off" }, "edit");
-    assert.equal(result.ok, false);
-  }
+  const result = await screen.store.setMoneyMapAccess("larkfield", { editable: false, moneyMapAccess: "off" }, "edit");
+  assert.equal(result.ok, false);
   assert.equal(writes(screen).length, 1);
+});
+
+test("what may be changed for a person comes from Black 4's answer, whatever their role", async () => {
+  const shown = async (roleSlug, answer, building) => {
+    const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example" }, {
+      list_customer_access: access({ memberships: [member("sam", { roleSlug, moneyMapAccess: "view", buildAgents: true })] }),
+      get_person_access: samplePersonAccess({ access: { businessMap: { known: true, level: "view", why: "Said by the server.", ...answer }, agents: { build: true, why: "Said by the server.", ...building } } }),
+    }, { person: "om_sam" });
+    await screen.settle();
+    const nodes = await screen.settle();
+    const map = nodes.find((n) => n.type === "select" && n.props["aria-label"] === "Business Map access");
+    const agents = nodes.find((n) => n.props?.role === "switch" && n.props?.["aria-label"] === "Can build cloud agents");
+    return { closed: map.props.children.flat().filter((option) => option.props.disabled).map((option) => option.props.value), fixed: Boolean(agents.props.disabled), on: agents.props["aria-checked"] };
+  };
+  // The server's answer for a Viewer's grant and for an Admin's own access, each under the other's role.
+  const viewOnly = { change: { off: "off", view: "view", edit: "view" } }, all = { change: { off: "edit", view: "edit", edit: "edit" } };
+  assert.deepEqual(await shown("business-admin", viewOnly, { change: true }), { closed: ["edit"], fixed: false, on: true });
+  assert.deepEqual(await shown("business-viewer", all, { change: false }), { closed: ["off"], fixed: true, on: true });
+  // No word on it: nothing is guessed, and Black 4 decides on the save.
+  assert.deepEqual(await shown("business-viewer", {}, {}), { closed: [], fixed: false, on: true });
 });
 
 test("staff choose their own business grant explicitly and refresh sign-in only on confirmation", async () => {
@@ -672,7 +692,6 @@ test("Person shows server get_person_access in menu order with tools, data, agen
         toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
       }),
       get_person_access: () => samplePersonAccess(),
-      get_data_access: () => ({ businessId: "larkfield", enabled: true, areas: [{ id: "orders", label: "Orders & sales" }, { id: "traffic", label: "Website traffic" }], resources: [], policies: [] }),
     },
     { person: "om_sam" },
   );
@@ -681,6 +700,7 @@ test("Person shows server get_person_access in menu order with tools, data, agen
     screen.calls.filter(([name]) => name === "get_person_access").map(([, args]) => args),
     [{ businessId: "larkfield", person: "user_sam" }],
   );
+  assert.equal(screen.calls.some(([name]) => name === "get_data_access"), false, "never calls get_data_access");
   assert.match(text, /What they see in Black 4/);
   // Screens stay in server menu order.
   const order = ["Work", "Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Team", "Roadmap", "You"];
@@ -696,12 +716,12 @@ test("Person shows server get_person_access in menu order with tools, data, agen
   assert.match(text, /Meta Ads.*Granted read only personally\..*Read only/);
   assert.match(text, /GA4.*Limited to reports only\..*Reports only/);
   assert.match(text, /Klaviyo.*Not included in their tool grants\..*No access/);
-  assert.match(text, /Orders & sales, Website traffic.*Their groups' data settings apply to them.*Totals only/);
+  assert.match(text, /Totals only.*Their groups' data settings apply to them.*Totals only/);
   assert.match(text, /Cloud agents.*It isn't switched on for them.*Off/);
   assert.match(text, /Business Map.*Viewing Business Map was given to them personally.*View/);
   assert.doesNotMatch(text, /Tools they can use/, "client-computed duplicate hides once server access loads");
 
-  // All data areas + single records + admin agent-building + edit Business Map.
+  // Single records + admin agent-building + edit Business Map (also accepts missing areas once server drops them).
   const adminScreen = draw(
     { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
     {
@@ -709,7 +729,7 @@ test("Person shows server get_person_access in menu order with tools, data, agen
       get_person_access: () => samplePersonAccess({
         person: { id: "user_pat", name: "Pat Doe", email: "pat@larkfield.example", status: "active", role: { slug: "business-admin", name: "Admin" } },
         access: {
-          data: { known: true, areas: "all", records: true, why: "No data limits are set for this business, so they see every data area; they run the business, so they can also open single orders, customers and records." },
+          data: { known: true, records: true, why: "They run the business, so they can open single orders, customers and records." },
           agents: { build: true, why: "Admins can always build agents." },
           businessMap: { known: true, level: "edit", why: "Their role, Admin, includes editing Business Map." },
         },
@@ -718,25 +738,11 @@ test("Person shows server get_person_access in menu order with tools, data, agen
     { person: "om_pat" },
   );
   const adminText = await adminScreen.text();
-  assert.equal(adminScreen.calls.some(([name]) => name === "get_data_access"), false, "nobody to name data areas for");
+  assert.equal(adminScreen.calls.some(([name]) => name === "get_data_access"), false);
   assert.match(adminText, /What you see in Black 4/);
-  assert.match(adminText, /All data areas.*Includes single records/);
+  assert.match(adminText, /Records and totals.*Includes single records/);
   assert.match(adminText, /Cloud agents.*Admins can always build agents\..*Can build/);
   assert.match(adminText, /Business Map.*Their role, Admin, includes editing Business Map\..*Edit/);
-
-  // Names that can't be read are counted, never shown as ids.
-  const unnamed = draw(
-    { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
-    {
-      list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { name: "Sam Lee" })] }),
-      get_person_access: () => samplePersonAccess(),
-      get_data_access: () => ({ businessId: "larkfield", enabled: true, areas: [{ id: "orders", label: "Orders & sales" }], resources: [], policies: [] }),
-    },
-    { person: "om_sam" },
-  );
-  const unnamedText = await unnamed.text();
-  assert.match(unnamedText, /2 data areas.*Totals only/);
-  assert.doesNotMatch(unnamedText, /orders, traffic|, traffic/);
 });
 
 test("Person shows only the server sentence when membership access is inactive, with no screens or rights", async () => {
@@ -759,7 +765,7 @@ test("Person shows only the server sentence when membership access is inactive, 
   assert.doesNotMatch(text, /Screens/);
   assert.doesNotMatch(text, /Cloud agents/);
   assert.doesNotMatch(text, /Business Map/);
-  assert.doesNotMatch(text, /Change tools and data/);
+  assert.doesNotMatch(text, /Change tools/);
   assert.doesNotMatch(text, /Tools they can use/);
   assert.doesNotMatch(text, /Shopify/, "inactive answer never falls back to legacy client tool rows");
 });
@@ -780,7 +786,7 @@ test("Person shows server sentences for unknown tools, data, and Business Map, n
   );
   const text = await screen.text();
   assert.match(text, /Tool access.*Not known yet\. They may have only just joined, or still need to confirm their email\..*Unknown/);
-  assert.match(text, /Data areas.*Data settings couldn't be read just now, so which data areas they see is unknown\..*Unknown/);
+  assert.match(text, /Data access.*Data settings couldn't be read just now, so which data areas they see is unknown\..*Unknown/);
   assert.match(text, /Business Map.*Personal Business Map grants couldn't be read just now, so their Business Map access is unknown\..*Unknown/);
   assert.doesNotMatch(text, /No tools are connected yet/);
   assert.doesNotMatch(text, /No data areas/);
@@ -901,7 +907,6 @@ test("Person with multiple sign-ins binds tools, role, job title, Business Map, 
     { manage: true, viewerEmail: "admin@larkfield.example", businessName: "Larkfield" },
     {
       list_customer_access: raw,
-      get_data_access: { businessId: "larkfield", enabled: true, areas: [], policies: [], resources: [], ownAccess: { all: true, areas: [] } },
       get_person_access: ({ person }) => samplePersonAccess({
         person: { id: person, name: "Pat Doe", email: person === "user_pat_1" ? "pat@larkfield.example" : "pat.alt@larkfield.example", status: "active", role: { slug: person === "user_pat_1" ? "business-admin" : "business-teammate", name: person === "user_pat_1" ? "Admin" : "Teammate" } },
         access: { agents: { build: person === "user_pat_1", why: person === "user_pat_1" ? "Primary sign-in builds agents." : "Secondary sign-in cannot build agents." } },
@@ -949,8 +954,8 @@ test("Person with multiple sign-ins binds tools, role, job title, Business Map, 
   await agentSwitch.props.onClick();
   await screen.settle();
 
-  // 5. Change tools and data -> Save targets om_pat_2 and returns with user_pat_2 selected.
-  await screen.click("Change tools and data");
+  // 5. Change tools -> Save targets om_pat_2 and returns with user_pat_2 selected.
+  await screen.click("Change tools");
   assert.match(await screen.text(), /pat\.alt@larkfield\.example · Teammate/);
   await screen.choose("Access to Shopify", "Read only");
   await screen.click("Save");

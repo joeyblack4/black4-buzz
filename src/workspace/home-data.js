@@ -10,6 +10,11 @@ function workErrorText(error) {
   return String(error?.message ?? error ?? "Black 4 didn't answer.").slice(0, 260);
 }
 
+function workErrorCode(error) {
+  const code = error?.serverCode ?? error?.code;
+  return typeof code === "string" && code ? code : null;
+}
+
 /** The store for this bridge, created once and shared by every tab that asks. */
 function workStoreFor(call) {
   if (typeof call !== "function") return workStore(call);
@@ -35,7 +40,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const skills = new Map();
   const jobs = new Map();
   const inflight = new Map();
-  const blank = () => ({ data: null, loading: false, error: null, loadedAt: 0 });
+  const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
     if (!map.has(key)) map.set(key, blank());
     return map.get(key);
@@ -74,20 +79,25 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       if (!silent) {
         state.loading = true;
         state.error = null;
+        state.errorCode = null;
         emit();
       }
       let changed = !silent;
       try {
-        const data = (await invoke(name, args)) ?? null;
+        const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -109,7 +119,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
     const silent = quiet && Boolean(state.data);
     return dedup(flight, async () => {
-      if (!silent) { state.loading = true; state.error = null; emit(); }
+      if (!silent) { state.loading = true; state.error = null; state.errorCode = null; emit(); }
       let changed = !silent;
       try {
         const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
@@ -120,17 +130,19 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           const ts = now();
           if (synced.notModified && state.data) {
             state.error = null;
+            state.errorCode = null;
             state.loadedAt = ts;
             const sk = entry(skills, businessId);
             if (sk.data) sk.loadedAt = ts;
             return state.data;
           }
-          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          const nextGoals = workGoalsWhole(synced.data?.goalsAndJobs ?? null);
           if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
           }
           state.error = null;
+          state.errorCode = null;
           state.loadedAt = ts;
           if (synced.data?.skills !== undefined) {
             const sk = entry(skills, businessId);
@@ -139,20 +151,25 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
               changed = true;
             }
             sk.error = null;
+            sk.errorCode = null;
             sk.loadedAt = ts;
           }
           return state.data;
         }
-        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        const data = workGoalsWhole((await invoke("get_goals_and_jobs", { businessId })) ?? null);
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
         state.error = null;
+        state.errorCode = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        if (!silent) state.error = workErrorText(error);
+        if (!silent) {
+          state.error = workErrorText(error);
+          state.errorCode = workErrorCode(error);
+        }
         throw error;
       } finally {
         if (!silent) state.loading = false;
@@ -291,6 +308,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
+  async function setJobApprover(businessId, jobId, approver) {
+    const value = String(approver ?? "").trim();
+    if (!businessId || !jobId || !value) throw new Error("Choose who approves this job.");
+    const answer = await invoke("assign_owner", { approver: value, jobIds: [jobId], businessId });
+    const result = Array.isArray(answer?.results) ? answer.results.find((row) => row?.id === jobId) ?? answer.results[0] : null;
+    if (result?.status === "refused" || (Number(answer?.refused) > 0 && result?.status !== "changed" && result?.status !== "unchanged")) {
+      throw new Error(String(result?.reason || "Black 4 couldn't change who approves this job."));
+    }
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return result ?? answer ?? null;
+  }
+
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
     const answer = await invoke("record_job_activity", {
@@ -359,7 +392,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     saveJob,
     setJobStatus,
     graduateJob,
-    setJobSendTo, setJobPrivate,
+    setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
     changeSkills,
     invalidate,

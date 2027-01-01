@@ -66,7 +66,7 @@ async function app(t, options = {}) {
   apply({
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
-    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
+    settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; if (value.id === "reports") registered.reportsPage = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
       registerLinkPreview: (value) => { registered[value.id] = value; },
@@ -283,6 +283,23 @@ test("without tokens on this connection: one quiet line and Retry, never the web
   assert.doesNotMatch(JSON.stringify(view), /browser-view|app\.black4\.ai\/reviews|text-danger/);
 });
 
+test("outside Buzz: nothing opens beside a chat, the page around it has Sign out, and an app that can't send decisions says where to decide", async (t) => {
+  const outside = { relay: { snapshot: () => ({ status: "ready", viewer: null, origin: "https://app.black4.ai", session: { channels: { list: () => ({ channels: [] }) } } }), subscribe: () => () => {} }, stateful: true };
+  const inline = async (more) => {
+    const a = await app(t, { ...outside, ...more }), draw = () => a.expand(a.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+    for (let i = 0; i < 3; i += 1) { draw(); await settle(); }
+    return { ...a, view: draw() };
+  };
+  const card = await inline();
+  assert.ok(card.button(card.view, "Approve"));
+  assert.ok(card.button(card.view, "Full view"));
+  assert.equal(card.button(card.view, "Open beside the chat"), null);
+  assert.doesNotMatch(card.label(await card.shown()), /Sign out/);
+  const alone = await inline({ reviews: { cardClient: false } });
+  assert.match(alone.label(alone.view), /This app can't send your decision\. Open Full view to decide it\./);
+  assert.deepEqual(["Approve", "Retry"].map((name) => alone.button(alone.view, name)), [null, null]);
+});
+
 test("the Goal filter: drawn only when the server counts goals; a goal is asked of the server, and stepping and counts follow its answer", async (t) => {
   const plain = await app(t);
   plain.page(); await settle();
@@ -299,6 +316,8 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   (function walk(node) { if (!node || typeof node !== "object") return; if (node.props?.role === "option") options.push(node); for (const child of node.children ?? []) walk(child); })(view);
   assert.deepEqual(options.map((option) => a.label(option)), ["All goals", "More spring orders · 1", "No goal · 1"], "the server's counts");
   assert.match(a.label(view), /1 of 2/, "all goals: both decisions");
+  const arrows = (at) => ["Previous decision (K)", "Next decision (J)"].filter((label) => a.find(at, (node) => node.type === "button" && node.props["aria-label"] === label));
+  assert.deepEqual(arrows(view), ["Previous decision (K)", "Next decision (J)"], "two decisions: arrows between them");
   const queueReads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
   options.find((option) => option.props["data-value"] === SPRING.path).props.onClick();
   a.page(); await settle(); await settle();
@@ -307,8 +326,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(view), /1 of 1/, "the count is the filtered count");
   assert.match(a.label(view), /Change the hero\?/);
   assert.doesNotMatch(a.label(a.find(view, (node) => node.props?.role === "region")), /Change (the )?price/, "the list shows only that goal");
-  const next = a.find(view, (node) => node.type === "button" && node.props["aria-label"] === "Next decision (J)");
-  assert.ok(next.props.disabled || next.props["data-disabled"] !== undefined, "nothing after it within the goal: J has nowhere to go");
+  assert.deepEqual(arrows(view), [], "nothing else within the goal: no arrows to press");
   assert.equal(a.find(view, (node) => node.props?.role === "combobox").props["aria-label"], "Goal", "the filter stays while working");
   const badge = a.expand({ type: a.registered.page.badge, props: {}, children: [] });
   assert.match(JSON.stringify(badge), /2 decisions waiting/, "the dock badge still counts the whole queue");
@@ -498,7 +516,7 @@ test("the message card: three links share one card, while already-decided or she
     kind: "page",
     pluginId: "ai.black4",
     pageId: "reviews",
-    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } },
+    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero", v: "1" } },
   });
   assert.deepEqual(openedFallback, [], "side panel fallback not called when Reviews dock page opened");
 
@@ -670,6 +688,23 @@ test("a message's decisions are decided together in the chat: nothing ticked at 
   assert.match(a.label(draw()), /2 of 4 left 1 2 3 4/, "the numbers stay where they were");
   assert.match(a.label(draw()), /Change the hero\?/, "the one that was open stays open"); assert.equal(g.count("Approve"), 1);
   assert.equal(g.number(2).props.disabled, true); assert.match(g.number(2).props["aria-label"], /^2: Change the price\?, Approved by/);
+});
+
+test("closing the window sends the decisions that still wait for Undo, and a browser tab with many asks first", async (t) => {
+  const heard = {}, had = globalThis.window;
+  globalThis.window = { addEventListener: (name, run) => { heard[name] = run; }, removeEventListener: (name) => { delete heard[name]; } };
+  t.after(() => { if (had === undefined) delete globalThis.window; else globalThis.window = had; });
+  let origin = "https://app.black4.ai";
+  const asks = (at) => { let stopped = false; origin = at; heard.beforeunload({ preventDefault: () => { stopped = true; } }); return stopped; };
+  const g = await group(t, { keys: ["hero", "price", ...Array.from({ length: 10 }, (_, i) => `line${i}`)], relay: { snapshot: () => ({ status: "ready", origin }), subscribe: () => () => {} } }), { a, draw } = g;
+  clock(t);
+  assert.equal(asks("https://app.black4.ai"), false, "nothing waits");
+  a.button(draw(), "Select all").props.onClick(); a.button(draw(), "Approve 12").props.onClick(); for (let i = 0; i < 6; i += 1) await settle();
+  assert.deepEqual([asks("https://crumb.communities.example"), asks("https://app.black4.ai")], [false, true]);
+  assert.equal(g.sent().length, 0);
+  heard.pagehide(); for (let i = 0; i < 12; i += 1) await settle();
+  assert.equal(g.sent().length, 12);
+  assert.equal(asks("https://app.black4.ai"), false, "they have left");
 });
 
 test("Select all in chat ticks every box, names the ones with money, risk or no stated stake, and leaves out open problems", async (t) => {
@@ -1123,6 +1158,32 @@ test("Back restores the decision reached with Next, while a fresh visit opens th
   assert.deepEqual(decided(a), []);
 });
 
+test("a link to an earlier version says that a newer one is open, on the page and beside the chat, and only then", async (t) => {
+  const NEWER = /Your link is to version 1\. This is version 3, the newest\./;
+  for (const [what, link, review, item, says] of [
+    ["the decision changed", { item: "hero", v: "1" }, 3, 3, true],
+    ["its agent left this decision alone", { item: "hero", v: "1" }, 3, 1, false],
+    ["the whole review moved on", { v: "1" }, 3, 1, true],
+    ["nothing newer", { item: "hero", v: "3" }, 3, 3, false],
+    ["a link with no version", { item: "hero" }, 3, 3, false],
+    ["a version that is no number", { item: "hero", v: "one" }, 3, 3, false],
+  ]) await t.test(what, async (t) => {
+    const a = await app(t, { stateful: true }), { business, ...params } = { business: "business-crumb", asset: "rv_bakery", ...link };
+    a.reviews.review.version = review; a.reviews.review.items[0].version = item;
+    assert.ok(a.registered.page.route.validate({ business, ...params }));
+    const page = () => a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e1", target: { route: { version: 1, params: { business, ...params } } } } }, children: [] });
+    page(); await settled(page);
+    assert.match(a.label(page()), /Change the hero\?/);
+    assert.equal(NEWER.test(a.label(page())), says, "on the page");
+    a.button(page(), "Next decision (J)").props.onClick();
+    assert.doesNotMatch(a.label(page()), /Your link is to version/, "it speaks of the decision the link opened, not of the next one");
+    const target = new URL("https://app.black4.ai/r/rv_bakery"); for (const [key, value] of Object.entries(link)) target.searchParams.set(key, value);
+    const panel = () => a.expand({ type: a.registered.panel.component, props: { target: target.href }, children: [] });
+    panel(); await settled(panel);
+    assert.equal(NEWER.test(a.label(panel())), says, "beside the chat");
+  });
+});
+
 test("a missing linked decision cannot offer approval of the first one instead", async (t) => {
   const a = await app(t);
   const panel = await a.shown(LINK.replace("item=hero", "item=removed"));
@@ -1165,7 +1226,7 @@ test("a review opened beside the chat has Full view, which opens that decision a
   assert.ok(full, "offered in the panel's own bar");
   full.props.onClick();
   await settle();
-  assert.deepEqual(opened.map((target) => [target.pageId, target.route.params]), [["reviews", { business: "business-crumb", asset: "rv_bakery", item: "hero" }]]);
+  assert.deepEqual(opened.map((target) => [target.pageId, target.route.params]), [["reviews", { business: "business-crumb", asset: "rv_bakery", item: "hero", v: "1" }]]);
 });
 
 test("Black 4 system object reviews identify the target by text alone in queue and detail views", async (t) => {
@@ -1276,7 +1337,7 @@ test("old approved work can be taken off Not finished: ticked, asked once, then 
   const boxes = (view) => a.all(view, (node) => /^Select (Approved|Quiet|Sent) change/.test(node.props?.["aria-label"] ?? node.props?.label ?? "")).map((node) => node.props["aria-label"] ?? node.props.label);
   let view = a.page();
   assert.deepEqual([...new Set(boxes(view))], ["Select Approved change 1", "Select Approved change 2", "Select Approved change 3", "Select Quiet change 3"], "a change that ran still owes its report");
-  assert.match(a.label(view), /Sent change 1.*?Ran · Waiting on Menu agent.*Sent change 2.*?May have run · Waiting on Menu agent/);
+  assert.match(a.label(view), /Sent change 1.*?Ran · Waiting on Menu agent.*Sent change 2.*?We're not sure it went out · Waiting on Menu agent/);
   a.button(view, "Select the 3 that never ran").props.onClick();
   view = a.page();
   assert.match(a.label(view), /3 selected/);
@@ -1662,6 +1723,86 @@ test("inline chat report cards show Mark read / Done instead of Approve / Reject
   assert.equal(renderCard(), null, "a report marked Done clears from chat");
   assert.equal(decided(a).length, 0, "marking a report Read/Done must never call decide_review_item");
   assert.equal(relayPosts.length, 0, "marking a report Read/Done must never trigger an approval wake ping in chat");
+});
+
+test("a Viewer without work:request makes zero mark_report calls and sees no Done or New marks on inline cards, side panel, or Reports page", async (t) => {
+  const reportMarks = [];
+  const viewerBootstrap = {
+    viewer: { kind: "customer", email: "viewer@crumb.example", businesses: [{ businessId: "business-crumb", name: "Crumb", role: "business-viewer" }] },
+    screens: { "business-crumb": { views: ["home", "jobs", "context", "reviews", "reports", "work", "company", "you"], can: ["business:view", "reviews:view"] } },
+  };
+  const a = await app(t, {
+    stateful: true,
+    http: (input) => {
+      if (new URL(input.url).pathname === "/api/v1/client/bootstrap") {
+        return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(viewerBootstrap) };
+      }
+      return undefined;
+    },
+    tool: (message) => {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      if (name === "mark_report") {
+        reportMarks.push(args);
+        return { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "tool_not_found" } }) }] } };
+      }
+      if (name === "list_businesses") return { result: { structuredContent: { data: { businesses: [{ businessId: "business-crumb", name: "Crumb" }] } } } };
+      if (name === "list_reviews") {
+        return { result: { structuredContent: { data: { reviews: [{ id: "rv_vrep", title: "Weekly Sales Summary", kind: "report", updatedAt: "2026-12-31T10:00:00Z", read: false, done: false }] } } } };
+      }
+      return { result: {} };
+    },
+  });
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_vrep",
+    title: "Weekly Sales Summary",
+    reviewKind: "report",
+    report: { read: false, done: false },
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Weekly Sales Summary",
+      workType: "document_feedback",
+      reviewType: "report",
+      action: "Read only.",
+      brief: { reviewType: "report", why: "Weekly recap", expectedResult: "Read only", before: "Prior week", after: "Nothing changes" },
+      card: null,
+      decidable: false,
+      reviewUrl: "https://app.black4.ai/r/rv_vrep?v=1&item=document-feedback",
+    }],
+  };
+  const reportUrl = "https://app.black4.ai/r/rv_vrep?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_vrep", content: `Report:\n${reportUrl}`, authorId: "agent_pub", channelId: "ch1" }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  const card = renderCard();
+  assert.equal(a.button(card, "Done"), null, "Viewer inline report card hides Done");
+  assert.equal(a.button(card, "Mark read"), null, "Viewer inline report card hides Mark read");
+
+  const panelView = () => a.expand({ type: a.registered.panel.component, props: { target: reportUrl }, children: [] });
+  panelView();
+  for (let n = 0; n < 4; n++) await settle();
+  const side = panelView();
+  assert.equal(a.button(side, "Done"), null, "Viewer side panel report hides Done");
+  assert.equal(a.button(side, "Mark read"), null, "Viewer side panel report hides Mark read");
+
+  const renderReports = () => a.expand({ type: a.registered.reportsPage.component, props: {}, children: [] });
+  renderReports();
+  for (let n = 0; n < 5; n++) await settle();
+  const reportsView = renderReports();
+  const reportsText = a.label(reportsView);
+  assert.match(reportsText, /Weekly Sales Summary/);
+  assert.doesNotMatch(reportsText, /\b1 new\b|\bNew\b/, "Viewer Reports page hides New chip and count");
+  assert.equal(a.button(reportsView, "Done"), null, "Viewer Reports page hides Done");
+  const badge = a.expand({ type: a.registered.reportsPage.badge, props: {}, children: [] });
+  assert.equal(badge, null, "Viewer Reports dock badge stays hidden");
+  assert.equal(reportMarks.length, 0, "Viewer triggers zero mark_report calls across every surface");
 });
 
 test("inline chat report cards still detect reports on older servers without reviewKind", async (t) => {
@@ -2320,4 +2461,97 @@ test("a collapsed group preview keeps its individual Undo available", async (t) 
   if (undo) undo.props.onClick();
   await pass(t);
   assert.deepEqual(g.sent(), []);
+});
+
+test("waiting reviews search narrows To decide and Not finished, clears picks, and offers Clear search", async (t) => {
+  const a = await app(t, {
+    stateful: true,
+    queue: (value) => ({
+      ...value,
+      total: 40,
+      listed: 3,
+      truncated: true,
+      blocked: [{ decisionId: "d_blocked", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", title: "Publish spring banner", waitingOn: "Storefront helper", age: "2d" }],
+      blockedTotal: 1,
+    }),
+  });
+  const draw = () => a.page();
+  let view = await settled(draw);
+  const searchInput = (tree) => a.find(tree, (node) => node.type === "input" && node.props?.type === "search" && node.props?.["aria-label"] === "Search waiting reviews");
+  assert.ok(searchInput(view), "search field appears above the waiting list");
+  // Pick a decision, then search: selection clears so hidden items are never approved by mistake.
+  const box = a.find(view, (node) => node.props?.role === "checkbox" && /Change hero/.test(node.props["aria-label"] ?? ""));
+  assert.ok(box);
+  box.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  view = await settled(draw);
+  assert.ok(a.button(view, "Approve 1"));
+  searchInput(view).props.onChange({ target: { value: "price" } });
+  view = await settled(draw);
+  assert.equal(a.button(view, "Approve 1"), null, "searching clears ticked selections");
+  assert.match(a.label(view), /Change price/);
+  assert.doesNotMatch(a.label(view), /Change hero/);
+  assert.match(a.label(view), /Searching the first 3 of 40 waiting decisions\./);
+  // Empty search state offers Clear search.
+  searchInput(view).props.onChange({ target: { value: "no-such-review" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "no-such-review"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Change hero.*Change price/);
+  // Follow-up ("Not finished") list also responds to the same search field.
+  a.button(view, /Not finished/).props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+  searchInput(view).props.onChange({ target: { value: "elsewhere" } });
+  view = await settled(draw);
+  assert.match(a.label(view), /Nothing matches.*Nothing matched "elsewhere"\./);
+  a.button(view, "Clear search").props.onClick();
+  view = await settled(draw);
+  assert.match(a.label(view), /Publish spring banner/);
+});
+
+test("copying a review link copies the canonical URL in both the full item and inline card, and handles clipboard errors", async (t) => {
+  const prevClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, "clipboard");
+  const copied = [];
+  let failCopy = false;
+  Object.defineProperty(globalThis.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (value) => {
+        if (failCopy) throw new Error("denied");
+        copied.push(value);
+      },
+    },
+  });
+  t.after(() => {
+    if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
+    else delete globalThis.navigator.clipboard;
+  });
+  const a = await app(t, { stateful: true });
+  clock(t);
+  // Full Reviews item header Copy review link button.
+  const drawPage = () => a.page();
+  let view = await settled(drawPage);
+  const copyBtn = a.button(view, "Copy review link");
+  assert.ok(copyBtn, "full review item offers Copy review link");
+  await copyBtn.props.onClick();
+  view = await settled(drawPage);
+  assert.deepEqual(copied, ["https://app.black4.ai/r/rv_bakery?v=1&item=hero"]);
+  assert.ok(a.button(view, "Review link copied"), "button confirms copy");
+  t.mock.timers.tick(2100);
+  view = await settled(drawPage);
+  assert.ok(a.button(view, "Copy review link"), "label resets after 2 seconds");
+  // Inline review card Copy review link button.
+  const drawCard = await cards(a, LINK);
+  const inlineBtn = a.button(drawCard(), "Copy review link");
+  assert.ok(inlineBtn, "inline review card offers Copy review link");
+  await inlineBtn.props.onClick();
+  assert.equal(copied.at(-1), "https://app.black4.ai/r/rv_bakery?v=1&item=hero");
+  // Clipboard failure does not claim copied or throw.
+  failCopy = true;
+  const before = copied.length;
+  await a.button(await settled(drawPage), "Copy review link").props.onClick();
+  view = await settled(drawPage);
+  assert.equal(copied.length, before);
+  assert.ok(a.button(view, "Copy review link"), "failed copy does not show copied confirmation");
 });

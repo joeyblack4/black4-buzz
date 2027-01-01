@@ -1,4 +1,4 @@
-// ---- Black 4 Company Access: reactive store for groups, data areas & log ----
+// ---- Black 4 Company Access: reactive store for teams, audit log & timezone --
 // Uses Core's scoped workspaceCall (`call(name, args)`).
 
 function companyAccessStore(call, { companyStore = null, now } = {}) {
@@ -17,8 +17,6 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       businesses.set(businessId, {
         access: null,
         accessError: null,
-        dataAccess: null,
-        dataAccessError: null,
         log: [],
         logNextBefore: null,
         logPerson: "",
@@ -41,21 +39,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
   async function load(businessId, { force = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
-    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError && age.current(businessId)) return;
+    if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
     s.accessError = null;
-    s.dataAccessError = null;
     emit();
-    const [accRes, dataRes] = await Promise.allSettled([
-      ask("list_customer_access", { businessId }),
-      ask("get_data_access", { businessId }),
-    ]);
-    if (read !== s.reading) return;
-    if (accRes.status === "fulfilled" && dataRes.status === "fulfilled") age.seen(businessId);
-    if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
-    else s.accessError = errText(accRes.reason);
-    if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }
-    else s.dataAccessError = errText(dataRes.reason);
+    try {
+      const value = await ask("list_customer_access", { businessId });
+      if (read !== s.reading) return;
+      s.access = value;
+      s.accessError = null;
+      age.seen(businessId);
+    } catch (err) {
+      if (read !== s.reading) return;
+      s.accessError = errText(err);
+    }
     emit();
   }
 
@@ -106,31 +103,11 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
         if (Array.isArray(input.members)) args.members = input.members;
         if (Array.isArray(input.labels)) args.labels = input.labels;
-        if (input.dataAccess) args.dataAccess = input.dataAccess;
       }
       await ask("set_access_group", args);
       await load(businessId, { force: true });
       if (companyStore?.load) void companyStore.load(businessId, { force: true }).catch(() => {});
-      s.notice = { tone: "done", text: input.remove ? "Group removed." : input.groupId ? "Group updated." : "Group created." };
-      return { ok: true };
-    } catch (err) {
-      s.notice = { tone: "problem", text: errText(err) };
-      return { ok: false };
-    } finally {
-      s.busy = null;
-      emit();
-    }
-  }
-
-  async function saveDefaultDataAccess(businessId, dataAccess) {
-    const s = stateOf(businessId);
-    s.busy = "data-default";
-    s.notice = null;
-    emit();
-    try {
-      await ask("set_data_access_default", { businessId, dataAccess });
-      await load(businessId, { force: true });
-      s.notice = { tone: "done", text: "Saved default data access." };
+      s.notice = { tone: "done", text: input.remove ? "Team removed." : input.groupId ? "Team updated." : "Team created." };
       return { ok: true };
     } catch (err) {
       s.notice = { tone: "problem", text: errText(err) };
@@ -197,7 +174,6 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     load,
     loadLog,
     saveGroup,
-    saveDefaultDataAccess,
     saveTimezone,
     runExport,
     dismiss,

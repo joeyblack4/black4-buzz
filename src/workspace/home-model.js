@@ -68,9 +68,18 @@ function workHealth(job) {
   return WORK_HEALTH[job?.health] ?? WORK_HEALTH.never_run;
 }
 
+/** The goals and jobs of a business with every goal's jobs in place. Black 4 may write each job once and let the goals
+ * name it by id, so a job that serves three goals isn't sent three times. An answer with the jobs in place stays as it is. */
+function workGoalsWhole(data) {
+  if (!Array.isArray(data?.jobs)) return data;
+  const { jobs, unlinkedJobIds, ...rest } = data, byId = new Map(jobs.filter((job) => job?.id).map((job) => [job.id, job]));
+  const named = (ids) => (Array.isArray(ids) ? ids : []).map((id) => byId.get(id)).filter(Boolean);
+  return { ...rest, goals: (Array.isArray(rest.goals) ? rest.goals : []).map(({ jobIds, ...goal }) => ({ ...goal, jobs: goal.jobs ?? named(jobIds) })), unlinkedJobs: rest.unlinkedJobs ?? named(unlinkedJobIds) };
+}
+
 /** Every job covering the business once, goal jobs first (a job can serve several goals). */
-function workAllJobs(data) {
-  const seen = new Map();
+function workAllJobs(answer) {
+  const seen = new Map(), data = workGoalsWhole(answer);
   for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
     for (const job of Array.isArray(goal?.jobs) ? goal.jobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
   }
@@ -353,21 +362,38 @@ function workWebUrl(businessId, { area, jobId, goalId, skills = false } = {}) {
   return base;
 }
 
-/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs area / Skills page. */
+/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs / Skills / Activity pages. */
 function workMatchUrl(url) {
   let parsed;
   try { parsed = new URL(String(url ?? "")); } catch { return null; }
   if (parsed.origin !== WORK_ORIGIN) return null;
   const path = parsed.pathname.replace(/\/+$/, "");
+  const queryBiz = () => {
+    const raw = (parsed.searchParams.get("businessId") ?? parsed.searchParams.get("business") ?? "").trim();
+    return raw && !raw.includes("/") ? raw : null;
+  };
+  const standing = /^\/standing-work(?:\/([^/]+))?$/.exec(path);
+  if (standing) {
+    const businessId = queryBiz();
+    if (!businessId) return null;
+    if (!standing[1]) return { tab: "jobs", businessId, params: { view: "list" } };
+    let job;
+    try { job = decodeURIComponent(standing[1]); } catch { return null; }
+    return job ? { tab: "jobs", businessId, params: { job } } : null;
+  }
+  if (path === "/agent-activity") {
+    const businessId = queryBiz();
+    return businessId ? { tab: "jobs", businessId, params: { view: "activity" } } : null;
+  }
   const business = /^\/businesses\/([^/]+)(\/skills|\/roadmap)?$/.exec(path);
   if (!business) return null;
   let businessId;
   try { businessId = decodeURIComponent(business[1]); } catch { return null; }
   if (business[2] === "/skills") return { tab: "jobs", businessId, params: { view: "skills" } };
-  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: {} };
+  if (business[2] === "/roadmap") return { tab: "jobs", businessId, params: { view: "list" } };
   const zoom = parsed.searchParams.get("zoom");
   const item = parsed.searchParams.get("item") ?? "";
-  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : { view: "list" } };
   if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
   return null;
 }

@@ -29,6 +29,7 @@ export const MODULES = [
     "src/workspace/context-model.js",
     "src/workspace/context-data.js",
     "src/workspace/context-source-ui.js",
+    "src/workspace/context-photos-ui.js",
     "src/workspace/context-ui.js",
     "src/workspace/reviews-tab-model.js",
     "src/workspace/reviews-tab-data.js",
@@ -67,6 +68,7 @@ export const MODULES = [
     "src/workspace/company-brand-data.js",
     "src/workspace/company-brand-ui.js",
     "src/workspace/company-details.js",
+    "src/workspace/company-buzz.js",
     "src/workspace/my-work-model.js",
     "src/workspace/my-work-data.js",
     "src/workspace/my-work-ui.js",
@@ -77,7 +79,7 @@ export const MODULES = [
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js", "src/updates/staff-move.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },
-  { name: "fleet", files: [...sharedFleet, "src/fleet/bindings.js", "src/fleet/builder.js", "src/fleet/assignments.js", "src/fleet/agent-model.js", "src/fleet/model-marks.js", "src/fleet/team-directory.js"] },
+  { name: "fleet", files: [...sharedFleet, "src/fleet/bindings.js", "src/fleet/builder.js", "src/fleet/personal-hint.js", "src/fleet/assignments.js", "src/fleet/agent-model.js", "src/fleet/model-marks.js", "src/fleet/team-directory.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
 export const begin = (name) => `// ---- ${name}: stamped from src/${name}/ by \`npm run build\`; edit it there ----`;

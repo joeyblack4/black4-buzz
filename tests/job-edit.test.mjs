@@ -75,7 +75,14 @@ test("Edit is there for who can save: an Admin for their own jobs, and a person 
     [{ personal: true, owner: "sam@example.com" }, { ...ADMIN, staff: true }], [{ personal: true, owner: "" }, { ...ADMIN, email: "" }], [{}, undefined]]) assert.equal(jobMayEdit(job(over), "larkfield", access), false, JSON.stringify(over));
   assert.equal(jobMayEdit(job({ personal: true }), "larkfield", { ...ADMIN, manage: false }), true);
   assert.equal(jobMayEdit(job({ allActive: true }), "larkfield", { ...ADMIN, staff: true }), true);
-  const account = { kind: "customer", email: "Pat@Example.com", businesses: [{ businessId: "larkfield", permissions: ["business:view"] }, { businessId: "other", admin: true }] };
+  const account = {
+    kind: "customer",
+    email: "Pat@Example.com",
+    screens: {
+      larkfield: { views: ["jobs"], can: ["business:view"] },
+      other: { views: ["jobs"], can: ["business:manage", "work:request", "users:manage"] },
+    },
+  };
   assert.deepEqual([jobsAccess(account, "larkfield").manage, jobsAccess(account, "other").manage, jobsAccess(account, "gone").manage, jobsAccess(account, "other").email], [false, true, false, "pat@example.com"]);
 });
 

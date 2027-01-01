@@ -452,3 +452,138 @@ test("an open picker never adopts an intervening assignment from a quiet refresh
     assert.deepEqual(writes.map(w => [w.expectedAgent, w.agent]), [[TWIN, STAFF_AGENT]]);
   }
 });
+
+test("Black 4's OK: agent.needs wins over On time in list and detail, staff allows against the version on screen, stale version saves nothing, and customers see no button", async () => {
+  const businessId = "biz_alder";
+  const jobId = "sw_weekly01";
+
+  // 1. Staff view: job has health "on_time" + agent.needs "Needs Black 4's OK" + customerWords: true.
+  let serverJob = sampleJob({
+    id: jobId,
+    health: "on_time",
+    version: 4,
+    customerWords: true,
+    instructions: "Check holiday margins and post daily summary to #ops.",
+    agent: { id: STAFF_AGENT, name: "Black 4 Ops", needs: "Needs Black 4's OK" },
+    businessAgents: { [businessId]: { id: STAFF_AGENT, name: "Black 4 Ops", needs: "Needs Black 4's OK" } },
+  });
+  const calls = [];
+  const makeStore = () => workStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_goals_and_jobs") {
+      return {
+        businessId,
+        goals: [],
+        unlinkedJobs: [{
+          id: serverJob.id,
+          name: serverJob.name,
+          status: serverJob.status,
+          health: serverJob.health,
+          kind: serverJob.kind,
+          customerWords: serverJob.customerWords,
+          agent: serverJob.agent,
+          skills: [],
+          goalPaths: [],
+          lastResult: null,
+        }],
+        gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+      };
+    }
+    if (name === "get_standing_work") {
+      return {
+        job: { ...serverJob },
+        agentChoice: sampleChoice(),
+        reach: [],
+        runs: [],
+        models: [],
+        threads: [],
+        updates: [],
+        links: [],
+      };
+    }
+    if (name === "update_standing_work") {
+      if (args.expectedVersion !== serverJob.version) {
+        throw new Error("This job changed elsewhere. Read it again before saving.");
+      }
+      if (args.clearCustomerWords) {
+        serverJob = {
+          ...serverJob,
+          version: serverJob.version + 1,
+          customerWords: false,
+          agent: { id: STAFF_AGENT, name: "Black 4 Ops", needs: null },
+          businessAgents: { [businessId]: { id: STAFF_AGENT, name: "Black 4 Ops", needs: null } },
+        };
+      }
+      return { job: { ...serverJob } };
+    }
+    return {};
+  });
+
+  const store = makeStore();
+  await store.loadGoals(businessId, { force: true });
+  await store.loadJob(businessId, jobId, { force: true });
+
+  // List + opened job read "Needs Black 4's OK" (never "On time") and sit under Needs attention.
+  const staffList = drawn((React) => jobsScreens(React, store, { access: { staff: true, manage: true, create: true, run: true } }).JobsView, {
+    businessId,
+    compact: false,
+    params: { job: jobId },
+  });
+  const staffText = await staffList.text();
+  assert.match(staffText, /Needs attention/);
+  assert.match(staffText, /Needs Black 4's OK/);
+  assert.doesNotMatch(staffText, /\bOn time\b/);
+  assert.match(staffText, /A customer changed this job/);
+  assert.match(staffText, /Black 4's agents won't run it until someone at Black 4 has read it\./);
+  assert.match(staffText, /Check holiday margins and post daily summary to #ops\./, "instructions visible right below callout without opening Settings");
+  assert.match(staffText, /I've read it, allow/);
+
+  // 2. Stale version on screen: server moved to v5 with new words; pressing sends v4, saves nothing, shows new text.
+  serverJob = {
+    ...serverJob,
+    version: 5,
+    instructions: "Updated customer instructions that staff must read first.",
+  };
+  await staffList.click("I've read it, allow");
+  const afterStale = await staffList.text();
+  const staleCall = calls.find(([n]) => n === "update_standing_work");
+  assert.deepEqual(staleCall, ["update_standing_work", { standingWorkId: jobId, expectedVersion: 4, clearCustomerWords: true }]);
+  assert.equal(serverJob.customerWords, true, "stale version must not clear customerWords on server");
+  assert.match(afterStale, /Updated customer instructions that staff must read first\./, "fresh instructions shown after stale conflict");
+  assert.match(afterStale, /A customer changed this job/);
+
+  // 3. Pressing again now sends v5 (the new version on screen), clears customerWords, and rereads.
+  calls.length = 0;
+  await staffList.click("I've read it, allow");
+  const afterAllow = await staffList.text();
+  const allowCall = calls.find(([n]) => n === "update_standing_work");
+  assert.deepEqual(allowCall, ["update_standing_work", { standingWorkId: jobId, expectedVersion: 5, clearCustomerWords: true }]);
+  assert.equal(serverJob.customerWords, false);
+  assert.doesNotMatch(afterAllow, /A customer changed this job/);
+  assert.doesNotMatch(afterAllow, /Needs Black 4's OK/);
+
+  // 4. Customer sees the explanation and instructions, WITHOUT the allow button.
+  serverJob = {
+    ...serverJob,
+    version: 7,
+    customerWords: true,
+    instructions: "Customer-edited steps waiting on Black 4.",
+    agent: { id: STAFF_AGENT, name: "Black 4 Ops", needs: "Needs Black 4's OK" },
+    businessAgents: { [businessId]: { id: STAFF_AGENT, name: "Black 4 Ops", needs: "Needs Black 4's OK" } },
+  };
+  const customerStore = makeStore();
+  await customerStore.loadGoals(businessId, { force: true });
+  await customerStore.loadJob(businessId, jobId, { force: true });
+  const customerView = drawn((React) => jobsScreens(React, customerStore, { access: { staff: false, manage: true, create: true, run: true } }).JobDetail, {
+    businessId,
+    jobId,
+    compact: false,
+  });
+  const customerText = await customerView.text();
+  assert.match(customerText, /Needs Black 4's OK/);
+  assert.doesNotMatch(customerText, /\bOn time\b/);
+  assert.match(customerText, /A customer changed this job/);
+  assert.match(customerText, /Black 4's agents won't run it until someone at Black 4 has read it\./);
+  assert.match(customerText, /Customer-edited steps waiting on Black 4\./);
+  assert.doesNotMatch(customerText, /I've read it, allow/);
+});

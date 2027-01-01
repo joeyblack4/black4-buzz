@@ -209,13 +209,21 @@ test("workStore executes exact 696 calls for list, create, reorder, start, dismi
   const reorderCall = calls.find((c) => c.name === "update_standing_work");
   assert.deepEqual(reorderCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, beforeIdeaId: null });
 
-  // Start idea + assign agent
+  // Start idea + assign agent: saves edits while STILL an idea, then uses assign_owner({ start: true })
   calls.length = 0;
-  await store.startIdea(BIZ, "sw_idea01", { kind: "project", instructions: "Ship the referral flow", agentId: "ag1", expectedAgentId: null });
-  const startCall = calls.find((c) => c.name === "update_standing_work");
-  assert.deepEqual(startCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "active", instructions: "Ship the referral flow" });
+  await store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, kind: "project", instructions: "Ship the referral flow", agentId: "ag1", expectedAgentId: null });
+  const editCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(editCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, instructions: "Ship the referral flow" });
+  assert.equal(editCall.args.status, undefined, "edits save while job is still an idea (never pre-activates)");
   const assignCall = calls.find((c) => c.name === "assign_owner");
-  assert.deepEqual(assignCall.args, { agent: "ag1", expectedAgent: null, jobIds: ["sw_idea01"], businessId: BIZ });
+  assert.deepEqual(assignCall.args, { businessId: BIZ, jobIds: ["sw_idea01"], agent: "ag1", expectedAgent: null, start: true });
+
+  // Start alone (no agent): activates via update_standing_work({ status: "active" })
+  calls.length = 0;
+  await store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, kind: "project", instructions: "Ship solo" });
+  const soloStart = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(soloStart.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "active", instructions: "Ship solo" });
+  assert.equal(calls.some((c) => c.name === "assign_owner"), false);
 
   // Not doing
   calls.length = 0;
@@ -255,6 +263,13 @@ test("workspaceCall keeps ideaIds across get_goals_and_jobs refreshes and fails 
   await call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done", joinJobId: "sw_job01" });
   // Pre-assign agent on known idea -> allowed
   await call("assign_owner", { businessId: BIZ, jobIds: ["sw_idea01"], agent: "ag1", expectedAgent: null });
+  // Assign and start known idea -> allowed
+  await call("assign_owner", { businessId: BIZ, jobIds: ["sw_idea01"], agent: "ag1", expectedAgent: null, start: true });
+  // assign_owner with start: true on approver or non-boolean start -> rejected
+  await assert.rejects(
+    () => call("assign_owner", { businessId: BIZ, jobIds: ["sw_idea01"], approver: "anyone", start: true }),
+    /Business changed/,
+  );
 
   // Foreign beforeIdeaId -> rejected
   await assert.rejects(
@@ -390,6 +405,104 @@ test("done job endings show Not doing, Joined (with link), or Done, and only Not
   const finText = await finScreen.text();
   assert.match(finText, /Reopen/);
   assert.doesNotMatch(finText, /Back to ideas/);
+});
+
+test("startIdea with an agent refuses cleanly on person-required or agent refusal and blocks stale concurrent starts", async () => {
+  const PERSON_REQUIRED = "Only a person can start an idea. Press Start in Ideas, or ask again in a new message.";
+  const idea1 = sampleIdea({ id: "sw_idea01", version: 3, instructions: "" });
+  const calls = [];
+  let currentJob = idea1;
+  let refusalReason = PERSON_REQUIRED;
+
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "get_goals_and_jobs") return sampleGoalsData({ ideaCount: 1 });
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 1, jobs: [currentJob] };
+    if (name === "get_standing_work") return {
+      job: currentJob,
+      agentChoice: { mayAssign: true, agents: [{ id: "ag1", name: "Scout", worksFor: "team", can: true }] },
+    };
+    if (name === "update_standing_work") {
+      currentJob = { ...currentJob, ...args, status: args.status ?? currentJob.status, version: (args.expectedVersion ?? 3) + 1 };
+      return { job: currentJob };
+    }
+    if (name === "assign_owner") {
+      return {
+        changed: 0,
+        unchanged: 0,
+        refused: 1,
+        results: [{ id: "sw_idea01", status: "refused", code: "person_required", reason: refusalReason }],
+      };
+    }
+    return {};
+  });
+  await store.loadGoals(BIZ);
+  await store.loadIdeas(BIZ);
+
+  // 1. UI Start with agent propagates the server's exact person-required refusal reason and never calls onStarted
+  let openedJob = null;
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3, instructions: "", businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } });
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+  const ideasScreen = drawn(
+    (React) => ideasScreens(React, store, { access }).IdeasView,
+    { businessId: BIZ, goalsData: store.goals(BIZ).data, compact: false, onOpenJob: (id) => { openedJob = id; } },
+  );
+  await ideasScreen.click("Start");
+  await ideasScreen.settle();
+  await ideasScreen.click("Start job");
+  await ideasScreen.settle();
+  const uiAfterRefusal = await ideasScreen.text();
+  assert.match(uiAfterRefusal, /Only a person can start an idea/);
+  assert.equal(openedJob, null, "refused UI start never reports success or opens the job");
+  assert.ok(calls.some((c) => c.name === "assign_owner" && c.args.start === true), "UI Start with agent called assign_owner({ start: true })");
+
+  // Also assert store-level refusal with edits: edits stay status="idea", assign_owner({ start: true }) fails with person-required text
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3, instructions: "" });
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, instructions: "Draft plan", agentId: "ag1", expectedAgentId: null }),
+    (err) => {
+      assert.equal(err.message, PERSON_REQUIRED);
+      return true;
+    },
+  );
+  const editCall = calls.find((c) => c.name === "update_standing_work");
+  assert.equal(editCall.args.status, undefined, "form edits must NOT activate before assign_owner");
+  assert.equal(editCall.args.expectedVersion, 3);
+  const startAssignCall = calls.find((c) => c.name === "assign_owner");
+  assert.equal(startAssignCall.args.start, true);
+  assert.equal(currentJob.status, "idea", "refused assign_owner leaves the job as an idea");
+  assert.equal(openedJob, null, "refused start never reports success or opens the job");
+
+  // 2. Agent-specific refusal reason is surfaced verbatim
+  refusalReason = "Scout can't run this job until staff review it.";
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3 });
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, agentId: "ag1", expectedAgentId: null }),
+    (err) => {
+      assert.equal(err.message, refusalReason);
+      return true;
+    },
+  );
+
+  // 3. Another person already started the idea while the form was open -> refuses without writing edits to the active job
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", status: "active", version: 4 });
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, instructions: "Stale form edit", agentId: "ag1", expectedAgentId: null }),
+    /already started or closed/i,
+  );
+  assert.equal(calls.some((c) => c.name === "update_standing_work"), false, "never writes edits to an already-active job");
+  assert.equal(calls.some((c) => c.name === "assign_owner"), false, "never reassigns an already-active job");
+
+  // 4. Another person edited the idea (still status="idea", version bumped 3 -> 4) -> refuses on original form version
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", status: "idea", version: 4 });
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, instructions: "Stale edit", agentId: "ag1", expectedAgentId: null }),
+    /changed this idea/i,
+  );
+  assert.equal(calls.some((c) => c.name === "update_standing_work"), false);
 });
 
 test("panel degrades cleanly on a pre-696 server without ideaCount or status=idea", async () => {

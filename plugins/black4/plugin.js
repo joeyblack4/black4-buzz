@@ -21357,45 +21357,112 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
-  /** Start an idea: moves it into active Jobs with optional kind, instructions, schedule, goal and agent. */
-  async function startIdea(businessId, ideaId, { kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = null, approval = "review" } = {}) {
+  /** Start an idea: checks the form's original version so another person's Start can't turn into
+   * an edit of an active job, saves any form edits while still an idea, then starts via
+   * `assign_owner({ start: true })` when an agent is chosen (inspecting `results[0]` and surfacing
+   * its `reason` on refusal) or `update_standing_work({ status: "active" })` when starting alone. */
+  async function startIdea(businessId, ideaId, { expectedVersion = null, kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = null, approval = "review" } = {}) {
+    const reread = () => Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => null),
+    ]);
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await reread();
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (typeof expectedVersion === "number" && job.version !== expectedVersion) {
+      await reread();
+      throw new Error("Someone else changed this idea while you had it open. Review the latest version before starting.");
+    }
+    const baseVersion = typeof expectedVersion === "number" ? expectedVersion : job.version;
     const isRecurring = (kind ?? job.kind) === "recurring";
-    const payload = {
-      standingWorkId: ideaId,
-      expectedVersion: job.version,
-      status: "active",
+    const trimmedInstructions = instructions !== null ? String(instructions).trim() : null;
+    const edits = {
       ...(kind && kind !== job.kind ? { kind } : {}),
-      ...(instructions !== null && String(instructions).trim() ? { instructions: String(instructions).trim() } : {}),
+      ...(trimmedInstructions && trimmedInstructions !== String(job.instructions ?? "").trim() ? { instructions: trimmedInstructions } : {}),
       ...(isRecurring && schedule ? { schedule } : {}),
       ...(isRecurring && endsAt ? { endsAt } : {}),
-      ...(Array.isArray(goalPaths) ? { goalPaths } : {}),
+      ...(Array.isArray(goalPaths) && JSON.stringify(goalPaths) !== JSON.stringify(job.goalPaths ?? []) ? { goalPaths } : {}),
     };
-    const answer = await invoke("update_standing_work", payload);
-    let started = answer?.job ?? job;
+    const chosenAgent = typeof agentId === "string" && agentId.trim() ? agentId.trim() : null;
+    let started = job;
     let agentResult = null;
-    if (agentId !== undefined && agentId !== expectedAgentId) {
-      agentResult = await invoke("assign_owner", {
-        agent: agentId ?? null,
-        expectedAgent: expectedAgentId ?? null,
-        jobIds: [ideaId],
+
+    if (chosenAgent) {
+      // Save any form edits while the job is still an idea, pinned to the form's original version.
+      let savedVersion = null;
+      if (Object.keys(edits).length > 0) {
+        const saved = await invoke("update_standing_work", {
+          standingWorkId: ideaId,
+          expectedVersion: baseVersion,
+          ...edits,
+        });
+        started = saved?.job ?? started;
+        if (saved?.job?.status === "idea" && typeof saved.job.version === "number") savedVersion = saved.job.version;
+      }
+      const answer = await invoke("assign_owner", {
         businessId,
-      }).catch((err) => ({ error: workErrorText(err) }));
+        jobIds: [ideaId],
+        agent: chosenAgent,
+        expectedAgent: expectedAgentId ?? null,
+        start: true,
+      });
+      const row = Array.isArray(answer?.results)
+        ? (answer.results.find((item) => item?.id === ideaId) ?? answer.results[0])
+        : null;
+      const [, , refreshed] = await reread();
+      if (!row) {
+        const err = new Error("Couldn't confirm starting this idea. Refresh and try again.");
+        if (savedVersion !== null) err.savedVersion = savedVersion;
+        throw err;
+      }
+      if (row.status === "refused" || (Number(answer?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
+        const reason = typeof row.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
+        const err = new Error(reason);
+        if (savedVersion !== null) err.savedVersion = savedVersion;
+        throw err;
+      }
+      agentResult = row;
+      started = refreshed?.job ?? { ...started, status: "active" };
+    } else {
+      if (agentId === null && expectedAgentId) {
+        const cleared = await invoke("assign_owner", {
+          businessId,
+          jobIds: [ideaId],
+          agent: null,
+          expectedAgent: expectedAgentId,
+        });
+        const row = Array.isArray(cleared?.results)
+          ? (cleared.results.find((item) => item?.id === ideaId) ?? cleared.results[0])
+          : null;
+        if (!row || row.status === "refused" || (Number(cleared?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
+          await reread();
+          const reason = typeof row?.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
+          throw new Error(reason);
+        }
+      }
+      const answer = await invoke("update_standing_work", {
+        standingWorkId: ideaId,
+        expectedVersion: baseVersion,
+        status: "active",
+        ...edits,
+      });
+      started = answer?.job ?? job;
+      await reread();
     }
+
     if (approval === "auto" && started?.id && typeof started.version === "number") {
       try {
         started = (await invoke("change_job_settings", { standingWorkId: started.id, expectedVersion: started.version, approval: "auto" }))?.job ?? started;
+        await reread();
       } catch (err) {
         started = { ...started, stillAsks: String(err?.message ?? err) };
       }
     }
-    await Promise.all([
-      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
-      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
-      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
-    ]);
     return { job: started, agentResult };
   }
 
@@ -24230,20 +24297,40 @@ export function ideasScreens(React, store, helpers = {}) {
     const pickable = Array.isArray(choice?.agents) ? choice.agents.filter((a) => a?.can === true && a.id) : [];
     const goals = Array.isArray(goalsData?.goals) ? goalsData.goals : [];
 
+    // Lock the idea's original version & assigned agent when full detail is available so a
+    // concurrent Start by someone else can't silently turn this submit into an edit of an active job.
+    const openedVersionRef = React.useRef(typeof full?.version === "number" && full?.status === "idea" ? full.version : null);
+    if (openedVersionRef.current === null && typeof full?.version === "number" && full?.status === "idea") {
+      openedVersionRef.current = full.version;
+    }
+    const openedAgentRef = React.useRef(fullData?.job ? (assigned?.id ?? null) : undefined);
+    const agentTouchedRef = React.useRef(false);
     const [kind, setKind] = React.useState(full?.kind === "recurring" ? "recurring" : "project");
     const [instructions, setInstructions] = React.useState(String(full?.instructions ?? ""));
     const [schedule, setSchedule] = React.useState(() => jobScheduleDraft(full?.schedule ?? null, full?.endsAt ?? null));
     const [goal, setGoal] = React.useState(Array.isArray(full?.goalPaths) && full.goalPaths[0] ? full.goalPaths[0] : "");
     const [agentId, setAgentId] = React.useState(assigned?.id ?? "");
+    React.useEffect(() => {
+      if (openedAgentRef.current === undefined && fullData?.job) {
+        const nextAssigned = jobAgentState(fullData.job, businessId)?.id ?? null;
+        openedAgentRef.current = nextAssigned;
+        if (!agentTouchedRef.current && nextAssigned) setAgentId(nextAssigned);
+      }
+    }, [fullData?.job, businessId]);
     const [asks, setAsks] = React.useState(full?.approval !== "auto");
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
 
     const recurring = kind === "recurring";
+    const movedAway = Boolean(full?.status && full.status !== "idea");
     useUnsavedText(React, onUnsaved, true);
 
     const start = async (event) => {
       event?.preventDefault?.();
+      if (movedAway) {
+        setError("Someone else already started or closed this idea.");
+        return;
+      }
       let builtSchedule = null;
       if (recurring) {
         const read = jobScheduleFrom(schedule);
@@ -24258,17 +24345,19 @@ export function ideasScreens(React, store, helpers = {}) {
       try {
         const trimmedInstructions = instructions.trim();
         const result = await store.startIdea(businessId, idea.id, {
+          expectedVersion: openedVersionRef.current,
           kind,
           instructions: trimmedInstructions || null,
           schedule: recurring ? builtSchedule : null,
           endsAt: recurring && schedule.ends ? jobEndsAt(schedule.ends) : null,
           goalPaths: goal ? [goal] : [],
           agentId: choice?.mayAssign ? (agentId || null) : undefined,
-          expectedAgentId: assigned?.id ?? null,
+          expectedAgentId: openedAgentRef.current ?? (assigned?.id ?? null),
           approval: recurring && helpers.access?.manage && !asks ? "auto" : "review",
         });
         onStarted?.(result?.job ?? { id: idea.id });
       } catch (err) {
+        if (typeof err?.savedVersion === "number") openedVersionRef.current = err.savedVersion;
         setError(String(err?.message ?? err ?? "Black 4 couldn't start this idea."));
       } finally {
         setSaving(false);
@@ -24276,8 +24365,8 @@ export function ideasScreens(React, store, helpers = {}) {
     };
 
     const header = h(ui.PanelHeader, { navigation: back(onCancel, "Back to idea"), hideTrailing: true });
-    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption("Moves this idea into active Jobs.") },
-      h(ui.Button, { key: "start", variant: "prominent", loading: saving, onClick: start }, "Start job"),
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : movedAway ? ui.ErrorLine("Someone else already started or closed this idea.") : ui.Caption("Moves this idea into active Jobs.") },
+      h(ui.Button, { key: "start", variant: "prominent", loading: saving, disabled: movedAway, onClick: start }, "Start job"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
 
     const agentOptions = [
@@ -24318,7 +24407,7 @@ export function ideasScreens(React, store, helpers = {}) {
                 label: "Agent",
                 value: agentId,
                 disabled: saving,
-                onChange: setAgentId,
+                onChange: (next) => { agentTouchedRef.current = true; setAgentId(next); },
                 options: agentOptions,
               }),
             }) : null,
@@ -43237,7 +43326,8 @@ export function workspaceCall(scope, current, invoke) {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
       const hasAgent = args.agent !== undefined;
       const hasApprover = args.approver !== undefined;
-      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
+      const badStart = args.start !== undefined && (args.start !== true || !hasAgent);
+      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover || badStart) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

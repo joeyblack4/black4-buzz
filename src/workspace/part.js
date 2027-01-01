@@ -535,7 +535,8 @@ export function workspaceCall(scope, current, invoke) {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
       const hasAgent = args.agent !== undefined;
       const hasApprover = args.approver !== undefined;
-      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
+      const badStart = args.start !== undefined && (args.start !== true || !hasAgent);
+      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover || badStart) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

@@ -120,20 +120,40 @@ export function ideasScreens(React, store, helpers = {}) {
     const pickable = Array.isArray(choice?.agents) ? choice.agents.filter((a) => a?.can === true && a.id) : [];
     const goals = Array.isArray(goalsData?.goals) ? goalsData.goals : [];
 
+    // Lock the idea's original version & assigned agent when full detail is available so a
+    // concurrent Start by someone else can't silently turn this submit into an edit of an active job.
+    const openedVersionRef = React.useRef(typeof full?.version === "number" && full?.status === "idea" ? full.version : null);
+    if (openedVersionRef.current === null && typeof full?.version === "number" && full?.status === "idea") {
+      openedVersionRef.current = full.version;
+    }
+    const openedAgentRef = React.useRef(fullData?.job ? (assigned?.id ?? null) : undefined);
+    const agentTouchedRef = React.useRef(false);
     const [kind, setKind] = React.useState(full?.kind === "recurring" ? "recurring" : "project");
     const [instructions, setInstructions] = React.useState(String(full?.instructions ?? ""));
     const [schedule, setSchedule] = React.useState(() => jobScheduleDraft(full?.schedule ?? null, full?.endsAt ?? null));
     const [goal, setGoal] = React.useState(Array.isArray(full?.goalPaths) && full.goalPaths[0] ? full.goalPaths[0] : "");
     const [agentId, setAgentId] = React.useState(assigned?.id ?? "");
+    React.useEffect(() => {
+      if (openedAgentRef.current === undefined && fullData?.job) {
+        const nextAssigned = jobAgentState(fullData.job, businessId)?.id ?? null;
+        openedAgentRef.current = nextAssigned;
+        if (!agentTouchedRef.current && nextAssigned) setAgentId(nextAssigned);
+      }
+    }, [fullData?.job, businessId]);
     const [asks, setAsks] = React.useState(full?.approval !== "auto");
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
 
     const recurring = kind === "recurring";
+    const movedAway = Boolean(full?.status && full.status !== "idea");
     useUnsavedText(React, onUnsaved, true);
 
     const start = async (event) => {
       event?.preventDefault?.();
+      if (movedAway) {
+        setError("Someone else already started or closed this idea.");
+        return;
+      }
       let builtSchedule = null;
       if (recurring) {
         const read = jobScheduleFrom(schedule);
@@ -148,17 +168,19 @@ export function ideasScreens(React, store, helpers = {}) {
       try {
         const trimmedInstructions = instructions.trim();
         const result = await store.startIdea(businessId, idea.id, {
+          expectedVersion: openedVersionRef.current,
           kind,
           instructions: trimmedInstructions || null,
           schedule: recurring ? builtSchedule : null,
           endsAt: recurring && schedule.ends ? jobEndsAt(schedule.ends) : null,
           goalPaths: goal ? [goal] : [],
           agentId: choice?.mayAssign ? (agentId || null) : undefined,
-          expectedAgentId: assigned?.id ?? null,
+          expectedAgentId: openedAgentRef.current ?? (assigned?.id ?? null),
           approval: recurring && helpers.access?.manage && !asks ? "auto" : "review",
         });
         onStarted?.(result?.job ?? { id: idea.id });
       } catch (err) {
+        if (typeof err?.savedVersion === "number") openedVersionRef.current = err.savedVersion;
         setError(String(err?.message ?? err ?? "Black 4 couldn't start this idea."));
       } finally {
         setSaving(false);
@@ -166,8 +188,8 @@ export function ideasScreens(React, store, helpers = {}) {
     };
 
     const header = h(ui.PanelHeader, { navigation: back(onCancel, "Back to idea"), hideTrailing: true });
-    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption("Moves this idea into active Jobs.") },
-      h(ui.Button, { key: "start", variant: "prominent", loading: saving, onClick: start }, "Start job"),
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : movedAway ? ui.ErrorLine("Someone else already started or closed this idea.") : ui.Caption("Moves this idea into active Jobs.") },
+      h(ui.Button, { key: "start", variant: "prominent", loading: saving, disabled: movedAway, onClick: start }, "Start job"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
 
     const agentOptions = [
@@ -208,7 +230,7 @@ export function ideasScreens(React, store, helpers = {}) {
                 label: "Agent",
                 value: agentId,
                 disabled: saving,
-                onChange: setAgentId,
+                onChange: (next) => { agentTouchedRef.current = true; setAgentId(next); },
                 options: agentOptions,
               }),
             }) : null,

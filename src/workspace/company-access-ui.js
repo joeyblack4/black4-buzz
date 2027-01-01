@@ -165,7 +165,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const save = async () => {
       if (!trimmed || problem) return;
       const res = await store.saveTimezone(businessId, trimmed);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
+      if (res.ok) {
+        setDirty(false);
+        open({ section: "access" }, { keepNotice: true });
+      }
     };
 
     return h(ui.Stack, { gap: 4 },

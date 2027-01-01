@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { drawn } from "./drawn.mjs";
 import { workspaceCall } from "../plugins/black4/plugin.js";
 
 const mod = new Function(
@@ -421,5 +422,78 @@ test("companyAccessStore and TimezoneView show saved reportingTimezone, leave un
   // Reloading against an older server that omits reportingTimezone preserves the in-session save instead of wiping it.
   await legacyStore.load("alpine", { force: true });
   assert.equal(legacyStore.stateOf("alpine").timezone, "Europe/London");
+});
+
+test("companyAccessStore and TimezoneView clear timezone on warehouse outage after a server-confirmed read, ignore stale pre-save reads, and preserve unsaved edits", async () => {
+  let nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [] });
+  const store = companyAccessStore(async (name, args) => {
+    if (name === "list_customer_access") return nextRead();
+    if (name === "set_reporting_timezone") return { businessId: "alpine", timezone: args.timezone, previous: null };
+    return {};
+  });
+  await store.load("alpine");
+
+  const view = drawn(
+    (React) => companyAccessScreens(React, store, { manage: true, canTimezone: true }).View,
+    { businessId: "alpine", place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} },
+  );
+  const readControl = async () => {
+    const nodes = await view.settle();
+    const input = nodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
+    const saveBtn = nodes.find((n) => n.type === "button" && textOf(n).includes("Save timezone"));
+    return { input, saveBtn };
+  };
+
+  // 1. Save Paris -> refresh to Tokyo (server-confirmed) -> warehouse outage (omits field) clears field and disables Save.
+  await view.type("IANA timezone name", "Europe/Paris");
+  await view.click("Save timezone");
+  assert.equal(store.stateOf("alpine").timezone, "Europe/Paris");
+
+  nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [], reportingTimezone: "Asia/Tokyo" });
+  await store.load("alpine", { force: true });
+  assert.equal(store.stateOf("alpine").timezone, "Asia/Tokyo");
+  assert.equal((await readControl()).input?.props.value, "Asia/Tokyo");
+  assert.equal((await readControl()).saveBtn?.props.disabled, false);
+
+  // Warehouse outage omits reportingTimezone after a server-confirmed read -> clear field and disable Save.
+  nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [] });
+  await store.load("alpine", { force: true });
+  assert.equal(store.stateOf("alpine").timezone, null);
+  assert.equal(store.stateOf("alpine").timezoneKnown, false);
+  const afterOutage = await readControl();
+  assert.equal(afterOutage.input?.props.value, "", "outage clears stale Tokyo from input");
+  assert.equal(afterOutage.saveBtn?.props.disabled, true, "outage disables Save timezone");
+
+  // 2. A read started BEFORE saving London that finishes late with Tokyo must NOT clobber London.
+  let resolveSlowRead;
+  nextRead = () => new Promise((resolve) => { resolveSlowRead = resolve; });
+  const slowRead = store.load("alpine", { force: true });
+
+  await view.type("IANA timezone name", "Europe/London");
+  await view.click("Save timezone");
+  assert.equal(store.stateOf("alpine").timezone, "Europe/London");
+
+  resolveSlowRead({ businessId: "alpine", memberships: [], invitations: [], reportingTimezone: "Asia/Tokyo" });
+  await slowRead;
+  assert.equal(store.stateOf("alpine").timezone, "Europe/London", "stale pre-save read never overwrites saved London");
+  assert.equal((await readControl()).input?.props.value, "Europe/London");
+
+  // 3. A subsequent warehouse outage AFTER saving London on a server-confirmed server still clears the field.
+  nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [] });
+  await store.load("alpine", { force: true });
+  assert.equal(store.stateOf("alpine").timezone, null);
+  assert.equal((await readControl()).input?.props.value, "");
+  assert.equal((await readControl()).saveBtn?.props.disabled, true);
+
+  // 4. Unsaved user edits are preserved across both server timezone updates and warehouse outages.
+  await view.type("IANA timezone name", "America/Chicago");
+  nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [], reportingTimezone: "Asia/Tokyo" });
+  await store.load("alpine", { force: true });
+  assert.equal((await readControl()).input?.props.value, "America/Chicago", "server update preserves unsaved edit");
+
+  nextRead = async () => ({ businessId: "alpine", memberships: [], invitations: [] });
+  await store.load("alpine", { force: true });
+  assert.equal((await readControl()).input?.props.value, "America/Chicago", "warehouse outage preserves unsaved edit");
+  assert.equal((await readControl()).saveBtn?.props.disabled, false);
 });
 

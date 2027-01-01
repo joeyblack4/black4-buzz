@@ -24,7 +24,9 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         logError: null,
         timezone: null,
         timezoneKnown: false,
+        timezoneServerConfirmed: false,
         timezoneSavedInSession: false,
+        timezoneVersion: 0,
         exportRecord: null,
         exportError: null,
         busy: null,
@@ -43,6 +45,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     const s = stateOf(businessId);
     if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
+    const tzVersionAtStart = s.timezoneVersion;
     s.accessError = null;
     emit();
     try {
@@ -50,13 +53,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (read !== s.reading) return;
       s.access = value;
       s.accessError = null;
-      if (value && Object.prototype.hasOwnProperty.call(value, "reportingTimezone")) {
-        const saved = typeof value.reportingTimezone === "string" ? value.reportingTimezone.trim() : "";
-        s.timezone = saved || null;
-        s.timezoneKnown = true;
-      } else if (!s.timezoneSavedInSession) {
-        s.timezone = null;
-        s.timezoneKnown = false;
+      const hasTimezone = Boolean(value && Object.prototype.hasOwnProperty.call(value, "reportingTimezone"));
+      if (hasTimezone) {
+        s.timezoneServerConfirmed = true;
+        s.timezoneSavedInSession = false;
+      }
+      if (tzVersionAtStart === s.timezoneVersion) {
+        if (hasTimezone) {
+          const saved = typeof value.reportingTimezone === "string" ? value.reportingTimezone.trim() : "";
+          s.timezone = saved || null;
+          s.timezoneKnown = true;
+        } else if (s.timezoneServerConfirmed || !s.timezoneSavedInSession) {
+          s.timezone = null;
+          s.timezoneKnown = false;
+        }
       }
       age.seen(businessId);
     } catch (err) {
@@ -135,9 +145,10 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     emit();
     try {
       const res = await ask("set_reporting_timezone", { businessId, timezone: String(timezone).trim() });
+      s.timezoneVersion += 1;
       s.timezone = res?.timezone ?? String(timezone).trim();
       s.timezoneKnown = true;
-      s.timezoneSavedInSession = true;
+      s.timezoneSavedInSession = !s.timezoneServerConfirmed;
       s.notice = { tone: "done", text: `Reporting timezone set to ${s.timezone}.` };
       return { ok: true };
     } catch (err) {

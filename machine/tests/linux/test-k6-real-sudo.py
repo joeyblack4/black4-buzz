@@ -696,6 +696,22 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
             ctrl_reply = a.agent_sock_request({"op": "status"}, sock_path=old_root / "run" / "agent.sock")
             assert ctrl_reply["ok"] is False and "isolated agent users only" in ctrl_reply["error"], ctrl_reply
 
+            # Agent A running `agentctl tool-gate` gets exit 2 for forbidden tools and exit 0 for allowed tools
+            tg_deny = run(
+                ["/usr/bin/sudo", "-n", "-u", USER_A, "env", f"BLACK4_WORKFORCE_ROOT={old_root}", f"BLACK4_RUNTIME_ROOT={old_root}",
+                 "/usr/bin/python3", str(old_root / "bin" / "agentctl"), "tool-gate"],
+                input=json.dumps({"tool_name": "Bash"}) + "\n",
+                check=False,
+            )
+            assert tg_deny.returncode == 2, f"expected tool-gate exit 2 for Bash, got {tg_deny.returncode}: {tg_deny.stdout} {tg_deny.stderr}"
+            tg_allow = run(
+                ["/usr/bin/sudo", "-n", "-u", USER_A, "env", f"BLACK4_WORKFORCE_ROOT={old_root}", f"BLACK4_RUNTIME_ROOT={old_root}",
+                 "/usr/bin/python3", str(old_root / "bin" / "agentctl"), "tool-gate"],
+                input=json.dumps({"tool_name": "mcp__black4__whoami"}) + "\n",
+                check=False,
+            )
+            assert tg_allow.returncode == 0, f"expected tool-gate exit 0 for mcp__black4__whoami, got {tg_allow.returncode}"
+
             sock_srv.stop(); sock_srv = None
 
             # 9b. Real b4door user + sudoers + door-exec -> agentctl (and refusal of everything else)
@@ -706,9 +722,7 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
             run(["/usr/bin/sudo", "-n", "mkdir", "-p", str(ci_door_state)])
             run(["/usr/bin/sudo", "-n", "chown", "b4door:b4door", str(ci_door_state)])
             run(["/usr/bin/sudo", "-n", "chmod", "700", str(ci_door_state)])
-            sudoers_body = (
-                f"b4door ALL=({ctrl_user}) NOPASSWD: {DOOR_EXEC_BIN} --caller *, {DOOR_EXEC_BIN} self-update\n"
-            )
+            sudoers_body = f"b4door ALL=({ctrl_user}) NOPASSWD: {DOOR_EXEC_BIN}\n"
             tmp_s = tmp_base / "b4door-sudoers"
             tmp_s.write_text(sudoers_body)
             visudo_bin = shutil.which("visudo") or "/usr/sbin/visudo"

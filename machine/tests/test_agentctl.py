@@ -12,7 +12,7 @@ home). QwenCloud's GET /models (the key check and listing) is a fake in
 process: it answers 200 for the fake keys, 401 for any other, and nothing at
 all for a key starting sk-offline.
 """
-import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, textwrap, time, unittest
+import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, socket, stat, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -8351,6 +8351,166 @@ class K6OsIsolationPr3(Base):
             bad = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
             self.assertFalse(bad["ok"], f"uid {bad_uid} must be refused: {bad}")
 
+        # Non-agent caller is refused and closed IMMEDIATELY before sending any bytes
+        active_uid[0] = 9105
+        silent_non_agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        silent_non_agent.settimeout(2.0)
+        silent_non_agent.connect(str(sock_path))
+        try:
+            early = json.loads(silent_non_agent.recv(4096).decode("utf-8").strip())
+            self.assertFalse(early["ok"])
+            self.assertIn("isolated agent users only", early["error"])
+        finally:
+            silent_non_agent.close()
+
+    def test_tool_gate_as_isolated_agent_and_platform_isolation_refusal(self):
+        # 1. Claude Code PreToolUse hook (`agentctl tool-gate`) must return exit 2 for
+        #    forbidden tools and exit 0 for allowed tools even when invoked as a b4a-* user.
+        prev_cur = self.a.current_agent_os_user
+        self.a.current_agent_os_user = lambda: "b4a-0123456789ab"
+        self.addCleanup(setattr, self.a, "current_agent_os_user", prev_cur)
+        for tool_name, expected_exit in (("Bash", 2), ("mcp__black4__whoami", 0)):
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            prev_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps({"tool_name": tool_name}))
+            code = 0
+            try:
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    try:
+                        self.a.main(["tool-gate"])
+                    except SystemExit as exc:
+                        code = exc.code
+            finally:
+                sys.stdin = prev_stdin
+            self.assertEqual(code, expected_exit, f"tool-gate {tool_name} got exit {code}: {buf_out.getvalue()} {buf_err.getvalue()}")
+
+        # 2. Both isolate --check and isolate_agent refuse unisolated access=platform agents.
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        d_plat = self.make_agent("claude")
+        s = self.a.read_settings(d_plat)
+        s["access"] = "platform"
+        self.a.write_settings(d_plat, s)
+        self._enable_isolation()
+        chk = self.a.isolate_check(d_plat.name)
+        self.assertTrue(chk["ok"] and chk["summary"]["blocked"] == 1 and not chk["agents"][0]["ready"], chk)
+        self.assertTrue(any("platform" in b for b in chk["agents"][0]["blockers"]), chk)
+        with self.assertRaises(self.a.Fail) as pcm:
+            self.a.isolate_agent(d_plat.name)
+        self.assertIn("platform", str(pcm.exception))
+
+    def test_agent_sock_resilience_concurrency_disconnect_and_nonblocking_models(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        ra = self.a.handle({"op": "provision", "name": "ResA", "community": "https://acme.example", "config": {"harness": "claude"}})
+        rb = self.a.handle({"op": "provision", "name": "ResB", "community": "https://acme.example", "config": {"harness": "claude"}})
+        pk_a, pk_b = ra["pubkey"], rb["pubkey"]
+        uid_map = {9201: f"b4a-{pk_a[:12]}", 9202: f"b4a-{pk_b[:12]}"}
+        active_uid = [9201]
+        sock_path = self.a.RUN / "agent.sock"
+        srv = self.a._AgentSockServer(
+            sock_path,
+            peer_uid_fn=lambda _c: active_uid[0],
+            lookup_username=lambda u: uid_map.get(u),
+            read_timeout=0.6,
+            max_per_uid=2,
+            max_conns=8,
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.is_alive())
+
+        # 1. Deeply nested JSON (triggers RecursionError on Python 3.12+) never kills server thread
+        bad_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bad_sock.settimeout(2.0)
+        bad_sock.connect(str(sock_path))
+        bad_sock.sendall(b"[" * 60000 + b"\n")
+        bad_reply = json.loads(bad_sock.recv(4096).decode("utf-8").strip())
+        bad_sock.close()
+        self.assertFalse(bad_reply["ok"])
+        self.assertTrue(srv.is_alive())
+
+        # Also simulate an explicit RecursionError inside json.loads to prove catching independent of Python version
+        real_loads = self.a.json.loads
+        def boom_loads(s, *args, **kwargs):
+            if s.startswith("[[[["):
+                raise RecursionError("max recursion depth exceeded")
+            return real_loads(s, *args, **kwargs)
+        self.a.json.loads = boom_loads
+        try:
+            r_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            r_sock.settimeout(2.0)
+            r_sock.connect(str(sock_path))
+            r_sock.sendall(b"[[[[]]]]\n")
+            rec_reply = json.loads(r_sock.recv(4096).decode("utf-8").strip())
+            r_sock.close()
+            self.assertFalse(rec_reply["ok"])
+            self.assertTrue(srv.is_alive())
+        finally:
+            self.a.json.loads = real_loads
+
+        # 2. Silent / slow connections from Agent A hit per-UID cap (2) and total read deadline,
+        #    while Agent B gets answered immediately without head-of-line blocking!
+        active_uid[0] = 9201
+        held = []
+        for _ in range(2):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(str(sock_path))
+            c.sendall(b" ")  # slow sender: partial line without newline
+            held.append(c)
+        time.sleep(0.05)
+        # 3rd concurrent connection from Agent A is immediately rejected by per-UID cap
+        capped = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path, timeout=2.0)
+        self.assertFalse(capped["ok"])
+        self.assertIn("too many concurrent", capped["error"])
+        # Agent B is NOT blocked at all by Agent A's slow/silent connections
+        active_uid[0] = 9202
+        t0 = time.monotonic()
+        st_b = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path, timeout=2.0)
+        self.assertTrue(st_b["ok"] and st_b["name"] == "ResB", st_b)
+        self.assertLess(time.monotonic() - t0, 0.4)
+        # Slow senders from Agent A get timed out by total read deadline (0.6s) and receive JSON error
+        held[0].settimeout(2.0)
+        timed_out = json.loads(held[0].recv(4096).decode("utf-8").strip())
+        self.assertFalse(timed_out["ok"])
+        self.assertIn("timed out", timed_out["error"])
+        for c in held:
+            c.close()
+
+        # 3. Caller that disconnects while waiting for SUPERVISOR_STATE_LOCK never has its mutation executed
+        active_uid[0] = 9202
+        with self.a.SUPERVISOR_STATE_LOCK:
+            drop_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            drop_conn.connect(str(sock_path))
+            drop_conn.sendall(json.dumps({"op": "heartbeat.set", "minutes": 77}).encode("utf-8") + b"\n")
+            time.sleep(0.05)
+            drop_conn.close()  # caller gives up before lock is released
+            time.sleep(0.05)
+        time.sleep(0.1)
+        hb_after = self.a.agent_sock_request({"op": "heartbeat.get"}, sock_path=sock_path, timeout=2.0)
+        self.assertTrue(hb_after["ok"])
+        self.assertNotEqual(hb_after["heartbeat"], 77, "disconnected caller's heartbeat.set must not execute")
+
+        # 4. `models` via agent.sock runs non-blocking (never calls refresh_codex_models or sleeps on MODELS_WAIT)
+        called_codex_refresh = []
+        prev_codex = self.a.refresh_codex_models
+        prev_stale = self.a.codex_cache_stale
+        prev_cred = self.a.device_cred
+        self.a.refresh_codex_models = lambda: called_codex_refresh.append(True)
+        self.a.codex_cache_stale = lambda: True
+        self.a.device_cred = lambda h: True if h == "codex" else prev_cred(h)
+        try:
+            t_mod = time.monotonic()
+            mods = self.a.agent_sock_request({"op": "models"}, sock_path=sock_path, timeout=2.0)
+            self.assertTrue(mods["ok"], mods)
+            self.assertEqual(called_codex_refresh, [], "agent.sock models must not run blocking refresh_codex_models")
+            self.assertLess(time.monotonic() - t_mod, 1.0)
+        finally:
+            self.a.refresh_codex_models = prev_codex
+            self.a.codex_cache_stale = prev_stale
+            self.a.device_cred = prev_cred
+
     def test_door_split_and_unsplit_unit_and_sudoers_generation(self):
         # Verify sudoers & system unit templates and split_door / unsplit_door lifecycle
         # using fake sudo/visudo and temporary paths outside $HOME.
@@ -8367,6 +8527,7 @@ class K6OsIsolationPr3(Base):
         write_exe(exec_bin, "#!/bin/sh\nexit 0\n")
         (rt_dir / "bin" / "door.mjs").write_text("// door\n")
         (root_dir / "machine.json").write_text('{"name":"testbox"}\n')
+        (root_dir / "door.json").write_text('{"port":8410}\n')
         (root_dir / "run" / "door-jti.json").write_text('{"jti-abc": 1999999999}\n')
 
         sudo_log = self.home / "door-split-sudo.jsonl"
@@ -8379,8 +8540,10 @@ with open({str(sudo_log)!r}, "a") as f: f.write(json.dumps(args) + "\\n")
 cmd = os.path.basename(args[0])
 if cmd == "mkdir":
     pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)
-elif cmd in ("chown", "chmod", "useradd", "visudo", "systemctl"):
+elif cmd in ("chown", "chgrp", "useradd", "visudo", "systemctl"):
     pass
+elif cmd == "chmod":
+    os.chmod(args[-1], int(args[1], 8))
 elif cmd == "install":
     src, dst = pathlib.Path(args[-2]), pathlib.Path(args[-1])
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -8398,13 +8561,22 @@ elif cmd == "cat":
         self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
         self.addCleanup(setattr, self.a, "LINUX", prev_linux)
 
+        # Track user-level systemctl calls to verify JTI copy happens AFTER stopping the old door
+        events = []
+        prev_sc = self.a.systemctl
+        def fake_systemctl(*sc_args):
+            events.append(("user-systemctl", list(sc_args)))
+            return 0, ""
+        self.a.systemctl = fake_systemctl
+        self.addCleanup(setattr, self.a, "systemctl", prev_sc)
+
         # Must refuse if root is still inside $HOME
         with self.assertRaises(self.a.Fail) as hcm:
             self.a.split_door(manage_services=False, root_dir=self.a.ROOT, runtime_dir=self.a.RUNTIME, door_exec_path=exec_bin)
         self.assertIn("move-root", str(hcm.exception))
 
         res = self.a.split_door(
-            manage_services=False,
+            manage_services=True,
             root_dir=root_dir,
             runtime_dir=rt_dir,
             control_user="b4runner",
@@ -8417,9 +8589,23 @@ elif cmd == "cat":
         self.assertTrue(res["ok"] and res["migratedJti"], res)
         self.assertEqual(json.loads((root_dir / "runner.json").read_text())["doorUser"], "b4door")
         self.assertTrue((state_dir / "door-jti.json").is_file())
+        # machine.json and door.json must be group b4door mode 0640 (never world-readable 0644)
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o640)
+        self.assertEqual(os.stat(root_dir / "door.json").st_mode & 0o777, 0o640)
+        sudo_calls = [json.loads(line) for line in sudo_log.read_text().splitlines() if line.strip()]
+        self.assertIn(["chgrp", "b4door", str(root_dir / "machine.json")], sudo_calls)
+        self.assertIn(["chgrp", "b4door", str(root_dir / "door.json")], sudo_calls)
+        # JTI install must appear AFTER unit install and BEFORE system black4-door enable --now
+        jti_idx = next(i for i, c in enumerate(sudo_calls) if c[0] == "install" and c[-1].endswith("door-jti.json"))
+        unit_idx = next(i for i, c in enumerate(sudo_calls) if c[0] == "install" and c[-1] == str(unit_file))
+        enable_idx = next(i for i, c in enumerate(sudo_calls) if c[:3] == ["systemctl", "enable", "--now"])
+        self.assertGreater(jti_idx, unit_idx)
+        self.assertLess(jti_idx, enable_idx)
+        self.assertIn(("user-systemctl", ["stop", "black4-door.service"]), events)
+
         sudoers_text = sudoers_file.read_text()
         self.assertNotIn("requiretty", sudoers_text)
-        self.assertIn(f"b4door ALL=(b4runner) NOPASSWD: {exec_bin} --caller *, {exec_bin} self-update", sudoers_text)
+        self.assertEqual(sudoers_text, f"b4door ALL=(b4runner) NOPASSWD: {exec_bin}\n")
         unit_text = unit_file.read_text()
         self.assertIn("User=b4door", unit_text)
         self.assertIn(f"Environment=BLACK4_DOOR_STATE_DIR={state_dir}", unit_text)
@@ -8442,6 +8628,8 @@ elif cmd == "cat":
         )
         self.assertTrue(un["ok"] and un["restoredJti"], un)
         self.assertIn("jti-after-split", (root_dir / "run" / "door-jti.json").read_text())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(root_dir / "door.json").st_mode & 0o777, 0o600)
         self.assertFalse(sudoers_file.exists())
         self.assertFalse(unit_file.exists())
         self.assertNotIn("doorUser", json.loads((root_dir / "runner.json").read_text()))

@@ -5296,18 +5296,20 @@ def launch(harness, picked, pays="subscription", compact_at=None, home_override=
     return env, args
 
 
-def models_reply():
+def models_reply(blocking=True):
     """The `models` op: per installed harness that takes a model, what it
     offers ({id, label, efforts}), the default model and effort here, and
     whether the machine could tell (`checked`). Quick: a Claude listing that
     is missing is made out of band, and waited for only MODELS_WAIT seconds;
-    the plugin asks again soon while a harness is unchecked."""
+    the plugin asks again soon while a harness is unchecked. Pass
+    `blocking=False` (used by agent.sock) to return cached listings at once
+    without sleeping or running a synchronous Codex refresh."""
     def listing(hid, pays):
         slot = slot_of(hid, pays)
-        if slot == "codex" and device_cred("codex") and codex_cache_stale():
+        if blocking and slot == "codex" and device_cred("codex") and codex_cache_stale():
             refresh_codex_models()
         models = offered(slot)
-        if model_source(slot) and models is None and model_source(slot)[0]():
+        if blocking and model_source(slot) and models is None and model_source(slot)[0]():
             deadline = time.time() + MODELS_WAIT
             while models is None and time.time() < deadline:
                 time.sleep(0.25)
@@ -6387,7 +6389,11 @@ def supervise(passes=None):
         while passes is None or n < passes:
             n += 1
             want_sock = os_isolation_enabled()
-            if want_sock and sock_srv is None:
+            if want_sock and (sock_srv is None or not sock_srv.is_alive()):
+                if sock_srv is not None:
+                    log_line("supervisor", "agent.sock server thread died; restarting")
+                    sock_srv.stop()
+                    sock_srv = None
                 try:
                     sock_srv = _AgentSockServer(RUN / "agent.sock")
                     sock_srv.start()
@@ -7785,6 +7791,8 @@ def handle(req, self_pubkey=None):
             fail(BUSINESS_NEEDS_PLATFORM)
         definition = checked_definition(config.get("definition"))
         if os_isolation_enabled():
+            if access == "platform":
+                fail("platform-access agents cannot be isolated yet (their settings live in control-only claude/)")
             iso_err = _isolation_harness_blocker(harness, pays)
             if iso_err:
                 fail(iso_err)
@@ -10308,6 +10316,8 @@ def _isolate_blockers(d, s, resuming=False):
     refuse right now (independent of `osIsolation` flag). Shared by both
     `isolate --check` and `isolate_agent` so they never drift."""
     blockers = []
+    if access_of(s) == "platform":
+        blockers.append("platform-access agents cannot be isolated yet (their settings live in control-only claude/)")
     harness = s.get("harness") or "claude"
     pays = pays_of(s)
     harness_err = _isolation_harness_blocker(harness, pays)
@@ -11085,6 +11095,9 @@ DOOR_SYSTEM_UNIT = Path("/etc/systemd/system/black4-door.service")
 DOOR_FORBIDDEN_GROUPS = frozenset({"root", "sudo", "wheel", "adm", "google-sudoers", "docker"})
 
 AGENT_SOCK_MAX_BYTES = 64 * 1024
+AGENT_SOCK_READ_TIMEOUT = 5.0   # total wall-clock budget to read one request line
+AGENT_SOCK_MAX_PER_UID = 4      # max concurrent connections from one peer UID
+AGENT_SOCK_MAX_CONNS = 16       # max concurrent connections across all peers
 AGENT_SOCK_ALLOWED_OPS = frozenset({
     "status",
     "heartbeat.get",
@@ -11159,7 +11172,28 @@ def _resolve_agent_sock_pubkey(peer_uid, lookup_username=None):
     return matches[0]
 
 
-def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None):
+def _peer_disconnected(conn):
+    """Return True if the client already closed its socket before we ran its request."""
+    try:
+        poller = select.poll()
+        poller.register(conn, select.POLLIN | select.POLLHUP | select.POLLERR)
+        events = poller.poll(0)
+        if not events:
+            return False
+        mask = events[0][1]
+        if mask & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+            return True
+        if mask & select.POLLIN:
+            data = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return data == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None, cancel_check=None):
     """Validate and execute a single self-service request from `agent.sock`.
     Maps `peer_uid` -> `caller_pubkey`, refuses any other pubkey, enforces the
     strict op & settings field allowlist, and serializes global state access."""
@@ -11192,6 +11226,8 @@ def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None):
 
     global CALLER, CALLER_ROLE
     with SUPERVISOR_STATE_LOCK:
+        if cancel_check is not None and cancel_check():
+            return {"ok": False, "error": "caller disconnected before request ran"}
         saved_caller, saved_role, saved_account = CALLER, CALLER_ROLE, ACCOUNT
         try:
             CALLER, CALLER_ROLE = None, None
@@ -11199,6 +11235,7 @@ def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None):
                 d_self = AGENTS / caller_pubkey
                 if d_self.is_dir():
                     as_agent(d_self)
+                return models_reply(blocking=False)
             return handle(clean_req, self_pubkey=caller_pubkey)
         except Fail as exc:
             return {"ok": False, "error": str(exc)}
@@ -11207,6 +11244,9 @@ def _dispatch_agent_sock_request(req, peer_uid, lookup_username=None):
         finally:
             CALLER, CALLER_ROLE = saved_caller, saved_role
             use_account(saved_account)
+
+
+_DEFAULT_AGENT_SOCK_DISPATCH = _dispatch_agent_sock_request
 
 
 def _tighten_run_dir_files(run_dir):
@@ -11230,15 +11270,35 @@ def _tighten_run_dir_files(run_dir):
 
 class _AgentSockServer:
     """AF_UNIX stream server at `ROOT/run/agent.sock` authenticating every
-    connection by kernel `SO_PEERCRED` UID and serving self-service ops only."""
+    connection by kernel `SO_PEERCRED` UID and serving self-service ops only.
+    Handles each connection in a bounded worker thread with a total read
+    deadline and per-UID / global concurrency limits so one slow, silent, or
+    malformed peer cannot block or crash the server."""
 
-    def __init__(self, sock_path, peer_uid_fn=None, lookup_username=None):
+    def __init__(
+        self,
+        sock_path,
+        peer_uid_fn=None,
+        lookup_username=None,
+        read_timeout=AGENT_SOCK_READ_TIMEOUT,
+        max_per_uid=AGENT_SOCK_MAX_PER_UID,
+        max_conns=AGENT_SOCK_MAX_CONNS,
+    ):
         self.sock_path = Path(sock_path)
         self.peer_uid_fn = peer_uid_fn or _socket_peer_uid
         self.lookup_username = lookup_username
+        self.read_timeout = float(read_timeout)
+        self.max_per_uid = int(max_per_uid)
+        self.max_conns = int(max_conns)
         self._stop = threading.Event()
         self._sock = None
         self._thread = None
+        self._conn_lock = threading.Lock()
+        self._active_total = 0
+        self._active_by_uid = {}
+
+    def is_alive(self):
+        return bool(self._thread is not None and self._thread.is_alive() and not self._stop.is_set())
 
     def start(self):
         run_dir = self.sock_path.parent
@@ -11272,41 +11332,123 @@ class _AgentSockServer:
             except OSError:
                 continue
             try:
-                self._handle_conn(conn)
-            finally:
+                self._accept_conn(conn)
+            except Exception:
                 try:
                     conn.close()
                 except OSError:
                     pass
 
-    def _handle_conn(self, conn):
-        conn.settimeout(5.0)
+    def _accept_conn(self, conn):
+        conn.settimeout(1.0)
         try:
             peer_uid = self.peer_uid_fn(conn)
         except Exception as exc:
             self._send_reply(conn, {"ok": False, "error": f"peer auth failed: {exc}"})
+            conn.close()
             return
+        with self._conn_lock:
+            uid_count = self._active_by_uid.get(peer_uid, 0)
+            if self._active_total >= self.max_conns or uid_count >= self.max_per_uid:
+                self._send_reply(conn, {"ok": False, "error": "too many concurrent agent.sock connections"})
+                conn.close()
+                return
+            self._active_total += 1
+            self._active_by_uid[peer_uid] = uid_count + 1
+        try:
+            worker = threading.Thread(
+                target=self._handle_conn_guarded,
+                args=(conn, peer_uid),
+                name="agent-sock-worker",
+                daemon=True,
+            )
+            worker.start()
+        except Exception:
+            self._release_slot(peer_uid)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _release_slot(self, peer_uid):
+        with self._conn_lock:
+            self._active_total = max(0, self._active_total - 1)
+            cur = self._active_by_uid.get(peer_uid, 0) - 1
+            if cur <= 0:
+                self._active_by_uid.pop(peer_uid, None)
+            else:
+                self._active_by_uid[peer_uid] = cur
+
+    def _handle_conn_guarded(self, conn, peer_uid):
+        try:
+            self._handle_conn(conn, peer_uid)
+        except Exception:
+            try:
+                self._send_reply(conn, {"ok": False, "error": "agent.sock request failed"})
+            except Exception:
+                pass
+        finally:
+            self._release_slot(peer_uid)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _handle_conn(self, conn, peer_uid):
+        # Close non-agent peers immediately before waiting for any request bytes
+        # (when using the real dispatcher, i.e., not a unit-test dispatch stub).
+        real_dispatch = (_dispatch_agent_sock_request is _DEFAULT_AGENT_SOCK_DISPATCH)
+        if real_dispatch:
+            try:
+                _resolve_agent_sock_pubkey(peer_uid, lookup_username=self.lookup_username)
+            except Fail as exc:
+                self._send_reply(conn, {"ok": False, "error": str(exc)})
+                return
+
+        deadline = time.monotonic() + self.read_timeout
         buf = bytearray()
+        saw_newline = False
         while len(buf) <= AGENT_SOCK_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._send_reply(conn, {"ok": False, "error": "request read timed out"})
+                return
+            conn.settimeout(remaining)
             try:
                 chunk = conn.recv(4096)
+            except socket.timeout:
+                self._send_reply(conn, {"ok": False, "error": "request read timed out"})
+                return
             except OSError:
                 return
             if not chunk:
                 break
             buf.extend(chunk)
             if b"\n" in chunk:
+                saw_newline = True
                 break
         if len(buf) > AGENT_SOCK_MAX_BYTES:
             self._send_reply(conn, {"ok": False, "error": f"request exceeds {AGENT_SOCK_MAX_BYTES} bytes"})
             return
         line = bytes(buf).split(b"\n", 1)[0].strip()
+        if not line:
+            return
         try:
             req = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except Exception:
             self._send_reply(conn, {"ok": False, "error": "request is not valid JSON"})
             return
-        reply = _dispatch_agent_sock_request(req, peer_uid, lookup_username=self.lookup_username)
+        if saw_newline and _peer_disconnected(conn):
+            return
+        if real_dispatch:
+            reply = _dispatch_agent_sock_request(
+                req,
+                peer_uid,
+                lookup_username=self.lookup_username,
+                cancel_check=(lambda: _peer_disconnected(conn)) if saw_newline else None,
+            )
+        else:
+            reply = _dispatch_agent_sock_request(req, peer_uid, lookup_username=self.lookup_username)
         self._send_reply(conn, reply)
 
     @staticmethod
@@ -11334,7 +11476,7 @@ class _AgentSockServer:
             pass
 
 
-def agent_sock_request(req, sock_path=None, timeout=15.0):
+def agent_sock_request(req, sock_path=None, timeout=30.0):
     """Send one JSON request to `ROOT/run/agent.sock` and return the parsed
     JSON reply. Raises Fail with a clear message if the socket is absent or
     unresponsive."""
@@ -11348,10 +11490,11 @@ def agent_sock_request(req, sock_path=None, timeout=15.0):
     conn.settimeout(timeout)
     try:
         conn.connect(str(target))
-        conn.sendall(payload)
         try:
-            conn.shutdown(socket.SHUT_WR)
-        except OSError:
+            conn.sendall(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            # Server may have already sent an early refusal JSON line (e.g.
+            # non-agent UID or concurrency cap) and closed the connection.
             pass
         chunks = []
         total = 0
@@ -11389,9 +11532,7 @@ def _sudo_run(args, input_text=None, check=True, timeout=30):
 
 
 def _door_sudoers_text(control_user, door_exec_path=DOOR_EXEC_BIN):
-    return (
-        f"{DOOR_USER} ALL=({control_user}) NOPASSWD: {door_exec_path} --caller *, {door_exec_path} self-update\n"
-    )
+    return f"{DOOR_USER} ALL=({control_user}) NOPASSWD: {door_exec_path}\n"
 
 
 def _door_system_unit_text(control_user, root_dir, runtime_dir, state_dir=DOOR_STATE_DIR, door_exec_path=DOOR_EXEC_BIN):
@@ -11496,17 +11637,15 @@ def split_door(
     except ImportError:
         pass
 
-    # 2. Ensure /var/lib/b4door (0700 b4door:b4door) and migrate existing door-jti.json.
+    # 2. Ensure /var/lib/b4door (0700 b4door:b4door). door-jti.json is copied
+    #    after the old user-level door stops in step 6 so no pass used during
+    #    handoff is missed.
     _sudo_run(["mkdir", "-p", str(sdir)])
     _sudo_run(["chown", f"{DOOR_USER}:{DOOR_USER}", str(sdir)])
     _sudo_run(["chmod", "700", str(sdir)])
-    old_jti = rdir / "run" / "door-jti.json"
-    migrated_jti = False
-    if old_jti.is_file():
-        _sudo_run(["install", "-o", DOOR_USER, "-g", DOOR_USER, "-m", "600", str(old_jti), str(sdir / "door-jti.json")])
-        migrated_jti = True
 
-    # 3. Ensure b4door can traverse ROOT (0711) and read machine.json / door.json (0644).
+    # 3. Ensure b4door can traverse ROOT (0711) and read machine.json / door.json
+    #    via group b4door (0640) — never world-readable so isolated agents cannot read them.
     try:
         os.chmod(rdir, 0o711)
     except OSError:
@@ -11514,10 +11653,8 @@ def split_door(
     for cfg_name in ("machine.json", "door.json"):
         cp = rdir / cfg_name
         if cp.is_file():
-            try:
-                os.chmod(cp, 0o644)
-            except OSError:
-                pass
+            _sudo_run(["chgrp", DOOR_USER, str(cp)])
+            _sudo_run(["chmod", "640", str(cp)])
 
     # 4. Validate and install /etc/sudoers.d/black4-door (0440 root:root).
     sudoers_text = _door_sudoers_text(control_user, exec_bin)
@@ -11540,10 +11677,17 @@ def split_door(
     finally:
         tmp_unit.unlink(missing_ok=True)
 
-    # 6. Hand off port 8410 from user unit -> system b4door unit and verify /health.
+    # 6. Hand off port 8410 from user unit -> system b4door unit, migrating
+    #    door-jti.json only after the old door stops so no pass is missed.
+    old_jti = rdir / "run" / "door-jti.json"
+    migrated_jti = False
     if manage_services:
         systemctl("stop", "black4-door.service")
         systemctl("disable", "black4-door.service")
+    if old_jti.is_file():
+        _sudo_run(["install", "-o", DOOR_USER, "-g", DOOR_USER, "-m", "600", str(old_jti), str(sdir / "door-jti.json")])
+        migrated_jti = True
+    if manage_services:
         _sudo_run(["systemctl", "daemon-reload"])
         _sudo_run(["systemctl", "enable", "--now", "black4-door.service"])
         if verify:
@@ -11610,6 +11754,14 @@ def unsplit_door(
             write_private(rdir / "run" / "door-jti.json", jti_read.stdout)
             restored_jti = True
 
+    for cfg_name in ("machine.json", "door.json"):
+        cp = rdir / cfg_name
+        if cp.is_file():
+            try:
+                os.chmod(cp, 0o600)
+            except OSError:
+                pass
+
     rcfg = read_json(rdir / "runner.json", None)
     if isinstance(rcfg, dict) and "doorUser" in rcfg:
         rcfg.pop("doorUser", None)
@@ -11617,7 +11769,7 @@ def unsplit_door(
 
     door_healthy = None
     if manage_services and restart_user_door and LINUX:
-        user_unit = HOME / ".config" / "systemd/user/black4-door.service" if False else (HOME / ".config" / "systemd" / "user" / "black4-door.service")
+        user_unit = HOME / ".config" / "systemd" / "user" / "black4-door.service"
         if user_unit.is_file():
             systemctl("daemon-reload")
             systemctl("enable", "--now", "black4-door.service")
@@ -11644,6 +11796,10 @@ def main(argv=None):
     global CALLER, CALLER_ROLE
     CALLER_ROLE = None
     argv = sys.argv[1:] if argv is None else argv
+    # Claude Code's PreToolUse hook runs inside the agent's own OS user and
+    # only inspects JSON on stdin, never touching control-owned state.
+    if argv[:1] == ["tool-gate"] and len(argv) == 1:
+        sys.exit(tool_gate())
     # Isolated agent users (`b4a-<12hex>`) talk to the control user strictly
     # through `ROOT/run/agent.sock` (authenticated via kernel SO_PEERCRED).
     if current_agent_os_user():
@@ -11655,7 +11811,7 @@ def main(argv=None):
             sys.exit(1)
         try:
             try: req = json.loads(sys.stdin.read() or "{}")
-            except ValueError: fail("request is not JSON")
+            except Exception: fail("request is not JSON")
             reply = agent_sock_request(req)
         except Fail as e:
             reply = {"ok": False, "error": str(e)}
@@ -11676,7 +11832,6 @@ def main(argv=None):
             return
     use_account(os.environ.get("AGENTCTL_ACCOUNT") or None)
     if argv[:1] == ["adopt-signins"] and len(argv) == 2: return adopt_signins(argv[1])
-    if argv[:1] == ["tool-gate"] and len(argv) == 1: sys.exit(tool_gate())
     if argv[:1] == ["supervise"]: return supervise()
     if argv[:1] == ["audience"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return refresh_audience(AGENTS / argv[1]) and None

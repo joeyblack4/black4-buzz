@@ -27477,8 +27477,8 @@ function contextPhotoDate(iso) {
 function contextPhotoCleanTitle(raw, maxLen = 80) {
   const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
   if (!firstLine) return "";
-  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
-  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+  const withoutTags = firstLine.replace(/(?:\s*#(?=[^\s#]*\p{L})[^\s#]+)+$/gu, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#(?=[^\s#]*\p{L})[^\s#]+\s*)+$/u.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
     return "";
   }
   if (withoutTags.length <= maxLen) return withoutTags;

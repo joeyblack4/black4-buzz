@@ -1,0 +1,323 @@
+// Ideas tab in Jobs (34_IDEAS.md, 696 server contract):
+// - Pure backlog model, status/health safety (ideas never show Needs an agent / Late / Not working)
+// - Store reads/writes (list_standing_work, create_standing_work, update_standing_work, assign_owner)
+// - workspaceCall scope guard (ideaIds survive get_goals_and_jobs refreshes; fail-closed on foreign ids)
+// - Buzz UI kit rendering (Ideas tab beside Jobs, backlog cards, drag/keyboard reorder, Start, Join, Not doing)
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { drawn } from "./drawn.mjs";
+
+const copy = join(mkdtempSync(join(tmpdir(), "ideas-tab-")), "plugin.mjs");
+writeFileSync(
+  copy,
+  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, jobsScreens, workHealth, workMissingAgent, workNeedsAttention, workHeldUpOn };`,
+);
+const {
+  workStore,
+  jobsScreens,
+  ideasScreens,
+  jobLook,
+  jobsStanding,
+  workHealth,
+  workMissingAgent,
+  workNeedsAttention,
+  workHeldUpOn,
+  workIsIdea,
+  ideasList,
+  ideasCount,
+  ideasSubtitle,
+  ideasReorderTarget,
+  ideasMoveStep,
+  ideasApplyOrder,
+  ideasFilter,
+  ideasJoinCandidates,
+  ideasMayManage,
+  ideasMayAct,
+  workspaceCall,
+} = await import(pathToFileURL(copy));
+
+const BIZ = "biz_meadow";
+
+const sampleIdea = (over = {}) => ({
+  id: "sw_idea01",
+  kind: "project",
+  name: "Launch seasonal referral offer",
+  summary: "Reward repeat buyers who share with a friend.",
+  why: "Word of mouth is our highest-margin channel.",
+  instructions: "",
+  status: "idea",
+  health: "late",
+  version: 3,
+  ideaPosition: 100,
+  allActive: false,
+  businessIds: [BIZ],
+  goalPaths: ["goals/grow-repeat.md"],
+  skills: [],
+  agent: { id: null, name: null, needs: "Needs an agent" },
+  businessAgents: { [BIZ]: { id: null, name: null, needs: "Needs an agent" } },
+  ...over,
+});
+
+const sampleGoalsData = (over = {}) => ({
+  businessId: BIZ,
+  ideaCount: 2,
+  goals: [
+    {
+      id: "goal_1",
+      path: "goals/grow-repeat.md",
+      title: "Grow repeat orders",
+      jobs: [
+        {
+          id: "sw_job01",
+          kind: "project",
+          name: "Referral landing page refresh",
+          summary: "Updates referral hero copy.",
+          status: "active",
+          health: "on_time",
+          version: 4,
+          goalPaths: ["goals/grow-repeat.md"],
+        },
+      ],
+    },
+  ],
+  unlinkedJobs: [
+    {
+      id: "sw_job02",
+      kind: "recurring",
+      name: "Weekly margin report",
+      summary: "Summarizes gross margin each Monday.",
+      status: "active",
+      health: "on_time",
+      version: 2,
+    },
+    {
+      id: "sw_done01",
+      kind: "project",
+      name: "Archived campaign",
+      status: "done",
+      health: "done",
+      version: 1,
+    },
+  ],
+  ...over,
+});
+
+test("ideas never display Needs an agent, Running late, Not working, or attention cues", () => {
+  const idea = sampleIdea({
+    health: "failing",
+    waitingReviews: 2,
+    latestUpdate: { kind: "blocker", body: "Blocked", createdAt: "2027-01-01T10:00:00Z" },
+  });
+  assert.equal(workIsIdea(idea), true);
+  assert.deepEqual(jobLook(idea), { tone: "off", label: "Idea" });
+  assert.equal(workHealth(idea).word, "Idea");
+  assert.equal(workMissingAgent(idea), false);
+  assert.equal(workNeedsAttention(idea), false);
+  assert.equal(workHeldUpOn(idea), null);
+
+  const standing = jobsStanding([idea]);
+  assert.equal(standing.reduce((sum, item) => sum + item.count, 0), 0);
+});
+
+test("ideasCount prefers loaded ideas list, falls back to goalsData.ideaCount, and defaults to 0 pre-696", () => {
+  assert.equal(ideasCount({ ideaCount: 5 }, null), 5);
+  assert.equal(ideasCount({ ideaCount: 5 }, { jobs: [{ id: "a" }, { id: "b" }], ideaCount: 2 }), 2);
+  assert.equal(ideasCount({}, null), 0);
+  assert.equal(ideasCount(null, null), 0);
+});
+
+test("drag and keyboard reorder helpers compute exact beforeIdeaId targets", () => {
+  const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+  // Drag a down onto c -> places right after c (before d)
+  assert.deepEqual(ideasReorderTarget(items, "a", "c"), { changed: true, beforeIdeaId: "d" });
+  // Drag a down onto last item d -> moves to end (beforeIdeaId: null)
+  assert.deepEqual(ideasReorderTarget(items, "a", "d"), { changed: true, beforeIdeaId: null });
+  // Drag d up onto b -> places right before b
+  assert.deepEqual(ideasReorderTarget(items, "d", "b"), { changed: true, beforeIdeaId: "b" });
+  // No-op on self
+  assert.deepEqual(ideasReorderTarget(items, "b", "b"), { changed: false, beforeIdeaId: null });
+
+  // Keyboard / menu steps
+  assert.deepEqual(ideasMoveStep(items, "a", -1), { changed: false, beforeIdeaId: null });
+  assert.deepEqual(ideasMoveStep(items, "b", -1), { changed: true, beforeIdeaId: "a" });
+  assert.deepEqual(ideasMoveStep(items, "b", 1), { changed: true, beforeIdeaId: "d" });
+  assert.deepEqual(ideasMoveStep(items, "c", 1), { changed: true, beforeIdeaId: null });
+  assert.deepEqual(ideasMoveStep(items, "d", 1), { changed: false, beforeIdeaId: null });
+  assert.deepEqual(ideasMoveStep(items, "d", "top"), { changed: true, beforeIdeaId: "a" });
+  assert.deepEqual(ideasMoveStep(items, "a", "bottom"), { changed: true, beforeIdeaId: null });
+
+  // Optimistic array ordering matches server beforeIdeaId contract
+  assert.deepEqual(ideasApplyOrder(items, "a", "d").map((x) => x.id), ["b", "c", "a", "d"]);
+  assert.deepEqual(ideasApplyOrder(items, "a", null).map((x) => x.id), ["b", "c", "d", "a"]);
+  assert.deepEqual(ideasApplyOrder(items, "d", "b").map((x) => x.id), ["a", "d", "b", "c"]);
+});
+
+test("ideasFilter, ideasSubtitle, ideasJoinCandidates, and permissions", () => {
+  const goalsData = sampleGoalsData();
+  const a = sampleIdea({ id: "i1", name: "Referral offer", businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } });
+  const b = sampleIdea({ id: "i2", name: "Holiday lookbook", why: "Seasonal catalog", goalPaths: [], businessAgents: {} });
+
+  assert.match(ideasSubtitle(a, goalsData, BIZ), /Word of mouth.*Planned for Scout/);
+  assert.doesNotMatch(ideasSubtitle(a, goalsData, BIZ), /Needs an agent/i);
+  assert.deepEqual(ideasFilter([a, b], { search: "scout", goalsData, businessId: BIZ }).map((x) => x.id), ["i1"]);
+  assert.deepEqual(ideasFilter([a, b], { goalPath: "goals/grow-repeat.md", goalsData, businessId: BIZ }).map((x) => x.id), ["i1"]);
+
+  // Join candidates exclude done jobs and rank overlapping words first
+  const candidates = ideasJoinCandidates(goalsData, a, "");
+  assert.deepEqual(candidates.map((j) => j.id), ["sw_job01", "sw_job02"]);
+
+  // Permissions: same as job permissions today
+  assert.equal(ideasMayManage({ staff: false, manage: false, create: false }), false);
+  assert.equal(ideasMayManage({ staff: false, manage: false, create: true }), true);
+  assert.equal(ideasMayAct(a, BIZ, { staff: false, manage: true, create: true }), true);
+  assert.equal(ideasMayAct(sampleIdea({ personal: true, owner: "alex@example.com" }), BIZ, { staff: false, manage: false, create: true, email: "alex@example.com" }), true);
+  assert.equal(ideasMayAct(sampleIdea({ personal: true, owner: "alex@example.com" }), BIZ, { staff: false, manage: false, create: true, email: "other@example.com" }), false);
+});
+
+test("workStore executes exact 696 calls for list, create, reorder, start, dismiss, and join", async () => {
+  const calls = [];
+  const idea1 = sampleIdea({ id: "sw_idea01", version: 3 });
+  const idea2 = sampleIdea({ id: "sw_idea02", name: "Second idea", version: 5, ideaPosition: 200 });
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 2, jobs: [idea1, idea2] };
+    if (name === "get_goals_and_jobs") return sampleGoalsData();
+    if (name === "get_standing_work") return { job: args.standingWorkId === "sw_idea02" ? idea2 : idea1 };
+    if (name === "create_standing_work") return { job: sampleIdea({ id: "sw_idea03", name: args.name, version: 1 }) };
+    if (name === "update_standing_work") return { job: { ...idea1, status: args.status ?? "idea", version: (args.expectedVersion ?? 3) + 1 } };
+    if (name === "assign_owner") return { changed: 1, refused: 0, results: [{ id: "sw_idea01", status: "changed", agents: { [BIZ]: { id: "ag1", name: "Scout" } } }] };
+    return {};
+  });
+
+  const loaded = await store.loadIdeas(BIZ);
+  assert.deepEqual(ideasList(loaded).map((j) => j.id), ["sw_idea01", "sw_idea02"]);
+  assert.deepEqual(calls[0], { name: "list_standing_work", args: { businessId: BIZ, status: "idea" } });
+
+  // Create idea with title alone (no instructions required)
+  calls.length = 0;
+  await store.createIdea(BIZ, { name: "Test newsletter" });
+  const createCall = calls.find((c) => c.name === "create_standing_work");
+  assert.deepEqual(createCall.args, { kind: "project", status: "idea", name: "Test newsletter", businessIds: [BIZ] });
+
+  // Reorder idea to end (beforeIdeaId: null)
+  calls.length = 0;
+  await store.reorderIdea(BIZ, "sw_idea01", null, 3);
+  const reorderCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(reorderCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, beforeIdeaId: null });
+
+  // Start idea + assign agent
+  calls.length = 0;
+  await store.startIdea(BIZ, "sw_idea01", { kind: "project", instructions: "Ship the referral flow", agentId: "ag1", expectedAgentId: null });
+  const startCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(startCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "active", instructions: "Ship the referral flow" });
+  const assignCall = calls.find((c) => c.name === "assign_owner");
+  assert.deepEqual(assignCall.args, { agent: "ag1", expectedAgent: null, jobIds: ["sw_idea01"], businessId: BIZ });
+
+  // Not doing
+  calls.length = 0;
+  await store.dismissIdea(BIZ, "sw_idea01");
+  const dismissCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(dismissCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done" });
+
+  // Join another job
+  calls.length = 0;
+  await store.joinIdea(BIZ, "sw_idea01", "sw_job01");
+  const joinCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(joinCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done", joinJobId: "sw_job01" });
+});
+
+test("workspaceCall keeps ideaIds across get_goals_and_jobs refreshes and fails closed on foreign ids", async () => {
+  const scope = { valid: () => true };
+  const current = { current: { businessId: BIZ }, account: { name: "Alex", email: "alex@example.com" }, staff: false };
+  const invoked = [];
+  const call = workspaceCall(scope, current, async (name, args) => {
+    invoked.push({ name, args });
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 2, jobs: [sampleIdea({ id: "sw_idea01" }), sampleIdea({ id: "sw_idea02" })] };
+    if (name === "get_goals_and_jobs") return sampleGoalsData();
+    if (name === "update_standing_work") return { job: { id: args.standingWorkId, status: args.status ?? "idea" } };
+    if (name === "assign_owner") return { changed: 1, results: [{ id: args.jobIds[0], status: "changed" }] };
+    return {};
+  });
+
+  await call("list_standing_work", { businessId: BIZ, status: "idea" });
+  // Background goals refresh clears `jobs` but MUST NOT wipe `ideaIds`
+  await call("get_goals_and_jobs", { businessId: BIZ });
+
+  // Reorder known idea ahead of another known idea -> allowed
+  await call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, beforeIdeaId: "sw_idea02" });
+  // Reorder known idea to end -> allowed
+  await call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, beforeIdeaId: null });
+  // Join known idea into known job in same business -> allowed
+  await call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done", joinJobId: "sw_job01" });
+  // Pre-assign agent on known idea -> allowed
+  await call("assign_owner", { businessId: BIZ, jobIds: ["sw_idea01"], agent: "ag1", expectedAgent: null });
+
+  // Foreign beforeIdeaId -> rejected
+  await assert.rejects(
+    () => call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, beforeIdeaId: "sw_foreign_idea" }),
+    /Business changed/,
+  );
+  // Foreign joinJobId -> rejected
+  await assert.rejects(
+    () => call("update_standing_work", { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done", joinJobId: "sw_foreign_job" }),
+    /Business changed/,
+  );
+  // Cross-business list_standing_work -> rejected
+  await assert.rejects(
+    () => call("list_standing_work", { businessId: "biz_other", status: "idea" }),
+    /Business changed/,
+  );
+});
+
+test("JobsView shows Ideas tab with count badge and IdeasView renders backlog, actions, and drag reorder", async () => {
+  const idea1 = sampleIdea({ id: "sw_idea01", name: "First priority idea" });
+  const idea2 = sampleIdea({ id: "sw_idea02", name: "Second priority idea", why: "Customers ask often" });
+  const calls = [];
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "get_goals_and_jobs") return sampleGoalsData({ ideaCount: 2 });
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 2, jobs: [idea1, idea2] };
+    if (name === "get_standing_work") return { job: args.standingWorkId === "sw_idea02" ? idea2 : idea1, agentChoice: { mayAssign: true, agents: [{ id: "ag1", name: "Scout", worksFor: "team", can: true }] } };
+    if (name === "update_standing_work") return { job: { ...idea1, status: args.status ?? "idea", version: (args.expectedVersion ?? 3) + 1 } };
+    if (name === "get_business_skills") return { folders: [] };
+    return {};
+  });
+  await store.loadGoals(BIZ);
+  await store.loadIdeas(BIZ);
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+
+  // 1. JobsView renders Ideas tab with count badge beside Jobs
+  const jobsScreen = drawn((React) => jobsScreens(React, store, { access }).JobsView, { businessId: BIZ, compact: false, params: {} });
+  const jobsText = await jobsScreen.text();
+  assert.match(jobsText, /Ideas · 2/);
+
+  // 2. IdeasView renders ordered backlog with Start, New idea, drag caption, and zero "Needs an agent"
+  let openedJob = null;
+  const ideasScreen = drawn(
+    (React) => ideasScreens(React, store, { access }).IdeasView,
+    { businessId: BIZ, goalsData: store.goals(BIZ).data, compact: false, onOpenJob: (id) => { openedJob = id; } },
+  );
+  const text = await ideasScreen.text();
+  assert.match(text, /First priority idea/);
+  assert.match(text, /Second priority idea/);
+  assert.match(text, /New idea/);
+  assert.match(text, /Start/);
+  assert.match(text, /Drag ideas to set priority/);
+  assert.doesNotMatch(text, /Needs an agent/i);
+
+  // 3. Clicking Start opens the Start form and starting calls update_standing_work(status: "active")
+  await ideasScreen.click("Start");
+  const startFormText = await ideasScreen.text();
+  assert.match(startFormText, /Start: First priority idea/);
+  assert.match(startFormText, /Start job/);
+  await ideasScreen.click("Start job");
+  await ideasScreen.settle();
+  const startCall = calls.find((c) => c.name === "update_standing_work" && c.args.status === "active");
+  assert.ok(startCall, `Start job called update_standing_work with status: active (got: ${JSON.stringify(calls.map((c) => c.name))})`);
+  assert.equal(startCall.args.standingWorkId, "sw_idea01");
+  assert.equal(openedJob, "sw_idea01");
+});

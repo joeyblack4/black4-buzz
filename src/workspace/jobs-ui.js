@@ -473,6 +473,7 @@ function jobsScreens(React, store, helpers = {}) {
   const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
+  const IdeasView = typeof ideasScreens === "function" ? ideasScreens(React, store, { ...helpers, ScheduleFields, JobAgentControl }).IdeasView : null;
   const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
@@ -1805,7 +1806,7 @@ function jobsScreens(React, store, helpers = {}) {
     const isListVisit = !returnTo && params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
     const hasParamFilter = Boolean(params?.type || params?.whose);
-    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
+    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "ideas" && IdeasView ? "ideas" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
     const [jobId, setJobId] = React.useState(returnTo ?? (isListVisit ? null : (params?.job ?? (compact ? null : remembered?.jobId) ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
@@ -1928,6 +1929,7 @@ function jobsScreens(React, store, helpers = {}) {
     }, [params?.job, params?.from, params?.view, params?.goal, hasParamFilter, selectJob]);
     React.useEffect(() => {
       if (params?.view === "skills") { setView("skills"); setCreating(null); }
+      else if (params?.view === "ideas" && IdeasView) { setView("ideas"); setCreating(null); }
       else if (params?.view === "activity" && helpers.ActivityView) { setView("activity"); setCreating(null); }
     }, [params?.view]);
     React.useEffect(() => {
@@ -1938,7 +1940,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
         editing,
-        getParams: () => (view === "skills" || view === "activity") ? { view } : routeParamsFor(visibleJob.current),
+        getParams: () => (view === "skills" || view === "activity" || view === "ideas") ? { view } : routeParamsFor(visibleJob.current),
         create: startJob,
         openSkills: showSkills,
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
@@ -2086,12 +2088,14 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "outline", onClick: () => setGoalFilter(null) }, "Show all jobs")))
       : null;
 
+    const ideaTotal = typeof ideasCount === "function" ? ideasCount(state.data, store.ideas?.(businessId)?.data) : 0;
     const sectionTabs = h(ui.Toolbar, { flush: true },
       h(ui.Tabs, {
         label: "Work views",
         value: view,
         items: [
           { value: "jobs", label: "Jobs" },
+          ...(IdeasView ? [{ value: "ideas", label: ideaTotal ? `Ideas · ${ideaTotal}` : "Ideas" }] : []),
           ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
         ],
         onChange: (next) => { if (!mayLeave()) return; setCreating(null); setView(next); },
@@ -2140,6 +2144,19 @@ function jobsScreens(React, store, helpers = {}) {
       if (view === "skills") {
         return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
           h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+      }
+      if (view === "ideas" && IdeasView) {
+        return h(IdeasView, {
+          businessId,
+          goalsData: state.data,
+          goalFilter,
+          compact: true,
+          sectionTabs,
+          leaveWarning,
+          onUnsaved: setEditing,
+          onClearGoalFilter: () => setGoalFilter(null),
+          onOpenJob: (id) => { setView("jobs"); selectJob(id); },
+        });
       }
       if (view === "activity" && helpers.ActivityView) {
         return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
@@ -2295,6 +2312,19 @@ function jobsScreens(React, store, helpers = {}) {
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
         h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
     }
+    if (view === "ideas" && IdeasView) {
+      return h(IdeasView, {
+        businessId,
+        goalsData: state.data,
+        goalFilter,
+        compact: false,
+        sectionTabs,
+        leaveWarning,
+        onUnsaved: setEditing,
+        onClearGoalFilter: () => setGoalFilter(null),
+        onOpenJob: (id) => { setView("jobs"); selectJob(id); },
+      });
+    }
     if (view === "activity" && helpers.ActivityView) {
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
         sectionTabs,
@@ -2350,6 +2380,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "ideas") {
+      title = "Ideas";
+      subtitle = "Backlog of ideas for this business";
     } else if (matched.params?.view === "activity") {
       title = "Activity";
       subtitle = "Recent agent work for this business";

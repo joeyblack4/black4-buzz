@@ -12,6 +12,7 @@ const WORK_HEALTH = Object.freeze({
   blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  idea: Object.freeze({ word: "Idea", tone: "stopped", rank: 7 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
 });
 
@@ -62,6 +63,7 @@ const WORK_SKIP = Object.freeze({
 });
 
 function workHealth(job) {
+  if (job?.status === "idea") return WORK_HEALTH.idea;
   if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
     return WORK_PROJECT_ACTIVE;
   }
@@ -128,7 +130,7 @@ function workMissingSkills(job) {
  * question. Null when the job is paused or done.
  * Black 4 can't read the conversation itself, so a wait nobody saved isn't known here. */
 function workHeldUpOn(job) {
-  if (["paused", "done"].includes(job?.status)) return null;
+  if (["paused", "done", "idea"].includes(job?.status)) return null;
   const latest = job?.latestUpdate, step = job?.nextStep;
   const asked = latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt ? latest : null;
   if (!step?.text || (asked && Date.parse(asked.createdAt) > Date.parse(step.at))) return asked;
@@ -140,10 +142,11 @@ const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.w
 
 // The summary names the current agent. A previous run says nothing about who has it now.
 function workMissingAgent(job) {
-  return job?.status !== "done" && job?.agent?.needs === "Needs an agent";
+  return job?.status !== "done" && job?.status !== "idea" && job?.agent?.needs === "Needs an agent";
 }
 
 function workNeedsAttention(job) {
+  if (job?.status === "idea") return false;
   if (workMissingAgent(job)) return true;
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }

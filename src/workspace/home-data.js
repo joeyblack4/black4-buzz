@@ -39,6 +39,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const goals = new Map();
   const skills = new Map();
   const jobs = new Map();
+  const ideas = new Map();
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
@@ -185,6 +186,126 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const loadJob = (businessId, jobId, options) => (businessId && jobId)
     ? read(jobs, "job", `${businessId}|${jobId}`, "get_standing_work", { standingWorkId: jobId, businessId }, options)
     : Promise.resolve(null);
+
+  const loadIdeas = (businessId, options) => businessId
+    ? read(ideas, "ideas", businessId, "list_standing_work", { businessId, status: "idea" }, options)
+    : Promise.resolve(null);
+
+  /** Add a new idea to the bottom of the business's backlog (title + businessId are enough). */
+  async function createIdea(businessId, { name, why = null, summary = null, instructions = null, goalPaths = [], kind = "project" } = {}) {
+    const isProject = kind === "project";
+    const answer = await invoke("create_standing_work", {
+      ...(isProject ? { kind: "project" } : {}),
+      status: "idea",
+      name: String(name ?? "").trim(),
+      ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      ...(why && String(why).trim() ? { why: String(why).trim() } : {}),
+      ...(instructions && String(instructions).trim() ? { instructions: String(instructions).trim() } : {}),
+      businessIds: [businessId],
+      ...(goalPaths.length ? { goalPaths } : {}),
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Move an idea ahead of `beforeIdeaId` (`null` moves it to the end of the backlog). */
+  async function reorderIdea(businessId, ideaId, beforeIdeaId, expectedVersion = null) {
+    let version = expectedVersion;
+    if (typeof version !== "number") {
+      const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+      version = fresh?.job?.version;
+    }
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: version,
+      beforeIdeaId: beforeIdeaId ?? null,
+    });
+    await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+    return answer?.job ?? null;
+  }
+
+  /** Start an idea: moves it into active Jobs with optional kind, instructions, schedule, goal and agent. */
+  async function startIdea(businessId, ideaId, { kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = null, approval = "review" } = {}) {
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const isRecurring = (kind ?? job.kind) === "recurring";
+    const payload = {
+      standingWorkId: ideaId,
+      expectedVersion: job.version,
+      status: "active",
+      ...(kind && kind !== job.kind ? { kind } : {}),
+      ...(instructions !== null && String(instructions).trim() ? { instructions: String(instructions).trim() } : {}),
+      ...(isRecurring && schedule ? { schedule } : {}),
+      ...(isRecurring && endsAt ? { endsAt } : {}),
+      ...(Array.isArray(goalPaths) ? { goalPaths } : {}),
+    };
+    const answer = await invoke("update_standing_work", payload);
+    let started = answer?.job ?? job;
+    let agentResult = null;
+    if (agentId !== undefined && agentId !== expectedAgentId) {
+      agentResult = await invoke("assign_owner", {
+        agent: agentId ?? null,
+        expectedAgent: expectedAgentId ?? null,
+        jobIds: [ideaId],
+        businessId,
+      }).catch((err) => ({ error: workErrorText(err) }));
+    }
+    if (approval === "auto" && started?.id && typeof started.version === "number") {
+      try {
+        started = (await invoke("change_job_settings", { standingWorkId: started.id, expectedVersion: started.version, approval: "auto" }))?.job ?? started;
+      } catch (err) {
+        started = { ...started, stillAsks: String(err?.message ?? err) };
+      }
+    }
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return { job: started, agentResult };
+  }
+
+  /** Close an idea as "Not doing" without starting it. */
+  async function dismissIdea(businessId, ideaId) {
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: job.version,
+      status: "done",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Close an idea and link it into an existing job (`joinJobId`). */
+  async function joinIdea(businessId, ideaId, joinJobId) {
+    if (!joinJobId) throw new Error("Choose a job to join this idea into.");
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: job.version,
+      status: "done",
+      joinJobId,
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, joinJobId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
 
   async function saveGoal(businessId, { goal, measure, details, path, expectedRevision } = {}) {
     const saved = await invoke("save_goal", {
@@ -392,12 +513,13 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
 
   function invalidate(businessId) {
     if (businessId) {
-      for (const map of [goals, skills]) map.delete(businessId);
+      for (const map of [goals, skills, ideas]) map.delete(businessId);
       for (const key of [...jobs.keys()]) if (key.startsWith(`${businessId}|`)) jobs.delete(key);
     } else {
       goals.clear();
       skills.clear();
       jobs.clear();
+      ideas.clear();
     }
     emit();
   }
@@ -406,11 +528,18 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     goals: (businessId) => goals.get(businessId) ?? blank(),
     skills: (businessId) => skills.get(businessId) ?? blank(),
     job: (businessId, jobId) => jobs.get(`${businessId}|${jobId}`) ?? blank(),
+    ideas: (businessId) => ideas.get(businessId) ?? blank(),
     loadGoals,
     loadSkills,
     loadJob,
+    loadIdeas,
     saveGoal,
     createJob,
+    createIdea,
+    reorderIdea,
+    startIdea,
+    dismissIdea,
+    joinIdea,
     saveJob,
     setJobStatus,
     setJobAgent,

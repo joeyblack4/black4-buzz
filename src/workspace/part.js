@@ -452,6 +452,8 @@ const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profi
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const ideaIds = new Set();
+  const knownJob = (id) => jobs.has(id) || ideaIds.has(id);
   const knownTeams = new Set();
   const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
@@ -524,14 +526,16 @@ export function workspaceCall(scope, current, invoke) {
       return catalog;
     }
     if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
-      if (!jobs.has(args.standingWorkId)) throw stale();
+      if (!knownJob(args.standingWorkId)) throw stale();
+      if (args.joinJobId !== undefined && !jobs.has(args.joinJobId)) throw stale();
+      if (args.beforeIdeaId !== undefined && args.beforeIdeaId !== null && !ideaIds.has(args.beforeIdeaId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
       const hasAgent = args.agent !== undefined;
       const hasApprover = args.approver !== undefined;
-      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
+      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
@@ -576,7 +580,18 @@ export function workspaceCall(scope, current, invoke) {
       };
     }
     if (name === "get_goals_and_jobs") recordGoals(data);
-    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "list_standing_work" && args.status === "idea") {
+      ideaIds.clear();
+      for (const job of ideasList(data)) ideaIds.add(job.id);
+    }
+    if (name === "create_standing_work" && data?.job?.id) {
+      if (args.status === "idea" || data.job.status === "idea") ideaIds.add(data.job.id);
+      else jobs.add(data.job.id);
+    }
+    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) {
+      if (data.job.status === "idea") ideaIds.add(args.standingWorkId);
+      else jobs.add(args.standingWorkId);
+    }
     if (name === "get_business_skills" || name === "set_business_skills") recordSkills(data);
     if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;

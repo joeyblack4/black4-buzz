@@ -351,9 +351,17 @@ const COMPANY_SCREEN_LABELS = Object.freeze({
   you: "My Account",
 });
 
+/** Older-Core screen ids still returned by the server for backwards compatibility, not listed as sidebar screens here. */
+const COMPANY_LEGACY_SCREEN_IDS = new Set(["tools", "company", "team", "roadmap"]);
+
 /** Human label for a screen id returned by `get_person_access`. */
 export function companyScreenLabel(id) {
   return COMPANY_SCREEN_LABELS[id] ?? String(id ?? "");
+}
+
+/** Current sidebar screens from `get_person_access`, keeping menu order and omitting older-Core legacy ids. */
+export function companySidebarAccessScreens(screens) {
+  return (Array.isArray(screens) ? screens : []).filter((screen) => screen && !COMPANY_LEGACY_SCREEN_IDS.has(screen.id));
 }
 
 /** Label and chip tone for a tool access level returned by `get_person_access`. */

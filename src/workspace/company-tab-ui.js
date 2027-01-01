@@ -332,7 +332,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             : h(ui.Stack, { gap: 3 },
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Screens" }),
-                  h(ui.Group, null, ...access.screens.map((screen) => h(ui.Row, {
+                  h(ui.Group, null, ...companySidebarAccessScreens(access.screens).map((screen) => h(ui.Row, {
                     key: screen.id,
                     title: companyScreenLabel(screen.id),
                     description: screen.why,

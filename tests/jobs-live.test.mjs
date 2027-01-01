@@ -59,10 +59,15 @@ function stage(View, props) {
   const same = (a, b) => a && b && a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
   const h = (type, p, ...kids) => ({ type, props: { ...p, ...(kids.length ? { children: kids } : {}) } });
   const React = { createElement: h, Fragment: "fragment", Component: class {},
-    useState: (v) => { const [mine, i] = cell(() => (typeof v === "function" ? v() : v)); return [mine.get(i), (next) => mine.set(i, typeof next === "function" ? next(mine.get(i)) : next)]; },
+    useState: (v) => { const [mine, i] = cell(() => (typeof v === "function" ? v() : v)); return [mine.get(i), (next) => { mine.set(i, typeof next === "function" ? next(mine.get(i)) : next); }]; },
     useRef: (v) => { const [mine, i] = cell(() => ({ current: v })); return mine.get(i); },
     useEffect: (fn, deps) => { const [mine, i] = cell(() => null); const was = mine.get(i); if (!was || !same(was.deps, deps)) { was?.off?.(); mine.set(i, { deps, off: fn() }); } },
-    useCallback: (fn) => fn, useMemo: (fn) => fn(), useLayoutEffect() {}, useId: () => "id" };
+    useCallback(fn, deps) {
+      const [mine, i] = cell(() => ({ fn, deps }));
+      if (!same(mine.get(i).deps, deps)) mine.set(i, { fn, deps });
+      return mine.get(i).fn;
+    },
+    useMemo: (fn) => fn(), useLayoutEffect() {}, useId: () => "id" };
   const Screen = View(React);
   const expand = (node, path) => {
     if (Array.isArray(node)) return node.map((kid, i) => expand(kid, `${path}/${kid?.props?.key ?? i}`));
@@ -749,3 +754,75 @@ for (const compact of [true, false]) {
     });
   }
 }
+
+test("a list click or panel Back keeps the update on its job until Cancel", async () => {
+  const other = { ...talk, id: "sw_2", name: "Order flowers" };
+  for (const compact of [false, true]) {
+    const store = workStore(async (name, args) => name === "get_standing_work"
+      ? { job: args.standingWorkId === other.id ? other : talk, runs: [], threads: [], links: [], updates: [] }
+      : { ...goals(), unlinkedJobs: [talk, other] });
+    const view = stage(React => jobsScreens(React, store).JobsView, { businessId: "biz", params: { job: talk.id }, compact });
+    const draw = () => { view.draw(); return view.draw(); };
+    const click = (match) => {
+      const button = all(draw(), "button").find(b => match.test(b.props["aria-label"] || words(b)));
+      assert.ok(button, String(match));
+      button.props.onClick({ stopPropagation() {} });
+    };
+    draw(); await settle();
+    click(/^Add an update$/);
+    const draft = "Confirm the order first.";
+    all(draw(), "textarea")[0].props.onChange({ target: { value: draft } });
+    const leave = compact ? /All jobs/ : /Order flowers/;
+    click(leave);
+    assert.equal(all(draw(), "textarea")[0]?.props.value, draft);
+    assert.match(words(draw()), /Save or cancel/);
+    click(/^Cancel$/);
+    click(leave);
+    await settle();
+    assert.doesNotMatch(words(draw()), /Save or cancel|What happened/);
+    assert.equal(all(draw(), "button").some(b => words(b) === "Add an update"), !compact);
+    if (!compact) assert.match(words(draw()), /Order flowers.*Order flowers/);
+    view.close();
+  }
+});
+
+test("Add an update follows the job and business permissions in the panel and page", async () => {
+  const member = { run: true, manage: false, email: "pat@example.test" };
+  const admin = { ...member, manage: true };
+  const own = { personal: true, owner: member.email };
+  for (const compact of [true, false]) for (const [access, extra, visible] of [
+    [member, {}, false], [member, { status: "paused" }, false], [admin, {}, true],
+    [member, { kind: "project" }, true], [member, own, true],
+    [admin, { personal: true, owner: "lee@example.test" }, false],
+    [{ ...member, run: false }, own, false], [{ ...member, run: false }, { kind: "project" }, false],
+  ]) {
+    const job = { ...talk, kind: "recurring", ...extra };
+    const store = jobStore({}, job);
+    await store.loadGoals("biz");
+    await store.loadJob("biz", job.id);
+    const view = stage(React => jobsScreens(React, store, { access }).JobDetail, { businessId: "biz", jobId: job.id, compact });
+    const more = all(view.draw(), "button").find(b => b.props["aria-label"] === "More job actions");
+    more?.props.onClick({ stopPropagation() {} });
+    assert.equal(words(view.draw()).includes("Add an update"), visible, JSON.stringify({ compact, extra, access }));
+    view.close();
+  }
+});
+
+
+test("a failed detail read never turns a recurring job summary into No schedule", async () => {
+  const job = { ...talk, kind: "recurring" };
+  for (const compact of [true, false]) {
+    const store = workStore(async name => {
+      if (name === "get_standing_work") throw new Error("Offline");
+      return { ...goals(), unlinkedJobs: [job] };
+    });
+    await store.loadGoals("biz");
+    const view = stage(React => jobsScreens(React, store).JobDetail, { businessId: "biz", jobId: job.id, compact });
+    view.draw(); await settle();
+    const detail = words(view.draw());
+    assert.match(detail, /Couldn't refresh job details/);
+    assert.match(detail, /Schedule Unavailable/);
+    assert.doesNotMatch(detail, /No schedule|Runs when asked/);
+    view.close();
+  }
+});

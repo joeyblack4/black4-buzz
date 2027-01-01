@@ -23515,7 +23515,9 @@ function jobAgentControls(React) {
     onError = null,
     disabled = false,
   }) {
-    const [open, setOpen] = React.useState(false);
+    // An unassigned job (expectedAgent: null) is a real starting point.
+    const [pickerStart, setPickerStart] = React.useState(null);
+    const open = pickerStart !== null;
     const [saving, setSaving] = React.useState(false);
     const [savingId, setSavingId] = React.useState(null);
     const [localError, setLocalError] = React.useState("");
@@ -23533,19 +23535,31 @@ function jobAgentControls(React) {
     const pickable = candidates.filter((item) => item?.can === true && typeof item.id === "string" && item.id);
     const unavailable = candidates.filter((item) => item && item.can === false && typeof item.name === "string");
 
+    const togglePicker = () => {
+      setActiveError("");
+      setPickerStart(open ? null : { expectedAgent: currentId });
+    };
     const choose = async (nextAgentId) => {
-      if (!mayAssign || saving || disabled) return;
+      if (!pickerStart || !mayAssign || saving || disabled) return;
+      // A quiet refresh can change the current agent while the picker is open.
+      if (pickerStart.expectedAgent !== currentId) {
+        setPickerStart(null);
+        setActiveError(jobAgentAssignError({ code: "job_agent_changed" }));
+        return;
+      }
       setSaving(true);
       setSavingId(nextAgentId === null ? "__none__" : nextAgentId);
       setActiveError("");
       try {
-        const res = await onAssign(nextAgentId, currentId);
+        const res = await onAssign(nextAgentId, pickerStart.expectedAgent);
         if (res?.status === "refused") {
+          if (res.code === "job_agent_changed") setPickerStart(null);
           setActiveError(jobAgentAssignError(res));
           return;
         }
-        setOpen(false);
+        setPickerStart(null);
       } catch (err) {
+        setPickerStart(null);
         setActiveError(jobAgentAssignError(err));
       } finally {
         setSaving(false);
@@ -23571,7 +23585,7 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: open ? "outline" : "prominent",
                     disabled: disabled || saving,
-                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                    onClick: togglePicker,
                   }, toggleLabel))
               : null))
       : h(ui.Group, null,
@@ -23589,7 +23603,7 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: "outline",
                     disabled: disabled || saving,
-                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                    onClick: togglePicker,
                   }, toggleLabel)
                 : null),
           }));
@@ -23655,7 +23669,7 @@ function jobAgentControls(React) {
               size: "sm",
               variant: "ghost",
               disabled: saving,
-              onClick: () => { setActiveError(""); setOpen(false); },
+              onClick: () => { setActiveError(""); setPickerStart(null); },
             }, "Cancel")))
       : null;
 
@@ -23950,7 +23964,6 @@ export function jobsRecurringStatus(job, full, runs = [], businessId = null, now
   }
 
   const scheduleText = jobsScheduleWords(full?.scheduleText, { timeZone }) || null;
-  const nextIso = isIsoValid(full?.nextSlotAt) ? full.nextSlotAt : (isIsoValid(full?.dueBy) ? full.dueBy : null);
   let nextRun;
   if (job?.status === "paused") {
     nextRun = {
@@ -23966,33 +23979,22 @@ export function jobsRecurringStatus(job, full, runs = [], businessId = null, now
       description: "Job is marked done",
       glyph: "clock",
     };
-  } else if (nextIso) {
+  } else if (isIsoValid(full?.nextSlotAt)) {
     nextRun = {
       title: "Next run",
-      value: fmt(nextIso),
+      value: fmt(full.nextSlotAt),
       description: scheduleText || "Scheduled run",
       glyph: "clock",
     };
+  } else if (isIsoValid(full?.dueBy)) {
+    // A deadline can come from past cadence even without a scheduled slot.
+    nextRun = { title: "Due by", value: fmt(full.dueBy), description: scheduleText || undefined, glyph: "clock" };
   } else if (loading && !full) {
-    nextRun = {
-      title: "Next run",
-      value: "Loading…",
-      description: "Checking schedule",
-      glyph: "clock",
-    };
+    nextRun = { title: "Schedule", value: "Loading…", description: "Checking schedule", glyph: "clock" };
   } else if (scheduleText) {
-    nextRun = {
-      title: "Next run",
-      value: scheduleText,
-      glyph: "clock",
-    };
+    nextRun = { title: "Schedule", value: scheduleText, glyph: "clock" };
   } else {
-    nextRun = {
-      title: "Next run",
-      value: "No schedule",
-      description: "Runs when asked",
-      glyph: "clock",
-    };
+    nextRun = { title: "Schedule", value: full?.schedule === null ? "No schedule" : "Unavailable", glyph: "clock" };
   }
 
   return { lastFinished, latestAttempt, nextRun };
@@ -24247,6 +24249,7 @@ function jobsScreens(React, store, helpers = {}) {
     linkDraft = null,
     onClearLinkDraft,
     onUnsaved,
+    leaveWarning = null,
     onBack,
     onCopied,
     fromGoal = null,
@@ -24629,7 +24632,9 @@ function jobsScreens(React, store, helpers = {}) {
 
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
     const mayEdit = jobMayEdit(full, businessId, helpers.access);
-    const canLog = !helpers.access || helpers.access.run !== false;
+    const canRun = !helpers.access || helpers.access.run !== false;
+    // A person needs management rights to log activity on a company recurring job.
+    const canLog = canRun && (!helpers.access || mayEdit || (!job.personal && (isProject || helpers.access.manage)));
     const canChangeStatus = !helpers.access || mayEdit || helpers.access.manage;
     const resting = isProject ? done : paused;
     const mainAction = resting
@@ -25030,6 +25035,7 @@ function jobsScreens(React, store, helpers = {}) {
     const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
     const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
       ? h(JobAgentControl, {
+          key: agentScope,
           agent: assignedAgent,
           choice: agentChoice,
           error: activeAgentError,
@@ -25096,7 +25102,7 @@ function jobsScreens(React, store, helpers = {}) {
       }) : null,
       recurringStatus ? h(ui.Stack, { gap: 2 },
         h(ui.FactList, { label: "When it runs", items: [recurringStatus.lastFinished, recurringStatus.nextRun].map(fact => ({
-          label: needsAgentNow && fact === recurringStatus.nextRun ? "Schedule" : fact.title, value: fact.value, note: fact.description,
+          label: needsAgentNow && fact.title === "Next run" ? "Schedule" : fact.title, value: fact.value, note: fact.description,
           chip: fact.alert ? { label: "It failed", tone: "amber" } : undefined,
         })) }),
         runBars.length > 1 ? h(ui.RunStrip, { label: jobRunsLine(runBars), items: runBars, value: pickedRun?.id ?? null,
@@ -25167,7 +25173,7 @@ function jobsScreens(React, store, helpers = {}) {
                 // Its finding, never the agent's version note.
                 subtitle: reportsTakeaway(latest) || undefined,
                 meta: reviewsTabFormatAge(latest.updatedAt),
-                chips: canLog && reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
+                chips: canRun && reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
               })))
         : null,
@@ -25225,7 +25231,7 @@ function jobsScreens(React, store, helpers = {}) {
               full.instructions && !nothingYet ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
         : null);
 
-    return h(ui.Subview, { header },
+    return h(ui.Subview, { header }, leaveWarning,
       h(ui.PanelBody, { narrow: !compact, place }, briefContent));
   }
 
@@ -25506,6 +25512,15 @@ function jobsScreens(React, store, helpers = {}) {
     const [forceShowList, setForceShowList] = React.useState(false);
     const [linkDraft, setLinkDraft] = React.useState(() => (params?.linkThread ? { url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" } : null));
     const [editing, setEditing] = React.useState(false);
+    const [blocked, setBlocked] = React.useState(false);
+    React.useEffect(() => { if (!editing) setBlocked(false); }, [editing]);
+    // The workspace guards outside navigation. The split list and panel Back stay inside Jobs.
+    const mayLeave = () => {
+      if (editing) setBlocked(true);
+      return !editing;
+    };
+    const leaveWarning = editing && blocked
+      ? h(ui.Toolbar, null, ui.Alert("Save or cancel your changes before switching.")) : null;
     const [creating, setCreating] = React.useState(() => (params?.newJob ? { goalPath: params.newJob === "1" ? null : params.newJob } : null));
 
     const selectJob = React.useCallback((nextId) => {
@@ -25515,6 +25530,18 @@ function jobsScreens(React, store, helpers = {}) {
       if (jobState?.talk && jobState.talk.jobId !== nextId) jobState.talk = null;
       if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId, ...filterRef.current, filter: undefined });
     }, [businessId, jobState]);
+
+    const startJob = () => {
+      if (!mayLeave()) return;
+      setCreating({ goalPath: null });
+      setView("jobs");
+    };
+    const showSkills = () => {
+      if (!mayLeave()) return;
+      if (compact) selectJob(null);
+      setCreating(null);
+      setView("skills");
+    };
 
     const selectFilter = (patch) => {
       const next = { ...filter, ...patch };
@@ -25577,12 +25604,12 @@ function jobsScreens(React, store, helpers = {}) {
       registerCommands({
         editing,
         getParams: () => (view === "skills" || view === "activity") ? { view } : routeParamsFor(visibleJob.current),
-        create: () => { setCreating({ goalPath: null }); setView("jobs"); },
-        openSkills: () => { setCreating(null); setView("skills"); },
+        create: startJob,
+        openSkills: showSkills,
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
       });
       return () => registerCommands(null);
-    }, [registerCommands, view, routeParamsFor, editing, jobId, filter]);
+    }, [registerCommands, view, routeParamsFor, editing, jobId, filter, compact, selectJob]);
 
     // Query only the selected business and only when opening Jobs from a
     // thread. Summaries carry a count, but only the detail has all roots.
@@ -25645,7 +25672,7 @@ function jobsScreens(React, store, helpers = {}) {
     const mineCount = running.filter((job) => job.mine === true).length;
     const standing = ofType(goalJobs.filter(job => matchesWhose(job) && matchesStatus(job)), filter.type);
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: standing.length <= 24 }) : null;
-    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
+    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: startJob }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
       key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",
@@ -25732,12 +25759,12 @@ function jobsScreens(React, store, helpers = {}) {
           { value: "jobs", label: "Jobs" },
           ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
         ],
-        onChange: (next) => { setCreating(null); setView(next); },
+        onChange: (next) => { if (!mayLeave()) return; setCreating(null); setView(next); },
       }));
 
     // Skills are how agents know a job's steps: set up once and rarely opened, so a quiet line under the list, never a tab.
     const skillsLink = h(ui.QuietLine, { glyph: "sparkles" }, "Skills are the steps agents follow on these jobs. ",
-      h(ui.Button, { size: "text", variant: "link", onClick: () => { setCreating(null); setView("skills"); } }, "See skills"));
+      h(ui.Button, { size: "text", variant: "link", onClick: showSkills }, "See skills"));
     const backToJobs = () => back(() => setView("jobs"));
 
     // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
@@ -25765,12 +25792,14 @@ function jobsScreens(React, store, helpers = {}) {
         return h(JobDetail, {
           businessId, jobId, jobState, session, compact: true, openTab, openExternal, fromGoal: from,
           linkDraft, onClearLinkDraft: () => setLinkDraft(null), onUnsaved: setEditing,
+          leaveWarning,
           onBack: () => {
+            if (!mayLeave()) return;
             listPlace.backTo = jobId;
             setBackTo(jobId);
             selectJob(null);
             keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }), listPlace);
-          }, onCopied: (made) => selectJob(made.id), onSkills: () => { selectJob(null); setView("skills"); },
+          }, onCopied: (made) => selectJob(made.id), onSkills: showSkills,
         });
       }
       if (view === "skills") {
@@ -25814,7 +25843,7 @@ function jobsScreens(React, store, helpers = {}) {
                 title: "No jobs yet",
                 description: "Start on-demand work, or have an agent repeat something on a schedule.",
                 frame: "none",
-                action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
+                action: canCreate ? h(ui.Button, { variant: "prominent", onClick: startJob }, "New job") : undefined,
               })
             : !groups.length
               ? noMatch(search.trim())
@@ -25847,7 +25876,7 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Notice, { title: "Pick a job for this conversation" },
             ui.Line(linkDraft.title || linkDraft.url),
             h(ui.Actions, null,
-              canCreate ? h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job") : null,
+              canCreate ? h(ui.Button, { size: "sm", variant: "prominent", onClick: () => { if (mayLeave()) setCreating({ goalPath: null, kind: "project", thread: linkDraft }); } }, "New job") : null,
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
       summary, reviewWarning,
@@ -25865,14 +25894,14 @@ function jobsScreens(React, store, helpers = {}) {
         title: "No jobs yet",
         description: "Start on-demand work, or have an agent repeat something on a schedule.",
         frame: "none",
-        action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job") : undefined,
+        action: canCreate ? h(ui.Button, { variant: "prominent", onClick: startJob }, "New job") : undefined,
       });
     } else if (!groups.length) {
       listNode = noMatch(search.trim());
     } else {
       listNode = listGroups(groups, (job) => jobRow(
         job,
-        (picked) => { setCreating(null); setView("jobs"); selectJob(picked.id); },
+        (picked) => { if (!mayLeave()) return; setCreating(null); setView("jobs"); selectJob(picked.id); },
         view === "jobs" && !creating && job.id === effectiveJobId,
         null,
         businessId,
@@ -25910,8 +25939,8 @@ function jobsScreens(React, store, helpers = {}) {
           onClearLinkDraft: () => setLinkDraft(null), onUnsaved: setEditing,
           openTab,
           openExternal,
-          onBack: narrow ? () => selectJob(null) : undefined,
-          onCopied: (made) => selectJob(made.id), onSkills: () => { setCreating(null); setView("skills"); },
+          onBack: narrow ? () => { if (mayLeave()) selectJob(null); } : undefined,
+          onCopied: (made) => selectJob(made.id), onSkills: showSkills,
         });
       }
       return h(ui.PanelBody, { narrow: true },
@@ -25923,7 +25952,7 @@ function jobsScreens(React, store, helpers = {}) {
             : "Start on-demand work, or have an agent repeat something on a schedule.",
           frame: "none",
           // With jobs listed, the bar already offers New job.
-          action: counts.all > 0 || !canCreate ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+          action: counts.all > 0 || !canCreate ? undefined : h(ui.Button, { variant: "prominent", onClick: startJob }, "New job"),
         }));
     };
 
@@ -25948,7 +25977,7 @@ function jobsScreens(React, store, helpers = {}) {
     });
     // Each side of the split keeps its own bar, under the page's.
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
-      sectionTabs,
+      sectionTabs, leaveWarning,
       h(ui.PanelFrame, null, split));
   }
 

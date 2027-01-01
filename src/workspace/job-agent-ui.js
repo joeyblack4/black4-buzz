@@ -68,7 +68,9 @@ function jobAgentControls(React) {
     onError = null,
     disabled = false,
   }) {
-    const [open, setOpen] = React.useState(false);
+    // An unassigned job (expectedAgent: null) is a real starting point.
+    const [pickerStart, setPickerStart] = React.useState(null);
+    const open = pickerStart !== null;
     const [saving, setSaving] = React.useState(false);
     const [savingId, setSavingId] = React.useState(null);
     const [localError, setLocalError] = React.useState("");
@@ -86,19 +88,31 @@ function jobAgentControls(React) {
     const pickable = candidates.filter((item) => item?.can === true && typeof item.id === "string" && item.id);
     const unavailable = candidates.filter((item) => item && item.can === false && typeof item.name === "string");
 
+    const togglePicker = () => {
+      setActiveError("");
+      setPickerStart(open ? null : { expectedAgent: currentId });
+    };
     const choose = async (nextAgentId) => {
-      if (!mayAssign || saving || disabled) return;
+      if (!pickerStart || !mayAssign || saving || disabled) return;
+      // A quiet refresh can change the current agent while the picker is open.
+      if (pickerStart.expectedAgent !== currentId) {
+        setPickerStart(null);
+        setActiveError(jobAgentAssignError({ code: "job_agent_changed" }));
+        return;
+      }
       setSaving(true);
       setSavingId(nextAgentId === null ? "__none__" : nextAgentId);
       setActiveError("");
       try {
-        const res = await onAssign(nextAgentId, currentId);
+        const res = await onAssign(nextAgentId, pickerStart.expectedAgent);
         if (res?.status === "refused") {
+          if (res.code === "job_agent_changed") setPickerStart(null);
           setActiveError(jobAgentAssignError(res));
           return;
         }
-        setOpen(false);
+        setPickerStart(null);
       } catch (err) {
+        setPickerStart(null);
         setActiveError(jobAgentAssignError(err));
       } finally {
         setSaving(false);
@@ -124,7 +138,7 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: open ? "outline" : "prominent",
                     disabled: disabled || saving,
-                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                    onClick: togglePicker,
                   }, toggleLabel))
               : null))
       : h(ui.Group, null,
@@ -142,7 +156,7 @@ function jobAgentControls(React) {
                     size: "sm",
                     variant: "outline",
                     disabled: disabled || saving,
-                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                    onClick: togglePicker,
                   }, toggleLabel)
                 : null),
           }));
@@ -208,7 +222,7 @@ function jobAgentControls(React) {
               size: "sm",
               variant: "ghost",
               disabled: saving,
-              onClick: () => { setActiveError(""); setOpen(false); },
+              onClick: () => { setActiveError(""); setPickerStart(null); },
             }, "Cancel")))
       : null;
 

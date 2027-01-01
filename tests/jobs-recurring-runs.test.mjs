@@ -547,3 +547,16 @@ test("JobsView: list visit stays unselected on expand with Choose a job while ex
   assert.doesNotMatch(wideFromContext.words(tree), /Choose a job/);
   assert.deepEqual(wideFromContext.getParams(), { job: "sw_proj" });
 });
+
+test("a deadline is not a scheduled slot, and missing detail says nothing about a schedule", () => {
+  const status = (full, loading = false) => jobsRecurringStatus({ status: "active", kind: "recurring" },
+    full, [], "biz", NOW, { timeZone: "UTC", loading }).nextRun;
+  const due = status({ nextSlotAt: null, dueBy: "2026-12-14T20:00:00Z" });
+  assert.equal(due.title, "Due by");
+  assert.match(due.value, /^Today, 8:00\s?PM$/);
+  assert.doesNotMatch(due.description ?? "", /Scheduled run/);
+  assert.equal(status(null, true).value, "Loading…");
+  assert.equal(status(null).value, "Unavailable");
+  assert.equal(status({ schedule: null, nextSlotAt: null }).value, "No schedule");
+  assert.equal(status({ scheduleText: "Every Monday" }).title, "Schedule");
+});

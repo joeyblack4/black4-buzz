@@ -10,6 +10,7 @@ const JOB_LOOKS = Object.freeze({
 /** One job's state: { tone, label, busy }. A state Black 4 doesn't know is never drawn as good. */
 export function jobLook(job) {
   const is = (state) => job?.status === state || job?.health === state;
+  if (workMissingAgent(job)) return { tone: "attention", label: "Needs an agent" };
   for (const state of ["blocked", "done", "paused"]) if (is(state)) return JOB_LOOKS[state];
   if (job?.health === "failing") return JOB_LOOKS.failing;
   if (workMissingSkills(job).length) return { tone: "attention", label: "A skill is off" };
@@ -25,7 +26,7 @@ export function jobsStanding(jobs) {
     const look = jobLook(job);
     count[workNeedsAttention(job) ? "attention" : look === JOB_LOOKS.paused || look === JOB_LOOKS.done ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
   }
-  return [{ tone: "attention", label: count.attention === 1 ? "needs a look" : "need a look", count: count.attention }, { tone: "moving", label: "active", count: count.moving },
+  return [{ tone: "attention", label: count.attention === 1 ? "needs attention" : "need attention", count: count.attention }, { tone: "moving", label: "active", count: count.moving },
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];
 }
 

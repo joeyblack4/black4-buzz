@@ -267,10 +267,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   }
 
   /** Graduate a project job into a scheduled recurring job while preserving all linked threads and updates. */
-  async function graduateJob(businessId, jobId, schedule) {
+  async function graduateJob(businessId, jobId, schedule, access) {
     const fresh = await loadJob(businessId, jobId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (!jobMayRepeat(job, businessId, access)) throw new Error("This job changed. Check its current settings before scheduling it.");
     const answer = await invoke("update_standing_work", {
       standingWorkId: jobId,
       expectedVersion: job.version,
@@ -368,6 +369,27 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer;
   }
 
+  /** Assigns or clears the agent that runs one job at one business, checking expectedAgent so concurrent writes don't silently overwrite each other. */
+  async function setJobAgent(businessId, jobId, agentId, expectedAgentId) {
+    if (!businessId || !jobId) throw new Error("Choose a job before assigning an agent.");
+    const answer = await invoke("assign_owner", {
+      agent: agentId ?? null,
+      expectedAgent: expectedAgentId ?? null,
+      jobIds: [jobId],
+      businessId,
+    });
+    const entry = Array.isArray(answer?.results) ? answer.results[0] : null;
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!entry) throw new Error("Couldn't confirm the agent change. Refresh and try again.");
+    if (entry.status === "refused") {
+      return { status: "refused", code: entry.code ?? null, reason: entry.reason ?? "Couldn't change this job's agent." };
+    }
+    return { status: entry.status ?? "changed", agent: entry.agents?.[businessId] ?? null };
+  }
+
   function invalidate(businessId) {
     if (businessId) {
       for (const map of [goals, skills]) map.delete(businessId);
@@ -391,6 +413,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     createJob,
     saveJob,
     setJobStatus,
+    setJobAgent,
     graduateJob,
     setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
@@ -416,6 +439,12 @@ function workAgentDirectory(ctx) {
       if (!wanted) return null;
       const hits = list().filter((agent) => agent?.pubkey && String(agent.name ?? "").trim().toLowerCase() === wanted);
       return hits.length === 1 ? { pubkey: hits[0].pubkey, name: hits[0].name, picture: hits[0].picture ?? null } : null;
+    },
+    findByPubkey(pubkey) {
+      const wanted = String(pubkey ?? "").trim().toLowerCase();
+      if (!wanted) return null;
+      const hit = list().find((agent) => typeof agent?.pubkey === "string" && agent.pubkey.trim().toLowerCase() === wanted);
+      return hit ? { pubkey: hit.pubkey, name: hit.name, picture: hit.picture ?? null } : null;
     },
     /** Opens Buzz's own agent profile; false when this Buzz can't. */
     open(pubkey) {

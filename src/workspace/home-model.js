@@ -138,7 +138,13 @@ function workHeldUpOn(job) {
 /** How a hold reads in a few words: who it waits on when that was saved. */
 const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.who}` : held.kind === "question" ? "Waiting for a reply" : "Stuck";
 
+// The summary names the current agent. A previous run says nothing about who has it now.
+function workMissingAgent(job) {
+  return job?.status !== "done" && job?.agent?.needs === "Needs an agent";
+}
+
 function workNeedsAttention(job) {
+  if (workMissingAgent(job)) return true;
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
 

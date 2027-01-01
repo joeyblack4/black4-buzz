@@ -1,0 +1,454 @@
+// 4e.1: "Needs an agent" and choosing another one — one reusable part for today's
+// JobDetail and the new Jobs screen (#473), strictly obeying server state, permissions,
+// pickable/unpickable choices, and conflict / turned-off sentences.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { drawn } from "./drawn.mjs";
+
+const copy = join(mkdtempSync(join(tmpdir(), "job-agent-4e1-")), "plugin.mjs");
+writeFileSync(
+  copy,
+  `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, workAgentDirectory, jobsScreens, jobAgentControls };`,
+);
+const { workStore, workAgentDirectory, jobsScreens, jobAgentControls, jobAgentState, jobNeedsAgent, jobAgentAssignError, workspaceCall } = await import(pathToFileURL(copy));
+
+const SCOUT = "a".repeat(64);
+const TWIN = "b".repeat(64);
+const STAFF_AGENT = "c".repeat(64);
+
+const sampleJob = (over = {}) => ({
+  id: "sw_weekly01",
+  kind: "recurring",
+  name: "Weekly pricing check",
+  summary: "Checks pricing gaps every Monday.",
+  instructions: "Check weekly prices.",
+  status: "active",
+  health: "healthy",
+  approval: "review",
+  version: 2,
+  allActive: false,
+  businessIds: ["biz_alder"],
+  goalPaths: [],
+  skills: [],
+  businessAgents: {
+    biz_alder: { id: null, name: null, needs: "Needs an agent" },
+  },
+  ...over,
+});
+
+const sampleChoice = (over = {}) => ({
+  businessId: "biz_alder",
+  mayAssign: true,
+  agents: [
+    { id: SCOUT, name: "Scout", worksFor: "everyone", can: true, why: null },
+    { id: TWIN, name: "Twin", worksFor: "everyone", can: false, why: "This agent is turned off." },
+    { id: STAFF_AGENT, name: "Black 4 Ops", worksFor: "staff", can: false, why: "A customer wrote this job: Black 4 staff need to review it before a Black 4 agent can run it." },
+  ],
+  ...over,
+});
+
+test("4e.1: pure helpers obey only server state and never infer Needs an agent locally", () => {
+  assert.equal(jobAgentState({ id: "sw_1" }, "biz_alder"), null);
+  assert.equal(jobNeedsAgent({ id: "sw_1", status: "active" }, "biz_alder"), false);
+  assert.equal(jobNeedsAgent({ id: "sw_1", businessAgents: { biz_alder: { id: null, name: null, needs: null } } }, "biz_alder"), false);
+  assert.equal(jobNeedsAgent({ id: "sw_1", businessAgents: { biz_alder: { id: null, name: null, needs: "Needs an agent" } } }, "biz_alder"), true);
+  assert.equal(jobNeedsAgent({ id: "sw_1", agent: { id: null, name: null, needs: "Needs an agent" } }, "biz_alder"), true);
+  assert.match(jobAgentAssignError({ code: "job_agent_changed" }), /Someone else just changed/);
+  assert.match(jobAgentAssignError({ code: "agent_not_here" }), /turned off or no longer works/);
+});
+
+test("4e.1: JobAgentControl works standalone (ready unchanged for #473) with pickable vs unpickable agents and server reasons", async () => {
+  const calls = [];
+  const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
+    agent: { id: null, name: null, needs: "Needs an agent" },
+    choice: sampleChoice(),
+    onAssign: async (agentId, expectedAgentId) => {
+      calls.push({ agentId, expectedAgentId });
+      return { status: "changed", agent: { id: agentId, name: "Scout", needs: null } };
+    },
+  });
+
+  const initial = await view.text();
+  assert.match(initial, /Needs an agent/);
+  assert.match(initial, /Choose an agent/);
+
+  await view.click("Choose an agent");
+  const openText = await view.text();
+  assert.match(openText, /Available agents/);
+  assert.match(openText, /Scout/);
+  assert.match(openText, /Can't take this job/);
+  assert.match(openText, /Twin/);
+  assert.match(openText, /This agent is turned off\./);
+  assert.match(openText, /Black 4 Ops/);
+  assert.match(openText, /A customer wrote this job: Black 4 staff need to review it/);
+
+  // Only pickable agents render as clickable SelectRows; unpickable ones are non-interactive rows.
+  const nodes = await view.settle();
+  const rowButtons = nodes.filter((n) => n.type === "button" && n.props?.["data-variant"] === "row");
+  assert.equal(rowButtons.length, 1, "only Scout is clickable");
+  rowButtons[0].props.onClick();
+  await view.settle();
+
+  assert.deepEqual(calls, [{ agentId: SCOUT, expectedAgentId: null }]);
+});
+
+test("4e.1: the list holds only agents you can pick; the others stand in a card below, under a heading of the same kind", async () => {
+  const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
+    agent: { id: null, name: null, needs: "Needs an agent" },
+    choice: sampleChoice(),
+    onAssign: async () => ({ status: "changed" }),
+  });
+  await view.click("Choose an agent");
+  const nodes = await view.settle();
+  const titles = (node) => [node.props.children].flat(9).filter(Boolean).map((row) => row.props?.title);
+
+  const lists = nodes.filter((n) => n.type === "ul");
+  assert.equal(lists.length, 1);
+  assert.deepEqual(titles(lists[0]), ["Scout"]);
+  const cards = nodes.filter((n) => n.props?.className === "buzz-settings-group");
+  assert.deepEqual(cards.map(titles), [["Twin", "Black 4 Ops"]]);
+  const headings = nodes.filter((n) => n.props?.className === "buzz-content-header-title").map((n) => [n.props.children].flat(9).join(""));
+  assert.deepEqual(headings, ["Available agents", "Can't take this job"]);
+});
+
+test("4e.1: read-only viewer (mayAssign: false) never sees Choose or Change controls", async () => {
+  const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
+    agent: { id: null, name: null, needs: "Needs an agent" },
+    choice: { businessId: "biz_alder", mayAssign: false, agents: [] },
+    onAssign: async () => ({ status: "changed" }),
+  });
+
+  const text = await view.text();
+  assert.match(text, /Needs an agent/);
+  assert.match(text, /Ask an admin to choose one/);
+  assert.doesNotMatch(text, /Choose an agent|Change agent|Unassign agent/);
+});
+
+test("4e.1: concurrent assignment conflict and turned-off agent each end in a clear sentence with Refresh", async () => {
+  let refreshed = 0;
+  const responses = [
+    { status: "refused", code: "job_agent_changed", reason: "Someone else just assigned this job to Scout. Refresh before changing it." },
+    { status: "refused", code: "agent_not_here", reason: "Scout was turned off and can no longer take this job. Choose another agent." },
+  ];
+  const view = drawn((React) => jobAgentControls(React).JobAgentControl, {
+    agent: { id: null, name: null, needs: "Needs an agent" },
+    choice: sampleChoice(),
+    onAssign: async () => responses.shift(),
+    onRefresh: () => { refreshed += 1; },
+  });
+
+  await view.click("Choose an agent");
+  const pickScout = async () => {
+    const nodes = await view.settle();
+    const rowBtn = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row");
+    assert.ok(rowBtn, "Scout row rendered");
+    rowBtn.props.onClick();
+  };
+
+  await pickScout();
+  const conflictText = await view.text();
+  assert.match(conflictText, /Couldn't change agent/);
+  assert.match(conflictText, /Someone else just assigned this job to Scout\. Refresh before changing it\./);
+
+  assert.doesNotMatch(conflictText, /Available agents/);
+  await view.click("Refresh");
+  await view.click("Choose an agent");
+  await pickScout();
+  const offText = await view.text();
+  assert.match(offText, /Scout was turned off and can no longer take this job\. Choose another agent\./);
+
+  await view.click("Refresh");
+  assert.equal(refreshed, 2);
+});
+
+test("4e.1: today's JobDetail shows Needs an agent and calls assign_owner with expectedAgent, then refreshes", async () => {
+  const calls = [];
+  let assigned = { id: null, name: null, needs: "Needs an agent" };
+  const store = workStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_goals_and_jobs") {
+      return {
+        businessId: "biz_alder",
+        goals: [],
+        unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check", status: "active", health: "healthy", kind: "recurring", agent: assigned, skills: [], goalPaths: [], lastResult: null }],
+        gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+      };
+    }
+    if (name === "get_standing_work") {
+      return {
+        job: sampleJob({ businessAgents: { biz_alder: assigned } }),
+        agentChoice: sampleChoice(),
+        reach: [],
+        runs: [],
+        models: [],
+        threads: [],
+        updates: [],
+        links: [],
+      };
+    }
+    if (name === "assign_owner") {
+      assigned = { id: args.agent, name: args.agent === SCOUT ? "Scout" : null, needs: args.agent ? null : "Needs an agent" };
+      return {
+        changed: 1,
+        unchanged: 0,
+        refused: 0,
+        results: [{ kind: "job", id: "sw_weekly01", status: "changed", agents: { biz_alder: assigned } }],
+      };
+    }
+    return {};
+  });
+
+  await store.loadGoals("biz_alder", { force: true });
+  await store.loadJob("biz_alder", "sw_weekly01", { force: true });
+
+  const view = drawn((React) => jobsScreens(React, store).JobDetail, {
+    businessId: "biz_alder",
+    jobId: "sw_weekly01",
+    compact: true,
+    onBack: () => {},
+  });
+
+  const before = await view.text();
+  assert.match(before, /Needs an agent/);
+  assert.match(before, /Choose an agent/);
+
+  await view.click("Choose an agent");
+  const nodes = await view.settle();
+  const scoutBtn = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row" && JSON.stringify(n.props?.children ?? "").includes("Scout"));
+  assert.ok(scoutBtn, "Scout selectable inside JobDetail");
+  scoutBtn.props.onClick();
+
+  const after = await view.text();
+  assert.match(after, /Scout/);
+  assert.match(after, /Change agent/);
+  assert.doesNotMatch(after, /No active agent is assigned/);
+
+  const assignCall = calls.find(([name]) => name === "assign_owner");
+  assert.deepEqual(assignCall, [
+    "assign_owner",
+    { agent: SCOUT, expectedAgent: null, jobIds: ["sw_weekly01"], businessId: "biz_alder" },
+  ]);
+});
+
+test("4e.1: workspaceCall scopes assign_owner to the active business and a single known job", async () => {
+  const sent = [];
+  const scope = { valid: () => true };
+  const current = { current: { businessId: "biz_alder", name: "Alder" }, account: { email: "admin@alder.test", name: "Admin" }, staff: false };
+  const call = workspaceCall(scope, current, async (name, args) => {
+    sent.push([name, args]);
+    if (name === "get_goals_and_jobs") {
+      return { businessId: "biz_alder", goals: [], unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check" }] };
+    }
+    return { changed: 1, unchanged: 0, refused: 0, results: [{ kind: "job", id: "sw_weekly01", status: "changed" }] };
+  });
+
+  await call("get_goals_and_jobs", { businessId: "biz_alder" });
+  await call("assign_owner", { agent: SCOUT, expectedAgent: null, jobIds: ["sw_weekly01"], businessId: "biz_alder" });
+  await call("assign_owner", { approver: "ann@alder.test", jobIds: ["sw_weekly01"], businessId: "biz_alder" });
+  assert.equal(sent.length, 3);
+
+  // Refuses other business, unknown job, multiple jobs, reviewIds, person, or both/neither agent & approver.
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01"], businessId: "biz_other" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_unknown"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01", "sw_other"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, jobIds: ["sw_weekly01"], reviewIds: ["rv_1"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { person: "me", jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { agent: SCOUT, approver: "ann@alder.test", jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+  await assert.rejects(() => call("assign_owner", { jobIds: ["sw_weekly01"], businessId: "biz_alder" }), /Business changed/);
+});
+
+test("4e.1: job_agent_changed keeps its explanation and Refresh button through store refresh for both unassigned->assigned and assigned->reassigned transitions in panel and page", async () => {
+  const ALEX = "d".repeat(64);
+  for (const compact of [true, false]) {
+    for (const startAssigned of [false, true]) {
+      let current = startAssigned
+        ? { id: SCOUT, name: "Scout", needs: null }
+        : { id: null, name: null, needs: "Needs an agent" };
+      let getJobCalls = 0;
+      const store = workStore(async (name, args) => {
+        if (name === "get_goals_and_jobs") {
+          return {
+            businessId: args.businessId,
+            goals: [],
+            unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check", status: "active", health: "healthy", kind: "recurring", agent: current, skills: [], goalPaths: [], lastResult: null }],
+            gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+          };
+        }
+        if (name === "get_standing_work") {
+          getJobCalls += 1;
+          return {
+            job: sampleJob({ businessAgents: { biz_alder: current } }),
+            agentChoice: sampleChoice({
+              agents: [
+                { id: SCOUT, name: "Scout", worksFor: "everyone", can: true, why: null },
+                { id: ALEX, name: "Alex", worksFor: "everyone", can: true, why: null },
+                { id: TWIN, name: "Twin", worksFor: "everyone", can: true, why: null },
+              ],
+            }),
+            reach: [],
+            runs: [],
+            models: [],
+            threads: [],
+            updates: [],
+            links: [],
+          };
+        }
+        if (name === "assign_owner") {
+          // Another person already assigned Alex; store refreshes before returning refusal.
+          current = { id: ALEX, name: "Alex", needs: null };
+          return {
+            changed: 0,
+            unchanged: 0,
+            refused: 1,
+            results: [{
+              kind: "job",
+              id: "sw_weekly01",
+              status: "refused",
+              code: "job_agent_changed",
+              reason: "Someone else just assigned this job to Alex. Refresh before changing it.",
+            }],
+          };
+        }
+        return {};
+      });
+
+      await store.loadGoals("biz_alder", { force: true });
+      await store.loadJob("biz_alder", "sw_weekly01", { force: true });
+
+      const view = drawn((React) => jobsScreens(React, store).JobDetail, {
+        businessId: "biz_alder",
+        jobId: "sw_weekly01",
+        compact,
+        onBack: () => {},
+      });
+
+      await view.click(startAssigned ? "Change agent" : "Choose an agent");
+      const targetName = startAssigned ? "Twin" : "Scout";
+      const nodes = await view.settle();
+      const targetRow = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row" && JSON.stringify(n.props?.children ?? "").includes(targetName));
+      assert.ok(targetRow, `${targetName} row renders (compact=${compact}, startAssigned=${startAssigned})`);
+      targetRow.props.onClick();
+
+      const afterConflict = await view.text();
+      assert.match(afterConflict, /Alex/, `refreshed agent Alex is shown (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Couldn't change agent/, `refusal title stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Someone else just assigned this job to Alex\. Refresh before changing it\./, `refusal reason stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+      assert.match(afterConflict, /Refresh/, `Refresh button stays visible (compact=${compact}, startAssigned=${startAssigned})`);
+
+      const callsBeforeRefresh = getJobCalls;
+      await view.click("Refresh");
+      const afterRefresh = await view.text();
+      assert.ok(getJobCalls > callsBeforeRefresh, "Refresh reloads the job");
+      assert.doesNotMatch(afterRefresh, /Couldn't change agent/, "Refresh clears the stale refusal");
+    }
+  }
+});
+
+test("4e.1: Open looks up the assigned agent strictly by public key and hides Open when only another agent shares the name", async () => {
+  const IMPOSTOR = "f".repeat(64);
+  const opened = [];
+  const makeDir = (agentsList) => workAgentDirectory({
+    agents: { snapshot: () => ({ agents: agentsList }), subscribe: () => () => {} },
+    navigation: { open: (target) => { opened.push(target); } },
+  });
+
+  const makeStore = () => workStore(async (name, args) => {
+    if (name === "get_goals_and_jobs") {
+      return {
+        businessId: args.businessId,
+        goals: [],
+        unlinkedJobs: [{ id: "sw_weekly01", name: "Weekly pricing check", status: "active", health: "healthy", kind: "recurring", agent: { id: SCOUT, name: "Scout", needs: null }, skills: [], goalPaths: [], lastResult: null }],
+        gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] },
+      };
+    }
+    if (name === "get_standing_work") {
+      return {
+        job: sampleJob({ businessAgents: { biz_alder: { id: SCOUT, name: "Scout", needs: null } } }),
+        agentChoice: sampleChoice(),
+        reach: [],
+        runs: [],
+        models: [],
+        threads: [],
+        updates: [],
+        links: [],
+      };
+    }
+    return {};
+  });
+
+  // 1. Directory only has a different agent who happens to share the name "Scout": Open MUST be hidden.
+  const storeNoMatch = makeStore();
+  await storeNoMatch.loadGoals("biz_alder", { force: true });
+  await storeNoMatch.loadJob("biz_alder", "sw_weekly01", { force: true });
+  const dirNoMatch = makeDir([{ pubkey: IMPOSTOR, name: "Scout" }]);
+  assert.equal(dirNoMatch.findByPubkey(SCOUT), null);
+
+  const viewHidden = drawn((React) => jobsScreens(React, storeNoMatch, { agents: dirNoMatch }).JobDetail, {
+    businessId: "biz_alder",
+    jobId: "sw_weekly01",
+    compact: true,
+    onBack: () => {},
+  });
+  const hiddenText = await viewHidden.text();
+  assert.match(hiddenText, /Scout/);
+  assert.doesNotMatch(hiddenText, /\bOpen\b/, "Open is hidden when no directory agent matches the assigned public key");
+
+  // 2. Directory has BOTH the assigned pubkey and a same-name impostor: Open shows and opens the exact assigned pubkey.
+  const storeMatch = makeStore();
+  await storeMatch.loadGoals("biz_alder", { force: true });
+  await storeMatch.loadJob("biz_alder", "sw_weekly01", { force: true });
+  const dirMatch = makeDir([{ pubkey: IMPOSTOR, name: "Scout" }, { pubkey: SCOUT, name: "Scout" }]);
+  assert.equal(dirMatch.findByPubkey(SCOUT)?.pubkey, SCOUT);
+
+  const viewShown = drawn((React) => jobsScreens(React, storeMatch, { agents: dirMatch }).JobDetail, {
+    businessId: "biz_alder",
+    jobId: "sw_weekly01",
+    compact: true,
+    onBack: () => {},
+  });
+  await viewShown.click("Open");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0]?.route?.params?.agent, SCOUT, "Open navigates to the assigned agent's exact public key");
+});
+
+test("an open picker never adopts an intervening assignment from a quiet refresh", async () => {
+  const businessId = "biz_alder", jobId = "sw_weekly01";
+  for (const compact of [true, false]) for (const initial of [null, SCOUT]) {
+    let agent = { id: initial, name: initial ? "Scout" : null, needs: null };
+    const writes = [];
+    const store = workStore(async (name, args) => {
+      if (name === "get_goals_and_jobs") return { businessId, goals: [], unlinkedJobs: [sampleJob({ agent })] };
+      if (name === "get_standing_work") return {
+        job: sampleJob({ businessAgents: { [businessId]: agent } }),
+        agentChoice: sampleChoice({ agents: [{ id: STAFF_AGENT, name: "Robin", can: true }] }),
+        runs: [], updates: [], threads: [], links: [],
+      };
+      if (name === "assign_owner") {
+        writes.push(args);
+        return { results: [{ status: "changed" }] };
+      }
+      return {};
+    });
+    await store.loadGoals(businessId);
+    await store.loadJob(businessId, jobId);
+    const view = drawn(React => jobsScreens(React, store).JobDetail, { businessId, jobId, compact });
+    const target = async () => (await view.settle()).find(n => n.type === "button"
+      && n.props["data-variant"] === "row" && JSON.stringify(n.props.children).includes("Robin"));
+    await view.click(initial ? "Change agent" : "Choose an agent");
+    assert.ok(await target());
+    agent = { id: TWIN, name: "Twin", needs: null };
+    await store.loadJob(businessId, jobId, { quiet: true });
+    (await target())?.props.onClick();
+    assert.match(await view.text(), /Someone else just changed/);
+    assert.equal(await target(), undefined);
+    assert.deepEqual(writes, []);
+    await view.click("Change agent");
+    (await target()).props.onClick();
+    await view.settle();
+    assert.deepEqual(writes.map(w => [w.expectedAgent, w.agent]), [[TWIN, STAFF_AGENT]]);
+  }
+});

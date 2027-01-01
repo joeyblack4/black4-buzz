@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "job-look-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+const { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "job-look-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "job-agent-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
   .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens };").join("\n"))();
 const job = (over = {}) => ({ id: "a", name: "Weekly sweep", kind: "recurring", status: "active", health: "on_time", skills: [], goalPaths: [], ...over });
 const off = [{ name: "seo", state: "off" }];
@@ -27,8 +27,8 @@ test("a job's state: what is wrong wins, and an unknown state is never drawn as 
 
 test("a list's counts: each job under way once, what needs a person first, nothing for what's at rest", () => {
   const jobs = [job(), job({ health: "late" }), job({ health: "failing" }), job({ kind: "project" }), job({ health: "running" }), job({ health: "never_run" }), job({ status: "paused", health: "paused" }), job({ kind: "project", status: "done", health: "done" })];
-  assert.deepEqual(jobsStanding(jobs).map((item) => [item.count, item.label]), [[2, "need a look"], [2, "active"], [1, "on time"], [1, "not run yet"]]);
-  assert.equal(jobsStanding([job({ health: "late" })])[0].label, "needs a look");
+  assert.deepEqual(jobsStanding(jobs).map((item) => [item.count, item.label]), [[2, "need attention"], [2, "active"], [1, "on time"], [1, "not run yet"]]);
+  assert.equal(jobsStanding([job({ health: "late" })])[0].label, "needs attention");
 });
 
 test("a goal's card says how its jobs stand, never that the goal is being met", () => {

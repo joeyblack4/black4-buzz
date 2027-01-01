@@ -107,6 +107,11 @@ export function jobMayEdit(job, businessId, access) {
   return Boolean(access.manage && jobAtOneBusiness(job, businessId));
 }
 
+// A schedule changes what a job does. An Admin may pause a teammate's job without being its editor.
+function jobMayRepeat(job, businessId, access) {
+  return job?.kind === "project" && jobMayEdit(job, businessId, access) && (!job.personal || access.run === true);
+}
+
 /** Updates and conversation links both call record_job_activity. */
 export function jobMayRecord(job, businessId, access) {
   if (!job || !businessId || !access) return false;

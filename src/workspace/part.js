@@ -528,7 +528,10 @@ export function workspaceCall(scope, current, invoke) {
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
-      if (args.businessId !== businessId || !Array.isArray(args.jobIds) || args.jobIds.length !== 1 || !jobs.has(args.jobIds[0]) || args.reviewIds !== undefined) throw stale();
+      const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
+      const hasAgent = args.agent !== undefined;
+      const hasApprover = args.approver !== undefined;
+      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
@@ -1061,13 +1064,21 @@ export function installWorkspace(ctx, options) {
     useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
     return null;
   }
+  // Replacing the side panel address creates a new history ID in Buzz. Carry the
+  // list only to that replacement, never to another conversation or business.
+  const replacingJob = new WeakMap();
   const jobVisits = new WeakMap();
   function jobVisit(s, id) {
     if (!id) return null;
     if (!jobVisits.has(s)) jobVisits.set(s, new Map());
     const visits = jobVisits.get(s);
     if (!visits.has(id)) {
-      visits.set(id, { list: { top: 0 } });
+      const target = nav?.snapshot?.()?.entry?.target;
+      const previous = replacingJob.get(s);
+      replacingJob.delete(s);
+      const keepList = previous && previous.businessId === s.current.businessId
+        && previous.channelId === target?.channelId && previous.url === target?.detail?.target;
+      visits.set(id, { list: keepList ? previous.list : { top: 0 } });
       if (visits.size > 100) visits.delete(visits.keys().next().value);
     }
     return visits.get(id);
@@ -1107,7 +1118,13 @@ export function installWorkspace(ctx, options) {
       const canEditContext = workspaceCan(s.account, businessId, "context:edit");
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads,
+          keepPanel: (url, list) => {
+            const target = nav?.snapshot?.()?.entry?.target;
+            if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });
+            threads.keepPanel(url);
+          },
+          skillsStore: skills, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

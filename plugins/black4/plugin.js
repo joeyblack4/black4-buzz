@@ -22872,9 +22872,13 @@ export function jobMaySetApprover(job, businessId, access) {
   return Boolean(access.manage);
 }
 
-/** Who approves a job's Reviews at `businessId` (`businessApprovers`), defaulting to Anyone. */
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
 export function jobApprover(job, businessId) {
-  const raw = businessId ? job?.businessApprovers?.[businessId] : null;
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
   if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
     return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
   }
@@ -23802,7 +23806,9 @@ function jobsScreens(React, store, helpers = {}) {
     const [approverDraft, setApproverDraft] = React.useState("");
     const [approverError, setApproverError] = React.useState("");
     const [, setPeopleTick] = React.useState(0);
-    const maySetApprover = Boolean(full && jobMaySetApprover(full, businessId, helpers.access));
+    // An older Platform Control says nothing about approvers: no line then, and no promise.
+    const approver = jobApprover(full, businessId);
+    const maySetApprover = Boolean(approver && jobMaySetApprover(full, businessId, helpers.access));
     React.useEffect(() => helpers.peopleStore?.subscribe?.(() => setPeopleTick((n) => n + 1)), [helpers.peopleStore]);
     React.useEffect(() => {
       if (maySetApprover && helpers.access?.people && businessId) void helpers.peopleStore?.loadPeople?.(businessId);
@@ -24322,10 +24328,9 @@ function jobsScreens(React, store, helpers = {}) {
     // Who answers for it and who does the work, each called what it is: a person or an agent.
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
-    const approver = jobApprover(full ?? job, businessId);
-    const needsApprover = approver.kind !== "anyone" && approver.can === false;
+    const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
     const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
-    const approverOptions = maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
+    const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
     const saveApprover = async (next) => {
       const value = String(next ?? "").trim();
       if (!value || approverBusy) return;
@@ -24344,17 +24349,18 @@ function jobsScreens(React, store, helpers = {}) {
       if (value === "?") { setApproverTyping(true); return; }
       setApproverTyping(false);
       setApproverDraft("");
-      if (value === approver.id) return;
+      if (value === approver?.id) return;
       void saveApprover(value);
     };
-    const approverChip = needsApprover
-      ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
-      : approver.kind === "team"
-        ? { label: "Team", glyph: "people" }
-        : approver.kind === "person"
-          ? { label: "Person", glyph: "user" }
-          : undefined;
-    const approverFact = {
+    const approverChip = !approver ? undefined
+      : needsApprover
+        ? { label: "Needs an approver", tone: "amber", glyph: "alert" }
+        : approver.kind === "team"
+          ? { label: "Team", glyph: "people" }
+          : approver.kind === "person"
+            ? { label: "Person", glyph: "user" }
+            : undefined;
+    const approverFact = approver ? {
       label: "Who approves",
       value: maySetApprover
         ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
@@ -24373,9 +24379,9 @@ function jobsScreens(React, store, helpers = {}) {
       note: approverBusy
         ? "Saving…"
         : needsApprover
-          ? (approver.name ? `${approver.name} can no longer approve here.${maySetApprover ? " Pick another or switch to Anyone." : ""}` : (maySetApprover ? "Pick someone who can approve here, or switch to Anyone." : undefined))
+          ? `${approver.name || "The named approver"} can no longer approve here, so anyone who can may approve.${maySetApprover ? " Name somebody else, or choose Anyone." : ""}`
           : undefined,
-    };
+    } : null;
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const openReferenceLink = (item) => {
       const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;

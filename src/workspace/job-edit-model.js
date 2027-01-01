@@ -110,9 +110,13 @@ export function jobMaySetApprover(job, businessId, access) {
   return Boolean(access.manage);
 }
 
-/** Who approves a job's Reviews at `businessId` (`businessApprovers`), defaulting to Anyone. */
+/** Who approves a job's Reviews at `businessId` (`businessApprovers`).
+ * Missing `businessApprovers` means an older server that doesn't know about approvers yet (show nothing);
+ * an object without `businessId` means Anyone. */
 export function jobApprover(job, businessId) {
-  const raw = businessId ? job?.businessApprovers?.[businessId] : null;
+  const map = job?.businessApprovers;
+  if (!businessId || !map || typeof map !== "object" || Array.isArray(map)) return null;
+  const raw = map[businessId];
   if (!raw || typeof raw !== "object" || (raw.kind !== "team" && raw.kind !== "person")) {
     return { kind: "anyone", id: "anyone", name: "Anyone", can: true };
   }

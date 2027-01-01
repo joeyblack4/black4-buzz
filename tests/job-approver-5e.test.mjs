@@ -48,10 +48,13 @@ const baseJob = (over = {}) => ({
   schedule: { times: ["09:00"], days: [1], timezone: "America/New_York" },
   version: 4,
   owner: "pat@example.com",
+  businessApprovers: {},
   ...over,
 });
 
-test("jobApprover reads businessApprovers per business and defaults to Anyone", () => {
+test("jobApprover returns null when businessApprovers is absent, and reads per-business approver or Anyone when present", () => {
+  assert.equal(jobApprover(baseJob({ businessApprovers: undefined }), "larkfield"), null);
+  assert.equal(jobApprover(baseJob({ businessApprovers: null }), "larkfield"), null);
   assert.deepEqual(jobApprover(baseJob(), "larkfield"), { kind: "anyone", id: "anyone", name: "Anyone", can: true });
   assert.deepEqual(
     jobApprover(baseJob({ businessApprovers: { other: { kind: "person", id: "user_sam", name: "Sam Roe", can: true } } }), "larkfield"),
@@ -59,7 +62,7 @@ test("jobApprover reads businessApprovers per business and defaults to Anyone", 
   );
   assert.deepEqual(
     jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "team", id: "grp_000000000000000000000001", name: "Marketing", can: true } } }), "larkfield"),
-    { kind: "team", id: "grp_000000000000000001".replace("000000000000000001", "000000000000000000000001"), name: "Marketing", can: true },
+    { kind: "team", id: "grp_000000000000000000000001", name: "Marketing", can: true },
   );
   assert.deepEqual(
     jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "person", id: "user_gone", name: "Former Lead", can: false } } }), "larkfield"),
@@ -124,13 +127,21 @@ async function openJob(initialJob, { access = ADMIN, people = PEOPLE, onAssign =
   });
   await store.loadGoals("larkfield");
   await store.loadJob("larkfield", initialJob.id);
-  const peopleStore = { subscribe: () => () => {}, loadPeople: async () => {}, stateOf: () => ({ people }) };
+  let peopleLoads = 0;
+  const peopleStore = { subscribe: () => () => {}, loadPeople: async () => { peopleLoads++; }, stateOf: () => ({ people }) };
   const view = drawn(
     (react) => jobsScreens(react, store, { access, peopleStore }).JobDetail,
     { businessId: "larkfield", jobId: initialJob.id, compact: true },
   );
-  return { ...view, calls, named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
+  return { ...view, calls, peopleLoads: () => peopleLoads, named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
 }
+
+test("JobDetail omits Who approves when the server omits businessApprovers", async () => {
+  const view = await openJob(baseJob({ businessApprovers: undefined }), { access: ADMIN });
+  const text = await view.text();
+  assert.doesNotMatch(text, /Who approves/);
+  assert.equal(view.peopleLoads(), 0, "does not fetch people when server does not support approvers");
+});
 
 test("JobDetail shows Who approves and lets an Admin switch between Anyone, a team, a person, and Someone else", async () => {
   const view = await openJob(baseJob());
@@ -160,7 +171,7 @@ test("JobDetail shows Who approves and lets an Admin switch between Anyone, a te
   assert.deepEqual(view.named("assign_owner").at(-1), { approver: "alex@black4.ai", jobIds: ["sw_1"], businessId: "larkfield" });
 });
 
-test("JobDetail shows Needs an approver when businessApprovers[businessId].can is false, for both Admin and read-only viewers", async () => {
+test("JobDetail shows Needs an approver and explains fallback to Anyone when businessApprovers[businessId].can is false", async () => {
   const broken = baseJob({
     businessApprovers: { larkfield: { kind: "team", id: "grp_000000000000000000000001", name: "Marketing", can: false } },
   });
@@ -168,13 +179,14 @@ test("JobDetail shows Needs an approver when businessApprovers[businessId].can i
   const adminText = await adminView.text();
   assert.match(adminText, /Who approves/);
   assert.match(adminText, /Needs an approver/);
-  assert.match(adminText, /Marketing can no longer approve here/);
+  assert.match(adminText, /Marketing can no longer approve here, so anyone who can may approve\. Name somebody else, or choose Anyone\./);
 
   const readOnly = await openJob(broken, { access: TEAMMATE });
   const readText = await readOnly.text();
   assert.match(readText, /Who approves/);
   assert.match(readText, /Needs an approver/);
-  assert.match(readText, /Marketing can no longer approve here/);
+  assert.match(readText, /Marketing can no longer approve here, so anyone who can may approve\./);
+  assert.doesNotMatch(readText, /Name somebody else/);
   const combo = (await readOnly.settle()).find((n) => n.props?.role === "combobox" && n.props["aria-label"] === "Who approves");
   assert.equal(combo, undefined, "read-only viewer gets no approver dropdown");
 });

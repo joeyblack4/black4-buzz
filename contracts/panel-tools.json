@@ -112,6 +112,8 @@
     "get_review_follow_through": { "tabs": ["reviews"], "sends": ["businessId", "assetId"] },
     "withdraw_review_item": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "version", "itemKey", "onlyIfNotRun", "reason"] },
     "hand_off_review": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "executor", "expectedRevision", "executorDeploymentId", "executorActorId", "notChecking", "reason"] },
+    "check_review_undo": { "tabs": ["reviews"], "sends": ["businessId", "attemptId"] },
+    "create_review_undo": { "tabs": ["reviews"], "sends": ["businessId", "attemptId"] },
     "link_agent_owner_key": { "tabs": ["core"], "sends": ["ownerKey", "label"] },
     "get_buzz_audience": { "tabs": ["core"], "sends": ["businessId"] },
     "get_buzz_setup": { "tabs": ["core"], "sends": [] },

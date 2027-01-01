@@ -27107,7 +27107,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
+  /** Read/browse/connect permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
     const read = String(input.read ?? "links").trim();
@@ -27117,7 +27117,52 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
       ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
       ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+      ...(typeof input.setupVersion === "string" && input.setupVersion.trim() ? { setupVersion: input.setupVersion.trim() } : {}),
     });
+  }
+
+  /** Start a Microsoft sign-in for SharePoint folders (`catalog-microsoft-sharepoint`). */
+  async function startSharePointSignIn(businessId) {
+    if (!businessId) return null;
+    const started = await invoke("start_connection", { businessId, catalogId: "catalog-microsoft-sharepoint" });
+    const connectLink = typeof started?.connectLink === "string" ? started.connectLink.trim() : "";
+    const externalConnectionId = typeof started?.externalConnectionId === "string" ? started.externalConnectionId.trim() : "";
+    if (!connectLink || !externalConnectionId) {
+      throw new Error("Black 4 couldn't start the Microsoft sign-in. Try again.");
+    }
+    return {
+      connectLink,
+      externalConnectionId,
+      expiresAt: typeof started?.expiresAt === "string" ? started.expiresAt : null,
+    };
+  }
+
+  /** Finish a pending SharePoint Microsoft sign-in once the browser tab completes. */
+  async function finalizeSharePointSignIn(businessId, externalConnectionId) {
+    if (!businessId || !externalConnectionId) return null;
+    const data = await invoke("finalize_connection", {
+      businessId,
+      catalogId: "catalog-microsoft-sharepoint",
+      externalConnectionId,
+    });
+    const returnedBiz = typeof data?.connection?.businessId === "string" ? data.connection.businessId.trim() : "";
+    if (returnedBiz && returnedBiz !== businessId) {
+      throw new Error("Black 4 couldn't match this sign-in to the business you started it for. Try again.");
+    }
+    return data;
+  }
+
+  /** Disconnect the business's SharePoint Microsoft sign-in (`catalog-microsoft-sharepoint`). */
+  async function disconnectSharePointSignIn(businessId) {
+    if (!businessId) return null;
+    const list = await invoke("get_business_connections", { businessId });
+    const connections = Array.isArray(list?.connections) ? list.connections : [];
+    const match = connections.find((c) =>
+      (c?.catalogId === "catalog-microsoft-sharepoint" || c?.connectorName === "microsoft-sharepoint")
+      && !c?.disablement
+      && ["active", "warning"].includes(c?.status));
+    if (!match?.id) return null;
+    return invoke("disable_connection", { businessId, connectionId: match.id });
   }
 
   /** Browse and link permitted Google Drive folders shared with this business. */
@@ -27358,6 +27403,9 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    startSharePointSignIn,
+    finalizeSharePointSignIn,
+    disconnectSharePointSignIn,
     connectGoogleDrive,
     searchAssets,
     getAsset,
@@ -27371,11 +27419,12 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
   };
 }
 
-// ---- Black 4 Context: Pick & link a folder (Buzz UI kit, 6d.1) --------------
+// ---- Black 4 Context: Connect a folder (Buzz UI kit, 6d.1 / 8g / 8h) --------
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 // Only folders returned by Platform Control (`connect_context_sharepoint` with `read`
 // and `connect_google_drive`) are selectable; files are shown read-only and never
-// linkable. Legacy whole-Context folder sync is never used.
+// connectable. SharePoint uses Microsoft sign-in (`catalog-microsoft-sharepoint`)
+// right in this panel. Legacy whole-Context folder sync is never used.
 
 function contextFolderItemUrl(parentUrl, item) {
   if (typeof item?.url === "string" && item.url.trim()) return item.url.trim();
@@ -27412,23 +27461,45 @@ function contextDriveFolderKey(url) {
   }
 }
 
-function contextSourceScreens(React, store) {
+/** Ready-to-send IT approval note for read-only SharePoint sign-in (adapted from #1790). */
+function sharePointItApprovalNote({ businessName = "our company", approvalUrl }) {
+  return [
+    "Hi IT,",
+    "",
+    `I'm connecting SharePoint to Black 4 for ${businessName}, and Microsoft says our company needs an admin to approve it first. This is a one-time approval for the whole company.`,
+    "",
+    "What is being approved: Black 4 SharePoint (read-only).",
+    "What it allows: read-only access to the SharePoint folders we choose in Black 4. Files stay in SharePoint and nothing is changed.",
+    "Who can approve: a Global Administrator or Cloud Application Administrator.",
+    "How long it takes: about a minute.",
+    "",
+    "Approve here (read-only):",
+    approvalUrl,
+    "",
+    "Review or revoke it any time: Microsoft Entra admin center → Enterprise applications.",
+    "",
+    "Once it's approved, let me know and I'll sign in again in Black 4.",
+  ].join("\n");
+}
+
+function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10_000, now = () => Date.now() } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
-  function CopyAction({ text, label = "Copy", onCopy }) {
+  function CopyAction({ text, label = "Copy", onCopy, variant = "ghost" }) {
     const [copied, setCopied] = React.useState(false);
     const copy = () => {
       if (onCopy) onCopy(text);
       else try { void globalThis.navigator?.clipboard?.writeText?.(text); } catch {}
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      const timer = setTimeout(() => setCopied(false), 1500);
+      timer.unref?.();
     };
-    return small(copied ? "Copied" : label, copy, { variant: "ghost" });
+    return small(copied ? "Copied" : label, copy, { variant });
   }
 
-  function LinkedFolder({ name, url, folder, teams = [], busy, onSave, remove }) {
+  function ConnectedFolder({ name, url, folder, teams = [], busy, onSave, remove }) {
     const [draft, setDraft] = React.useState(null);
     const [failure, setFailure] = React.useState("");
     const selected = teams.filter(team => folder?.teams?.includes(team.id));
@@ -27479,27 +27550,49 @@ function contextSourceScreens(React, store) {
         : null);
   }
 
-  function LinkFolder({ businessId, openExternal, onCopy }) {
+  function ConnectFolder({ businessId, businessName = "this business", initialSource = null, openExternal, onCopy }) {
+    const startSource = initialSource === "sharepoint" || initialSource === "google-drive" ? initialSource : null;
     const [saved, setSaved] = React.useState(null);
     const [spRead, setSpRead] = React.useState(null);
     const spLinks = Array.isArray(spRead?.links) ? spRead.links : [];
-    const [spAccess, setSpAccess] = React.useState(null);
-    const [picker, setPicker] = React.useState(null); // null | "sharepoint" | "google-drive"
-    const [loading, setLoading] = React.useState(false);
+    const [spAccess, setSpAccess] = React.useState(undefined); // undefined = not loaded yet, null = server omitted access, object = { account?, failing?, approvalUrl? }
+    const [picker, setPicker] = React.useState(startSource); // null | "sharepoint" | "google-drive"
+    const [loading, setLoading] = React.useState(Boolean(startSource));
     const [busyUrl, setBusyUrl] = React.useState(null);
     const [error, setError] = React.useState("");
     const [notice, setNotice] = React.useState("");
 
-    // SharePoint browse state (populated strictly from server responses)
+    // SharePoint sign-in & browse state (populated strictly from server responses)
     const [spSites, setSpSites] = React.useState([]);
+    const [spSitesLoaded, setSpSitesLoaded] = React.useState(false);
     const [spBrowse, setSpBrowse] = React.useState(null); // { url, parent, drive, items }
     const [spGrantUrl, setSpGrantUrl] = React.useState(null);
+    const [spPasteUrl, setSpPasteUrl] = React.useState("");
+    const [spSignIn, setSpSignIn] = React.useState(null); // { externalConnectionId, link, until, checking, problem }
+    const [spStarting, setSpStarting] = React.useState(false);
+    const [spDisconnecting, setSpDisconnecting] = React.useState(false);
+    const signInAttempt = React.useRef(0);
+    const pollTimer = React.useRef(null);
 
     // Google Drive browse state (populated strictly from server responses)
     const [driveStatus, setDriveStatus] = React.useState(null);
     const [driveShared, setDriveShared] = React.useState([]);
     const [driveSharedError, setDriveSharedError] = React.useState("");
     const [drivePlace, setDrivePlace] = React.useState(null); // { url, name, path, items }
+
+    const clearPoll = () => {
+      if (pollTimer.current) {
+        clearTimeout(pollTimer.current);
+        pollTimer.current = null;
+      }
+    };
+
+    const stopSignIn = () => {
+      signInAttempt.current++;
+      clearPoll();
+      setSpSignIn(null);
+      setSpStarting(false);
+    };
 
     const loadSpLinks = async () => {
       const res = await store.connectSharePoint(businessId, { read: "links" });
@@ -27509,123 +27602,26 @@ function contextSourceScreens(React, store) {
       return res;
     };
 
-    React.useEffect(() => {
-      let alive = true;
-      setSaved(null);
-      setSpRead(null);
-      setSpAccess(null);
-      setPicker(null);
-      setSpSites([]);
-      setSpBrowse(null);
-      setSpGrantUrl(null);
-      setDriveStatus(null);
-      setDriveShared([]);
-      setDriveSharedError("");
-      setDrivePlace(null);
-      setError("");
-      setNotice("");
-      void store.connectSharePoint(businessId, { read: "links" })
-        .then((res) => {
-          if (!alive) return;
-          setSaved(res?.read?.resumableSetup ?? null);
-          setSpRead(res?.read ?? null);
-          setSpAccess(res?.read?.access ?? null);
-        })
-        .catch(() => {});
-      return () => { alive = false; };
-    }, [businessId]);
-
-    const openWeb = (from) => openExternal?.(contextFoldersUrl(businessId, from));
-
-    const openSharePointPicker = async () => {
-      setPicker("sharepoint");
-      setSpBrowse(null);
-      setSpGrantUrl(null);
-      setError("");
-      setNotice("");
+    const loadSpSites = async () => {
       setLoading(true);
+      setError("");
       try {
         const res = await store.connectSharePoint(businessId, { read: "sites" });
         const sites = Array.isArray(res?.read?.sites) ? res.read.sites : [];
         setSpSites(sites);
+        setSpSitesLoaded(true);
         if (res?.step === "grant" && res?.consentUrl) setSpGrantUrl(res.consentUrl);
       } catch (err) {
+        const code = err?.serverCode ?? err?.code;
+        if (code === "sign_in_required") {
+          setSpSites([]);
+          setSpSitesLoaded(false);
+          setSpAccess((prev) => ({ ...(prev && typeof prev === "object" ? prev : {}), account: null, failing: false }));
+          return;
+        }
         setError(String(err?.message ?? err ?? "Could not list SharePoint sites."));
       } finally {
         setLoading(false);
-      }
-    };
-
-    const browseSharePoint = async (siteUrl) => {
-      if (!siteUrl) return;
-      setError("");
-      setNotice("");
-      setLoading(true);
-      try {
-        const res = await store.connectSharePoint(businessId, { read: "browse", siteUrl });
-        if (res?.step === "grant") {
-          setSpGrantUrl(res?.consentUrl ?? null);
-          setError(res?.next || "Microsoft has not granted access to this site yet.");
-          return;
-        }
-        setSpBrowse({
-          url: res?.read?.url || siteUrl,
-          parent: res?.read?.parent || null,
-          drive: res?.drive ?? null,
-          items: Array.isArray(res?.read?.items) ? res.read.items : [],
-        });
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Could not open SharePoint folder."));
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    const normalizeLinkUrl = (u) => String(u ?? "").trim().replace(/\/+$/, "").toLowerCase();
-
-    const linkSharePointFolder = async (folderUrl) => {
-      if (!folderUrl || busyUrl) return;
-      setBusyUrl(folderUrl);
-      setError("");
-      setNotice("");
-      try {
-        const res = await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
-        if (Array.isArray(res?.read?.links)) setSpRead(res.read);
-        if (res?.step === "grant") {
-          setSpGrantUrl(res?.consentUrl ?? null);
-          setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not linked.");
-          return;
-        }
-        const refreshed = await loadSpLinks();
-        const linksAfter = Array.isArray(refreshed?.read?.links)
-          ? refreshed.read.links
-          : Array.isArray(res?.read?.links) ? res.read.links : [];
-        const target = normalizeLinkUrl(folderUrl);
-        if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
-          setError(`Could not confirm ${contextFolderName(folderUrl)} was linked. Refresh and try again.`);
-          return;
-        }
-        setNotice(`Linked ${contextFolderName(folderUrl)}.`);
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Could not link SharePoint folder."));
-      } finally {
-        setBusyUrl(null);
-      }
-    };
-
-    const unlinkSharePointFolder = async (folderUrl) => {
-      if (!folderUrl || busyUrl) return;
-      setBusyUrl(folderUrl);
-      setError("");
-      setNotice("");
-      try {
-        await store.connectSharePoint(businessId, { read: "unlink", siteUrl: folderUrl });
-        await loadSpLinks();
-        setNotice(`Unlinked ${contextFolderName(folderUrl)}.`);
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Could not unlink SharePoint folder."));
-      } finally {
-        setBusyUrl(null);
       }
     };
 
@@ -27655,6 +27651,266 @@ function contextSourceScreens(React, store) {
         setError(String(err?.message ?? err ?? "Could not load Google Drive folders."));
       } finally {
         setLoading(false);
+      }
+    };
+
+    React.useEffect(() => {
+      let alive = true;
+      stopSignIn();
+      setSaved(null);
+      setSpRead(null);
+      setSpAccess(undefined);
+      setPicker(startSource);
+      setSpSites([]);
+      setSpSitesLoaded(false);
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setSpPasteUrl("");
+      setDriveStatus(null);
+      setDriveShared([]);
+      setDriveSharedError("");
+      setDrivePlace(null);
+      setError("");
+      setNotice("");
+      if (startSource === "google-drive") {
+        void openDrivePicker();
+        void store.connectSharePoint(businessId, { read: "links" })
+          .then((res) => {
+            if (!alive) return;
+            setSaved(res?.read?.resumableSetup ?? null);
+            setSpRead(res?.read ?? null);
+            setSpAccess(res?.read?.access ?? null);
+          })
+          .catch(() => {});
+        return () => { alive = false; stopSignIn(); };
+      }
+      if (startSource === "sharepoint") setLoading(true);
+      void store.connectSharePoint(businessId, { read: "links" })
+        .then(async (res) => {
+          if (!alive) return;
+          const access = res?.read?.access ?? null;
+          setSaved(res?.read?.resumableSetup ?? null);
+          setSpRead(res?.read ?? null);
+          setSpAccess(access);
+          if (startSource === "sharepoint") {
+            const shouldListSites = !access || (Boolean(access.account) && !access.failing);
+            if (shouldListSites) await loadSpSites();
+            else setLoading(false);
+          }
+        })
+        .catch((err) => {
+          if (!alive) return;
+          setSpAccess(null);
+          if (startSource === "sharepoint") {
+            setError(String(err?.message ?? err ?? "Could not load SharePoint status."));
+            setLoading(false);
+          }
+        });
+      return () => { alive = false; stopSignIn(); };
+    }, [businessId, startSource]);
+
+    const openWeb = (from) => openExternal?.(contextFoldersUrl(businessId, from));
+
+    const openSharePointPicker = async () => {
+      setPicker("sharepoint");
+      setSpBrowse(null);
+      setSpGrantUrl(null);
+      setError("");
+      setNotice("");
+      let access = spAccess;
+      if (access === undefined) {
+        setLoading(true);
+        try {
+          const res = await loadSpLinks();
+          access = res?.read?.access ?? null;
+        } catch (err) {
+          setError(String(err?.message ?? err ?? "Could not load SharePoint status."));
+          setLoading(false);
+          return;
+        }
+      }
+      const shouldListSites = !access || (Boolean(access.account) && !access.failing);
+      if (shouldListSites) await loadSpSites();
+      else setLoading(false);
+    };
+
+    const checkSharePointSignIn = async (attemptId, active) => {
+      if (signInAttempt.current !== attemptId) return;
+      if (now() >= active.until) {
+        clearPoll();
+        setSpSignIn(null);
+        setError("That Microsoft sign-in link expired. Sign in again for a new one.");
+        return;
+      }
+      clearPoll();
+      setSpSignIn((cur) => (cur && cur.externalConnectionId === active.externalConnectionId ? { ...cur, checking: true, problem: "" } : cur));
+      try {
+        await store.finalizeSharePointSignIn(businessId, active.externalConnectionId);
+        if (signInAttempt.current !== attemptId) return;
+        clearPoll();
+        setSpSignIn(null);
+        const refreshed = await loadSpLinks();
+        if (signInAttempt.current !== attemptId) return;
+        const access = refreshed?.read?.access ?? null;
+        if (!access || (Boolean(access.account) && !access.failing)) {
+          await loadSpSites();
+        }
+        if (signInAttempt.current !== attemptId) return;
+        setNotice("Signed in to SharePoint. Choose a folder to connect.");
+      } catch (err) {
+        if (signInAttempt.current !== attemptId) return;
+        const code = err?.serverCode ?? err?.code;
+        if (code === "connect_session_pending" || code === "provider_signin_unavailable") {
+          setSpSignIn((cur) => (cur && cur.externalConnectionId === active.externalConnectionId ? { ...cur, checking: false } : cur));
+          const delay = code === "provider_signin_unavailable" ? providerDownMs : pollMs;
+          pollTimer.current = setTimeout(() => void checkSharePointSignIn(attemptId, active), delay);
+          pollTimer.current.unref?.();
+          return;
+        }
+        clearPoll();
+        setSpSignIn(null);
+        setError(String(err?.message ?? err ?? "Could not finish signing in to Microsoft."));
+        void loadSpLinks().catch(() => {});
+      }
+    };
+
+    const startSharePointSignIn = async () => {
+      if (spStarting || spDisconnecting || typeof store.startSharePointSignIn !== "function") return;
+      const attemptId = ++signInAttempt.current;
+      clearPoll();
+      setSpStarting(true);
+      setSpSignIn(null);
+      setError("");
+      setNotice("");
+      try {
+        const started = await store.startSharePointSignIn(businessId);
+        if (signInAttempt.current !== attemptId) return;
+        const until = (started.expiresAt && Date.parse(started.expiresAt)) || (now() + 30 * 60_000);
+        const active = { externalConnectionId: started.externalConnectionId, link: started.connectLink, until, checking: false, problem: "" };
+        setSpSignIn(active);
+        openExternal?.(started.connectLink);
+        pollTimer.current = setTimeout(() => void checkSharePointSignIn(attemptId, active), pollMs);
+        pollTimer.current.unref?.();
+      } catch (err) {
+        if (signInAttempt.current !== attemptId) return;
+        setError(String(err?.message ?? err ?? "Could not start Microsoft sign-in."));
+      } finally {
+        if (signInAttempt.current === attemptId) setSpStarting(false);
+      }
+    };
+
+    const disconnectSharePointAccount = async () => {
+      if (spDisconnecting || spStarting || typeof store.disconnectSharePointSignIn !== "function") return;
+      stopSignIn();
+      setSpDisconnecting(true);
+      setError("");
+      setNotice("");
+      try {
+        await store.disconnectSharePointSignIn(businessId);
+        setSpSites([]);
+        setSpSitesLoaded(false);
+        setSpBrowse(null);
+        await loadSpLinks();
+        setNotice("Disconnected Microsoft sign-in.");
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not disconnect Microsoft sign-in."));
+      } finally {
+        setSpDisconnecting(false);
+      }
+    };
+
+    const browseSharePoint = async (siteUrl) => {
+      const target = String(siteUrl ?? "").trim();
+      if (!target) return;
+      setError("");
+      setNotice("");
+      setLoading(true);
+      try {
+        const res = await store.connectSharePoint(businessId, { read: "browse", siteUrl: target });
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet.");
+          return;
+        }
+        setSpBrowse({
+          url: res?.read?.url || target,
+          parent: res?.read?.parent || null,
+          drive: res?.drive ?? null,
+          items: Array.isArray(res?.read?.items) ? res.read.items : [],
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not open SharePoint folder."));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const normalizeLinkUrl = (u) => String(u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+
+    const connectSharePointFolder = async (folderUrl, { setupVersion = undefined, via = undefined } = {}) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        const res = await store.connectSharePoint(businessId, {
+          read: "link",
+          siteUrl: folderUrl,
+          ...(via ? { via } : {}),
+          ...(setupVersion ? { setupVersion } : {}),
+        });
+        if (Array.isArray(res?.read?.links)) setSpRead(res.read);
+        if (res?.step === "grant") {
+          setSpGrantUrl(res?.consentUrl ?? null);
+          setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not connected.");
+          return;
+        }
+        const refreshed = await loadSpLinks();
+        const linksAfter = Array.isArray(refreshed?.read?.links)
+          ? refreshed.read.links
+          : Array.isArray(res?.read?.links) ? res.read.links : [];
+        const target = normalizeLinkUrl(folderUrl);
+        if (!linksAfter.some((u) => normalizeLinkUrl(u) === target)) {
+          setError(`Could not confirm ${contextFolderName(folderUrl)} was connected. Refresh and try again.`);
+          return;
+        }
+        setNotice(`Connected ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not connect SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const disconnectSharePointFolder = async (folderUrl) => {
+      if (!folderUrl || busyUrl) return;
+      setBusyUrl(folderUrl);
+      setError("");
+      setNotice("");
+      try {
+        await store.connectSharePoint(businessId, { read: "unlink", siteUrl: folderUrl });
+        await loadSpLinks();
+        setNotice(`Disconnected ${contextFolderName(folderUrl)}.`);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not disconnect SharePoint folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const discardSavedSetup = async () => {
+      if (!saved?.version || busyUrl) return;
+      setBusyUrl("__discard__");
+      setError("");
+      setNotice("");
+      try {
+        await store.connectSharePoint(businessId, { read: "discard", setupVersion: saved.version });
+        await loadSpLinks();
+        setNotice("Cleared saved setup.");
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not clear saved setup."));
+      } finally {
+        setBusyUrl(null);
       }
     };
 
@@ -27690,7 +27946,7 @@ function contextSourceScreens(React, store) {
       }
     };
 
-    const linkDriveFolder = async (url, label) => {
+    const connectDriveFolder = async (url, label) => {
       if (!url || busyUrl) return;
       setBusyUrl(url);
       setError("");
@@ -27701,18 +27957,18 @@ function contextSourceScreens(React, store) {
         const targetKey = contextDriveFolderKey(url);
         const foldersAfter = Array.isArray(res?.folders) ? res.folders : [];
         if (!targetKey || !foldersAfter.some((f) => contextDriveFolderKey(f?.url) === targetKey)) {
-          setError(`Could not confirm ${label || contextFolderName(url)} was linked. Refresh and try again.`);
+          setError(`Could not confirm ${label || contextFolderName(url)} was connected. Refresh and try again.`);
           return;
         }
-        setNotice(`Linked ${label || contextFolderName(url)}.`);
+        setNotice(`Connected ${label || contextFolderName(url)}.`);
       } catch (err) {
-        setError(String(err?.message ?? err ?? "Could not link Google Drive folder."));
+        setError(String(err?.message ?? err ?? "Could not connect Google Drive folder."));
       } finally {
         setBusyUrl(null);
       }
     };
 
-    const removeDriveFolder = async (url, label) => {
+    const disconnectDriveFolder = async (url, label) => {
       if (!url || busyUrl) return;
       setBusyUrl(url);
       setError("");
@@ -27720,9 +27976,9 @@ function contextSourceScreens(React, store) {
       try {
         const res = await store.connectGoogleDrive(businessId, { action: "remove", url });
         if (res) setDriveStatus(res);
-        setNotice(`Removed ${label || contextFolderName(url)}.`);
+        setNotice(`Disconnected ${label || contextFolderName(url)}.`);
       } catch (err) {
-        setError(String(err?.message ?? err ?? "Could not remove Google Drive folder."));
+        setError(String(err?.message ?? err ?? "Could not disconnect Google Drive folder."));
       } finally {
         setBusyUrl(null);
       }
@@ -27750,6 +28006,46 @@ function contextSourceScreens(React, store) {
     };
 
     const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
+    const spHasAccessInfo = Boolean(spAccess && typeof spAccess === "object");
+    const spSignedIn = Boolean(spAccess?.account && !spAccess?.failing);
+    const spNeedsSignIn = spHasAccessInfo && !spSignedIn;
+    const spApprovalUrl = typeof spAccess?.approvalUrl === "string" && spAccess.approvalUrl.trim() ? spAccess.approvalUrl.trim() : null;
+    const spItNote = spApprovalUrl ? sharePointItApprovalNote({ businessName, approvalUrl: spApprovalUrl }) : null;
+    const canSignInHere = typeof store.startSharePointSignIn === "function" && typeof store.finalizeSharePointSignIn === "function";
+    const spConnectedList = spLinks.length
+      ? h(ui.Stack, { gap: 1 },
+          ui.Caption("Connected SharePoint folders"),
+          ...spLinks.map(url => h(ConnectedFolder, {
+            key: url, url, name: contextFolderName(url),
+            folder: spRead?.shares?.find(share => share.url === url), teams: spRead?.teams, busy: Boolean(busyUrl),
+            onSave: teams => saveVisibility("sharepoint", url, teams),
+            remove: small("Disconnect", () => void disconnectSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
+          })))
+      : null;
+
+    const spItApprovalCard = spApprovalUrl
+      ? h(ui.Callout, {
+          tone: "attention",
+          eyebrow: "One-time IT approval",
+          title: "If Microsoft asks for IT approval",
+          detail: "Stuck on “Need admin approval”, “Approval required”, or an AADSTS error? That's your company's one-time IT approval step, not a problem with Black 4. Send IT this note; once they approve, sign in again.",
+          action: h(ui.Actions, null,
+            h(CopyAction, { text: spItNote, label: "Copy message for IT", onCopy, variant: "prominent" }),
+            openExternal ? small("Open approval link", () => openExternal(spApprovalUrl)) : null,
+            h(CopyAction, { text: spApprovalUrl, label: "Copy approval link", onCopy })),
+        })
+      : null;
+
+    const spSignInWaiting = spSignIn
+      ? h(ui.Notice, { title: "Finish signing in to SharePoint" },
+          h(ui.Stack, { gap: 2 },
+            spSignIn.problem ? ui.Line(spSignIn.problem, { role: "alert", danger: true })
+              : ui.Line("Sign in on the Microsoft page that opened in your browser, then come back here. This updates by itself."),
+            h(ui.Actions, null,
+              small("Check now", () => void checkSharePointSignIn(signInAttempt.current, spSignIn), { loading: spSignIn.checking }),
+              openExternal ? small("Open the page again", () => openExternal(spSignIn.link)) : null,
+              small("Cancel", stopSignIn, { variant: "ghost" }))))
+      : null;
 
     if (picker === "sharepoint") {
       const linkedSet = new Set(spLinks.map((u) => normalizeLinkUrl(u)));
@@ -27757,85 +28053,140 @@ function contextSourceScreens(React, store) {
       const folders = items.filter((item) => item?.folder === true);
       const files = items.filter((item) => item?.folder !== true);
       const inLibrary = Boolean(spBrowse?.drive);
+      const spVia = spSignedIn ? "signin" : undefined;
       return h(ui.Stack, { gap: 3 },
         h(ui.Actions, null,
-          small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
+          small("All sources", () => { stopSignIn(); setPicker(null); setError(""); setNotice(""); }),
           spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
             : spBrowse ? small("All sites", () => { setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
           spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
-            ? small("Link this folder", () => void linkSharePointFolder(spBrowse.url), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
-            : null,
-          openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+            ? small("Connect this folder", () => void connectSharePointFolder(spBrowse.url, { via: spVia }), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
+            : null),
         notice ? h(ui.Notice, { title: notice }) : null,
         error ? ui.ErrorLine(error) : null,
+        spSignInWaiting,
+        spNeedsSignIn
+          ? h(ui.Stack, { gap: 3 },
+              !spSignIn
+                ? h(ui.Group, null, h(ui.Row, {
+                    title: spAccess?.failing ? "Sign in to SharePoint again" : "Sign in with Microsoft",
+                    description: spAccess?.failing
+                      ? `The sign-in for ${spAccess.account} stopped working. Nothing you chose is lost.`
+                      : "Read only. Black 4 reads only the folders you choose and can't change, move, or delete files.",
+                    trailing: h(ui.Stack, { gap: 2 },
+                      canSignInHere
+                        ? small(spAccess?.failing ? "Sign in again" : "Sign in", () => void startSharePointSignIn(), {
+                            variant: "prominent",
+                            loading: spStarting,
+                            disabled: spStarting || spDisconnecting,
+                          })
+                        : openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
+                      spAccess?.account && typeof store.disconnectSharePointSignIn === "function"
+                        ? small("Disconnect", () => void disconnectSharePointAccount(), { variant: "ghost", loading: spDisconnecting, disabled: spStarting || spDisconnecting })
+                        : null),
+                  }))
+                : null,
+              spItApprovalCard)
+          : null,
+        !spNeedsSignIn && spSignedIn
+          ? h(ui.Group, null, h(ui.Row, {
+              title: `Signed in as ${spAccess.account}`,
+              description: "Read only. Agents only read the folders you connect.",
+              trailing: h(ui.Stack, { gap: 2 },
+                canSignInHere ? small("Switch account", () => void startSharePointSignIn(), { loading: spStarting, disabled: spStarting || spDisconnecting || Boolean(spSignIn) }) : null,
+                typeof store.disconnectSharePointSignIn === "function" ? small("Disconnect", () => void disconnectSharePointAccount(), { variant: "ghost", loading: spDisconnecting, disabled: spStarting || spDisconnecting }) : null),
+            }))
+          : null,
+        spSignIn && !spNeedsSignIn ? spItApprovalCard : null,
         spGrantUrl && openExternal
           ? h(ui.Callout, {
               tone: "attention",
               title: "Microsoft approval needed",
-              detail: "Approve Black 4 on this SharePoint site, then come back and pick the folder.",
+              detail: "Approve Black 4 on this SharePoint site, then come back and choose the folder.",
               action: small("Open approval link", () => openExternal(spGrantUrl), { variant: "prominent" }),
             })
           : null,
-        loading ? ui.Status("Loading permitted SharePoint folders") : null,
-        !loading && !spBrowse
-          ? (spSites.length
-              ? h(ui.Group, null, ...spSites.map((site) => h(ui.Row, {
-                  key: site.url,
-                  title: site.name || contextFolderName(site.url),
-                  description: site.url,
-                  trailing: small("Open", () => void browseSharePoint(site.url)),
-                })))
-              : h(ui.EmptyState, {
-                  glyph: "link",
-                  title: "No SharePoint sites available yet",
-                  description: spAccess?.approvalUrl || openExternal
-                    ? "Sign in with Microsoft or approve a SharePoint site first, then return here to pick a folder."
-                    : "Ask your SharePoint administrator to approve a site for Black 4.",
-                  action: openExternal ? small("Set up in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : undefined,
-                  frame: "none",
-                }))
+        !spNeedsSignIn && loading ? ui.Status("Loading permitted SharePoint folders") : null,
+        !spNeedsSignIn && !loading && !spBrowse
+          ? h(ui.Stack, { gap: 3 },
+              spSites.length
+                ? h(ui.Group, null, ...spSites.map((site) => h(ui.Row, {
+                    key: site.url,
+                    title: site.name || contextFolderName(site.url),
+                    description: site.url,
+                    trailing: small("Open", () => void browseSharePoint(site.url)),
+                  })))
+                : spSitesLoaded || !canSignInHere
+                  ? h(ui.EmptyState, {
+                      glyph: "link",
+                      title: "No SharePoint sites listed yet",
+                      description: spSignedIn
+                        ? "Paste a SharePoint site or folder address below to open it directly."
+                        : "Sign in with Microsoft first, then choose a folder here.",
+                      action: !spSignedIn && canSignInHere
+                        ? small("Sign in with Microsoft", () => void startSharePointSignIn(), { variant: "prominent" })
+                        : openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "outline" }) : undefined,
+                      frame: "none",
+                    })
+                  : null,
+              spSignedIn
+                ? h(ui.Stack, { gap: 2 },
+                    h(ui.TextField, {
+                      label: "Or paste a SharePoint folder address",
+                      placeholder: "https://yourcompany.sharepoint.com/sites/Operations/Shared%20Documents",
+                      rows: 1,
+                      value: spPasteUrl,
+                      onChange: setSpPasteUrl,
+                      disabled: loading || Boolean(busyUrl),
+                    }),
+                    h(ui.Actions, null,
+                      small("Open address", () => void browseSharePoint(spPasteUrl), {
+                        disabled: !spPasteUrl.trim() || loading || Boolean(busyUrl),
+                      })))
+                : null)
           : null,
-        !loading && spBrowse
+        !spNeedsSignIn && !loading && spBrowse
           ? h(ui.Stack, { gap: 3 },
               ui.Caption(inLibrary
-                ? `Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be linked.`
+                ? `Browsing ${contextFolderName(spBrowse.url)} · Only permitted folders can be connected.`
                 : `Choose a library in ${contextFolderName(spBrowse.url)} to browse its folders.`),
               folders.length
                 ? h(ui.Group, null, ...folders.map((item) => {
                     const url = contextFolderItemUrl(spBrowse.url, item);
-                    const isLinked = url ? linkedSet.has(normalizeLinkUrl(url)) : false;
+                    const isConnected = url ? linkedSet.has(normalizeLinkUrl(url)) : false;
                     return h(ui.Row, {
                       key: url || item.name,
                       title: item.name,
-                      description: isLinked ? "Already linked" : inLibrary ? "Permitted folder" : "Document library",
-                      trailing: url ? h(ui.Actions, null,
+                      description: isConnected ? "Already connected" : inLibrary ? "Permitted folder" : "Document library",
+                      trailing: url ? h(ui.Stack, { gap: 2 },
                         small("Open", () => void browseSharePoint(url), { disabled: Boolean(busyUrl) }),
-                        isLinked
-                          ? small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) })
-                          : small("Link folder", () => void linkSharePointFolder(url), { variant: "prominent", loading: busyUrl === url, disabled: Boolean(busyUrl) })) : null,
+                        !isConnected
+                          ? small("Connect folder", () => void connectSharePointFolder(url, { via: spVia }), { variant: "prominent", loading: busyUrl === url, disabled: Boolean(busyUrl) })
+                          : null) : null,
                     });
                   }))
                 : h(ui.EmptyState, {
                     glyph: "link",
                     title: inLibrary ? "No subfolders here" : "No libraries here",
-                    description: inLibrary ? "You can link this folder above, or go up one level." : "Go back to all sites to pick another SharePoint site.",
+                    description: inLibrary ? "You can connect this folder above, or go up one level." : "Go back to all sites to pick another SharePoint site.",
                     frame: "none",
                   }),
               files.length
                 ? h(ui.Stack, { gap: 1 },
-                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    ui.Caption("Files in this folder (read-only preview; only folders can be connected)"),
                     h(ui.Group, null, ...files.slice(0, 10).map((file) => h(ui.Row, {
                       key: file.name,
                       title: file.name,
                       description: "File (not selectable)",
                     }))))
                 : null)
-          : null);
+          : null,
+        spConnectedList);
     }
 
     if (picker === "google-drive") {
-      const linkedFolders = Array.isArray(driveStatus?.folders) ? driveStatus.folders : [];
-      const linkedSet = new Set(linkedFolders.map((f) => contextDriveFolderKey(f.url)).filter(Boolean));
+      const connectedFolders = Array.isArray(driveStatus?.folders) ? driveStatus.folders : [];
+      const connectedSet = new Set(connectedFolders.map((f) => contextDriveFolderKey(f.url)).filter(Boolean));
       const placeItems = drivePlace?.items ?? [];
       const placeFolders = placeItems.filter((item) => item?.folder === true);
       const placeFiles = placeItems.filter((item) => item?.folder !== true);
@@ -27845,8 +28196,8 @@ function contextSourceScreens(React, store) {
           small("All sources", () => { setPicker(null); setError(""); setNotice(""); }),
           parentStep ? small("Up one level", () => void browseDriveFolder(parentStep.url), { disabled: loading })
             : drivePlace ? small("Shared folders", () => { setDrivePlace(null); setError(""); }, { disabled: loading }) : null,
-          drivePlace?.url && !linkedSet.has(contextDriveFolderKey(drivePlace.url))
-            ? small("Link this folder", () => void linkDriveFolder(drivePlace.url, drivePlace.name), { variant: "prominent", loading: busyUrl === drivePlace.url, disabled: Boolean(busyUrl) })
+          drivePlace?.url && !connectedSet.has(contextDriveFolderKey(drivePlace.url))
+            ? small("Connect this folder", () => void connectDriveFolder(drivePlace.url, drivePlace.name), { variant: "prominent", loading: busyUrl === drivePlace.url, disabled: Boolean(busyUrl) })
             : null,
           openExternal ? small("Open in browser", () => openWeb("google-drive"), { variant: "ghost" }) : null),
         notice ? h(ui.Notice, { title: notice }) : null,
@@ -27865,23 +28216,23 @@ function contextSourceScreens(React, store) {
                 ? h(ui.Failure, { message: driveSharedError, retry: () => void openDrivePicker() })
                 : driveShared.length
                 ? h(ui.Group, null, ...driveShared.map((folder) => {
-                    const isLinked = linkedSet.has(contextDriveFolderKey(folder.url));
+                    const isConnected = connectedSet.has(contextDriveFolderKey(folder.url));
                     return h(ui.Row, {
                       key: folder.url,
                       title: folder.name || contextFolderName(folder.url),
-                      description: [folder.sharedBy ? `Shared by ${folder.sharedBy}` : "Shared with this business", isLinked ? "Linked" : null].filter(Boolean).join(" · "),
-                      trailing: h(ui.Actions, null,
+                      description: [folder.sharedBy ? `Shared by ${folder.sharedBy}` : "Shared with this business", isConnected ? "Connected" : null].filter(Boolean).join(" · "),
+                      trailing: h(ui.Stack, { gap: 2 },
                         small("Open", () => void browseDriveFolder(folder.url), { disabled: Boolean(busyUrl) }),
-                        isLinked
-                          ? small("Remove", () => void removeDriveFolder(folder.url, folder.name), { loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })
-                          : small("Link folder", () => void linkDriveFolder(folder.url, folder.name), { variant: "prominent", loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })),
+                        isConnected
+                          ? small("Disconnect", () => void disconnectDriveFolder(folder.url, folder.name), { loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })
+                          : small("Connect folder", () => void connectDriveFolder(folder.url, folder.name), { variant: "prominent", loading: busyUrl === folder.url, disabled: Boolean(busyUrl) })),
                     });
                   }))
                 : driveStatus?.address
                   ? h(ui.EmptyState, {
                       glyph: "link",
                       title: "No shared Drive folders yet",
-                      description: driveStatus.next || `Share a Google Drive folder with ${driveStatus.address}, then refresh to pick it here.`,
+                      description: driveStatus.next || `Share a Google Drive folder with ${driveStatus.address}, then refresh to choose it here.`,
                       action: small("Refresh", () => void openDrivePicker()),
                       frame: "none",
                     })
@@ -27899,38 +28250,38 @@ function contextSourceScreens(React, store) {
                         description: "Google Drive folder sharing is not enabled for this business yet.",
                         frame: "none",
                       }),
-              linkedFolders.length
+              connectedFolders.length
                 ? h(ui.Stack, { gap: 1 },
-                    ui.Caption("Linked Drive folders"),
-                    ...linkedFolders.map(f => h(LinkedFolder, {
+                    ui.Caption("Connected Drive folders"),
+                    ...connectedFolders.map(f => h(ConnectedFolder, {
                       key: f.url, url: f.url, name: f.name || contextFolderName(f.url),
                       folder: f, teams: driveStatus.teams, busy: Boolean(busyUrl),
                       onSave: teams => saveVisibility("google-drive", f.url, teams),
-                      remove: small("Remove", () => void removeDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
+                      remove: small("Disconnect", () => void disconnectDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
                     })))
                 : null)
           : null,
         !loading && drivePlace
           ? h(ui.Stack, { gap: 3 },
-              ui.Caption(`Browsing ${drivePlace.name || contextFolderName(drivePlace.url)} · Only permitted folders can be linked.`),
+              ui.Caption(`Browsing ${drivePlace.name || contextFolderName(drivePlace.url)} · Only permitted folders can be connected.`),
               placeFolders.length
                 ? h(ui.Group, null, ...placeFolders.map((item) => {
-                    const isLinked = linkedSet.has(contextDriveFolderKey(item.url));
+                    const isConnected = connectedSet.has(contextDriveFolderKey(item.url));
                     return h(ui.Row, {
                       key: item.url || item.name,
                       title: item.name,
-                      description: isLinked ? "Already linked" : "Permitted folder",
-                      trailing: item.url ? h(ui.Actions, null,
+                      description: isConnected ? "Already connected" : "Permitted folder",
+                      trailing: item.url ? h(ui.Stack, { gap: 2 },
                         small("Open", () => void browseDriveFolder(item.url), { disabled: Boolean(busyUrl) }),
-                        isLinked
-                          ? small("Remove", () => void removeDriveFolder(item.url, item.name), { loading: busyUrl === item.url, disabled: Boolean(busyUrl) })
-                          : small("Link folder", () => void linkDriveFolder(item.url, item.name), { variant: "prominent", loading: busyUrl === item.url, disabled: Boolean(busyUrl) })) : null,
+                        isConnected
+                          ? small("Disconnect", () => void disconnectDriveFolder(item.url, item.name), { loading: busyUrl === item.url, disabled: Boolean(busyUrl) })
+                          : small("Connect folder", () => void connectDriveFolder(item.url, item.name), { variant: "prominent", loading: busyUrl === item.url, disabled: Boolean(busyUrl) })) : null,
                     });
                   }))
-                : h(ui.EmptyState, { glyph: "link", title: "No subfolders here", description: "You can link this folder above, or go back.", frame: "none" }),
+                : h(ui.EmptyState, { glyph: "link", title: "No subfolders here", description: "You can connect this folder above, or go back.", frame: "none" }),
               placeFiles.length
                 ? h(ui.Stack, { gap: 1 },
-                    ui.Caption("Files in this folder (read-only preview; only folders can be linked)"),
+                    ui.Caption("Files in this folder (read-only preview; only folders can be connected)"),
                     h(ui.Group, null, ...placeFiles.slice(0, 10).map((file) => h(ui.Row, {
                       key: file.url || file.name,
                       title: file.name,
@@ -27942,25 +28293,27 @@ function contextSourceScreens(React, store) {
 
     const hasDrivePicker = typeof store.connectGoogleDrive === "function";
     const driveRow = h(ui.Row, {
-      title: "Pick a Google Drive folder",
+      title: "Connect a Google Drive folder",
       description: "Read only. Choose from folders shared with your business's Black 4 address.",
       trailing: h(ui.Stack, { gap: 2 },
         hasDrivePicker
-          ? small("Pick a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
+          ? small("Choose a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
           : null,
         openExternal
-          ? small(hasDrivePicker ? "Open in browser" : "Link a Drive folder", () => openWeb("google-drive"), { variant: hasDrivePicker ? "ghost" : "outline" })
+          ? small(hasDrivePicker ? "Open in browser" : "Connect a Drive folder", () => openWeb("google-drive"), { variant: hasDrivePicker ? "ghost" : "outline" })
           : null),
     });
 
     const sharePointRow = h(ui.Row, {
-      title: "Pick a SharePoint folder",
-      description: "Read only. Browse permitted SharePoint sites and choose a folder right in Buzz.",
+      title: "Connect a SharePoint folder",
+      description: spSignedIn
+        ? `Signed in as ${spAccess.account}. Choose a folder to connect.`
+        : "Read only. Sign in with Microsoft, choose a folder, and choose who can see it.",
       trailing: h(ui.Stack, { gap: 2 },
-        small("Pick a folder", () => void openSharePointPicker(), { variant: "prominent" }),
-        openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
+        small(spNeedsSignIn ? "Sign in to SharePoint" : "Choose a folder", () => void openSharePointPicker(), { variant: "prominent" })),
     });
 
+    const savedIsApp = saved?.chosenMethod === "app";
     return h(ui.Stack, { gap: 3 },
       notice ? h(ui.Notice, { title: notice }) : null,
       error ? ui.ErrorLine(error) : null,
@@ -27968,29 +28321,24 @@ function contextSourceScreens(React, store) {
         ? h(ui.Callout, {
             tone: "attention",
             eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
-            title: handoff?.headline || "Finish linking your SharePoint folder",
+            title: handoff?.headline || "Finish connecting your SharePoint folder",
             detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
             action: h(ui.Actions, null,
-              openExternal ? small("Continue", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
-              handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
+              savedIsApp
+                ? (openExternal ? small("Continue", () => openWeb("sharepoint"), { variant: "prominent" }) : null)
+                : small("Check again", () => void connectSharePointFolder(saved.savedTarget, { setupVersion: saved.version, via: "signin" }), { variant: "prominent", loading: busyUrl === saved.savedTarget, disabled: Boolean(busyUrl) }),
+              handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null,
+              saved.version ? small("Discard", () => void discardSavedSetup(), { variant: "ghost", loading: busyUrl === "__discard__", disabled: Boolean(busyUrl) }) : null),
           })
         : null,
-      h(ui.Group, null, ...(saved ? [driveRow] : [sharePointRow, driveRow])),
-      spLinks.length
-        ? h(ui.Stack, { gap: 1 },
-            ui.Caption("Linked SharePoint folders"),
-            ...spLinks.map(url => h(LinkedFolder, {
-              key: url, url, name: contextFolderName(url),
-              folder: spRead.shares?.find(share => share.url === url), teams: spRead.teams, busy: Boolean(busyUrl),
-              onSave: teams => saveVisibility("sharepoint", url, teams),
-              remove: small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
-            })))
-        : null);
+      h(ui.Group, null, ...(savedIsApp ? [driveRow] : [sharePointRow, driveRow])),
+      spConnectedList);
   }
 
   function ContextSourceView({
     businessId,
     businessName = "this business",
+    initialSource = null,
     permissions = { view: true, connect: false },
     onBack,
     openExternal,
@@ -27998,13 +28346,13 @@ function contextSourceScreens(React, store) {
   }) {
     const header = h(ui.PanelHeader, {
       navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : null,
-      title: "Link a folder",
+      title: "Connect a folder",
       glyph: "link",
     });
     const body = permissions.connect
-      ? h(LinkFolder, { key: businessId, businessId, openExternal, onCopy: onCopyLink })
+      ? h(ConnectFolder, { key: `${businessId}:${initialSource ?? ""}`, businessId, businessName, initialSource, openExternal, onCopy: onCopyLink })
       : h(ui.EmptyState, {
-          glyph: "link", title: "An administrator links folders", frame: "none",
+          glyph: "link", title: "An administrator connects folders", frame: "none",
           description: `Ask an administrator of ${businessName}, or Black 4 staff.`,
         });
     return h(ui.Subview, { header }, h(ui.PanelBody, null, body));
@@ -29783,6 +30131,7 @@ function contextScreens(React, store, helpers = {}) {
     initialPath = null,
     initialDocRef = null,
     initialMode = null,
+    initialSource = null,
     communityOrigin = null,
     compact = false,
     embedded = false,
@@ -29798,6 +30147,7 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
+    const [sourceProduct, setSourceProduct] = React.useState(initialMode === "source" ? initialSource : null);
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
     const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
@@ -29826,10 +30176,10 @@ function contextScreens(React, store, helpers = {}) {
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setSourceOpen(true); setCreating(false); setPhotosOpen(false); }
+      if (initialMode === "source") { setSourceOpen(true); setSourceProduct(initialSource ?? null); setCreating(false); setPhotosOpen(false); }
       else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
       else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
-    }, [initialMode, canEdit]);
+    }, [initialMode, initialSource, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
       requestedId: selectedBusinessId,
@@ -29900,9 +30250,10 @@ function contextScreens(React, store, helpers = {}) {
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      guardUnsaved("linking a folder", () => {
+      guardUnsaved("connecting a folder", () => {
         setCreating(false);
         setPhotosOpen(false);
+        setSourceProduct(null);
         setSourceOpen(true);
       });
     };
@@ -30036,11 +30387,12 @@ function contextScreens(React, store, helpers = {}) {
         })
       : sourceOpen && ContextSourceView
         ? h(ContextSourceView, {
-            key: `source:${businessId}`,
+            key: `source:${businessId}:${sourceProduct ?? ""}`,
             businessId,
             businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            initialSource: sourceProduct,
             permissions: sourcePermissions,
-            onBack: () => setSourceOpen(false),
+            onBack: () => { setSourceOpen(false); setSourceProduct(null); },
             openExternal,
             onCopyLink,
           })
@@ -30082,7 +30434,7 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
         ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
-        ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
+        ...(sourcePermissions.connect ? [{ label: "Connect a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
@@ -33439,8 +33791,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
-  /** Folders are picked, linked and unlinked on one screen, in Context. */
-  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
+  /** Folders are connected, chosen, and shared on one screen, in Context. */
+  const chooseFolders = (openTab, businessId, product) => openTab?.("context", {
+    businessId,
+    params: { mode: "source", ...(product ? { product } : {}) },
+  });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -33706,7 +34061,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId, folders) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -33747,7 +34102,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders === "sharepoint" ? "Connect SharePoint" : folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -33938,7 +34293,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
         description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
-        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId, folders), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -34120,7 +34475,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return chooseFolders(openTab, businessId);
+      if (folders) return chooseFolders(openTab, businessId, folders);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
@@ -42862,6 +43217,7 @@ export function installWorkspace(ctx, options) {
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
+      initialSource: args.product === "sharepoint" || args.product === "google-drive" ? args.product : undefined,
       workspaceBusiness: business };
     const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Team Agents" : tab === "guide" ? "How it works" : "Business tools");
     const bar = trailing => h(ui.PanelHeader, { title: section, glyph: WORKSPACE_ROWS.find(([id]) => id === tab)?.[2] ?? "key",

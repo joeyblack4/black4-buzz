@@ -1193,6 +1193,7 @@ export function installWorkspace(ctx, options) {
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
+      initialSource: args.product === "sharepoint" || args.product === "google-drive" ? args.product : undefined,
       workspaceBusiness: business };
     const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Team Agents" : tab === "guide" ? "How it works" : "Business tools");
     const bar = trailing => h(ui.PanelHeader, { title: section, glyph: WORKSPACE_ROWS.find(([id]) => id === tab)?.[2] ?? "key",

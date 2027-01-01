@@ -302,7 +302,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     });
   }
 
-  /** Read/browse/link permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
+  /** Read/browse/connect permitted SharePoint folders (always via `read` mode; legacy sync is retired). */
   async function connectSharePoint(businessId, input = {}) {
     if (!businessId) return null;
     const read = String(input.read ?? "links").trim();
@@ -312,7 +312,52 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(typeof input.siteUrl === "string" && input.siteUrl.trim() ? { siteUrl: input.siteUrl.trim() } : {}),
       ...(typeof input.via === "string" && input.via ? { via: input.via } : {}),
       ...(Array.isArray(input.teams) ? { teams: input.teams } : {}),
+      ...(typeof input.setupVersion === "string" && input.setupVersion.trim() ? { setupVersion: input.setupVersion.trim() } : {}),
     });
+  }
+
+  /** Start a Microsoft sign-in for SharePoint folders (`catalog-microsoft-sharepoint`). */
+  async function startSharePointSignIn(businessId) {
+    if (!businessId) return null;
+    const started = await invoke("start_connection", { businessId, catalogId: "catalog-microsoft-sharepoint" });
+    const connectLink = typeof started?.connectLink === "string" ? started.connectLink.trim() : "";
+    const externalConnectionId = typeof started?.externalConnectionId === "string" ? started.externalConnectionId.trim() : "";
+    if (!connectLink || !externalConnectionId) {
+      throw new Error("Black 4 couldn't start the Microsoft sign-in. Try again.");
+    }
+    return {
+      connectLink,
+      externalConnectionId,
+      expiresAt: typeof started?.expiresAt === "string" ? started.expiresAt : null,
+    };
+  }
+
+  /** Finish a pending SharePoint Microsoft sign-in once the browser tab completes. */
+  async function finalizeSharePointSignIn(businessId, externalConnectionId) {
+    if (!businessId || !externalConnectionId) return null;
+    const data = await invoke("finalize_connection", {
+      businessId,
+      catalogId: "catalog-microsoft-sharepoint",
+      externalConnectionId,
+    });
+    const returnedBiz = typeof data?.connection?.businessId === "string" ? data.connection.businessId.trim() : "";
+    if (returnedBiz && returnedBiz !== businessId) {
+      throw new Error("Black 4 couldn't match this sign-in to the business you started it for. Try again.");
+    }
+    return data;
+  }
+
+  /** Disconnect the business's SharePoint Microsoft sign-in (`catalog-microsoft-sharepoint`). */
+  async function disconnectSharePointSignIn(businessId) {
+    if (!businessId) return null;
+    const list = await invoke("get_business_connections", { businessId });
+    const connections = Array.isArray(list?.connections) ? list.connections : [];
+    const match = connections.find((c) =>
+      (c?.catalogId === "catalog-microsoft-sharepoint" || c?.connectorName === "microsoft-sharepoint")
+      && !c?.disablement
+      && ["active", "warning"].includes(c?.status));
+    if (!match?.id) return null;
+    return invoke("disable_connection", { businessId, connectionId: match.id });
   }
 
   /** Browse and link permitted Google Drive folders shared with this business. */
@@ -553,6 +598,9 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     loadDeliveries,
     loadBundle,
     connectSharePoint,
+    startSharePointSignIn,
+    finalizeSharePointSignIn,
+    disconnectSharePointSignIn,
     connectGoogleDrive,
     searchAssets,
     getAsset,

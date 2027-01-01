@@ -358,14 +358,14 @@ test("a page too narrow for the list and a document gives the document a way bac
   assert.deepEqual(went, [["company", { businessId: "alpine", params: { section: "brand" } }]]);
 });
 
-test("only somebody who may link a folder is offered it in the Context menu", () => {
+test("only somebody who may connect a folder is offered it in the Context menu", () => {
   const labels = (connect) => {
     const render = contextPanelFixture({ businesses: [business], businessState: () => ({ documents: [] }) },
       { sourcePermissions: { view: true, connect } });
     return find(render("ContextWorkspace", { openExternal() {} }).props.header.props.actions, "Context actions").items.map((i) => i.label);
   };
-  assert.ok(labels(true).includes("Link a folder"));
-  assert.ok(!labels(false).includes("Link a folder"));
+  assert.ok(labels(true).includes("Connect a folder"));
+  assert.ok(!labels(false).includes("Connect a folder"));
   assert.ok(labels(false).includes("Refresh"));
 });
 

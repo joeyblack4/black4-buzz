@@ -37,6 +37,7 @@ import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { schnorr } from "@noble/curves/secp256k1.js";
@@ -339,16 +340,69 @@ export function openUpstream({ host, port = 443, relay, key, authTag, assertion,
   });
 }
 
+/**
+ * Look up the Linux kernel UID that owns the client side of an established
+ * 127.0.0.1 TCP connection (`remotePort -> localPort`) in a single read of
+ * `/proc/net/tcp`. Returns the numeric UID, or `null` when not found (fail
+ * closed; no second lookup, no fallback).
+ */
+export function lookupLoopbackPeerUid(remotePort, localPort, procNetTcp = "/proc/net/tcp") {
+  if (!Number.isInteger(remotePort) || !Number.isInteger(localPort) || remotePort <= 0 || localPort <= 0) return null;
+  const ipHex = os.endianness() === "BE" ? "7F000001" : "0100007F";
+  const wantLocal = `${ipHex}:${remotePort.toString(16).toUpperCase().padStart(4, "0")}`;
+  const wantRem = `${ipHex}:${localPort.toString(16).toUpperCase().padStart(4, "0")}`;
+  let text;
+  try { text = fs.readFileSync(procNetTcp, "utf8"); } catch { return null; }
+  const lines = text.split("\n");
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].trim().split(/\s+/);
+    if (cols.length < 8) continue;
+    if (cols[1] === wantLocal && cols[2] === wantRem && cols[3] === "01") {
+      const uid = Number(cols[7]);
+      return Number.isInteger(uid) && uid >= 0 ? uid : null;
+    }
+  }
+  return null;
+}
+
+function normalizeAllowedUids(allowedUids) {
+  if (allowedUids === null || allowedUids === undefined) return null;
+  const values = allowedUids instanceof Set || Array.isArray(allowedUids) ? [...allowedUids] : [allowedUids];
+  const out = new Set();
+  for (const v of values) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= 0) out.add(n);
+  }
+  return out;
+}
+
+function isLoopbackAddress(addr) {
+  return addr === "127.0.0.1" || addr === "::ffff:127.0.0.1";
+}
+
 /** The gate for one agent. Returns the listening server. */
-export function gate({ community, key, authTag, assertion, log = (_msg) => {}, connectUpstream = openUpstream, fetchImpl = fetch }) {
+export function gate({ community, key, authTag, assertion, log = (_msg) => {}, connectUpstream = openUpstream, fetchImpl = fetch, allowedUids = null, lookupPeerUid = lookupLoopbackPeerUid }) {
   const upstream = new URL(community.replace(/^wss?:/, "https:"));
   const host = upstream.hostname;
   const port = Number(upstream.port) || 443;
   const relay = `wss://${upstream.host}`;
   const communityOrigin = `https://${upstream.host}`;
+  const uidSet = normalizeAllowedUids(allowedUids);
+
+  const callerAllowed = (socket) => {
+    if (!uidSet) return true;
+    if (!socket || !isLoopbackAddress(socket.remoteAddress)) return false;
+    const uid = lookupPeerUid(socket.remotePort, socket.localPort);
+    return uid !== null && uidSet.has(uid);
+  };
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (!callerAllowed(req.socket)) {
+        log(`http ${req.method} refused: caller uid not allowed`);
+        res.writeHead(403, { "content-type": "text/plain" }).end("forbidden: caller uid mismatch\n");
+        return;
+      }
       const target = new URL(req.url, communityOrigin);
       if (!req.url.startsWith("/") || target.origin !== communityOrigin || target.username || target.password || target.hash) {
         res.writeHead(400).end();
@@ -392,6 +446,11 @@ export function gate({ community, key, authTag, assertion, log = (_msg) => {}, c
 
   server.on("upgrade", async (req, client, head) => {
     client.on("error", () => {});
+    if (!callerAllowed(client)) {
+      log("websocket refused: caller uid not allowed");
+      client.end("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nforbidden: caller uid mismatch\n");
+      return;
+    }
     let upstreamSocket = null;
     try {
       const opened = await connectUpstream({ host, port, relay, key, authTag, assertion: await assertion() });
@@ -456,14 +515,26 @@ function alive(pid) {
 }
 
 function main() {
-  const dir = path.resolve(process.argv[2] || "");
+  const argv = process.argv.slice(2);
+  let dirArg = "";
+  const allowed = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--allowed-uid" && i + 1 < argv.length) {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 0) throw new Error(`invalid --allowed-uid: ${argv[i]}`);
+      allowed.push(n);
+    } else if (!dirArg) {
+      dirArg = argv[i];
+    }
+  }
+  const dir = path.resolve(dirArg);
   const settings = JSON.parse(fs.readFileSync(path.join(dir, "agent.json"), "utf8"));
   const key = signer(fs.readFileSync(path.join(dir, "key"), "utf8"));
   const community = settings.community;
   const relay = `wss://${new URL(community.replace(/^wss?:/, "https:")).host}`;
   const log = (line) => { try { fs.appendFileSync(path.join(dir, "fi-gate.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); } catch {} };
   const current = assertions({ key, relay, grantFile: path.join(dir, "fi-grant.json") });
-  const server = gate({ community, key, authTag: settings.auth, assertion: current, log });
+  const server = gate({ community, key, authTag: settings.auth, assertion: current, log, allowedUids: allowed.length ? allowed : null });
   server.listen(0, "127.0.0.1", () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;

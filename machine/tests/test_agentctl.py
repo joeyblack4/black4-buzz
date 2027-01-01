@@ -7031,6 +7031,10 @@ elif verb == "kill":
     with open({str(captures)!r}, "a") as f:
         f.write(json.dumps(record) + "\\n")
     print(json.dumps({{"ok": True, "signaled": 1}}))
+elif verb == "chown":
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    print(json.dumps({{"ok": True}}))
 """)
         prev_sudo = self.a.SUDO_BIN
         self.a.SUDO_BIN = str(fake_sudo)
@@ -7439,3 +7443,334 @@ elif verb == "kill":
         res_again = self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
         self.assertTrue(res_again["ok"], res_again)
         self.assertTrue(self.a.unmove_root(manage_services=False)["ok"])
+
+
+class K6OsIsolationPr2(Base):
+    """K6 PR 2: per-agent user/room lifecycle (provision, list, remove), Phase A
+    link-safe credential copies with control-only Codex refresh & fan-out,
+    per-harness memory migration without sibling conversation leaks, custom
+    folders beside work/, old-path scan, pre-chown hard-link breaking, and
+    journaled isolate/unisolate."""
+
+    def _install_fake_helper_sudo(self):
+        calls_file = self.home / "pr2-helper-calls.jsonl"
+        fake_sudo = self.home / "fake-sudo-pr2"
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+helper_path, verb = args[0], args[1]
+rest = args[2:]
+with open({str(calls_file)!r}, "a") as f:
+    f.write(json.dumps({{"verb": verb, "args": rest}}) + "\\n")
+root = pathlib.Path({str(self.a.ROOT)!r})
+if verb == "setup":
+    pk = rest[0]
+    room = root / "agents" / pk
+    (room / "home" / "work").mkdir(parents=True, exist_ok=True)
+    (room / "state").mkdir(parents=True, exist_ok=True)
+    print(json.dumps({{"ok": True, "osUser": f"b4a-{{pk[:12]}}"}}))
+elif verb == "chown":
+    print(json.dumps({{"ok": True}}))
+elif verb == "kill":
+    print(json.dumps({{"ok": True, "signaled": 0}}))
+elif verb == "release":
+    print(json.dumps({{"ok": True, "released": True}}))
+elif verb == "remove":
+    pk = rest[0]
+    shutil.rmtree(root / "agents" / pk, ignore_errors=True)
+    print(json.dumps({{"ok": True}}))
+else:
+    print(json.dumps({{"ok": False, "error": f"unexpected verb {{verb}}"}}), file=sys.stderr)
+    sys.exit(1)
+""")
+        prev_sudo = self.a.SUDO_BIN
+        self.a.SUDO_BIN = str(fake_sudo)
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+        import grp as _grp
+        orig_getgrnam = _grp.getgrnam
+        fake_gr = type("G", (), {"gr_gid": os.getgid()})()
+        _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        self.addCleanup(setattr, _grp, "getgrnam", orig_getgrnam)
+        return calls_file
+
+    def _enable_isolation(self):
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"osIsolation": True}))
+
+    def _make_jwt(self, exp):
+        import base64 as _b64
+        hdr = _b64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).decode().rstrip("=")
+        pay = _b64.urlsafe_b64encode(json.dumps({"exp": exp, "sub": "user-1"}).encode()).decode().rstrip("=")
+        return f"{hdr}.{pay}.sig"
+
+    def test_provision_list_remove_under_os_isolation(self):
+        self.sign_in()
+        calls_file = self._install_fake_helper_sudo()
+        self._enable_isolation()
+        res = self.a.handle({"op": "provision", "name": "IsoBot", "community": "https://acme.example", "config": {"harness": "claude"}})
+        self.assertTrue(res["ok"], res)
+        pk = res["pubkey"]
+        self.assertEqual(res["osUser"], f"b4a-{pk[:12]}")
+        d = self.a.AGENTS / pk
+        self.assertTrue((d / "state" / "key").is_file(), "key must live in control-only state/")
+        self.assertTrue((d / "state" / "agent.json").is_file(), "agent.json must live in control-only state/")
+        self.assertFalse((d / "key").exists(), "key must not sit at room root")
+        self.assertTrue((d / "home" / "work").is_dir())
+
+        listed = self.a.handle({"op": "list"})
+        row = next(r for r in listed["agents"] if r["pubkey"] == pk)
+        self.assertEqual(row["osUser"], f"b4a-{pk[:12]}")
+        self.assertTrue(row["isolated"])
+
+        rem = self.a.handle({"op": "remove", "pubkey": pk})
+        self.assertTrue(rem["ok"], rem)
+        self.assertFalse(d.exists())
+        verbs = [json.loads(l)["verb"] for l in calls_file.read_text().splitlines() if l.strip()]
+        self.assertIn("setup", verbs)
+        self.assertIn("remove", verbs)
+
+    def test_phase_a_link_safe_copy_and_codex_control_only_refresh_two_agents(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        # Seed master Codex auth.json with a near-expiry access_token + single-use refresh_token.
+        master_dir = self.a.cli_home("codex", self.a.HOMES / "codex")
+        old_tok = self._make_jwt(int(time.time()) + 60)  # within 15 min refresh margin
+        new_tok = self._make_jwt(int(time.time()) + 7200)
+        (master_dir / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": old_tok, "refresh_token": "rt_single_use_v1", "id_token": "id1", "account_id": "acct1"},
+        }))
+
+        refresh_calls = []
+        orig_call_codex = self.a.call_codex_account
+        def fake_call_codex(read_quota=False, refresh_token=False):
+            refresh_calls.append(refresh_token)
+            if refresh_token:
+                (master_dir / "auth.json").write_text(json.dumps({
+                    "auth_mode": "chatgpt",
+                    "tokens": {"access_token": new_tok, "refresh_token": "rt_single_use_v2", "id_token": "id2", "account_id": "acct1"},
+                }))
+            return {"account": {"type": "chatgpt", "email": "alice@example.com"}}, None
+        self.a.call_codex_account = fake_call_codex
+        self.addCleanup(setattr, self.a, "call_codex_account", orig_call_codex)
+
+        # Provision TWO isolated Codex agents sharing the same seat.
+        r1 = self.a.handle({"op": "provision", "name": "CodexA", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        r2 = self.a.handle({"op": "provision", "name": "CodexB", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        d1, d2 = self.a.AGENTS / r1["pubkey"], self.a.AGENTS / r2["pubkey"]
+
+        # Seed Phase A views for both agents.
+        slot1 = self.a.prepare_isolated_slot_home(d1, "codex", "subscription")
+        slot2 = self.a.prepare_isolated_slot_home(d2, "codex", "subscription")
+        self.assertEqual(refresh_calls, [True], "control user must refresh master exactly once")
+
+        for sl in (slot1, slot2):
+            data = json.loads((sl / "auth.json").read_text())
+            self.assertEqual(data["tokens"]["access_token"], new_tok)
+            self.assertNotIn("refresh_token", data["tokens"], "isolated agent copy must NEVER contain single-use refresh_token")
+
+        # Subsequent forced master refresh fans out a third token to BOTH isolated agents.
+        tok3 = self._make_jwt(int(time.time()) + 14400)
+        def fake_call_codex_v3(read_quota=False, refresh_token=False):
+            if refresh_token:
+                (master_dir / "auth.json").write_text(json.dumps({
+                    "auth_mode": "chatgpt",
+                    "tokens": {"access_token": tok3, "refresh_token": "rt_single_use_v3", "id_token": "id3", "account_id": "acct1"},
+                }))
+            return {"account": {"type": "chatgpt", "email": "alice@example.com"}}, None
+        self.a.call_codex_account = fake_call_codex_v3
+        synced = self.a.sync_isolated_codex_seats(force=True)
+        self.assertEqual(set(synced[OWNER]), {d1.name, d2.name})
+        for sl in (slot1, slot2):
+            data = json.loads((sl / "auth.json").read_text())
+            self.assertEqual(data["tokens"]["access_token"], tok3)
+            self.assertNotIn("refresh_token", data["tokens"])
+
+        # Planted symlink inside agent home/codex/auth.json is refused by link-safe copy without touching target.
+        victim = self.home / "outside-victim"
+        victim.write_text("UNTOUCHED")
+        (slot1 / "auth.json").unlink()
+        (slot1 / "auth.json").symlink_to(victim)
+        with self.assertRaises(self.a.Fail):
+            self.a.prepare_isolated_slot_home(d1, "codex", "subscription")
+        self.assertEqual(victim.read_text(), "UNTOUCHED")
+
+    def test_isolate_and_unisolate_memory_custom_folders_old_paths_and_hard_links(self):
+        import sqlite3
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        # 1. Claude agent with: custom scripts/ folder, old-path ref, hard-linked file, own + sibling Claude memory.
+        d = self.make_agent("claude")
+        (d / "work").mkdir(exist_ok=True)
+        (d / "work" / "note.txt").write_text("uses /home/joey/workforce/agents/old/work\n")
+        (d / "scripts").mkdir()
+        (d / "scripts" / "helper.sh").write_text("#!/bin/sh\necho ~/workforce/agents/x\n")
+        (d / "instructions.md").write_text("Be helpful")
+
+        # Pre-isolation hard link inside work/ pointing to an outside file.
+        outside_file = self.home / "shared-outside.txt"
+        outside_file.write_text("SHARED_CONTENT")
+        os.link(outside_file, d / "work" / "hardlinked.txt")
+        self.assertEqual(os.lstat(d / "work" / "hardlinked.txt").st_nlink, 2)
+
+        # Seed Claude memory for THIS agent and a SIBLING agent.
+        old_slug = self.a._project_slug(d / "work")
+        new_slug = self.a._project_slug(d / "home" / "work")
+        claude_master = self.a.slot_home("claude")
+        (claude_master / "projects" / old_slug / "memory").mkdir(parents=True)
+        (claude_master / "projects" / old_slug / "memory" / "MEMORY.md").write_text("my-claude-memory")
+        (claude_master / "projects" / "-other-sibling-work" / "memory").mkdir(parents=True)
+        (claude_master / "projects" / "-other-sibling-work" / "memory" / "MEMORY.md").write_text("SIBLING_SECRET")
+
+        self._enable_isolation()
+        iso = self.a.isolate_agent(d.name)
+        self.assertTrue(iso["ok"], iso)
+        self.assertEqual(iso["movedCustom"], ["scripts"])
+        self.assertIn("work/note.txt", iso["oldPathRefs"])
+        self.assertIn("scripts/helper.sh", iso["oldPathRefs"])
+        self.assertEqual(iso["brokenHardLinks"], 1)
+        # Hard link inside home/work was broken to an unshared inode; outside file untouched.
+        self.assertEqual(os.lstat(d / "home" / "work" / "hardlinked.txt").st_nlink, 1)
+        self.assertEqual(os.lstat(outside_file).st_nlink, 1)
+        self.assertEqual((d / "home" / "work" / "hardlinked.txt").read_text(), "SHARED_CONTENT")
+        # Custom folder moved intact; state moved to state/; instructions.md stays at room root 0640.
+        self.assertTrue((d / "home" / "scripts" / "helper.sh").is_file())
+        self.assertTrue((d / "state" / "key").is_file())
+        self.assertTrue((d / "state" / "agent.json").is_file())
+        self.assertEqual((d / "instructions.md").stat().st_mode & 0o777, 0o640)
+        # Own Claude memory copied under new slug; sibling memory NEVER copied.
+        copied_mem = d / "home" / "claude" / "projects" / new_slug / "memory" / "MEMORY.md"
+        self.assertEqual(copied_mem.read_text(), "my-claude-memory")
+        self.assertFalse((d / "home" / "claude" / "projects" / "-other-sibling-work").exists())
+
+        # Agent adds a new memory file while isolated, then unisolate merges it back and restores layout.
+        (d / "home" / "claude" / "projects" / new_slug / "memory" / "NEW_FACT.md").write_text("learned-while-isolated")
+        un = self.a.unisolate_agent(d.name)
+        self.assertTrue(un["ok"], un)
+        self.assertIn("scripts", un["restoredCustom"])
+        self.assertTrue((d / "scripts" / "helper.sh").is_file())
+        self.assertTrue((d / "work" / "note.txt").is_file())
+        self.assertTrue((d / "key").is_file())
+        self.assertFalse((d / "home").exists())
+        self.assertFalse((d / "state").exists())
+        self.assertEqual((claude_master / "projects" / old_slug / "memory" / "NEW_FACT.md").read_text(), "learned-while-isolated")
+
+        # 2. Verify Codex (SQLite backup, no sessions), Grok (memory-v2 global + own workspace, no sessions),
+        #    Qwen (shared memories/ + own project, no sibling project), and Antigravity (config/skills only, no conversations/brain).
+        for exe in ("codex-acp", "grok", "qwen", "agy"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        # Codex: copies BOTH memories_1.sqlite AND memories/ (MEMORY.md, memory_summary.md, rollout_summaries/),
+        # skips sessions/ & state_5.sqlite; unisolate merges memories/ AND keeps agent's SQLite copy beside original.
+        codex_master = self.a.slot_home("codex")
+        conn = sqlite3.connect(str(codex_master / "memories_1.sqlite"))
+        conn.execute("CREATE TABLE m (v TEXT);")
+        conn.execute("INSERT INTO m VALUES ('codex-shared-mem');")
+        conn.commit(); conn.close()
+        (codex_master / "memories" / "rollout_summaries").mkdir(parents=True, exist_ok=True)
+        (codex_master / "memories" / "MEMORY.md").write_text("codex-memory-md")
+        (codex_master / "memories" / "memory_summary.md").write_text("codex-summary-md")
+        (codex_master / "memories" / "rollout_summaries" / "r1.md").write_text("codex-rollout-1")
+        (codex_master / "sessions").mkdir(exist_ok=True)
+        (codex_master / "sessions" / "sibling.jsonl").write_text("SIBLING_CHAT")
+        (codex_master / "state_5.sqlite").write_text("SIBLING_STATE")
+        self.a.RUNNER_FILE.write_text("{}")
+        dc = self.make_agent("codex")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dc.name)["ok"])
+        conn2 = sqlite3.connect(str(dc / "home" / "codex" / "memories_1.sqlite"))
+        self.assertEqual(conn2.execute("SELECT v FROM m").fetchall(), [("codex-shared-mem",)])
+        conn2.execute("INSERT INTO m VALUES ('codex-isolated-fact');")
+        conn2.commit(); conn2.close()
+        self.assertEqual((dc / "home" / "codex" / "memories" / "MEMORY.md").read_text(), "codex-memory-md")
+        self.assertEqual((dc / "home" / "codex" / "memories" / "memory_summary.md").read_text(), "codex-summary-md")
+        self.assertEqual((dc / "home" / "codex" / "memories" / "rollout_summaries" / "r1.md").read_text(), "codex-rollout-1")
+        (dc / "home" / "codex" / "memories" / "rollout_summaries" / "r2.md").write_text("codex-new-rollout")
+        self.assertFalse((dc / "home" / "codex" / "sessions").exists())
+        self.assertFalse((dc / "home" / "codex" / "state_5.sqlite").exists())
+        un_c = self.a.unisolate_agent(dc.name)
+        self.assertTrue(un_c["ok"], un_c)
+        self.assertEqual((codex_master / "memories" / "rollout_summaries" / "r2.md").read_text(), "codex-new-rollout")
+        keep_db = codex_master / f"memories_1.agent-{dc.name[:12]}.sqlite"
+        self.assertIn(str(keep_db), un_c.get("preservedMemoryCopies") or [])
+        conn3 = sqlite3.connect(str(keep_db))
+        self.assertEqual(conn3.execute("SELECT v FROM m ORDER BY v").fetchall(), [("codex-isolated-fact",), ("codex-shared-mem",)])
+        conn3.close()
+
+        # Grok: copies memory-v2/ + ONLY this agent's sessions/<url-encoded-cwd>/ under new encoded cwd;
+        # skips sibling sessions/* and session_search.sqlite; unisolate merges back.
+        grok_master = self.a.slot_home("grok")
+        self.a.RUNNER_FILE.write_text("{}")
+        dg = self.make_agent("grok")
+        g_old_slug = self.a._project_slug(dg / "work")
+        g_new_slug = self.a._project_slug(dg / "home" / "work")
+        g_old_sess = self.a._grok_session_dir_name(dg / "work")
+        g_new_sess = self.a._grok_session_dir_name(dg / "home" / "work")
+        (grok_master / "memory-v2" / "global").mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "global" / "g.md").write_text("grok-global")
+        (grok_master / "memory-v2" / "workspaces" / g_old_slug).mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / g_old_slug / "w.md").write_text("grok-own-ws")
+        (grok_master / "sessions" / g_old_sess).mkdir(parents=True, exist_ok=True)
+        (grok_master / "sessions" / g_old_sess / "conv1.jsonl").write_text("grok-own-session")
+        (grok_master / "sessions" / "%2Fother%2Fsibling").mkdir(parents=True, exist_ok=True)
+        (grok_master / "sessions" / "%2Fother%2Fsibling" / "sib.jsonl").write_text("SIBLING_CHAT")
+        (grok_master / "sessions" / "session_search.sqlite").write_text("SIBLING_SESS_INDEX")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dg.name)["ok"])
+        self.assertEqual((dg / "home" / "grok" / "memory-v2" / "global" / "g.md").read_text(), "grok-global")
+        self.assertEqual((dg / "home" / "grok" / "memory-v2" / "workspaces" / g_new_slug / "w.md").read_text(), "grok-own-ws")
+        self.assertEqual((dg / "home" / "grok" / "sessions" / g_new_sess / "conv1.jsonl").read_text(), "grok-own-session")
+        self.assertFalse((dg / "home" / "grok" / "sessions" / "%2Fother%2Fsibling").exists())
+        self.assertFalse((dg / "home" / "grok" / "sessions" / "session_search.sqlite").exists())
+        (dg / "home" / "grok" / "sessions" / g_new_sess / "conv2.jsonl").write_text("grok-isolated-session")
+        self.assertTrue(self.a.unisolate_agent(dg.name)["ok"])
+        self.assertEqual((grok_master / "sessions" / g_old_sess / "conv2.jsonl").read_text(), "grok-isolated-session")
+
+        # Qwen
+        qwen_master = self.a.slot_home("qwen")
+        self.a.RUNNER_FILE.write_text("{}")
+        dq = self.make_agent("qwen")
+        q_old_slug = self.a._project_slug(dq / "work")
+        q_new_slug = self.a._project_slug(dq / "home" / "work")
+        (qwen_master / "memories").mkdir(exist_ok=True)
+        (qwen_master / "memories" / "MEMORY.md").write_text("qwen-global")
+        (qwen_master / "projects" / q_old_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (qwen_master / "projects" / q_old_slug / "memory" / "MEMORY.md").write_text("qwen-own-proj")
+        (qwen_master / "projects" / "-sibling-qwen" / "memory").mkdir(parents=True, exist_ok=True)
+        (qwen_master / "projects" / "-sibling-qwen" / "memory" / "MEMORY.md").write_text("SIBLING_QWEN")
+        (qwen_master / "file-history").mkdir(exist_ok=True)
+        (qwen_master / "file-history" / "x").write_text("SIBLING_FH")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dq.name)["ok"])
+        self.assertEqual((dq / "home" / "qwen" / "memories" / "MEMORY.md").read_text(), "qwen-global")
+        self.assertEqual((dq / "home" / "qwen" / "projects" / q_new_slug / "memory" / "MEMORY.md").read_text(), "qwen-own-proj")
+        self.assertFalse((dq / "home" / "qwen" / "projects" / "-sibling-qwen").exists())
+        self.assertFalse((dq / "home" / "qwen" / "file-history").exists())
+
+        # Antigravity: copies antigravity-cli/knowledge/ (Knowledge Items) + skills/config, skips conversations/brain/db;
+        # unisolate merges knowledge/ additions back.
+        agy_master = self.a.slot_home("antigravity")
+        self.a.RUNNER_FILE.write_text("{}")
+        da = self.make_agent("antigravity")
+        (agy_master / "antigravity-cli" / "knowledge" / "ki-1").mkdir(parents=True, exist_ok=True)
+        (agy_master / "antigravity-cli" / "knowledge" / "ki-1" / "overview.md").write_text("agy-ki-1")
+        (agy_master / "skills" / "demo").mkdir(parents=True, exist_ok=True)
+        (agy_master / "skills" / "demo" / "SKILL.md").write_text("agy-skill")
+        (agy_master / "conversations").mkdir(exist_ok=True)
+        (agy_master / "conversations" / "sib.pb").write_text("SIBLING_CONV")
+        (agy_master / "brain" / "sib").mkdir(parents=True, exist_ok=True)
+        (agy_master / "brain" / "sib" / "log").write_text("SIBLING_BRAIN")
+        (agy_master / "conversation_summaries.db").write_text("SIBLING_DB")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(da.name)["ok"])
+        self.assertEqual((da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-1" / "overview.md").read_text(), "agy-ki-1")
+        self.assertEqual((da / "home" / "antigravity" / "skills" / "demo" / "SKILL.md").read_text(), "agy-skill")
+        self.assertFalse((da / "home" / "antigravity" / "conversations").exists())
+        self.assertFalse((da / "home" / "antigravity" / "brain").exists())
+        self.assertFalse((da / "home" / "antigravity" / "conversation_summaries.db").exists())
+        (da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-2").mkdir(parents=True, exist_ok=True)
+        (da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").write_text("agy-ki-isolated")
+        self.assertTrue(self.a.unisolate_agent(da.name)["ok"])
+        self.assertEqual((agy_master / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").read_text(), "agy-ki-isolated")

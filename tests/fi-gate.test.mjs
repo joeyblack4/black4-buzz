@@ -14,7 +14,7 @@ const DIR = new URL("../bridge/black4-agent-mcp/", import.meta.url);
 if (!fs.existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
   throw new Error("The connector's dependency is missing: run  npm ci --prefix bridge/black4-agent-mcp");
 }
-const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame, enroll, saveGrant } = await import(new URL("fi-gate.mjs", DIR).href);
+const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame, enroll, saveGrant, lookupLoopbackPeerUid } = await import(new URL("fi-gate.mjs", DIR).href);
 
 const agent = signer(crypto.randomBytes(32).toString("hex"));
 const other = signer(crypto.randomBytes(32).toString("hex"));
@@ -466,4 +466,85 @@ test("assertions records fi-grant-rejected.json on 401 invalid_grant, ignores 50
     assert.equal(token, `${header}.${payload}.sig`);
     assert.equal(fs.existsSync(rejectedFile), false, "a successful mint clears fi-grant-rejected.json");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("lookupLoopbackPeerUid parses Linux /proc/net/tcp client row and fails closed when absent", () => {
+  const ipHex = os.endianness() === "BE" ? "7F000001" : "0100007F";
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fi-proc-"));
+  const procFile = path.join(tmp, "tcp");
+  // Client port 50000 (C350) -> Gate port 41000 (A028): client row has uid 998, server row has uid 1001
+  fs.writeFileSync(procFile, [
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    `   0: ${ipHex}:A028 ${ipHex}:C350 01 00000000:00000000 00:00000000 00000000  1001        0 12345`,
+    `   1: ${ipHex}:C350 ${ipHex}:A028 01 00000000:00000000 00:00000000 00000000   998        0 12346`,
+    `   2: ${ipHex}:C351 ${ipHex}:A028 06 00000000:00000000 00:00000000 00000000   999        0 12347`,
+  ].join("\n") + "\n");
+  try {
+    assert.equal(lookupLoopbackPeerUid(50000, 41000, procFile), 998);
+    assert.equal(lookupLoopbackPeerUid(50001, 41000, procFile), null, "non-ESTABLISHED row must not match");
+    assert.equal(lookupLoopbackPeerUid(50002, 41000, procFile), null, "missing row must return null");
+    assert.equal(lookupLoopbackPeerUid(50000, 41000, path.join(tmp, "missing")), null, "unreadable file fails closed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("allowedUids refuses foreign UIDs on both HTTP and WebSocket before minting any assertion header", async () => {
+  const community = await fakeCommunity({ assertion: (h) => /^Bearer assertion-\d+$/.test(h || "") });
+  const minted = [];
+  const fetched = [];
+  let peerUid = 999; // wrong agent UID
+  const server = tracked(gate({
+    community: COMMUNITY,
+    key: agent,
+    authTag: AUTH_TAG,
+    allowedUids: [998],
+    lookupPeerUid: () => peerUid,
+    assertion: async () => { minted.push(1); return `assertion-${minted.length}`; },
+    connectUpstream: (options) => openUpstream({ ...options, connect: () => net.connect(community.port, "127.0.0.1") }),
+    fetchImpl: async (url, init) => { fetched.push({ url: String(url), hdr: init.headers["nostr-federated-identity"] }); return new Response("ok", { status: 200 }); },
+  }));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    // 1. Foreign UID on HTTP -> 403, zero assertion mints, zero upstream calls
+    const badHttp = await fetch(`http://127.0.0.1:${port}/query`);
+    assert.equal(badHttp.status, 403);
+    assert.equal(minted.length, 0, "assertion must never be minted for refused caller");
+    assert.equal(fetched.length, 0, "upstream must never be called for refused caller");
+
+    // 2. Missing UID (lookup returns null) -> fail closed 403
+    peerUid = null;
+    const nullHttp = await fetch(`http://127.0.0.1:${port}/query`);
+    assert.equal(nullHttp.status, 403);
+    assert.equal(minted.length, 0);
+
+    // 3. Foreign UID on WebSocket upgrade -> 403, zero assertion mints
+    peerUid = 999;
+    const wsStatus = await new Promise((resolve) => {
+      const req = http.request({
+        host: "127.0.0.1", port,
+        headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Key": "a2V5a2V5a2V5a2V5a2V5aw==", "Sec-WebSocket-Version": "13" },
+      });
+      req.on("response", (res) => resolve(res.statusCode));
+      req.end();
+    });
+    assert.equal(wsStatus, 403);
+    assert.equal(minted.length, 0);
+    assert.equal(community.seen.headers.length, 0);
+
+    // 4. Allowed UID succeeds on both HTTP and WebSocket
+    peerUid = 998;
+    const okHttp = await fetch(`http://127.0.0.1:${port}/query`);
+    assert.equal(okHttp.status, 200);
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0].hdr, "Bearer assertion-1");
+
+    const { ws, ok } = await client(port, agent);
+    assert.equal(ok, true);
+    ws.close();
+  } finally {
+    server.shut();
+    community.server.shut();
+  }
 });

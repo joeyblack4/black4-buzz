@@ -97,7 +97,7 @@ Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
-import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, socket, statistics, subprocess, sys, time
+import base64, calendar, contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, socket, stat, statistics, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -400,7 +400,7 @@ def tail(path, n):
 def log_tail(d, n):
     """The last n characters an agent logged, across the cut-off file, without
     the terminal colours buzz-acp writes."""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", tail(d / "agent.log.1", 4 * n) + tail(d / "agent.log", 4 * n))
+    text = re.sub(r"\x1b\[[0-9;]*m", "", tail(stf(d, "agent.log.1"), 4 * n) + tail(stf(d, "agent.log"), 4 * n))
     return text[-n:]
 
 
@@ -428,15 +428,16 @@ def agent_dirs():
 
 
 def read_settings(d):
-    return read_json(d / "agent.json", {})
+    return read_json(stf(d, "agent.json"), {})
 
 
 def write_settings(d, settings):
     # A temp name of its own, so two writers never trip over each other's file.
-    tmp = d / f".agent.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    sd = agent_state_dir(d)
+    tmp = sd / f".agent.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         tmp.write_text(json.dumps(settings, indent=2))
-        tmp.replace(d / "agent.json")
+        tmp.replace(sd / "agent.json")
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -501,7 +502,7 @@ def reap():
 
 def running(d):
     """The pid of this agent's buzz-acp, or None. A reused pid does not count."""
-    try: pid = int((d / "pid").read_text())
+    try: pid = int(stf(d, "pid").read_text())
     except (FileNotFoundError, ValueError): return None
     try: os.kill(pid, 0)
     except PermissionError:
@@ -512,6 +513,21 @@ def running(d):
         return None
     if "buzz-acp" not in process_command(pid): return None
     return pid
+
+
+AGENT_STATE_NAMES = frozenset({
+    "agent.json", "settings.json", "key", "pid", "lock",
+    "launch.json", "sieve.json", "health.json", "restarts.json",
+    "applying.json", "apply.lock",
+    "audience.json", "audience.lock",
+    "schedule.json", "schedule.lock", "schedule.log", "schedule.log.1",
+    "drops.json", "drops.lock", "drops.state.lock", "signed.json",
+    "alerts.json", "alerts.lock",
+    "profile.json",
+    "fi-grant.json", "fi-gate.json", "fi-gate.log", "fi-renew.json", "fi-grant-rejected.json",
+    "agent.log", "agent.log.1", "agent.raw.log", "agent.raw.log.1",
+})
+ROOM_ROOT_NAMES = frozenset({"instructions.md", "heartbeat.md"})
 
 
 def os_isolation_enabled():
@@ -527,16 +543,32 @@ def agent_os_user(pubkey):
     return f"b4a-{pubkey[:12]}"
 
 
+def agent_is_isolated(d):
+    """True when this specific agent occupies an isolated room (`home/` exists
+    under `osIsolation`)."""
+    return os_isolation_enabled() and (d / "home").is_dir()
+
+
+def agent_state_dir(d):
+    """Control-only state directory (`d/state` when present, else `d`)."""
+    return (d / "state") if (d / "state").is_dir() else d
+
+
+def stf(d, name):
+    """Path to a control-only agent state file."""
+    return agent_state_dir(d) / name
+
+
 def agent_home_dir(d):
     """The agent's writable home directory (`home/` when isolated, `d` today)."""
-    if os_isolation_enabled() and (d / "home").is_dir():
+    if (d / "home").is_dir() and (os_isolation_enabled() or (d / "state").is_dir()):
         return d / "home"
     return d
 
 
 def agent_work_dir(d):
     """The agent's working directory (`home/work` when isolated, `work` today)."""
-    if os_isolation_enabled() and (d / "home").is_dir():
+    if (d / "home").is_dir() and (os_isolation_enabled() or (d / "state").is_dir()):
         return d / "home" / "work"
     return d / "work"
 
@@ -577,7 +609,7 @@ def encode_helper_env(env):
 
 def write_room_readonly(path, content, pubkey=None):
     """Write a file at the room root (`instructions.md`, `heartbeat.md`).
-    When OS isolation is enabled, mode 0640 control:<agent-group> lets the
+    When this agent is isolated, mode 0640 control:<agent-group> lets the
     agent read the file without being able to modify it. The room directory is
     setgid (2750) so new files inherit the agent group even from long-lived
     processes (like black4-door.service) that started before the group existed;
@@ -585,7 +617,7 @@ def write_room_readonly(path, content, pubkey=None):
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(content)
     try:
-        if os_isolation_enabled() and pubkey:
+        if agent_is_isolated(path.parent) and pubkey:
             import grp
             user = agent_os_user(pubkey)
             try:
@@ -630,7 +662,7 @@ def helper_kill(pubkey, sig_name="TERM"):
 def stop(d):
     pid = running(d)
     if pid:
-        if os_isolation_enabled():
+        if agent_is_isolated(d):
             helper_kill(d.name, "TERM")
             for _ in range(50):
                 if not running(d): break
@@ -648,7 +680,7 @@ def stop(d):
             else:
                 try: os.killpg(pid, signal.SIGKILL)
                 except OSError: pass
-    (d / "pid").unlink(missing_ok=True)
+    (stf(d, "pid")).unlink(missing_ok=True)
     stop_gate(d)
 
 
@@ -667,7 +699,7 @@ GATE_WAIT = 10  # seconds a starting gate may take to write its port
 
 def gate_port(d):
     """The port of this agent's live gate, or None."""
-    try: info = json.loads((d / "fi-gate.json").read_text())
+    try: info = json.loads((stf(d, "fi-gate.json")).read_text())
     except (OSError, ValueError): return None
     pid, port = info.get("pid"), info.get("port")
     if not isinstance(pid, int) or not isinstance(port, int): return None
@@ -677,32 +709,41 @@ def gate_port(d):
 
 
 def stop_gate(d):
-    try: pid = json.loads((d / "fi-gate.json").read_text()).get("pid")
+    try: pid = json.loads((stf(d, "fi-gate.json")).read_text()).get("pid")
     except (OSError, ValueError): pid = None
     if isinstance(pid, int) and "fi-gate" in process_command(pid):
         try: os.kill(pid, signal.SIGTERM)
         except OSError: pass
-    (d / "fi-gate.json").unlink(missing_ok=True)
+    (stf(d, "fi-gate.json")).unlink(missing_ok=True)
 
 
 def ensure_gate(d, fresh=False):
     """The port of this agent's sign-in gate, started when needed; None when
     the agent has no grant (its community takes it directly)."""
-    if not (d / "fi-grant.json").exists(): return None
+    sd = agent_state_dir(d)
+    if not (sd / "fi-grant.json").exists(): return None
     if fresh: stop_gate(d)
     port = gate_port(d)
     if port: return port
     gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
     node = BIN / "node"
     if not gate.exists() or not os.access(node, os.X_OK): fail("This machine has no sign-in gate yet: run setup again.")
-    (d / "fi-gate.json").unlink(missing_ok=True)
-    subprocess.Popen([str(node), str(gate), str(d)], cwd=str(gate.parent), env=base_env(),
+    (sd / "fi-gate.json").unlink(missing_ok=True)
+    cmd = [str(node), str(gate), str(sd)]
+    if agent_is_isolated(d) and LINUX:
+        import pwd
+        try:
+            agent_uid = pwd.getpwnam(agent_os_user(d.name)).pw_uid
+        except KeyError as exc:
+            fail(f"agent OS user {agent_os_user(d.name)!r} missing while starting sign-in gate: {exc}")
+        cmd.extend(["--allowed-uid", str(agent_uid), "--allowed-uid", str(os.getuid())])
+    subprocess.Popen(cmd, cwd=str(gate.parent), env=base_env(),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     for _ in range(GATE_WAIT * 10):
         port = gate_port(d)
         if port: return port
         time.sleep(0.1)
-    fail("The agent's sign-in gate did not start: " + tail_text(d / "fi-gate.log", 300))
+    fail("The agent's sign-in gate did not start: " + tail_text(sd / "fi-gate.log", 300))
 
 
 ENROLL_TIMEOUT = 30      # seconds the sign-in server may take to issue a grant
@@ -723,7 +764,7 @@ def run_enroll(d, session):
     if not gate.exists() or not os.access(node, os.X_OK):
         return {"ok": False, "code": "no_gate", "error": "This machine has no sign-in gate yet: run setup again."}
     try:
-        done = subprocess.run([str(node), str(gate), "enroll", str(d)], cwd=str(gate.parent), env=base_env(),
+        done = subprocess.run([str(node), str(gate), "enroll", str(agent_state_dir(d))], cwd=str(gate.parent), env=base_env(),
                               input=session, capture_output=True, text=True, timeout=ENROLL_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {"ok": False, "code": "timeout", "error": "Builderlab did not answer in time; try again."}
@@ -740,8 +781,8 @@ def enroll_locked(d, session):
     was_rejected = bool(grant_rejected(d))
     reply = run_enroll(d, session)
     if not reply["ok"]: raise Fail(f"{reply['error']} [{reply['code']}]")
-    (d / "fi-renew.json").unlink(missing_ok=True)
-    (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+    (stf(d, "fi-renew.json")).unlink(missing_ok=True)
+    (stf(d, "fi-grant-rejected.json")).unlink(missing_ok=True)
     restarted = _running_ungated(d) or (was_rejected and bool(running(d)))
     if restarted:
         stop(d)
@@ -782,12 +823,12 @@ def grant_rejected(d, now=None):
     server (401 invalid_grant), returning the rejection record or None. Checks
     fi-grant-rejected.json written by fi-gate.mjs, plus a bounded fallback scan
     of fi-gate.log for gates started before fi-grant-rejected.json existed."""
-    grant_path = d / "fi-grant.json"
+    grant_path = stf(d, "fi-grant.json")
     try:
         grant_mtime_ms = grant_path.stat().st_mtime * 1000.0
     except OSError:
         grant_mtime_ms = None
-    rej = read_json(d / "fi-grant-rejected.json", None)
+    rej = read_json(stf(d, "fi-grant-rejected.json"), None)
     if isinstance(rej, dict):
         gm = rej.get("grantMtime")
         if grant_mtime_ms is None or not isinstance(gm, (int, float)) or abs(grant_mtime_ms - gm) < 2000:
@@ -796,7 +837,7 @@ def grant_rejected(d, now=None):
     if grant_mtime_ms is None:
         return None
     now = time.time() if now is None else now
-    tail = tail_text(d / "fi-gate.log", 4096)
+    tail = tail_text(stf(d, "fi-gate.log"), 4096)
     if not tail:
         return None
     grant_mtime_s = grant_mtime_ms / 1000.0
@@ -814,8 +855,8 @@ def drop_rejected_grant_locked(d, reason, now=None):
     """Stop a zombie agent whose sign-in grant was rejected so Buzz stops
     showing it as Running and prompts its owner to reconnect."""
     now = time.time() if now is None else now
-    (d / "fi-grant.json").unlink(missing_ok=True)
-    (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+    (stf(d, "fi-grant.json")).unlink(missing_ok=True)
+    (stf(d, "fi-grant-rejected.json")).unlink(missing_ok=True)
     if running(d):
         stop(d)
     waiting_for_signin(d, now)
@@ -861,13 +902,13 @@ def forget_session(owner, expected=None):
 
 
 def renew_state(d):
-    state = read_json(d / "fi-renew.json", {})
+    state = read_json(stf(d, "fi-renew.json"), {})
     return state if isinstance(state, dict) else {}
 
 
 def renew_due(d, s, now):
     """Whether the supervisor should renew this agent's grant now."""
-    grant = read_json(d / "fi-grant.json", None)
+    grant = read_json(stf(d, "fi-grant.json"), None)
     expires = grant.get("expiresAt") if isinstance(grant, dict) else None
     if not isinstance(expires, (int, float)) or expires >= now + RENEW_BEFORE: return False
     state = renew_state(d)
@@ -879,7 +920,7 @@ def spawn_renew(d, now):
     """Renew out of band (`agentctl renew-signin <pubkey>`), so a slow sign-in
     server never holds up the supervisor. The next try is set first: one a
     crash ends still waits its hour."""
-    write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "next": int(now + RENEW_EVERY + secrets.randbelow(RENEW_JITTER + 1))}))
+    write_private(stf(d, "fi-renew.json"), json.dumps({**renew_state(d), "next": int(now + RENEW_EVERY + secrets.randbelow(RENEW_JITTER + 1))}))
     env = {**base_env(), **root_env()}
     if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
     try:
@@ -910,8 +951,8 @@ def _renew_signin_locked(d, now=None):
         return
     reply = run_enroll(d, kept["session"])
     if reply["ok"]:
-        (d / "fi-renew.json").unlink(missing_ok=True)
-        (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+        (stf(d, "fi-renew.json")).unlink(missing_ok=True)
+        (stf(d, "fi-grant-rejected.json")).unlink(missing_ok=True)
         log_line("supervisor", f"renewed the sign-in of {d.name[:8]} until {time.strftime('%Y-%m-%d', time.gmtime(reply['expiresAt']))}")
         if rejected and running(d):
             stop(d)
@@ -923,7 +964,7 @@ def _renew_signin_locked(d, now=None):
         if rejected:
             drop_rejected_grant_locked(d, reply["code"], now)
     elif reply["code"] in AGENT_REFUSED:
-        write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
+        write_private(stf(d, "fi-renew.json"), json.dumps({**renew_state(d), "stopped": reply["code"]}))
         log_line("supervisor", f"Builderlab refused to renew {d.name[:8]} [{reply['code']}]; it waits for its owner to connect it again")
         if rejected:
             drop_rejected_grant_locked(d, reply["code"], now)
@@ -1075,7 +1116,7 @@ def signin_view(d, s):
     its agent grant ends (None without one, or when the current grant was
     rejected by the sign-in server). No secret leaves the folder."""
     rejected = grant_rejected(d)
-    grant = None if rejected else read_json(d / "fi-grant.json", None)
+    grant = None if rejected else read_json(stf(d, "fi-grant.json"), None)
     expires = grant.get("expiresAt") if isinstance(grant, dict) else None
     kept = kept_session(owner_of(s))
     return {"required": requires_signin(s.get("community") or ""),
@@ -1102,7 +1143,7 @@ def waiting_for_signin(d, now=None):
     no restart counted, looked at again in five minutes); the reply part
     that tells the plugin."""
     now = time.time() if now is None else now
-    write_private(d / "restarts.json", json.dumps({**restarts(d), "next": now + NEEDS_SIGNIN_WAIT, "signin": True}))
+    write_private(stf(d, "restarts.json"), json.dumps({**restarts(d), "next": now + NEEDS_SIGNIN_WAIT, "signin": True}))
     return {"needsSignin": True}
 
 
@@ -1113,7 +1154,7 @@ def signin_ready(d, s, now=None):
     whose answer is unknown starts as before."""
     now = time.time() if now is None else now
     if not grant_rejected(d, now):
-        grant = read_json(d / "fi-grant.json", None)
+        grant = read_json(stf(d, "fi-grant.json"), None)
         expires = grant.get("expiresAt") if isinstance(grant, dict) else None
         if isinstance(expires, (int, float)) and expires > now + 60: return
     if requires_signin(s.get("community") or "", now) is not True: return
@@ -1124,13 +1165,13 @@ def signin_ready(d, s, now=None):
     if kept:
         reply = run_enroll(d, kept["session"])
         if reply["ok"]:
-            (d / "fi-renew.json").unlink(missing_ok=True)
-            (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+            (stf(d, "fi-renew.json")).unlink(missing_ok=True)
+            (stf(d, "fi-grant-rejected.json")).unlink(missing_ok=True)
             log_line("supervisor", f"connected the sign-in of {d.name[:8]} with its owner's kept session")
             return
         if reply["code"] in SESSION_ENDED: forget_session(owner, expected=kept)
         elif reply["code"] in AGENT_REFUSED:
-            write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
+            write_private(stf(d, "fi-renew.json"), json.dumps({**renew_state(d), "stopped": reply["code"]}))
         log_line("supervisor", f"could not connect the sign-in of {d.name[:8]} [{reply['code']}]")
     raise NeedsSignin(NEEDS_SIGNIN)
 
@@ -1161,7 +1202,7 @@ class file_lock:
 
 def agent_lock(d):
     """Serialise the agent lifecycle between host requests and the supervisor."""
-    return file_lock(d / "lock")
+    return file_lock(stf(d, "lock"))
 
 
 # ---------------------------------------------------------------- harnesses
@@ -1367,14 +1408,11 @@ def device_cred(harness):
     return hashlib.sha256(data).hexdigest()[:16] if data.strip() else None
 
 
-def call_codex_account(read_quota=False):
+def call_codex_account(read_quota=False, refresh_token=False):
     """Ask Codex's own app-server (what codex-acp runs) which account its
-    auth.json holds, with refreshToken false. Nothing else is asked: a request
-    to OpenAI may refresh the sign-in, and Codex's refresh token is used once,
-    so a check refreshing beside a running agent could sign that agent out. A
-    revoked sign-in therefore shows when an agent uses it. No model is called.
-    Only a person opening the quota view requests the additional quota read.
-    Returns the account and an optional rate-limit response without exposing credentials."""
+    auth.json holds. By default refreshToken is False so checks never burn a
+    single-use refresh token; only control-only `refresh_codex_master()` passes
+    refresh_token=True under a per-account lock."""
     cli = device_cli("codex")
     if not cli: return None, None
     try:
@@ -1398,7 +1436,7 @@ def call_codex_account(read_quota=False):
     try:
         if not call(0, "initialize", {"clientInfo": {"name": "agentctl", "version": "1"}}): return None, None
         proc.stdin.write(json.dumps({"method": "initialized"}) + "\n"); proc.stdin.flush()
-        read = call(1, "account/read", {"refreshToken": False})
+        read = call(1, "account/read", {"refreshToken": bool(refresh_token)})
         if not read or "result" not in read: return None, None
         identity = read["result"] or {}
         account = identity.get("account") or {}
@@ -1500,7 +1538,7 @@ ACCOUNT_SCRIPT = "qwen-account.mjs"
 
 
 def qwen_package():
-    return ROOT.joinpath(*QWEN_PACKAGE)
+    return RUNTIME.joinpath(*QWEN_PACKAGE)
 
 
 def account_script():
@@ -2908,7 +2946,7 @@ def uses_legacy_heartbeat(s):
 
 
 def schedule_state(d):
-    return (read_json(d / "schedule.json", {}) or {}) if d else {}
+    return (read_json(stf(d, "schedule.json"), {}) or {}) if d else {}
 
 
 def schedule_view(d, s):
@@ -3102,11 +3140,11 @@ def acp_permission_option(params):
 
 
 def schedule_log(d, line):
-    cap_log(d / "schedule.log", SCHEDULE_LOG_CAP)
+    cap_log(stf(d, "schedule.log"), SCHEDULE_LOG_CAP)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with open(d / "schedule.log", "a") as f:
+    with open(stf(d, "schedule.log"), "a") as f:
         f.write(f"{stamp} {line}\n")
-    try: os.chmod(d / "schedule.log", 0o600)
+    try: os.chmod(stf(d, "schedule.log"), 0o600)
     except OSError: pass
 
 
@@ -3130,13 +3168,17 @@ def build_harness_env(d, s, picked):
     else:
         env = base_env()
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
-    model_env, args = launch(harness, picked, pays, compact_at)
+    iso_slot = None
+    if agent_is_isolated(d) and harness in ("claude", "codex", "grok", "qwen", "antigravity"):
+        iso_slot = prepare_isolated_slot_home(d, harness, pays)
+        _apply_isolated_slot_env(env, harness, iso_slot)
+    model_env, args = launch(harness, picked, pays, compact_at, home_override=iso_slot)
     work_dir = agent_work_dir(d)
     work_dir.mkdir(parents=True, exist_ok=True)
     model_env.update(compact_levers(harness, picked.get("model"), compact_at, work_dir))
     env.update(runner_env())
     env.update({
-        "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
+        "BUZZ_PRIVATE_KEY": (stf(d, "key")).read_text().strip(),
         "BUZZ_RELAY_URL": relay_url(d, s, "https"),
         "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
         "BUZZ_OUTPUT_FORMAT": "agent",
@@ -3173,15 +3215,15 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             "args": [],
             "env": [{"name": k, "value": env[k]} for k in mcp_env_keys if env.get(k) is not None],
         })
-    cap_log(d / "schedule.log", SCHEDULE_LOG_CAP)
-    err_log = open(d / "schedule.log", "ab")
-    try: os.chmod(d / "schedule.log", 0o600)
+    cap_log(stf(d, "schedule.log"), SCHEDULE_LOG_CAP)
+    err_log = open(stf(d, "schedule.log"), "ab")
+    try: os.chmod(stf(d, "schedule.log"), 0o600)
     except OSError: pass
     work_dir = agent_work_dir(d)
     work_dir.mkdir(parents=True, exist_ok=True)
     proc = None
     try:
-        if os_isolation_enabled():
+        if agent_is_isolated(d):
             os_user = agent_os_user(d.name)
             home_dir = agent_home_dir(d)
             env["HOME"] = str(home_dir)
@@ -3301,7 +3343,7 @@ def run_schedule_pass(d, now=None):
     as_agent(d, s)
     harness, pays = s.get("harness") or "claude", pays_of(s)
     if known_bad(slot_of(harness, pays)): return None
-    lock = open(d / "schedule.lock", "a")
+    lock = open(stf(d, "schedule.lock"), "a")
     try:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return None  # a scheduled turn is already running for this agent
@@ -3325,7 +3367,7 @@ def run_schedule_pass(d, now=None):
             problem = customer_vm_principal_problem(d, s)
         if problem:
             next_state = {**state, "tried": now, "error": str(problem)[:200]}
-            write_private(d / "schedule.json", json.dumps(next_state))
+            write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
         due_jobs = []
@@ -3347,7 +3389,7 @@ def run_schedule_pass(d, now=None):
             status, value = ask_black4(d, s, "start_next_standing_run", args)
             if status != "ok":
                 next_state = {**state, "tried": now, "error": str(value)[:200]}
-                write_private(d / "schedule.json", json.dumps(next_state))
+                write_private(stf(d, "schedule.json"), json.dumps(next_state))
                 return next_state
             part = extract_mcp_data(value) or {}
             for j in (part.get("dueJobs") if isinstance(part.get("dueJobs"), list) else []):
@@ -3378,13 +3420,13 @@ def run_schedule_pass(d, now=None):
                 "sameSigCooldownUntil": 0,
                 "error": None,
             }
-            write_private(d / "schedule.json", json.dumps(next_state))
+            write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
         due_sig = schedule_due_signature(due_jobs, actionable_reviews, review_businesses)
         if state.get("lastWakeSig") == due_sig and now < (state.get("sameSigCooldownUntil") or 0):
             next_state = {**state, "tried": now, "checkedAt": now, "due": True, "nextSlotAt": next_slot, "cooldown": True}
-            write_private(d / "schedule.json", json.dumps(next_state))
+            write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
         claim_keys = schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, scope, specialist)
@@ -3392,7 +3434,7 @@ def run_schedule_pass(d, now=None):
         if already_claimed:
             schedule_log(d, f"skipped wake: due item(s) already claimed on this VM (scope={scope})")
             next_state = {**state, "tried": now, "checkedAt": now, "due": False, "nextSlotAt": next_slot, "skippedClaimed": True, "error": None}
-            write_private(d / "schedule.json", json.dumps(next_state))
+            write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
         merged_data = {"due": True, "dueJobs": due_jobs, "actionableReviews": actionable_reviews, "reviewBusinessIds": review_businesses, "nextSlotAt": next_slot}
@@ -3435,7 +3477,7 @@ def run_schedule_pass(d, now=None):
             "skippedClaimed": False,
             "error": None if outcome.get("ok") else outcome.get("error"),
         }
-        write_private(d / "schedule.json", json.dumps(next_state))
+        write_private(stf(d, "schedule.json"), json.dumps(next_state))
         return next_state
     finally:
         lock.close()
@@ -3604,7 +3646,7 @@ def ask_black4(d, s, tool, args=None):
     has no such tool for it, or ("failed", why)."""
     if not os.access(BLACK4_MCP, os.X_OK): return "failed", "this machine has no Black 4 connector"
     if not s.get("auth"): return "failed", "the agent has no owner attestation yet"
-    env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
+    env = {**base_env(), "BUZZ_PRIVATE_KEY": (stf(d, "key")).read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
            "BLACK4_MCP_TIMEOUT_MS": str(AUDIENCE_TIMEOUT * 1000)}
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
     payload = json.dumps(args) if isinstance(args, dict) else "{}"
@@ -3641,7 +3683,7 @@ def ask_audience(d, s):
 
 
 def audience_state(d):
-    return read_json(d / "audience.json", {}) or {}
+    return read_json(stf(d, "audience.json"), {}) or {}
 
 
 def refresh_audience(d, restart=True):
@@ -3650,7 +3692,7 @@ def refresh_audience(d, restart=True):
     restarted after its turn. One at a time per agent; returns the state."""
     s = read_settings(d)
     if respond_to(s) not in AUDIENCE_MODES: return audience_state(d)
-    lock = open(d / "audience.lock", "a")
+    lock = open(stf(d, "audience.lock"), "a")
     try:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return audience_state(d)
@@ -3673,11 +3715,11 @@ def refresh_audience(d, restart=True):
             state = {"tried": now, "error": "unseated: " + str(detail), "unseated": True}
         else:
             state = {**state, "tried": now, "error": detail}
-        write_private(d / "audience.json", json.dumps(state))
+        write_private(stf(d, "audience.json"), json.dumps(state))
     finally:
         lock.close()
     if restart and running(d) and not applying(d):
-        launched = read_json(d / "launch.json") or {}
+        launched = read_json(stf(d, "launch.json")) or {}
         if isinstance(launched, dict) and launched.get("audience") != audience_launch(s, state)["fingerprint"]:
             # Idle: at once (a revoked key stops at once). Mid-turn: after it.
             if turns_in_flight(d) == 0:
@@ -3845,7 +3887,7 @@ def audience_view(d, s):
     mode = respond_to(s)
     view = {"respondTo": mode, "dmRespondTo": dm_respond_to(s), **({"businessId": s.get("businessId")} if mode == "business" else {})}
     state = audience_state(d) if mode in AUDIENCE_MODES else {}
-    launched = read_json(d / "launch.json") if running(d) else None
+    launched = read_json(stf(d, "launch.json")) if running(d) else None
     gate = (launched or {}).get("gate") if isinstance(launched, dict) and launched.get("gate") else audience_launch(s, state)
     view["gate"] = gate.get("respondTo")
     view["keys"] = len(gate.get("keys") or []) if isinstance(gate.get("keys"), list) else gate.get("keys")
@@ -3919,14 +3961,14 @@ def log_stamp(text):
 
 
 def drops_state(d):
-    return read_json(d / "drops.json", {}) or {}
+    return read_json(stf(d, "drops.json"), {}) or {}
 
 
 @contextlib.contextmanager
 def drops_lock(d):
     """Held for each read-modify-write of drops.json, by the supervisor and
     `agentctl dropped` alike (briefly: never across a network call)."""
-    with open(d / "drops.state.lock", "a") as lock:
+    with open(stf(d, "drops.state.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -3943,13 +3985,13 @@ def _watch_drops(d, now):
     state = drops_state(d)
     size = log_size(d)
     if "offset" not in state:
-        write_private(d / "drops.json", json.dumps({"offset": size, "events": [], "pending": []}))
+        write_private(stf(d, "drops.json"), json.dumps({"offset": size, "events": [], "pending": []}))
         return False
     offset = state["offset"] if isinstance(state.get("offset"), int) and state["offset"] <= size else 0  # cut over: from the start
     found = []
     if size > offset:
         try:
-            with open(d / "agent.log", "rb") as f:
+            with open(stf(d, "agent.log"), "rb") as f:
                 f.seek(offset); chunk = f.read(size - offset)
         except OSError:
             chunk = b""
@@ -3964,7 +4006,7 @@ def _watch_drops(d, now):
         events = [e for e in (state.get("events") or []) + found if isinstance(e, dict) and now - (e.get("at") or 0) < DROP_KEEP][-50:]
         pending = ((state.get("pending") or []) + found)[-20:]
         state = {**state, "offset": offset, "events": events, "pending": pending}
-        write_private(d / "drops.json", json.dumps(state))
+        write_private(stf(d, "drops.json"), json.dumps(state))
     return bool(state.get("pending"))
 
 
@@ -3983,7 +4025,7 @@ def runner_buzz(d, s, args, timeout=20):
     """The stock buzz CLI as this agent, on its community: parsed JSON, or None."""
     buzz = BIN / "buzz"
     if not os.access(buzz, os.X_OK) or not s.get("auth") or "://" not in (s.get("community") or ""): return None
-    env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
+    env = {**base_env(), "BUZZ_PRIVATE_KEY": (stf(d, "key")).read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
            "BUZZ_RELAY_URL": relay_url(d, s, "https"), "BUZZ_OUTPUT_FORMAT": "json"}
     try:
         done = subprocess.run([str(buzz), *args], env=env, capture_output=True, text=True, timeout=timeout, cwd=str(d))
@@ -4018,7 +4060,7 @@ def handle_dropped(d):
     once (see "a mention the gate drops"). One at a time per agent. A drop by
     someone not on the kept list stays pending until a list asked after it
     has arrived, so a skipped or failed ask is tried again on the next run."""
-    lock = open(d / "drops.lock", "a")
+    lock = open(stf(d, "drops.lock"), "a")
     try:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return
@@ -4045,7 +4087,7 @@ def handle_dropped(d):
         latest = {}
         for p in done: latest[(p["author"], bool(p.get("dm")))] = p  # one line per person and kind
         # Only `agentctl dropped` writes signed.json, under drops.lock.
-        signed = {k: v for k, v in (read_json(d / "signed.json", {}) or {}).items() if isinstance(v, (int, float)) and now - v < SIGN_EVERY}
+        signed = {k: v for k, v in (read_json(stf(d, "signed.json"), {}) or {}).items() if isinstance(v, (int, float)) and now - v < SIGN_EVERY}
         served = {}
         for (author, dm), p in latest.items():
             served[author] = author in keys
@@ -4057,7 +4099,7 @@ def handle_dropped(d):
             # Noted before it is sent: a send that posts and then times out
             # is never sent twice.
             signed[f"{author}:{kind}"] = now
-            write_private(d / "signed.json", json.dumps(signed))
+            write_private(stf(d, "signed.json"), json.dumps(signed))
             if runner_buzz(d, s, ["messages", "send", "--channel", p["channel"], "--reply-to", event, "--content", SIGN_DM if dm else SIGN_SOON]) is not None:
                 log_line("supervisor", f"told {author[:8]} that {d.name[:8]} {'answers its owner only by direct message' if dm else 'will hear them after its restart'}")
         with drops_lock(d):
@@ -4065,7 +4107,7 @@ def handle_dropped(d):
             handled = {json.dumps(p, sort_keys=True) for p in done}
             rest = [p for p in state.get("pending") or [] if json.dumps(p, sort_keys=True) not in handled]
             events = [{**e, **({"served": served[e["author"]]} if e.get("author") in served else {})} for e in state.get("events") or [] if isinstance(e, dict)]
-            write_private(d / "drops.json", json.dumps({**state, "events": events, "pending": rest}))
+            write_private(stf(d, "drops.json"), json.dumps({**state, "events": events, "pending": rest}))
     finally:
         lock.close()
 
@@ -4079,7 +4121,7 @@ def unheard_view(d):
     last = events[-1]
     # Someone it serves, dropped since its last start: the gate it runs has
     # not got them yet, and gets them at its next restart.
-    try: started = (d / "launch.json").stat().st_mtime
+    try: started = (stf(d, "launch.json")).stat().st_mtime
     except OSError: started = 0
     waiting = len({e["author"] for e in events if e.get("served") and not e.get("dm") and (e.get("at") or 0) >= started})
     return {"count": len(events), "lastAt": int(last.get("at") or 0), "lastServed": bool(last.get("served")), "waiting": waiting}
@@ -4214,7 +4256,7 @@ def alerts_of(s):
 
 
 def alerts_state(d):
-    state = read_json(d / "alerts.json", {})
+    state = read_json(stf(d, "alerts.json"), {})
     return state if isinstance(state, dict) else {}
 
 
@@ -4379,7 +4421,7 @@ def relay_alerts(d, now=None):
     s = read_settings(d)
     alerts = alerts_of(s)
     if not alerts or not s.get("auth"): return {"skipped": "no alerts setting"}
-    lock = open(d / "alerts.lock", "a")
+    lock = open(stf(d, "alerts.lock"), "a")
     try:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return {"skipped": "a pass is running"}
@@ -4387,7 +4429,7 @@ def relay_alerts(d, now=None):
         incidents = {k: v for k, v in (state.get("incidents") or {}).items()
                      if isinstance(v, dict) and now - (v.get("at") or 0) < ALERTS_KEEP}
         state = {"at": now, "incidents": incidents}
-        write_private(d / "alerts.json", json.dumps(state))  # the pass is counted from its start
+        write_private(stf(d, "alerts.json"), json.dumps(state))  # the pass is counted from its start
         token = gce_token()
         if not token:
             log_line("alerts", f"{d.name[:8]}: no token from the metadata server")
@@ -4422,7 +4464,7 @@ def relay_alerts(d, now=None):
             if kind == "open" and event: entry["event"] = event
             if incident and epoch_of(incident.get("started_at")): entry["startedAt"] = epoch_of(incident.get("started_at"))
             incidents[key] = entry
-            write_private(d / "alerts.json", json.dumps(state))  # noted before the ack: an ack that fails never posts twice
+            write_private(stf(d, "alerts.json"), json.dumps(state))  # noted before the ack: an ack that fails never posts twice
             acks.append(item["ackId"]); posted += 1
         acked = ack_alerts(token, alerts["subscription"], acks)
         if not acked: log_line("alerts", f"{d.name[:8]}: acknowledge of {len(acks)} failed; they come round again")
@@ -5053,7 +5095,7 @@ def choice(harness, settings, models=False, allow_legacy_alias=True):
     return out
 
 
-def launch(harness, picked, pays="subscription", compact_at=None):
+def launch(harness, picked, pays="subscription", compact_at=None, home_override=None):
     """(env, agent args) that make this harness run the picked model and effort
     on the way it pays (the sign-in itself is added by start), and compact at
     `compact_at` tokens where that is an environment matter."""
@@ -5076,7 +5118,7 @@ def launch(harness, picked, pays="subscription", compact_at=None):
         parts = args.split(",")
         args = ",".join(parts[:1] + extra + parts[1:])  # grok agent <options> stdio
     elif harness == "antigravity":
-        args = agy_args(slot_home(slot_of(harness, pays)))
+        args = agy_args(home_override or slot_home(slot_of(harness, pays)))
         if model: env["BUZZ_ACP_MODEL"] = f"{model}-{effort}" if effort else model
     elif harness == "qwen":
         # Always named: with either auth type Qwen Code has no model of its own.
@@ -5229,10 +5271,14 @@ def _start(d):
         picked = choice(harness, s)
     if picked.get("problem"): fail(picked["problem"])
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
-    model_env, args = launch(harness, picked, pays, compact_at)
+    iso_slot = None
+    if agent_is_isolated(d) and harness in ("claude", "codex", "grok", "qwen", "antigravity"):
+        iso_slot = prepare_isolated_slot_home(d, harness, pays)
+        _apply_isolated_slot_env(env, harness, iso_slot)
+    model_env, args = launch(harness, picked, pays, compact_at, home_override=iso_slot)
     replay = replay_floor(d)  # before stop: whether the last run is up, and its log as it ended
     stop(d)
-    (d / "launch.json").unlink(missing_ok=True)
+    (stf(d, "launch.json")).unlink(missing_ok=True)
     work_dir = agent_work_dir(d)
     work_dir.mkdir(parents=True, exist_ok=True)
     model_env.update(compact_levers(harness, picked.get("model"), compact_at, work_dir))
@@ -5240,11 +5286,11 @@ def _start(d):
     env.update(runner_env())  # so the agent's own agentctl calls reach this root
     env.update(TURN_LOG)    # buzz-acp's turn lines, which a self-change waits for
     env.update({
-        "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
+        "BUZZ_PRIVATE_KEY": (stf(d, "key")).read_text().strip(),
         # The harness speaks WebSocket to the relay; the CLI below uses HTTPS.
         # A community that requires sign-in is reached through the agent's
         # gate (see "the sign-in gate"), started fresh with each start.
-        "BUZZ_RELAY_URL": "ws://127.0.0.1:%d" % ensure_gate(d, fresh=True) if (d / "fi-grant.json").exists()
+        "BUZZ_RELAY_URL": "ws://127.0.0.1:%d" % ensure_gate(d, fresh=True) if (stf(d, "fi-grant.json")).exists()
                           else "wss://" + s["community"].split("://", 1)[1],
         "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
         "BUZZ_ACP_AGENT_COMMAND": command,
@@ -5325,22 +5371,22 @@ def _start(d):
         env["BUZZ_ACP_SYSTEM_PROMPT_FILE"] = str(d / "instructions.md")
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
-    write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
+    write_private(stf(d, "launch.json"), json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
                                                  "legacyHeartbeat": uses_legacy_heartbeat(s),
                                                  "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
                                                  **({"askerProof": "private-turn" if private_mode else asker_mode} if (private_mode or asker_mode) else {}),
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
-    cap_log(d / "agent.log", AGENT_LOG_CAP)
+    cap_log(stf(d, "agent.log"), AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
     # agent.log (see "an agent changing itself"). The filter for the previous
     # start is ended first, so no two write the same lines.
     stop_sieve(d)
-    cap_log(d / "agent.raw.log", AGENT_LOG_CAP)
-    raw = open(d / "agent.raw.log", "ab")
-    try: os.chmod(d / "agent.raw.log", 0o600)
+    cap_log(stf(d, "agent.raw.log"), AGENT_LOG_CAP)
+    raw = open(stf(d, "agent.raw.log"), "ab")
+    try: os.chmod(stf(d, "agent.raw.log"), 0o600)
     except OSError: pass
     start_at = raw.tell()
-    if os_isolation_enabled():
+    if agent_is_isolated(d):
         os_user = agent_os_user(d.name)
         home_dir = agent_home_dir(d)
         env["HOME"] = str(home_dir)
@@ -5361,11 +5407,11 @@ def _start(d):
             cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=raw, stderr=raw,
             start_new_session=True)
     raw.close()
-    (d / "pid").write_text(str(proc.pid))
-    sieve = subprocess.Popen([PYTHON, str(SELF), "log-filter", str(d / "agent.raw.log"), str(d / "agent.log"), str(proc.pid), str(start_at)],
+    (stf(d, "pid")).write_text(str(proc.pid))
+    sieve = subprocess.Popen([PYTHON, str(SELF), "log-filter", str(stf(d, "agent.raw.log")), str(stf(d, "agent.log")), str(proc.pid), str(start_at)],
                              env={**base_env(), **root_env()}, cwd=str(d), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-    write_private(d / "sieve.json", json.dumps({"pid": sieve.pid}))
+    write_private(stf(d, "sieve.json"), json.dumps({"pid": sieve.pid}))
     time.sleep(START_GRACE)
     if proc.poll() is not None:
         time.sleep(0.5)  # what buzz-acp said on its way out, through the filter
@@ -5503,11 +5549,11 @@ def sieve_log(raw, log, pid, start):
 
 def stop_sieve(d):
     """Ends the log filter following this agent's raw log, if one is."""
-    pid = (read_json(d / "sieve.json", {}) or {}).get("pid")
+    pid = (read_json(stf(d, "sieve.json"), {}) or {}).get("pid")
     if pid and "log-filter" in process_command(pid):
         try: os.kill(pid, signal.SIGTERM)
         except OSError: pass
-    (d / "sieve.json").unlink(missing_ok=True)
+    (stf(d, "sieve.json")).unlink(missing_ok=True)
 APPLY_MARK = "applying.json"
 
 
@@ -5545,12 +5591,12 @@ def inside_any_agent():
 
 def applying(d):
     """Whether a self-change is waiting to be applied to this agent."""
-    mark = read_json(d / APPLY_MARK, {}) or {}
+    mark = read_json(stf(d, APPLY_MARK), {}) or {}
     return bool(mark) and time.time() - (mark.get("at") or 0) < APPLY_WAIT + 60
 
 
 def log_size(d):
-    try: return (d / "agent.log").stat().st_size
+    try: return (stf(d, "agent.log")).stat().st_size
     except OSError: return 0
 
 
@@ -5559,7 +5605,7 @@ def defer_apply(d, audience=False):
     the agent's turn. The settings are already saved; the log's size now is
     where the waiter starts looking for the turn's end. A changed audience
     (`audience`) waits only for nothing to be in flight."""
-    write_private(d / APPLY_MARK, json.dumps({"at": time.time(), "pid": running(d), "logAt": None if audience else log_size(d)}))
+    write_private(stf(d, APPLY_MARK), json.dumps({"at": time.time(), "pid": running(d), "logAt": None if audience else log_size(d)}))
     spawn_apply(d)
 
 
@@ -5774,12 +5820,12 @@ def cached_health(d, s, now=None):
     now = time.time() if now is None else now
     key = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
     fresh = HEALTH_FRESH + int(hashlib.sha256(d.name.encode()).hexdigest()[:4], 16) % 30
-    kept = read_json(d / "health.json")
+    kept = read_json(stf(d, "health.json"))
     if isinstance(kept, dict) and kept.get("compactAt") == key and isinstance(kept.get("at"), (int, float)) \
             and 0 <= now - kept["at"] < fresh:
         return kept.get("health")
     health = health_of(d, s, now)
-    try: write_private(d / "health.json", json.dumps({"at": now, "compactAt": key, "health": health}))
+    try: write_private(stf(d, "health.json"), json.dumps({"at": now, "compactAt": key, "health": health}))
     except OSError: pass
     return health
 
@@ -5810,7 +5856,7 @@ def turn_ended(d, since):
     past `since`. An audience change (`since` None) waits for nothing in flight
     only: the last turn may well have closed before the waiter began."""
     if since is not None:
-        path = d / "agent.log"
+        path = stf(d, "agent.log")
         try:
             size = path.stat().st_size
             with open(path, "rb") as f:
@@ -5837,11 +5883,11 @@ def log_quiet(d, seconds, limit=30):
 def apply_later(d):
     """Runs detached, outside the agent's process group: waits for the turn
     to end, then restarts the agent on its saved settings. One per agent."""
-    lock = open(d / "apply.lock", "a")
+    lock = open(stf(d, "apply.lock"), "a")
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: return
     try:
-        mark = read_json(d / APPLY_MARK, {}) or {}
+        mark = read_json(stf(d, APPLY_MARK), {}) or {}
         pid, since = running(d), mark.get("logAt", 0)
         if pid:
             # Nothing in flight, then a quiet log so the reply goes out, then
@@ -5857,12 +5903,12 @@ def apply_later(d):
                 time.sleep(0.5)
             if running(d) == pid and not ready:
                 log_line("supervisor", f"apply {d.name[:8]}: its turns did not end in {APPLY_WAIT} s; stopping it")
-        (d / "restarts.json").unlink(missing_ok=True)
+        (stf(d, "restarts.json")).unlink(missing_ok=True)
         if read_settings(d).get("auth"):
             try: log_line("supervisor", f"applied {d.name[:8]} after its turn: pid {start(d)}")
             except Exception as e: log_line("supervisor", f"apply {d.name[:8]} failed: {str(e)[:200]}")
     finally:
-        (d / APPLY_MARK).unlink(missing_ok=True)
+        (stf(d, APPLY_MARK)).unlink(missing_ok=True)
         lock.close()
 
 
@@ -5929,8 +5975,8 @@ def replay_floor(d, now=None):
     start from now. Called before the last run is stopped."""
     now = now or time.time()
     if running(d): base = now
-    elif (d / "pid").exists():
-        try: base = (d / "agent.raw.log").stat().st_mtime
+    elif (stf(d, "pid")).exists():
+        try: base = (stf(d, "agent.raw.log")).stat().st_mtime
         except OSError: return None
     else: return None
     cut = cut_off_events(d)
@@ -6179,7 +6225,7 @@ def restarts(d):
     """The supervisor's restarts of this agent in a row (agents/<pubkey>/restarts.json):
     count, delay, at (last restart), next (earliest next try). It lives on disk,
     so a crash loop keeps backing off across supervisors and reboots."""
-    return read_json(d / "restarts.json", {}) or {}
+    return read_json(stf(d, "restarts.json"), {}) or {}
 
 
 def keeps_stopping(d):
@@ -6194,7 +6240,7 @@ def recheck_launch(d, s):
     does not fail every turn unseen (status says why, and start refuses it
     until the choice is changed). Also migrates already-running agents cleanly
     off legacy interval heartbeats once zero-token schedule wake is active."""
-    launched = read_json(d / "launch.json")
+    launched = read_json(stf(d, "launch.json"))
     if not isinstance(launched, dict): return
     want_legacy = uses_legacy_heartbeat(s)
     have_legacy = launched.get("legacyHeartbeat")
@@ -6218,7 +6264,7 @@ def recheck_launch(d, s):
     if models is None: return
     picked = choice(harness, s, models)
     if not picked.get("problem") and (picked.get("model"), picked.get("effort")) == (launched.get("model"), launched.get("effort")):
-        write_private(d / "launch.json", json.dumps({**launched, "checked": True}))
+        write_private(stf(d, "launch.json"), json.dumps({**launched, "checked": True}))
         return
     if picked.get("problem"):
         with agent_lock(d): stop(d)
@@ -6240,10 +6286,12 @@ def supervise_pass(now=None):
     that has stayed up 5 minutes since its last restart starts over at 5 s."""
     reap()
     now = now or time.time()
+    if os_isolation_enabled():
+        sync_isolated_codex_seats(now=now)
     for owner in headsup_due(now): spawn_headsup(owner, now)
     for d in agent_dirs():
-        cap_log(d / "agent.log", AGENT_LOG_CAP)
-        cap_log(d / "agent.raw.log", AGENT_LOG_CAP)
+        cap_log(stf(d, "agent.log"), AGENT_LOG_CAP)
+        cap_log(stf(d, "agent.raw.log"), AGENT_LOG_CAP)
         s = read_settings(d)
         if not s.get("auth"): continue
         # What its gate dropped: asked about, and answered, out of band.
@@ -6269,7 +6317,7 @@ def supervise_pass(now=None):
         as_agent(d, s)
         r = restarts(d)
         if running(d):
-            if r and now - r.get("at", now) > HEALTHY_AFTER: (d / "restarts.json").unlink(missing_ok=True)
+            if r and now - r.get("at", now) > HEALTHY_AFTER: (stf(d, "restarts.json")).unlink(missing_ok=True)
             recheck_launch(d, s)
             # Its name and picture again, when they did not go out, out of band.
             if profile_pending(d) and now - PROFILE_SPAWNED.get(d.name, 0) >= PROFILE_RETRY:
@@ -6295,7 +6343,7 @@ def supervise_pass(now=None):
         except Exception as e:  # Fail, or anything unexpected: back off all the same
             log_line("supervisor", f"start {d.name[:8]} failed: {str(e)[:200]}")
         if d.exists():
-            write_private(d / "restarts.json", json.dumps({"count": r.get("count", 0) + 1, "delay": delay, "at": now, "next": now + delay}))
+            write_private(stf(d, "restarts.json"), json.dumps({"count": r.get("count", 0) + 1, "delay": delay, "at": now, "next": now + delay}))
 
 
 # ---------------------------------------------------------------- sign-in
@@ -6972,7 +7020,7 @@ def logout(harness, pays="subscription"):
 
 def buzz(d, *args, timeout=30):
     s = read_settings(d)
-    env = dict(base_env(), BUZZ_PRIVATE_KEY=(d / "key").read_text().strip(),
+    env = dict(base_env(), BUZZ_PRIVATE_KEY=(stf(d, "key")).read_text().strip(),
                BUZZ_RELAY_URL=relay_url(d, s, "https"), BUZZ_AUTH_TAG=json.dumps(s["auth"]))
     return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=timeout)
 
@@ -7005,7 +7053,7 @@ def definition_view(d, s):
     while it is stopped or still runs an earlier one)."""
     saved = s.get("definition")
     if not isinstance(saved, dict): return None
-    ran = ((read_json(d / "launch.json") if running(d) else None) or {}).get("definition") or {}
+    ran = ((read_json(stf(d, "launch.json")) if running(d) else None) or {}).get("definition") or {}
     applied = ran.get("revision") if ran.get("id") == saved.get("id") else None
     # profilePending: its name and picture have not reached its community yet
     # (the supervisor sends them again), so what people see may lag the revision.
@@ -7025,7 +7073,7 @@ def publish_profile(d):
         ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-300:]
     except (OSError, subprocess.TimeoutExpired, Fail) as e:
         ok, detail = False, str(e)[-300:]
-    if d.exists(): write_private(d / "profile.json", json.dumps({"ok": ok, "at": int(time.time())}))
+    if d.exists(): write_private(stf(d, "profile.json"), json.dumps({"ok": ok, "at": int(time.time())}))
     return ok, detail
 
 
@@ -7034,7 +7082,7 @@ PROFILE_RETRY = 300  # seconds between the supervisor's tries at a profile that 
 
 def profile_pending(d):
     """True when the agent's last profile publish failed."""
-    return (read_json(d / "profile.json", {}) or {}).get("ok") is False
+    return (read_json(stf(d, "profile.json"), {}) or {}).get("ok") is False
 
 
 def spawn_profile(d):
@@ -7382,7 +7430,7 @@ def model_fields(s, cache=None, d=None):
     picked = choice(harness, s, cache[slot])
     unchecked = f"The machine has not yet checked that {LABEL[harness]} offers this model on its sign-in."
     if d is not None and running(d):
-        launched = read_json(d / "launch.json")
+        launched = read_json(stf(d, "launch.json"))
         if not isinstance(launched, dict):
             return {"model": None, "effort": None, **chosen, "modelChecked": False,
                     "modelNote": f"Started before agents had a model here; it runs {LABEL[harness]}'s own default until it restarts."}
@@ -7545,8 +7593,14 @@ def handle(req):
         while not 0 < int(secret, 16) < N: secret = secrets.token_hex(32)
         pubkey = pubkey_of(secret)
         d = AGENTS / pubkey
-        d.mkdir(mode=0o700)
-        fd = os.open(d / "key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if os_isolation_enabled():
+            helper_exec("setup", pubkey)
+            sd = agent_state_dir(d)
+            sd.mkdir(mode=0o700, exist_ok=True)
+        else:
+            d.mkdir(mode=0o700)
+            sd = d
+        fd = os.open(sd / "key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.write(fd, secret.encode()); os.close(fd)
         write_settings(d, {
             "name": name, "picture": req.get("picture"), "requestId": req.get("requestId"),
@@ -7560,7 +7614,7 @@ def handle(req):
             **({"assignedBy": assigned_by} if assigned_by else {}),
             "createdAt": int(time.time()), "createdBy": CALLER,
         })
-        return {"ok": True, "pubkey": pubkey}
+        return {"ok": True, "pubkey": pubkey, **({"osUser": agent_os_user(pubkey)} if os_isolation_enabled() else {})}
 
     if op == "identity":
         # Which owner key each agent attests, so the owner can be linked to a
@@ -7586,7 +7640,8 @@ def handle(req):
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
                          "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
-                         "health": cached_health(d, s), "seat": {"owner": effective_account(s), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
+                         "health": cached_health(d, s), "seat": {"owner": effective_account(s), "slot": slot_of(s.get("harness") or "claude", pays_of(s))},
+                         **({"osUser": agent_os_user(d.name), "isolated": True} if agent_is_isolated(d) else {})})
         rows += platform_rows("list")
         share_seats(rows)
         return {"ok": True, "agents": rows, "release": release_view()}
@@ -7597,11 +7652,15 @@ def handle(req):
     me = CALLER is None and op in SELF_APPLY and d.exists() and inside_agent(d)
     later = {"applies": "after this turn"} if me else {}
     # Asked for in person: the supervisor's backoff starts over.
-    if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
+    if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (stf(d, "restarts.json")).unlink(missing_ok=True)
     if op == "remove":
         if d.exists():
+            isolated = agent_is_isolated(d)
             with agent_lock(d): stop(d)
-            shutil.rmtree(d)
+            if isolated:
+                helper_exec("remove", d.name)
+            if d.exists():
+                shutil.rmtree(d)
         drop_persistence()
         return {"ok": True}
     if not d.exists(): fail("no such agent on this machine")
@@ -7825,7 +7884,7 @@ def handle(req):
                 if scope: s["scheduleScope"] = scope
                 else: s.pop("scheduleScope", None)
             if "respondTo" in req or "businessId" in req:
-                if (audience, business) != (respond_to(s), s.get("businessId")): (d / "audience.json").unlink(missing_ok=True)
+                if (audience, business) != (respond_to(s), s.get("businessId")): (stf(d, "audience.json")).unlink(missing_ok=True)
                 s["respondTo"] = audience
                 if business: s["businessId"] = business
                 else: s.pop("businessId", None)
@@ -7852,7 +7911,7 @@ def handle(req):
             expires, restarted = enroll_locked(d, session)
             renews = keep_session(owner, session, req.get("sessionExpiresAt"))
             if s.get("auth") and not running(d) and restarts(d).get("signin"):
-                (d / "restarts.json").unlink(missing_ok=True)
+                (stf(d, "restarts.json")).unlink(missing_ok=True)
                 try: started = {"pid": _start(d)}
                 except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
         if started:
@@ -7872,11 +7931,11 @@ def handle(req):
                         if not other_s.get("auth") or owner_of(other_s) != owner: continue
                         waiting = bool(restarts(other).get("signin"))
                         rejected = bool(grant_rejected(other))
-                        missing = not (other / "fi-grant.json").exists() and requires_signin(other_s.get("community") or "") is True
+                        missing = not (stf(other, "fi-grant.json")).exists() and requires_signin(other_s.get("community") or "") is True
                         if not (waiting or rejected or missing): continue
                         enroll_locked(other, session)
                         if not running(other):
-                            (other / "restarts.json").unlink(missing_ok=True)
+                            (stf(other, "restarts.json")).unlink(missing_ok=True)
                             _start(other)
                     reconnected.append(other.name)
                     log_line("supervisor", f"reconnected sibling {other.name[:8]} after owner {owner[:8]} signed in")
@@ -9172,6 +9231,874 @@ def _parse_move_root_argv(args):
     return unmove_root(journal_path) if undo else move_root(target_root, target_runtime, browser_src)
 
 
+# ---------------------------------------------------------------- K6 PR 2: Phase A credentials, Codex refresh, isolate / unisolate
+
+ISOLATE_SLOT_NAMES = frozenset({
+    "claude", "claude-key",
+    "codex", "codex-key",
+    "grok", "grok-key",
+    "qwen", "qwen-key",
+    "antigravity", "antigravity-key",
+})
+CODEX_REFRESH_MARGIN = 900      # refresh master Codex access token 15 min before exp
+CODEX_SYNC_INTERVAL = 300       # supervisor checks isolated Codex seats every 5 min
+CODEX_SYNC_LAST = 0.0
+OLD_PATH_SCAN_MAX_BYTES = 2 * 1024 * 1024
+OLD_PATH_SCAN_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
+
+
+def _project_slug(path_str):
+    """Path slug used by Claude Code and Qwen Code under `projects/<slug>/`."""
+    return re.sub(r"[^A-Za-z0-9-]", "-", str(path_str))
+
+
+def _safe_open_dir_nofollow(base_dir, rel_parts=(), create=False, mode=0o700):
+    """Open `base_dir/rel_parts...` rejecting any symlink along the way.
+    Caller must close the returned fd."""
+    import errno as _errno
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dfd = os.open(str(base_dir), flags)
+    except OSError as exc:
+        fail(f"cannot open directory safely ({base_dir}): {exc}")
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+                fail(f"invalid relative path component: {part!r}")
+            if create:
+                try:
+                    os.mkdir(part, mode, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+            try:
+                nxt = os.open(part, flags, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (_errno.ELOOP, _errno.ENOTDIR):
+                    fail(f"refused symlink or non-directory inside agent home: {part!r}")
+                fail(f"cannot open {part!r} inside agent home: {exc}")
+            os.close(dfd)
+            dfd = nxt
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _safe_write_bytes_nofollow(base_dir, rel_parts, filename, data, mode=0o600):
+    """Write `data` to `base_dir/rel_parts/filename` without ever following a
+    symlink in any directory component or at the target path."""
+    import errno as _errno
+    if not filename or filename in (".", "..") or "/" in filename or "\\" in filename or "\x00" in filename:
+        fail(f"invalid filename inside agent home: {filename!r}")
+    dfd = _safe_open_dir_nofollow(base_dir, rel_parts, create=True, mode=0o700)
+    tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    wfd = -1
+    try:
+        # Refuse if target exists and is a symlink or directory.
+        try:
+            st = os.lstat(filename, dir_fd=dfd)
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                fail(f"refused symlink or directory at credential/file target: {filename!r}")
+        except FileNotFoundError:
+            pass
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        wfd = os.open(tmp_name, wflags, mode, dir_fd=dfd)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(wfd, view[written:])
+            if n <= 0:
+                fail(f"short write for {filename!r}")
+            written += n
+        os.fchmod(wfd, mode)
+        os.close(wfd)
+        wfd = -1
+        os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        if wfd >= 0:
+            try: os.close(wfd)
+            except OSError: pass
+        try: os.unlink(tmp_name, dir_fd=dfd)
+        except OSError: pass
+        raise
+    finally:
+        os.close(dfd)
+
+
+def _safe_copy_tree_nofollow(src_dir, dst_base, dst_rel_parts, skip_names=(), overwrite=True):
+    """Copy a directory tree from control-owned `src_dir` into
+    `dst_base/dst_rel_parts` without following symlinks in either source or
+    destination. Returns count of files copied."""
+    src = Path(src_dir)
+    if not src.is_dir() or src.is_symlink():
+        return 0
+    copied = 0
+    skip = set(skip_names)
+    def _walk(cur_src, rel_parts):
+        nonlocal copied
+        dfd = _safe_open_dir_nofollow(dst_base, rel_parts, create=True, mode=0o700)
+        os.close(dfd)
+        for entry in sorted(cur_src.iterdir()):
+            if entry.name in skip:
+                continue
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                _walk(entry, [*rel_parts, entry.name])
+            elif stat.S_ISREG(st.st_mode):
+                if not overwrite:
+                    pfd = _safe_open_dir_nofollow(dst_base, rel_parts, create=True, mode=0o700)
+                    try:
+                        os.lstat(entry.name, dir_fd=pfd)
+                        exists = True
+                    except FileNotFoundError:
+                        exists = False
+                    finally:
+                        os.close(pfd)
+                    if exists:
+                        continue
+                data = entry.read_bytes()
+                mode = (st.st_mode & 0o700) or 0o600
+                _safe_write_bytes_nofollow(dst_base, rel_parts, entry.name, data, mode=mode)
+                copied += 1
+    _walk(src, list(dst_rel_parts))
+    return copied
+
+
+def _copy_sqlite_safe(src_db, dst_base, dst_rel_parts, dst_name):
+    """Safely snapshot a SQLite DB (handling live WAL/SHM) via sqlite3.backup
+    and write it link-safely into `dst_base/dst_rel_parts/dst_name`."""
+    import sqlite3
+    src = Path(src_db)
+    if not src.is_file() or src.is_symlink():
+        return False
+    tmp_snap = private_dir(RUN) / f".sqlite-snap-{os.getpid()}-{secrets.token_hex(4)}.db"
+    src_conn = dst_conn = None
+    try:
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        dst_conn = sqlite3.connect(str(tmp_snap))
+        src_conn.backup(dst_conn)
+        dst_conn.close(); dst_conn = None
+        src_conn.close(); src_conn = None
+        data = tmp_snap.read_bytes()
+        _safe_write_bytes_nofollow(dst_base, dst_rel_parts, dst_name, data, mode=0o600)
+        return True
+    finally:
+        for conn in (dst_conn, src_conn):
+            if conn is not None:
+                try: conn.close()
+                except Exception: pass
+        tmp_snap.unlink(missing_ok=True)
+
+
+def _strip_refresh_tokens(harness, raw_bytes):
+    """Return credential JSON with single-use / self-refreshing refresh tokens
+    removed so isolated agents never race each other or burn a shared refresh
+    token. Only the control user holds and rotates refresh tokens."""
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return raw_bytes
+    if not isinstance(data, dict):
+        return raw_bytes
+    cleaned = json.loads(json.dumps(data))
+    for key in ("refresh_token", "refreshToken"):
+        cleaned.pop(key, None)
+    for nested in ("tokens", "token", "oauth", "credentials"):
+        sub = cleaned.get(nested)
+        if isinstance(sub, dict):
+            for key in ("refresh_token", "refreshToken"):
+                sub.pop(key, None)
+    return (json.dumps(cleaned, indent=2) + "\n").encode("utf-8")
+
+
+def _jwt_exp(token_str):
+    """Decode a JWT's `exp` claim locally for refresh scheduling, or None."""
+    if not isinstance(token_str, str) or token_str.count(".") < 2:
+        return None
+    try:
+        payload_b64 = token_str.split(".")[1]
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+        exp = payload.get("exp")
+        return int(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
+    except Exception:
+        return None
+
+
+def codex_token_needs_refresh(auth_path, margin_sec=CODEX_REFRESH_MARGIN, now=None):
+    """True when Codex's master access_token JWT expires within `margin_sec`."""
+    try:
+        data = json.loads(Path(auth_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else data
+    access = tokens.get("access_token")
+    refresh = tokens.get("refresh_token")
+    if not isinstance(refresh, str) or not refresh.strip():
+        return False
+    exp = _jwt_exp(access)
+    if exp is None:
+        return False
+    now = time.time() if now is None else now
+    return exp - now <= margin_sec
+
+
+def refresh_codex_master(force=False, margin_sec=CODEX_REFRESH_MARGIN):
+    """Control-only Codex token refresh, serialized per account so two agents
+    or checks never burn a single-use refresh token concurrently."""
+    auth_path = HOMES / "codex" / CRED_FILE
+    if not auth_path.is_file():
+        return False
+    with file_lock(private_dir(CRED_RUN) / "codex-refresh.lock"):
+        if not force and not codex_token_needs_refresh(auth_path, margin_sec=margin_sec):
+            return False
+        identity, _ = call_codex_account(read_quota=False, refresh_token=True)
+        return identity is not None
+
+
+def _apply_isolated_slot_env(env, harness, iso_slot):
+    """Point the harness's home environment variable at the agent's isolated
+    Phase A home inside its locked room."""
+    if harness == "claude":
+        env[KEYS["claude"]["home_env"]] = str(iso_slot)
+    elif harness in DEVICE:
+        env[DEVICE[harness]["home_env"]] = str(iso_slot)
+    elif harness == "qwen":
+        env["QWEN_HOME"] = str(iso_slot)
+
+
+def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
+    """Seed an isolated agent's Phase A harness home (`d/home/<slot>`)
+    link-safely (`O_NOFOLLOW`), copying only this agent's seat config/note and
+    credential file (with single-use refresh tokens stripped for Codex, Grok,
+    and Qwen so only the control user ever refreshes)."""
+    slot = slot_of(harness, pays)
+    home_dir = agent_home_dir(d)
+    master = slot_home(slot)
+    dfd = _safe_open_dir_nofollow(home_dir, [slot], create=True, mode=0o700)
+    os.close(dfd)
+
+    note_name = NOTE_FILE.get(harness)
+    if master and note_name and (master / note_name).is_file():
+        _safe_write_bytes_nofollow(home_dir, [slot], note_name, (master / note_name).read_bytes(), mode=0o600)
+
+    if harness == "claude":
+        if master and (master / "settings.json").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot], "settings.json", (master / "settings.json").read_bytes(), mode=0o600)
+    elif harness == "codex":
+        if slot == "codex" and master and (master / CRED_FILE).is_file():
+            if codex_token_needs_refresh(master / CRED_FILE):
+                refresh_codex_master()
+        if master and (master / "config.toml").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
+        if master and (master / CRED_FILE).is_file():
+            raw = (master / CRED_FILE).read_bytes()
+            payload = _strip_refresh_tokens("codex", raw) if slot == "codex" else raw
+            _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, payload, mode=0o600)
+    elif harness == "grok":
+        if master and (master / "config.toml").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
+        if master and (master / CRED_FILE).is_file():
+            raw = (master / CRED_FILE).read_bytes()
+            payload = _strip_refresh_tokens("grok", raw) if slot == "grok" else raw
+            _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, payload, mode=0o600)
+    elif harness == "qwen":
+        if master and (master / "settings.json").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot], "settings.json", (master / "settings.json").read_bytes(), mode=0o600)
+        cred_name = MEMBER["qwen"]["cred"]
+        if slot == "qwen" and master and (master / cred_name).is_file():
+            payload = _strip_refresh_tokens("qwen", (master / cred_name).read_bytes())
+            _safe_write_bytes_nofollow(home_dir, [slot], cred_name, payload, mode=0o600)
+    elif harness == "antigravity":
+        if master and (master / "settings.json").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot], "settings.json", (master / "settings.json").read_bytes(), mode=0o600)
+        if master and (master / "antigravity-cli" / "settings.json").is_file():
+            _safe_write_bytes_nofollow(home_dir, [slot, "antigravity-cli"], "settings.json",
+                                       (master / "antigravity-cli" / "settings.json").read_bytes(), mode=0o600)
+        if slot == "antigravity" and master:
+            cred_src = master.joinpath(*AGY["cred"])
+            if cred_src.is_file():
+                _safe_write_bytes_nofollow(home_dir, [slot, *AGY["cred"][:-1]], AGY["cred"][-1], cred_src.read_bytes(), mode=0o600)
+            for rel in AGY.get("with_cred") or ():
+                src_p = master.joinpath(*rel)
+                if src_p.is_file():
+                    _safe_write_bytes_nofollow(home_dir, [slot, *rel[:-1]], rel[-1], src_p.read_bytes(), mode=0o600)
+
+    if chown_now and agent_is_isolated(d):
+        helper_exec("chown", d.name, slot)
+    return home_dir / slot
+
+
+def sync_isolated_codex_seats(now=None, force=False):
+    """For every account with isolated Codex subscription agents: refresh the
+    master token once as control user when due (or forced), then fan out fresh
+    stripped `auth.json` copies (no `refresh_token`) to every agent sharing
+    that seat. Returns `{account: [pubkeys synced]}`."""
+    global CODEX_SYNC_LAST
+    now = time.time() if now is None else now
+    if not force and now - CODEX_SYNC_LAST < CODEX_SYNC_INTERVAL:
+        return {}
+    CODEX_SYNC_LAST = now
+    by_account = {}
+    for d in agent_dirs():
+        if not agent_is_isolated(d):
+            continue
+        s = read_settings(d)
+        if (s.get("harness") or "claude") != "codex" or pays_of(s) != "subscription":
+            continue
+        acct = effective_account(s)
+        if acct:
+            by_account.setdefault(acct, []).append(d)
+    synced = {}
+    prev_account = ACCOUNT
+    try:
+        for acct, dirs in by_account.items():
+            use_account(acct)
+            master_auth = HOMES / "codex" / CRED_FILE
+            if not master_auth.is_file():
+                continue
+            refreshed = refresh_codex_master(force=force)
+            stripped = _strip_refresh_tokens("codex", master_auth.read_bytes())
+            want_hash = hashlib.sha256(stripped).hexdigest()
+            updated = []
+            for d in dirs:
+                agent_auth = agent_home_dir(d) / "codex" / CRED_FILE
+                cur_hash = None
+                try:
+                    if agent_auth.is_file() and not agent_auth.is_symlink():
+                        cur_hash = hashlib.sha256(agent_auth.read_bytes()).hexdigest()
+                except OSError:
+                    pass
+                if refreshed or force or cur_hash != want_hash:
+                    _safe_write_bytes_nofollow(agent_home_dir(d), ["codex"], CRED_FILE, stripped, mode=0o600)
+                    helper_exec("chown", d.name, "codex")
+                    updated.append(d.name)
+            if updated:
+                synced[acct] = updated
+    finally:
+        use_account(prev_account)
+    return synced
+
+
+def _scan_old_path_refs(base_dir, scan_entries, needles):
+    """Return sorted relative paths of text files under `base_dir/<entry>` that
+    contain any needle (e.g. `workforce/agents`). Never returns file contents."""
+    matches = []
+    encoded = [n.encode("utf-8") for n in needles if n]
+    if not encoded:
+        return matches
+    for name in sorted(scan_entries):
+        root = base_dir / name
+        if not root.exists() or root.is_symlink():
+            continue
+        if root.is_file():
+            candidates = [root]
+        else:
+            candidates = []
+            for cur, dirs, files in os.walk(root, followlinks=False):
+                dirs[:] = [dn for dn in sorted(dirs) if dn not in OLD_PATH_SCAN_SKIP_DIRS and not (Path(cur) / dn).is_symlink()]
+                for fn in sorted(files):
+                    fp = Path(cur) / fn
+                    if not fp.is_symlink():
+                        candidates.append(fp)
+        for fp in candidates:
+            try:
+                st = os.lstat(fp)
+                if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > OLD_PATH_SCAN_MAX_BYTES:
+                    continue
+                raw = fp.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            if any(needle in raw for needle in encoded):
+                matches.append(str(fp.relative_to(base_dir)))
+    return sorted(set(matches))
+
+
+def _break_hard_links_nofollow(base_dir):
+    """Break any control-user hard links (`st_nlink > 1`) inside `base_dir` by
+    copying each regular file to a fresh unshared inode (`O_NOFOLLOW`) before
+    `b4-agent-run chown` runs. Returns the number of hard links broken."""
+    broken = 0
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+
+    def _walk_fd(dfd):
+        nonlocal broken
+        for name in sorted(os.listdir(dfd)):
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                sub_fd = os.open(name, flags, dir_fd=dfd)
+                try:
+                    _walk_fd(sub_fd)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                rfd = os.open(name, rflags, dir_fd=dfd)
+                try:
+                    chunks = []
+                    while True:
+                        c = os.read(rfd, 65536)
+                        if not c:
+                            break
+                        chunks.append(c)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(rfd)
+                tmp_name = f".hl-{os.getpid()}-{secrets.token_hex(4)}.tmp"
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                wfd = os.open(tmp_name, wflags, st.st_mode & 0o777, dir_fd=dfd)
+                try:
+                    os.write(wfd, data)
+                    os.fchmod(wfd, st.st_mode & 0o777)
+                finally:
+                    os.close(wfd)
+                os.replace(tmp_name, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                broken += 1
+
+    root_fd = os.open(str(base_dir), flags)
+    try:
+        _walk_fd(root_fd)
+    finally:
+        os.close(root_fd)
+    return broken
+
+
+def _grok_session_dir_name(work_path):
+    """Grok stores per-work-path sessions under `~/.grok/sessions/<url-encoded-cwd>/`."""
+    import urllib.parse
+    return urllib.parse.quote(str(work_path), safe="")
+
+
+def _migrate_harness_memory(d, s, old_work, new_work):
+    """Copy per-harness memory into `d/home/<slot>` per Revision 15 without
+    ever copying another agent's conversations. Originals stay in place."""
+    harness = s.get("harness") or "claude"
+    pays = pays_of(s)
+    slot = slot_of(harness, pays)
+    master = HOMES / slot
+    home_dir = agent_home_dir(d)
+    old_slug = _project_slug(old_work)
+    new_slug = _project_slug(new_work)
+    info = {"harness": harness, "slot": slot, "filesCopied": 0, "oldSlug": old_slug, "newSlug": new_slug}
+    if not master.is_dir():
+        return info
+
+    if harness == "claude":
+        src_proj = master / "projects" / old_slug
+        if src_proj.is_dir():
+            info["filesCopied"] = _safe_copy_tree_nofollow(src_proj, home_dir, [slot, "projects", new_slug])
+            info["kind"] = "claude_project"
+    elif harness == "grok":
+        total = 0
+        mem_root = master / "memory-v2"
+        if mem_root.is_dir():
+            if (mem_root / "global").is_dir():
+                total += _safe_copy_tree_nofollow(mem_root / "global", home_dir, [slot, "memory-v2", "global"])
+            ws_root = mem_root / "workspaces"
+            if ws_root.is_dir():
+                for entry in sorted(ws_root.iterdir()):
+                    if not entry.is_dir() or entry.is_symlink():
+                        continue
+                    dst_name = new_slug if entry.name == old_slug else entry.name
+                    total += _safe_copy_tree_nofollow(entry, home_dir, [slot, "memory-v2", "workspaces", dst_name])
+                    if entry.name == old_slug:
+                        info["grokOldWs"] = old_slug
+                        info["grokNewWs"] = new_slug
+        # Copy only THIS agent's own sessions/<url-encoded-cwd>/ folder; never sibling sessions or session_search.sqlite.
+        old_sess = _grok_session_dir_name(old_work)
+        new_sess = _grok_session_dir_name(new_work)
+        src_sess = master / "sessions" / old_sess
+        if src_sess.is_dir() and not src_sess.is_symlink():
+            total += _safe_copy_tree_nofollow(src_sess, home_dir, [slot, "sessions", new_sess])
+            info["grokOldSession"] = old_sess
+            info["grokNewSession"] = new_sess
+        info["filesCopied"] = total
+        info["kind"] = "grok_memory_v2_and_own_sessions"
+    elif harness == "codex":
+        total = 0
+        for db_name in ("memories_1.sqlite", "memories_v2_1.sqlite"):
+            src_db = master / db_name
+            if src_db.is_file() and _copy_sqlite_safe(src_db, home_dir, [slot], db_name):
+                total += 1
+        for mem_dir_name in ("memories", "memories_v2"):
+            src_mem = master / mem_dir_name
+            if src_mem.is_dir() and not src_mem.is_symlink():
+                total += _safe_copy_tree_nofollow(src_mem, home_dir, [slot, mem_dir_name])
+        info["filesCopied"] = total
+        info["kind"] = "codex_memories_sqlite_and_folder"
+    elif harness == "qwen":
+        total = 0
+        if (master / "memories").is_dir():
+            total += _safe_copy_tree_nofollow(master / "memories", home_dir, [slot, "memories"])
+        src_proj = master / "projects" / old_slug
+        if src_proj.is_dir():
+            total += _safe_copy_tree_nofollow(src_proj, home_dir, [slot, "projects", new_slug])
+        info["filesCopied"] = total
+        info["kind"] = "qwen_memories_and_project"
+    elif harness == "antigravity":
+        # Copy Knowledge Items (`knowledge/`, `computer_knowledge/`) and non-conversation config/skills.
+        # Never copy conversations/, brain/, annotations/, conversation_summaries.db.
+        total = 0
+        for keep_dir in ("knowledge", "computer_knowledge", "skills", "mcp"):
+            for base in (master, master / "antigravity-cli"):
+                if (base / keep_dir).is_dir() and not (base / keep_dir).is_symlink():
+                    rel = [slot, *([] if base == master else ["antigravity-cli"]), keep_dir]
+                    total += _safe_copy_tree_nofollow(base / keep_dir, home_dir, rel)
+        for keep_file in ("config.json", "GEMINI.md"):
+            for base in (master, master / "config"):
+                fp = base / keep_file
+                if fp.is_file() and not fp.is_symlink():
+                    rel = [slot, *([] if base == master else ["config"])]
+                    _safe_write_bytes_nofollow(home_dir, rel, keep_file, fp.read_bytes(), mode=0o600)
+                    total += 1
+        info["filesCopied"] = total
+        info["kind"] = "antigravity_knowledge_and_config"
+    return info
+
+
+def _merge_memory_back(d, record):
+    """On `unisolate`, merge new/updated memory files from `d/home/<slot>` back
+    into the shared `accounts/<who>/homes/<slot>` without touching siblings.
+    For Codex SQLite files (which cannot be merged blindly), preserve the
+    agent's copy beside the original and return its path so nothing disappears.
+    Returns `(merged_count, preserved_copies)`."""
+    mem = record.get("memoryMigrated") or {}
+    slot = mem.get("slot")
+    harness = mem.get("harness")
+    if not slot or not harness:
+        return 0, []
+    src_slot = d / "home" / slot
+    dst_master = HOMES / slot
+    if not src_slot.is_dir():
+        return 0, []
+    merged = 0
+    preserved = []
+    old_slug = mem.get("oldSlug")
+    new_slug = mem.get("newSlug")
+
+    def _merge_tree(src_dir, dst_dir):
+        nonlocal merged
+        if not src_dir.is_dir() or src_dir.is_symlink():
+            return
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for cur, dirs, files in os.walk(src_dir, followlinks=False):
+            rel = Path(cur).relative_to(src_dir)
+            out_dir = dst_dir / rel
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for fn in files:
+                sp = Path(cur) / fn
+                if sp.is_symlink() or not sp.is_file():
+                    continue
+                dp = out_dir / fn
+                if not dp.exists() or sp.stat().st_mtime > dp.stat().st_mtime:
+                    dp.write_bytes(sp.read_bytes())
+                    os.chmod(dp, 0o600)
+                    merged += 1
+
+    if harness == "claude" and old_slug and new_slug:
+        _merge_tree(src_slot / "projects" / new_slug, dst_master / "projects" / old_slug)
+    elif harness == "qwen":
+        _merge_tree(src_slot / "memories", dst_master / "memories")
+        if old_slug and new_slug:
+            _merge_tree(src_slot / "projects" / new_slug, dst_master / "projects" / old_slug)
+    elif harness == "grok":
+        _merge_tree(src_slot / "memory-v2" / "global", dst_master / "memory-v2" / "global")
+        ws_src = src_slot / "memory-v2" / "workspaces"
+        if ws_src.is_dir() and not ws_src.is_symlink():
+            for entry in sorted(ws_src.iterdir()):
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                dst_name = mem["grokOldWs"] if (mem.get("grokNewWs") and entry.name == mem["grokNewWs"]) else entry.name
+                _merge_tree(entry, dst_master / "memory-v2" / "workspaces" / dst_name)
+        if mem.get("grokOldSession") and mem.get("grokNewSession"):
+            _merge_tree(src_slot / "sessions" / mem["grokNewSession"], dst_master / "sessions" / mem["grokOldSession"])
+    elif harness == "codex":
+        for mem_dir_name in ("memories", "memories_v2"):
+            _merge_tree(src_slot / mem_dir_name, dst_master / mem_dir_name)
+        tag = d.name[:12]
+        for db_name in ("memories_1.sqlite", "memories_v2_1.sqlite"):
+            src_db = src_slot / db_name
+            if src_db.is_file() and not src_db.is_symlink():
+                stem = db_name[:-7] if db_name.endswith(".sqlite") else db_name
+                keep_name = f"{stem}.agent-{tag}.sqlite"
+                dst_master.mkdir(parents=True, exist_ok=True)
+                if _copy_sqlite_safe(src_db, dst_master, [], keep_name):
+                    preserved.append(str(dst_master / keep_name))
+    elif harness == "antigravity":
+        for keep_dir in ("knowledge", "computer_knowledge"):
+            _merge_tree(src_slot / keep_dir, dst_master / keep_dir)
+            _merge_tree(src_slot / "antigravity-cli" / keep_dir, dst_master / "antigravity-cli" / keep_dir)
+    return merged, preserved
+
+
+def _isolate_journal_path():
+    return private_dir(RUN) / "isolate.json"
+
+
+def _load_isolate_journal():
+    data = read_json(_isolate_journal_path(), None)
+    if isinstance(data, dict) and isinstance(data.get("agents"), dict):
+        return data
+    return {"version": 1, "agents": {}}
+
+
+def _save_isolate_journal(journal):
+    write_private(_isolate_journal_path(), json.dumps(journal, indent=2) + "\n")
+
+
+def isolate_agent(pubkey):
+    """Idempotent, journaled migration of one existing agent into its own
+    locked OS room (`b4a-<12hex>`, `home/`, `state/`)."""
+    if not os_isolation_enabled():
+        fail("osIsolation is not enabled in runner.json; set \"osIsolation\": true before running isolate")
+    d = folder(pubkey)
+    if not d.is_dir():
+        fail(f"no such agent on this machine: {pubkey}")
+    with agent_lock(d):
+        s = read_settings(d)
+        as_agent(d, s)
+        if agent_is_isolated(d) and (d / "state").is_dir():
+            return {"ok": True, "alreadyIsolated": True, "pubkey": pubkey, "osUser": agent_os_user(pubkey)}
+
+        # Identify everything in d: state files, room-root prompts, work/, and custom sibling entries.
+        top_entries = sorted(e.name for e in d.iterdir())
+        custom_entries = [
+            name for name in top_entries
+            if name not in AGENT_STATE_NAMES and name not in ROOM_ROOT_NAMES and name not in ("home", "state", "work")
+        ]
+        scan_targets = [*([ "work" ] if (d / "work").exists() else []), *custom_entries]
+        old_work = d / "work"
+        new_work = d / "home" / "work"
+        old_path_refs = _scan_old_path_refs(d, scan_targets, ["workforce/agents", str(d)])
+
+        was_running = bool(running(d))
+        if was_running:
+            stop(d)
+            stop_sieve(d)
+        else:
+            stop_gate(d)
+
+        journal = _load_isolate_journal()
+        record = {
+            "status": "in_progress",
+            "startedAt": int(time.time()),
+            "pubkey": pubkey,
+            "osUser": agent_os_user(pubkey),
+            "wasRunning": was_running,
+            "movedCustom": [],
+            "movedState": [],
+            "oldPathRefs": old_path_refs,
+            "brokenHardLinks": 0,
+        }
+        journal["agents"][pubkey] = record
+        _save_isolate_journal(journal)
+
+        # Create OS user, group, 2750 room, 2770 home/ & home/work (with control POSIX ACL), 0700 state/.
+        helper_exec("setup", pubkey)
+
+        # Move work/ contents into home/work/ (preserving symlinks/dotfiles).
+        if old_work.is_dir() and not old_work.is_symlink():
+            for item in sorted(old_work.iterdir()):
+                dst = new_work / item.name
+                if not dst.exists() and not dst.is_symlink():
+                    shutil.move(str(item), str(dst))
+            try: old_work.rmdir()
+            except OSError: pass
+
+        # Move every non-agentctl sibling folder/file beside work/ into home/.
+        for name in custom_entries:
+            src = d / name
+            dst = d / "home" / name
+            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
+                shutil.move(str(src), str(dst))
+                record["movedCustom"].append(name)
+
+        # Move agentctl-owned state files into state/ (0700 control-only).
+        state_dir = d / "state"
+        for name in sorted(e.name for e in d.iterdir()):
+            if name in AGENT_STATE_NAMES and name != "lock":
+                src = d / name
+                dst = state_dir / name
+                if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
+                    shutil.move(str(src), str(dst))
+                    record["movedState"].append(name)
+
+        # Migrate per-harness memory (no sibling conversations) + seed Phase A credentials.
+        s = read_settings(d)
+        as_agent(d, s)
+        mem_info = _migrate_harness_memory(d, s, old_work, new_work)
+        record["memoryMigrated"] = mem_info
+        harness = s.get("harness") or "claude"
+        pays = pays_of(s)
+        slot = slot_of(harness, pays)
+        if harness in ("claude", "codex", "grok", "qwen", "antigravity"):
+            prepare_isolated_slot_home(d, harness, pays, chown_now=False)
+            record["slot"] = slot
+
+        # Break any pre-isolation control-user hard links before calling root helper chown.
+        record["brokenHardLinks"] = _break_hard_links_nofollow(d / "home")
+
+        # Hand ownership of home/ contents to b4a-<12hex> (symlink-safe, hard-link-safe, preserves control ACL).
+        chown_targets = list(dict.fromkeys([
+            "work",
+            *([slot] if (d / "home" / slot).exists() else []),
+            *record["movedCustom"],
+        ]))
+        for rel in chown_targets:
+            if (d / "home" / rel).exists() or (d / "home" / rel).is_symlink():
+                helper_exec("chown", pubkey, rel)
+
+        # Re-write room-root prompt files as 0640 control:<agent-group>.
+        for rname in ROOM_ROOT_NAMES:
+            rp = d / rname
+            if rp.is_file() and not rp.is_symlink():
+                write_room_readonly(rp, rp.read_text(), pubkey=pubkey)
+
+        record["status"] = "isolated"
+        record["completedAt"] = int(time.time())
+        journal["agents"][pubkey] = record
+        _save_isolate_journal(journal)
+
+        if was_running:
+            _start(d)
+
+        return {
+            "ok": True,
+            "pubkey": pubkey,
+            "osUser": agent_os_user(pubkey),
+            "movedCustom": record["movedCustom"],
+            "oldPathRefs": old_path_refs,
+            "brokenHardLinks": record["brokenHardLinks"],
+            "memoryMigrated": mem_info,
+            "restarted": was_running,
+        }
+
+
+def isolate_all():
+    """Isolate every non-isolated agent on this machine."""
+    if not os_isolation_enabled():
+        fail("osIsolation is not enabled in runner.json; set \"osIsolation\": true before running isolate")
+    results = []
+    for d in agent_dirs():
+        results.append(isolate_agent(d.name))
+    return {"ok": True, "agents": results}
+
+
+def unisolate_agent(pubkey):
+    """Reverse `isolate_agent(pubkey)`: stop agent, release OS user and chown
+    home/ back to control user, merge new memory additions back to shared slot
+    home, restore work/, custom sibling folders, and state files."""
+    d = folder(pubkey)
+    if not d.is_dir():
+        fail(f"no such agent on this machine: {pubkey}")
+    with agent_lock(d):
+        if not (d / "home").is_dir() and not (d / "state").is_dir():
+            return {"ok": True, "alreadyUnisolated": True, "pubkey": pubkey}
+        s = read_settings(d)
+        as_agent(d, s)
+        was_running = bool(running(d))
+        if was_running:
+            stop(d)
+            stop_sieve(d)
+        else:
+            stop_gate(d)
+
+        journal = _load_isolate_journal()
+        record = journal["agents"].get(pubkey) or {}
+
+        # Release OS user/group and chown home/ back to control user without deleting d.
+        helper_exec("release", pubkey)
+
+        merged_memory, preserved_memory = _merge_memory_back(d, record)
+
+        # Restore state files from state/ back into d/.
+        state_dir = d / "state"
+        restored_state = []
+        if state_dir.is_dir():
+            for item in sorted(state_dir.iterdir()):
+                if item.name == "lock":
+                    continue
+                dst = d / item.name
+                if dst.exists() or dst.is_symlink():
+                    if dst.is_dir() and not dst.is_symlink():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                shutil.move(str(item), str(dst))
+                restored_state.append(item.name)
+
+        # Restore work/ and custom sibling folders from home/ back into d/.
+        home_dir = d / "home"
+        restored_custom = []
+        if home_dir.is_dir():
+            if (home_dir / "work").is_dir():
+                dst_work = d / "work"
+                if dst_work.exists() and not any(dst_work.iterdir()):
+                    dst_work.rmdir()
+                if not dst_work.exists():
+                    shutil.move(str(home_dir / "work"), str(dst_work))
+                else:
+                    for item in sorted((home_dir / "work").iterdir()):
+                        shutil.move(str(item), str(dst_work / item.name))
+            moved_custom = set(record.get("movedCustom") or [])
+            for item in sorted(home_dir.iterdir()):
+                if item.name in ISOLATE_SLOT_NAMES or item.name in (".cache", ".config", ".local", ".npm", ".claude", ".claude.json", ".codex", ".grok", ".qwen", ".gemini"):
+                    if item.name not in moved_custom:
+                        continue
+                dst = d / item.name
+                if not dst.exists() and not dst.is_symlink():
+                    shutil.move(str(item), str(dst))
+                    restored_custom.append(item.name)
+            shutil.rmtree(home_dir, ignore_errors=True)
+
+        if state_dir.is_dir():
+            # Clean any leftover lock inside state/
+            shutil.rmtree(state_dir, ignore_errors=True)
+
+        record["status"] = "unisolated"
+        record["unisolatedAt"] = int(time.time())
+        record["mergedMemoryFiles"] = merged_memory
+        if preserved_memory:
+            record["preservedMemoryCopies"] = preserved_memory
+        journal["agents"][pubkey] = record
+        _save_isolate_journal(journal)
+
+        if was_running:
+            _start(d)
+
+        return {
+            "ok": True,
+            "pubkey": pubkey,
+            "restoredCustom": restored_custom,
+            "restoredState": restored_state,
+            "mergedMemoryFiles": merged_memory,
+            "preservedMemoryCopies": preserved_memory,
+            "restarted": was_running,
+        }
+
+
+def _parse_isolate_argv(args):
+    if args == ["--all"]:
+        return isolate_all()
+    if len(args) == 1 and HEX64.match(args[0]):
+        return isolate_agent(args[0])
+    fail("usage: agentctl isolate <pubkey> | --all")
+
+
 def main(argv=None):
     global CALLER, CALLER_ROLE
     CALLER_ROLE = None
@@ -9218,6 +10145,12 @@ def main(argv=None):
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["move-root"]:
         try: return print(json.dumps(_parse_move_root_argv(argv[1:])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+    if argv[:1] == ["isolate"]:
+        try: return print(json.dumps(_parse_isolate_argv(argv[1:])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+    if argv[:1] == ["unisolate"] and len(argv) == 2 and HEX64.match(argv[1]):
+        try: return print(json.dumps(unisolate_agent(argv[1])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["doctor"]: sys.exit(print_doctor())
     if argv[:1] == ["login-helper"] and len(argv) == 2: return login_helper(argv[1])

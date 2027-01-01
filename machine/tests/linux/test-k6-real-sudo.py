@@ -267,7 +267,7 @@ def main():
         daemon.stdin.close()
         time.sleep(0.8)
         assert daemon.poll() is None, daemon.stderr.read().decode()
-        (room_a / "pid").write_text(str(daemon.pid))
+        (room_a / "state" / "pid").write_text(str(daemon.pid))
         # Confirm os.kill(daemon.pid, 0) really raises PermissionError from control user
         try:
             os.kill(daemon.pid, 0)
@@ -400,6 +400,108 @@ print('DOOR_PROBE_OK')
         assert (unit_dir / "black4-door.service").read_text() == door_unit_orig
         hcfg_back = json.loads(HELPER_CFG.read_text())
         assert hcfg_back["rootDir"] == str(old_root) and hcfg_back["runtimeDir"] == str(old_root), hcfg_back
+
+        # ---- 7. PR 2: real /proc/net/tcp UID enforcement in fi-gate.mjs ----
+        print("7. fi-gate.mjs real /proc/net/tcp UID check (Agent A allowed, Agent B 403)")
+        node_bin = shutil.which("node") or "/usr/bin/node"
+        fi_gate_mjs = REPO / "bridge" / "black4-agent-mcp" / "fi-gate.mjs"
+        if os.access(node_bin, os.X_OK) and (fi_gate_mjs.parent / "node_modules" / "@noble" / "curves" / "package.json").is_file():
+            run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "setup", KEY_A])
+            run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "setup", KEY_B])
+            uid_a_g = pwd.getpwnam(USER_A).pw_uid
+            gate_script = f"""
+import {{ gate, signer }} from {json.dumps(fi_gate_mjs.as_uri())};
+const k = signer("{'11' * 32}");
+let mints = 0;
+const srv = gate({{
+  community: "https://acme.example",
+  key: k,
+  authTag: ["auth", "{'22' * 32}", "", "{'33' * 64}"],
+  allowedUids: [{uid_a_g}],
+  assertion: async () => {{ mints++; return "tok-" + mints; }},
+  fetchImpl: async (_url, init) => new Response(JSON.stringify({{ hdr: init.headers["nostr-federated-identity"], mints }}), {{ status: 200 }}),
+}});
+srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
+"""
+            gate_proc = subprocess.Popen([node_bin, "--input-type=module", "-e", gate_script],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = gate_proc.stdout.readline().strip()
+                assert line.startswith("PORT:"), f"fi-gate failed to start: {line} {gate_proc.stderr.read()}"
+                gport = int(line.split(":", 1)[1])
+                # Foreign agent USER_B -> 403 Forbidden (zero assertion mints)
+                b_code = run(["/usr/bin/sudo", "-n", "-u", USER_B, "/usr/bin/python3", "-c",
+                              f"import urllib.request,urllib.error\n"
+                              f"try:\n urllib.request.urlopen('http://127.0.0.1:{gport}/query', timeout=5)\n print('200')\n"
+                              f"except urllib.error.HTTPError as e:\n print(e.code)\n"]).stdout.strip()
+                assert b_code == "403", f"expected 403 for foreign agent USER_B, got {b_code}"
+                # Allowed agent USER_A -> 200 with assertion header and mints == 1
+                a_out = run(["/usr/bin/sudo", "-n", "-u", USER_A, "/usr/bin/python3", "-c",
+                             f"import urllib.request\n"
+                             f"print(urllib.request.urlopen('http://127.0.0.1:{gport}/query', timeout=5).read().decode())\n"]).stdout.strip()
+                a_json = json.loads(a_out)
+                assert a_json == {"hdr": "Bearer tok-1", "mints": 1}, f"unexpected Agent A response: {a_json}"
+            finally:
+                gate_proc.terminate()
+                gate_proc.wait(timeout=5)
+            run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", KEY_A])
+            run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "remove", KEY_B])
+
+        # ---- 8. PR 2: real isolate + unisolate with real b4a-* user, scripts/, hard link, Claude memory ----
+        print("8. real isolate + unisolate (custom scripts/, hard link broken, Claude memory preserved & merged)")
+        install_helper(ctrl_user, old_root, old_root)
+        a = load_agentctl(test_home, old_root)
+        a.use_account("alice@example.com")
+        d_iso = old_root / "agents" / KEY_A
+        (d_iso / "work").mkdir(parents=True)
+        (d_iso / "work" / "note.txt").write_text("refers to /home/joey/workforce/agents/old\n")
+        (d_iso / "scripts").mkdir()
+        (d_iso / "scripts" / "tool.sh").write_text("#!/bin/sh\necho ok\n")
+        (d_iso / "key").write_text("11" * 32)
+        os.chmod(d_iso / "key", 0o600)
+        (d_iso / "agent.json").write_text(json.dumps({"name": "IsoReal", "harness": "claude", "pays": "subscription", "createdBy": "alice@example.com"}))
+        (d_iso / "instructions.md").write_text("Stay safe")
+        ext_file = tmp_base / "ext-hl.txt"
+        ext_file.write_text("OUTSIDE_DATA")
+        os.chmod(ext_file, 0o600)
+        os.link(ext_file, d_iso / "work" / "linked.txt")
+        old_slug = a._project_slug(d_iso / "work")
+        new_slug = a._project_slug(d_iso / "home" / "work")
+        claude_m = old_root / "accounts" / "alice@example.com" / "homes" / "claude"
+        (claude_m / "projects" / old_slug / "memory").mkdir(parents=True)
+        (claude_m / "projects" / old_slug / "memory" / "MEMORY.md").write_text("real-mem-v1")
+        (claude_m / "projects" / "-other-sib" / "memory").mkdir(parents=True)
+        (claude_m / "projects" / "-other-sib" / "memory" / "MEMORY.md").write_text("SIB_PRIVATE")
+        (old_root / "runner.json").write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-ci", "osIsolation": True}) + "\n")
+
+        iso_res = a.isolate_agent(KEY_A)
+        assert iso_res["ok"] is True, iso_res
+        assert iso_res["movedCustom"] == ["scripts"]
+        assert "work/note.txt" in iso_res["oldPathRefs"]
+        assert iso_res["brokenHardLinks"] == 1
+        uid_a_real = pwd.getpwnam(USER_A).pw_uid
+        assert os.stat(d_iso / "home" / "work" / "linked.txt").st_uid == uid_a_real
+        assert os.lstat(d_iso / "home" / "work" / "linked.txt").st_nlink == 1
+        assert os.stat(ext_file).st_uid == ctrl_uid, "external hard-linked file must stay owned by control user"
+        # Agent cannot read state/key
+        assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / "state" / "key")], check=False).returncode != 0
+        # Agent reads its migrated Claude memory and writes a new memory file while isolated
+        mem_in_room = d_iso / "home" / "claude" / "projects" / new_slug / "memory"
+        assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(mem_in_room / "MEMORY.md")]).stdout == "real-mem-v1"
+        assert not (d_iso / "home" / "claude" / "projects" / "-other-sib").exists()
+        run(["/usr/bin/sudo", "-n", "-u", USER_A, "sh", "-c", f"echo new-fact > {mem_in_room}/NEW.md && echo made-by-agent > {d_iso}/home/work/agent-file.txt"])
+
+        un_res = a.unisolate_agent(KEY_A)
+        assert un_res["ok"] is True, un_res
+        assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "user must be deleted on unisolate"
+        assert (d_iso / "scripts" / "tool.sh").is_file()
+        assert (d_iso / "work" / "agent-file.txt").read_text().strip() == "made-by-agent"
+        assert os.stat(d_iso / "work" / "agent-file.txt").st_uid == ctrl_uid
+        assert (d_iso / "key").is_file()
+        assert not (d_iso / "home").exists() and not (d_iso / "state").exists()
+        assert (claude_m / "projects" / old_slug / "memory" / "NEW.md").read_text().strip() == "new-fact"
+        ext_file.unlink()
+        shutil.rmtree(d_iso, ignore_errors=True)
 
         print("ALL K6 REAL-SUDO CHECKS PASSED")
     finally:

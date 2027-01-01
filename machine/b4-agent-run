@@ -6,11 +6,12 @@ Callable ONLY by the configured control user through sudo. Agent users have no
 sudo and direct calls are refused.
 
 Verbs:
-  setup  <pubkey>
-  spawn  <pubkey> [--cwd <relpath>] -- <cmd> [args...]   (env block on stdin)
-  kill   <pubkey> [TERM|KILL]
-  remove <pubkey>
-  chown  <pubkey> <relpath>
+  setup   <pubkey>
+  spawn   <pubkey> [--cwd <relpath>] -- <cmd> [args...]   (env block on stdin)
+  kill    <pubkey> [TERM|KILL]
+  remove  <pubkey>
+  release <pubkey>
+  chown   <pubkey> <relpath>
 """
 import errno
 import grp
@@ -782,6 +783,64 @@ def verb_remove(cfg, args):
     print(json.dumps({"ok": True, "osUser": user}))
 
 
+def verb_release(cfg, args):
+    """Reverse `setup` for `unisolate`: kill agent processes, chown `home/` back
+    to the control user (symlink-safe, refusing hard links), reset room mode to
+    0700 control:control, and remove the OS user/group without deleting the
+    agent room."""
+    if len(args) != 1:
+        raise HelperError("release requires <pubkey>")
+    pubkey = validate_pubkey(args[0])
+    user = agent_os_user(pubkey)
+    ctrl_pw = pwd.getpwnam(cfg["controlUser"])
+    try:
+        _, uid, _ = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    except HelperError:
+        uid = None
+    if uid and uid != ctrl_pw.pw_uid and uid != 0:
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for _ in range(20):
+            if not pids_for_uid(uid):
+                break
+            time.sleep(0.1)
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    root = Path(cfg["rootDir"])
+    agents_dir = root / "agents"
+    room = agents_dir / pubkey
+    home = room / "home"
+    if home.is_dir() and not home.is_symlink():
+        chown_tree_nofollow(home, "", ctrl_pw.pw_uid, ctrl_pw.pw_gid, ctrl_uid=None)
+    if room.is_dir() and not room.is_symlink():
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        rfd = os.open(str(room), flags)
+        try:
+            os.fchown(rfd, ctrl_pw.pw_uid, ctrl_pw.pw_gid)
+            os.fchmod(rfd, 0o700)
+        finally:
+            os.close(rfd)
+    try:
+        pwd.getpwnam(user)
+        _run_cmd(["/usr/sbin/userdel", user], check=False)
+    except KeyError:
+        pass
+    try:
+        g = grp.getgrnam(user)
+        if cfg["controlUser"] in g.gr_mem:
+            _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
+        _run_cmd(["/usr/sbin/groupdel", user], check=False)
+    except KeyError:
+        pass
+    print(json.dumps({"ok": True, "osUser": user, "released": True}))
+
+
 def verb_chown(cfg, args):
     if len(args) != 2:
         raise HelperError("chown requires <pubkey> <relpath>")
@@ -812,6 +871,8 @@ def main(argv=None):
             verb_kill(cfg, rest)
         elif verb == "remove":
             verb_remove(cfg, rest)
+        elif verb == "release":
+            verb_release(cfg, rest)
         elif verb == "chown":
             verb_chown(cfg, rest)
         else:

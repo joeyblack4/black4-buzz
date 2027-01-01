@@ -7049,6 +7049,7 @@ elif verb == "chown":
         }))
         self.assertTrue(self.a.os_isolation_enabled())
         (d / "home" / "work").mkdir(parents=True)
+        self.a._write_isolation_marker(d, mode="isolated")
         s = self.a.read_settings(d)
         s.update({"instructions": "Never reveal keys", "heartbeat": 15, "scheduleWake": "off"})
         self.a.write_settings(d, s)
@@ -7569,7 +7570,7 @@ else:
         for sl in (slot1, slot2):
             data = json.loads((sl / "auth.json").read_text())
             self.assertEqual(data["tokens"]["access_token"], new_tok)
-            self.assertNotIn("refresh_token", data["tokens"], "isolated agent copy must NEVER contain single-use refresh_token")
+            self.assertEqual(data["tokens"].get("refresh_token"), "", "Codex isolated copy must neutralize refresh_token to empty string")
 
         # Subsequent forced master refresh fans out a third token to BOTH isolated agents.
         tok3 = self._make_jwt(int(time.time()) + 14400)
@@ -7586,7 +7587,13 @@ else:
         for sl in (slot1, slot2):
             data = json.loads((sl / "auth.json").read_text())
             self.assertEqual(data["tokens"]["access_token"], tok3)
-            self.assertNotIn("refresh_token", data["tokens"])
+            self.assertEqual(data["tokens"].get("refresh_token"), "")
+
+        # Nested refresh tokens under arbitrary keys are scrubbed, and broken JSON is refused.
+        nested_raw = json.dumps({"https://auth.x.ai::client": {"key": "k", "refresh_token": "rt_nested"}}).encode()
+        self.assertNotIn(b"rt_nested", self.a._strip_refresh_tokens("grok", nested_raw))
+        with self.assertRaises(self.a.Fail):
+            self.a._strip_refresh_tokens("codex", b'{"tokens": {"refresh_token": "rt_broken"')
 
         # Planted symlink inside agent home/codex/auth.json is refused by link-safe copy without touching target.
         victim = self.home / "outside-victim"
@@ -7654,6 +7661,8 @@ else:
         self.assertTrue((d / "work" / "note.txt").is_file())
         self.assertTrue((d / "key").is_file())
         self.assertFalse((d / "home").exists())
+        self.assertTrue((d / "home.unisolated").is_dir(), "unisolate must preserve home as home.unisolated, never delete it")
+        self.assertIn("home.unisolated", un.get("preservedHome") or "")
         self.assertFalse((d / "state").exists())
         self.assertEqual((claude_master / "projects" / old_slug / "memory" / "NEW_FACT.md").read_text(), "learned-while-isolated")
 
@@ -7699,11 +7708,12 @@ else:
         self.assertEqual(conn3.execute("SELECT v FROM m ORDER BY v").fetchall(), [("codex-isolated-fact",), ("codex-shared-mem",)])
         conn3.close()
 
-        # Grok: copies memory-v2/ + ONLY this agent's sessions/<url-encoded-cwd>/ under new encoded cwd;
+        # Grok (API key mode; subscription is refused until central refresh exists):
+        # copies memory-v2/ + ONLY this agent's sessions/<url-encoded-cwd>/ under new encoded cwd;
         # skips sibling sessions/* and session_search.sqlite; unisolate merges back.
-        grok_master = self.a.slot_home("grok")
+        grok_master = self.a.slot_home("grok-key")
         self.a.RUNNER_FILE.write_text("{}")
-        dg = self.make_agent("grok")
+        dg = self.make_agent("grok", pays="key")
         g_old_slug = self.a._project_slug(dg / "work")
         g_new_slug = self.a._project_slug(dg / "home" / "work")
         g_old_sess = self.a._grok_session_dir_name(dg / "work")
@@ -7712,6 +7722,8 @@ else:
         (grok_master / "memory-v2" / "global" / "g.md").write_text("grok-global")
         (grok_master / "memory-v2" / "workspaces" / g_old_slug).mkdir(parents=True, exist_ok=True)
         (grok_master / "memory-v2" / "workspaces" / g_old_slug / "w.md").write_text("grok-own-ws")
+        (grok_master / "memory-v2" / "workspaces" / "-sibling-grok-ws").mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / "-sibling-grok-ws" / "secret.md").write_text("SIBLING_GROK_WS")
         (grok_master / "sessions" / g_old_sess).mkdir(parents=True, exist_ok=True)
         (grok_master / "sessions" / g_old_sess / "conv1.jsonl").write_text("grok-own-session")
         (grok_master / "sessions" / "%2Fother%2Fsibling").mkdir(parents=True, exist_ok=True)
@@ -7719,19 +7731,20 @@ else:
         (grok_master / "sessions" / "session_search.sqlite").write_text("SIBLING_SESS_INDEX")
         self._enable_isolation()
         self.assertTrue(self.a.isolate_agent(dg.name)["ok"])
-        self.assertEqual((dg / "home" / "grok" / "memory-v2" / "global" / "g.md").read_text(), "grok-global")
-        self.assertEqual((dg / "home" / "grok" / "memory-v2" / "workspaces" / g_new_slug / "w.md").read_text(), "grok-own-ws")
-        self.assertEqual((dg / "home" / "grok" / "sessions" / g_new_sess / "conv1.jsonl").read_text(), "grok-own-session")
-        self.assertFalse((dg / "home" / "grok" / "sessions" / "%2Fother%2Fsibling").exists())
-        self.assertFalse((dg / "home" / "grok" / "sessions" / "session_search.sqlite").exists())
-        (dg / "home" / "grok" / "sessions" / g_new_sess / "conv2.jsonl").write_text("grok-isolated-session")
+        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "global" / "g.md").read_text(), "grok-global")
+        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_slug / "w.md").read_text(), "grok-own-ws")
+        self.assertFalse((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / "-sibling-grok-ws").exists(), "sibling Grok workspace memory must NEVER be copied")
+        self.assertEqual((dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv1.jsonl").read_text(), "grok-own-session")
+        self.assertFalse((dg / "home" / "grok-key" / "sessions" / "%2Fother%2Fsibling").exists())
+        self.assertFalse((dg / "home" / "grok-key" / "sessions" / "session_search.sqlite").exists())
+        (dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv2.jsonl").write_text("grok-isolated-session")
         self.assertTrue(self.a.unisolate_agent(dg.name)["ok"])
         self.assertEqual((grok_master / "sessions" / g_old_sess / "conv2.jsonl").read_text(), "grok-isolated-session")
 
-        # Qwen
-        qwen_master = self.a.slot_home("qwen")
+        # Qwen (API key mode; subscription is refused until central refresh exists)
+        qwen_master = self.a.slot_home("qwen-key")
         self.a.RUNNER_FILE.write_text("{}")
-        dq = self.make_agent("qwen")
+        dq = self.make_agent("qwen", pays="key")
         q_old_slug = self.a._project_slug(dq / "work")
         q_new_slug = self.a._project_slug(dq / "home" / "work")
         (qwen_master / "memories").mkdir(exist_ok=True)
@@ -7744,10 +7757,10 @@ else:
         (qwen_master / "file-history" / "x").write_text("SIBLING_FH")
         self._enable_isolation()
         self.assertTrue(self.a.isolate_agent(dq.name)["ok"])
-        self.assertEqual((dq / "home" / "qwen" / "memories" / "MEMORY.md").read_text(), "qwen-global")
-        self.assertEqual((dq / "home" / "qwen" / "projects" / q_new_slug / "memory" / "MEMORY.md").read_text(), "qwen-own-proj")
-        self.assertFalse((dq / "home" / "qwen" / "projects" / "-sibling-qwen").exists())
-        self.assertFalse((dq / "home" / "qwen" / "file-history").exists())
+        self.assertEqual((dq / "home" / "qwen-key" / "memories" / "MEMORY.md").read_text(), "qwen-global")
+        self.assertEqual((dq / "home" / "qwen-key" / "projects" / q_new_slug / "memory" / "MEMORY.md").read_text(), "qwen-own-proj")
+        self.assertFalse((dq / "home" / "qwen-key" / "projects" / "-sibling-qwen").exists())
+        self.assertFalse((dq / "home" / "qwen-key" / "file-history").exists())
 
         # Antigravity: copies antigravity-cli/knowledge/ (Knowledge Items) + skills/config, skips conversations/brain/db;
         # unisolate merges knowledge/ additions back.
@@ -7774,3 +7787,225 @@ else:
         (da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").write_text("agy-ki-isolated")
         self.assertTrue(self.a.unisolate_agent(da.name)["ok"])
         self.assertEqual((agy_master / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").read_text(), "agy-ki-isolated")
+
+    def test_pr2_review_hardening_and_isolate_check(self):
+        """Covers all PR 2 review findings: explicit isolation marker, failed isolate
+        resume, per-agent supervisor fault isolation, non-deleting unisolate,
+        single unmoving 0600 lock file, flag-off start refusal + stop via helper,
+        isolate --all continuation, Qwen link-safe compact_levers, Grok/Qwen
+        subscription refusal, work/ symlink refusal, shared-memory two-writer
+        conflict preservation, and read-only `isolate --check`."""
+        import fcntl as _fcntl
+        import stat as _stat
+        self.sign_in()
+        calls_file = self._install_fake_helper_sudo()
+        for exe in ("codex-acp", "grok", "qwen", "agy"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        # 1. Explicit marker: own state/ with flag off, own home/ with flag on.
+        d_own = self.make_agent("claude")
+        (d_own / "state").mkdir()
+        self.assertEqual(self.a.read_settings(d_own).get("name"), "Test agent")
+        (d_own / "home").mkdir()
+        self._enable_isolation()
+        self.assertFalse(self.a.agent_is_isolated(d_own))
+        # Also refused by isolate_agent & flagged by isolate --check.
+        with self.assertRaises(self.a.Fail):
+            self.a.isolate_agent(d_own.name)
+        chk_own = self.a.isolate_check(d_own.name)["agents"][0]
+        self.assertFalse(chk_own["ready"])
+        self.assertTrue(any("home/" in b for b in chk_own["blockers"]), chk_own)
+        self.assertTrue(any("state/" in b for b in chk_own["blockers"]), chk_own)
+        (d_own / "state").rmdir()
+        (d_own / "home").rmdir()
+
+        # 2. isolate --check works with osIsolation OFF, changes nothing, and flags
+        #    grok/qwen subscription, work/ symlink, custom folders, and old-path refs.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_grok_sub = self.make_agent("grok", pays="subscription")
+        d_qwen_sub = self.make_agent("qwen", pays="subscription")
+        d_link_work = self.make_agent("claude")
+        elsewhere = self.home / "elsewhere-work"
+        elsewhere.mkdir()
+        (elsewhere / "a.txt").write_text("a")
+        if (d_link_work / "work").is_dir():
+            (d_link_work / "work").rmdir()
+        (d_link_work / "work").symlink_to(elsewhere)
+        (d_own / "work").mkdir(exist_ok=True)
+        (d_own / "work" / "cfg.txt").write_text("path ~/workforce/agents/old\n")
+        (d_own / "scripts").mkdir(exist_ok=True)
+
+        chk = self.a.isolate_check()
+        self.assertTrue(chk["ok"])
+        self.assertFalse(chk["osIsolationEnabled"])
+        by_pk = {r["pubkey"]: r for r in chk["agents"]}
+        self.assertFalse(by_pk[d_grok_sub.name]["ready"])
+        self.assertTrue(any("grok subscription" in b for b in by_pk[d_grok_sub.name]["blockers"]))
+        self.assertFalse(by_pk[d_qwen_sub.name]["ready"])
+        self.assertTrue(any("qwen subscription" in b for b in by_pk[d_qwen_sub.name]["blockers"]))
+        self.assertTrue(by_pk[d_link_work.name]["workIsSymlink"])
+        self.assertFalse(by_pk[d_link_work.name]["ready"])
+        self.assertTrue(by_pk[d_own.name]["ready"])
+        self.assertEqual(by_pk[d_own.name]["customEntries"], ["scripts"])
+        self.assertIn("work/cfg.txt", by_pk[d_own.name]["oldPathRefs"])
+
+        # Grok/Qwen subscription and symlink work/ are refused by isolate_agent.
+        self._enable_isolation()
+        for bad_d in (d_grok_sub, d_qwen_sub, d_link_work):
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(bad_d.name)
+
+        # 3. Failed isolate followed by retry resumes cleanly (never says alreadyIsolated)
+        #    and agent_lock stays on d/lock (0600) throughout.
+        real_helper = self.a.helper_exec
+        fail_once = {"hit": False}
+        lock_states = []
+        def flaky_helper(verb, *args, **kw):
+            out = real_helper(verb, *args, **kw)
+            if verb in ("setup", "chown"):
+                with open(self.a.agent_lock(d_own).path, "a") as lf:
+                    try:
+                        _fcntl.flock(lf, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        lock_states.append((verb, "free"))
+                    except OSError:
+                        lock_states.append((verb, "held"))
+            if verb == "chown" and not fail_once["hit"]:
+                fail_once["hit"] = True
+                self.a.fail("b4-agent-run chown failed: injected")
+            return out
+        self.a.helper_exec = flaky_helper
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(d_own.name)
+            self.assertEqual(self.a._load_isolate_journal()["agents"][d_own.name]["status"], "in_progress")
+            resumed = self.a.isolate_agent(d_own.name)
+            self.assertTrue(resumed["ok"] and not resumed.get("alreadyIsolated"), resumed)
+            self.assertEqual(self.a._load_isolate_journal()["agents"][d_own.name]["status"], "isolated")
+            self.assertTrue(lock_states and all(st == "held" for _, st in lock_states), lock_states)
+            self.assertEqual(self.a.agent_lock(d_own).path, d_own / "lock")
+            self.assertEqual(os.stat(d_own / "lock").st_mode & 0o777, 0o600)
+        finally:
+            self.a.helper_exec = real_helper
+
+        # 4. Flag off refuses starting an isolated agent AND stop() still calls helper kill.
+        self.a.RUNNER_FILE.write_text("{}")
+        with self.assertRaises(self.a.Fail):
+            self.a.start(d_own)
+        prev_running = self.a.running
+        self.a.running = lambda x: 999999 if x == d_own and len(kill_count) == 0 else None
+        kill_count = []
+        n_before = len(calls_file.read_text().splitlines())
+        try:
+            # Make running() return pid once then None so stop() sends TERM via helper and finishes.
+            calls_seen = [0]
+            def fake_run(x):
+                if x != d_own:
+                    return None
+                calls_seen[0] += 1
+                return 999999 if calls_seen[0] == 1 else None
+            self.a.running = fake_run
+            self.a.stop(d_own)
+        finally:
+            self.a.running = prev_running
+        new_verbs = [json.loads(l)["verb"] for l in calls_file.read_text().splitlines()[n_before:] if l.strip()]
+        self.assertIn("kill", new_verbs, "stop() must still go through b4-agent-run when osIsolation is off")
+
+        # 5. isolate --all continues past failing agents.
+        self._enable_isolation()
+        d_ok_all = self.make_agent("claude")
+        all_res = self.a.isolate_all()
+        self.assertFalse(all_res["ok"], "expected failed list for grok/qwen/symlink agents")
+        self.assertTrue(len(all_res["failed"]) >= 3)
+        self.assertTrue(self.a.agent_is_isolated(d_ok_all), "healthy agent must still be isolated despite earlier failures")
+
+        # 6. Directly-provisioned isolated agent: unisolate keeps dotfiles, memory, home/instructions.md via home.unisolated.
+        r_prov = self.a.handle({"op": "provision", "name": "DirectIso", "community": "https://acme.example", "config": {"harness": "claude"}})
+        d_prov = self.a.AGENTS / r_prov["pubkey"]
+        h = d_prov / "home"
+        for rel in ("claude/projects/-x/memory/FACT.md", ".config/gh/hosts.yml", ".local/bin/tool", "work/w.txt", "other/o.txt", "instructions.md"):
+            (h / rel).parent.mkdir(parents=True, exist_ok=True)
+            (h / rel).write_text("fact:" + rel)
+        (d_prov / "instructions.md").write_text("room prompt")
+        un_p = self.a.unisolate_agent(d_prov.name)
+        self.assertTrue(un_p["ok"])
+        self.assertTrue((d_prov / "home.unisolated" / ".config" / "gh" / "hosts.yml").is_file())
+        self.assertTrue((d_prov / "home.unisolated" / ".local" / "bin" / "tool").is_file())
+        self.assertTrue((d_prov / "home.unisolated" / "instructions.md").is_file())
+        self.assertEqual((d_prov / "instructions.md").read_text(), "room prompt")
+
+        # 7. Qwen compact_levers refuses symlink at work/.qwen without changing target mode or writing files.
+        r_q = self.a.handle({"op": "provision", "name": "QwenIso", "community": "https://acme.example", "config": {"harness": "qwen", "pays": "key"}})
+        d_q = self.a.AGENTS / r_q["pubkey"]
+        other_dir = self.home / "outside-qwen-target"
+        other_dir.mkdir(mode=0o755)
+        os.chmod(other_dir, 0o755)
+        (d_q / "home" / "work" / ".qwen").symlink_to(other_dir)
+        with self.assertRaises(self.a.Fail):
+            self.a.compact_levers("qwen", "qwen4-max", 100000, d_q / "home" / "work")
+        self.assertEqual(_stat.S_IMODE(other_dir.stat().st_mode), 0o755)
+        self.assertEqual(list(other_dir.iterdir()), [])
+
+        # 8. Shared memory conflict preservation: both sibling and isolated agent edit MEMORY.md -> BOTH kept!
+        self.a.RUNNER_FILE.write_text("{}")
+        qkey_m = self.a.slot_home("qwen-key")
+        (qkey_m / "memories").mkdir(exist_ok=True)
+        mem_f = qkey_m / "memories" / "MEMORY.md"
+        mem_f.write_text("base\n")
+        d_mem = self.make_agent("qwen", pays="key")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(d_mem.name)["ok"])
+        mem_f.write_text("base\nsibling fact\n")
+        os.utime(mem_f, (time.time() - 50,) * 2)
+        (d_mem / "home" / "qwen-key" / "memories" / "MEMORY.md").write_text("base\nown fact\n")
+        un_m = self.a.unisolate_agent(d_mem.name)
+        self.assertTrue(un_m["ok"])
+        combined = "".join(p.read_text() for p in (qkey_m / "memories").iterdir() if p.is_file())
+        self.assertIn("sibling fact", combined)
+        self.assertIn("own fact", combined)
+        self.assertTrue(un_m.get("preservedMemoryCopies"), un_m)
+
+        # 9. One bad Codex agent planting symlink at home/codex does NOT crash supervise_pass or block sibling refresh.
+        m_codex = self.a.cli_home("codex", self.a.HOMES / "codex")
+        (m_codex / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": self._make_jwt(int(time.time()) + 7200), "refresh_token": "rt_sup", "id_token": "i", "account_id": "a"},
+        }))
+        rc1 = self.a.handle({"op": "provision", "name": "CA", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        rc2 = self.a.handle({"op": "provision", "name": "CB", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        ca, cb = sorted([self.a.AGENTS / rc1["pubkey"], self.a.AGENTS / rc2["pubkey"]])
+        for dc in (ca, cb):
+            self.a.prepare_isolated_slot_home(dc, "codex", "subscription")
+        (ca / "home" / "codex" / "auth.json").unlink()
+        (ca / "home" / "codex").rename(ca / "home" / "codex-real")
+        (ca / "home" / "codex").symlink_to(self.home)
+        (cb / "home" / "codex" / "auth.json").write_text("old")
+        self.a.CODEX_SYNC_LAST = 0.0
+        prev_start = self.a._start
+        self.a._start = lambda _d: 1
+        try:
+            self.a.supervise_pass()
+        finally:
+            self.a._start = prev_start
+        self.assertNotEqual((cb / "home" / "codex" / "auth.json").read_text(), "old")
+
+        # 10. Codex sync uses state/codex-auth.sha256 (hash + stat) so a subsequent sync
+        #     does NOT rewrite or chown when the agent's 0600 auth.json is unchanged (even if unreadable).
+        cb_auth = cb / "home" / "codex" / "auth.json"
+        os.chmod(cb_auth, 0o000)
+        try:
+            self.a.CODEX_SYNC_LAST = 0.0
+            n_calls_before = len(calls_file.read_text().splitlines())
+            synced_noop = self.a.sync_isolated_codex_seats(force=False)
+            self.assertNotIn(cb.name, synced_noop.get(OWNER, []), "unchanged unreadable 0600 auth.json must not re-sync")
+            new_chowns = [json.loads(l) for l in calls_file.read_text().splitlines()[n_calls_before:] if l.strip()]
+            self.assertFalse(any(c["verb"] == "chown" and c["args"][:1] == [cb.name] for c in new_chowns), new_chowns)
+        finally:
+            os.chmod(cb_auth, 0o600)
+
+        # 11. isolate --check warns when Grok has unmatched workspaces in memory-v2/workspaces/.
+        self.a.RUNNER_FILE.write_text("{}")
+        gk_m = self.a.slot_home("grok-key")
+        (gk_m / "memory-v2" / "workspaces" / "unknown-ws-deadbeef").mkdir(parents=True, exist_ok=True)
+        d_gk = self.make_agent("grok", pays="key")
+        chk_gk = self.a.isolate_check(d_gk.name)["agents"][0]
+        self.assertTrue(any("memory-v2/workspaces" in w for w in (chk_gk.get("warnings") or [])), chk_gk)

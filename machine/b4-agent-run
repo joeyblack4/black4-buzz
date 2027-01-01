@@ -357,11 +357,13 @@ def _ensure_dir_fd(parent_fd, name, uid, gid, mode, acl_ctrl_uid=None):
         raise
 
 
-def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
+def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
     """Change ownership of one directory entry `name` inside `parent_fd` without
-    following symlinks. Refuses hard-linked files (st_nlink > 1) so no shared
-    inode outside the agent's room can ever be given away. Changes ownership of
-    symlinks and sockets themselves without following them."""
+    following symlinks. Refuses hard-linked files (st_nlink > 1) unless the
+    inode is already owned by an allowed UID (e.g. the agent itself during
+    chown/release) so no shared inode belonging to another user can ever be
+    given away. Changes ownership of symlinks and sockets themselves without
+    following them."""
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except OSError as exc:
@@ -373,13 +375,13 @@ def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
         except OSError as exc:
             raise HelperError(f"refused symlink directory: {name!r}: {exc}") from exc
         try:
-            _chown_dir_fd(sub_fd, uid, gid, ctrl_uid=ctrl_uid)
+            _chown_dir_fd(sub_fd, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
         finally:
             os.close(sub_fd)
         return
-    if st.st_nlink > 1:
+    if st.st_nlink > 1 and st.st_uid not in allowed_hardlink_uids:
         raise HelperError(f"refused hard-linked entry (st_nlink={st.st_nlink}): {name!r}")
-    if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+    if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
         os.chown(name, uid, gid, dir_fd=parent_fd, follow_symlinks=False)
         return
     if stat.S_ISREG(st.st_mode):
@@ -394,7 +396,7 @@ def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
             fst = os.fstat(ffd)
             if not stat.S_ISREG(fst.st_mode):
                 raise HelperError(f"refused file type change during chown: {name!r}")
-            if fst.st_nlink > 1:
+            if fst.st_nlink > 1 and fst.st_uid not in allowed_hardlink_uids:
                 raise HelperError(f"refused hard-linked file (st_nlink={fst.st_nlink}): {name!r}")
             os.fchown(ffd, uid, gid)
             if ctrl_uid is not None:
@@ -412,24 +414,24 @@ def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None):
     raise HelperError(f"refused special file at chown target: {name!r}")
 
 
-def chown_tree_nofollow(base_dir, relpath, uid, gid, ctrl_uid=None):
+def chown_tree_nofollow(base_dir, relpath, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
     """Change ownership of `base_dir/relpath` (file or directory tree) without
-    ever following symlinks. Refuses hard links (st_nlink > 1) and changes
-    symlinks/sockets themselves without following them."""
+    ever following symlinks. Refuses hard links (st_nlink > 1) unless owned by
+    an allowed UID, and changes symlinks/sockets themselves without following."""
     parts = validate_rel_parts(relpath, allow_empty=True)
     parent_parts = parts[:-1] if parts else []
     target_name = parts[-1] if parts else None
     parent_fd = open_dir_nofollow(base_dir, parent_parts)
     try:
         if target_name is None:
-            _chown_dir_fd(parent_fd, uid, gid, ctrl_uid=ctrl_uid)
+            _chown_dir_fd(parent_fd, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
             return
-        _chown_entry(parent_fd, target_name, uid, gid, ctrl_uid=ctrl_uid)
+        _chown_entry(parent_fd, target_name, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
     finally:
         os.close(parent_fd)
 
 
-def _chown_dir_fd(dfd, uid, gid, ctrl_uid=None):
+def _chown_dir_fd(dfd, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
     st = os.fstat(dfd)
     os.fchown(dfd, uid, gid)
     if st.st_mode & stat.S_ISGID:
@@ -443,7 +445,7 @@ def _chown_dir_fd(dfd, uid, gid, ctrl_uid=None):
             group_perm=((st.st_mode >> 3) & 7) or 7,
         )
     for name in os.listdir(dfd):
-        _chown_entry(dfd, name, uid, gid, ctrl_uid=ctrl_uid)
+        _chown_entry(dfd, name, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
 
 
 def remove_tree_nofollow(parent_dir, name):
@@ -817,7 +819,8 @@ def verb_release(cfg, args):
     room = agents_dir / pubkey
     home = room / "home"
     if home.is_dir() and not home.is_symlink():
-        chown_tree_nofollow(home, "", ctrl_pw.pw_uid, ctrl_pw.pw_gid, ctrl_uid=None)
+        allowed_hl = tuple(u for u in (uid, ctrl_pw.pw_uid) if u is not None)
+        chown_tree_nofollow(home, "", ctrl_pw.pw_uid, ctrl_pw.pw_gid, ctrl_uid=None, allowed_hardlink_uids=allowed_hl)
     if room.is_dir() and not room.is_symlink():
         flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
         rfd = os.open(str(room), flags)
@@ -849,7 +852,7 @@ def verb_chown(cfg, args):
     ctrl_uid = pwd.getpwnam(cfg["controlUser"]).pw_uid
     user, uid, gid = _resolve_agent_ids(pubkey, cfg["controlUser"])
     home_dir = Path(cfg["rootDir"]) / "agents" / pubkey / "home"
-    chown_tree_nofollow(home_dir, relpath, uid, gid, ctrl_uid=ctrl_uid)
+    chown_tree_nofollow(home_dir, relpath, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=(uid,))
     print(json.dumps({"ok": True, "osUser": user, "path": relpath}))
 
 
@@ -859,7 +862,7 @@ def main(argv=None):
         cfg = load_config()
         require_control_caller(cfg)
         if not argv:
-            raise HelperError("missing verb: setup | spawn | kill | remove | chown")
+            raise HelperError("missing verb: setup | spawn | kill | remove | release | chown")
         verb, rest = argv[0], argv[1:]
         if verb == "setup":
             if len(rest) != 1:

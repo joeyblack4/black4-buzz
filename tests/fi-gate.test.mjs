@@ -14,7 +14,7 @@ const DIR = new URL("../bridge/black4-agent-mcp/", import.meta.url);
 if (!fs.existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
   throw new Error("The connector's dependency is missing: run  npm ci --prefix bridge/black4-agent-mcp");
 }
-const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame, enroll, saveGrant, lookupLoopbackPeerUid } = await import(new URL("fi-gate.mjs", DIR).href);
+const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame, enroll, saveGrant, lookupLoopbackPeerUid, parseGateArgs } = await import(new URL("fi-gate.mjs", DIR).href);
 
 const agent = signer(crypto.randomBytes(32).toString("hex"));
 const other = signer(crypto.randomBytes(32).toString("hex"));
@@ -547,4 +547,21 @@ test("allowedUids refuses foreign UIDs on both HTTP and WebSocket before minting
     server.shut();
     community.server.shut();
   }
+});
+
+test("parseGateArgs refuses missing or invalid --allowed-uid instead of leaving the gate open", () => {
+  assert.throws(() => parseGateArgs(["/tmp/agent", "--allowed-uid"]), /missing value/);
+  assert.throws(() => parseGateArgs(["--allowed-uid", "/tmp/agent"]), /invalid --allowed-uid/);
+  assert.throws(() => parseGateArgs(["/tmp/agent", "--allowed-uid="]), /invalid --allowed-uid/);
+  assert.throws(() => parseGateArgs(["/tmp/agent", "--allowed-uid", "-1"]), /invalid --allowed-uid/);
+  assert.throws(() => parseGateArgs(["/tmp/agent", "--allowed-uid", "abc"]), /invalid --allowed-uid/);
+  assert.throws(() => parseGateArgs(["--allowed-uid", "1001"]), /missing agent directory/);
+  assert.deepEqual(parseGateArgs(["/tmp/agent", "--allowed-uid", "1001", "--allowed-uid=1002"]), {
+    dirArg: "/tmp/agent",
+    allowedUids: [1001, 1002],
+  });
+  assert.deepEqual(parseGateArgs(["/tmp/agent"]), {
+    dirArg: "/tmp/agent",
+    allowedUids: null,
+  });
 });

@@ -514,19 +514,37 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
 }
 
-function main() {
-  const argv = process.argv.slice(2);
+export function parseGateArgs(argv) {
   let dirArg = "";
   const allowed = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--allowed-uid" && i + 1 < argv.length) {
-      const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 0) throw new Error(`invalid --allowed-uid: ${argv[i]}`);
+    const arg = argv[i];
+    if (arg === "--allowed-uid" || arg.startsWith("--allowed-uid=")) {
+      let raw;
+      if (arg === "--allowed-uid") {
+        if (i + 1 >= argv.length) throw new Error("missing value for --allowed-uid");
+        raw = argv[++i];
+      } else {
+        raw = arg.slice("--allowed-uid=".length);
+      }
+      if (!/^\d+$/.test(raw)) throw new Error(`invalid --allowed-uid: ${raw}`);
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error(`invalid --allowed-uid: ${raw}`);
       allowed.push(n);
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option: ${arg}`);
     } else if (!dirArg) {
-      dirArg = argv[i];
+      dirArg = arg;
+    } else {
+      throw new Error(`unexpected argument: ${arg}`);
     }
   }
+  if (!dirArg) throw new Error("missing agent directory argument");
+  return { dirArg, allowedUids: allowed.length ? allowed : null };
+}
+
+function main() {
+  const { dirArg, allowedUids } = parseGateArgs(process.argv.slice(2));
   const dir = path.resolve(dirArg);
   const settings = JSON.parse(fs.readFileSync(path.join(dir, "agent.json"), "utf8"));
   const key = signer(fs.readFileSync(path.join(dir, "key"), "utf8"));
@@ -534,7 +552,7 @@ function main() {
   const relay = `wss://${new URL(community.replace(/^wss?:/, "https:")).host}`;
   const log = (line) => { try { fs.appendFileSync(path.join(dir, "fi-gate.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); } catch {} };
   const current = assertions({ key, relay, grantFile: path.join(dir, "fi-grant.json") });
-  const server = gate({ community, key, authTag: settings.auth, assertion: current, log, allowedUids: allowed.length ? allowed : null });
+  const server = gate({ community, key, authTag: settings.auth, assertion: current, log, allowedUids });
   server.listen(0, "127.0.0.1", () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;

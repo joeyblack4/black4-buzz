@@ -267,6 +267,7 @@ def main():
         daemon.stdin.close()
         time.sleep(0.8)
         assert daemon.poll() is None, daemon.stderr.read().decode()
+        a._write_isolation_marker(room_a, mode="isolated")
         (room_a / "state" / "pid").write_text(str(daemon.pid))
         # Confirm os.kill(daemon.pid, 0) really raises PermissionError from control user
         try:
@@ -483,22 +484,41 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         assert os.stat(d_iso / "home" / "work" / "linked.txt").st_uid == uid_a_real
         assert os.lstat(d_iso / "home" / "work" / "linked.txt").st_nlink == 1
         assert os.stat(ext_file).st_uid == ctrl_uid, "external hard-linked file must stay owned by control user"
-        # Agent cannot read state/key
+        # Agent cannot read state/key, d/lock (0600), or d/.b4-isolated (0600)
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / "state" / "key")], check=False).returncode != 0
-        # Agent reads its migrated Claude memory and writes a new memory file while isolated
+        assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / "lock")], check=False).returncode != 0
+        assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / ".b4-isolated")], check=False).returncode != 0
+        # Agent reads its migrated Claude memory, creates dotfiles AND hard links of its OWN files
+        # (matching uv pip / pnpm / git clone) in both work/ and a sign-in slot dir, and chown/release still succeed.
         mem_in_room = d_iso / "home" / "claude" / "projects" / new_slug / "memory"
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(mem_in_room / "MEMORY.md")]).stdout == "real-mem-v1"
         assert not (d_iso / "home" / "claude" / "projects" / "-other-sib").exists()
-        run(["/usr/bin/sudo", "-n", "-u", USER_A, "sh", "-c", f"echo new-fact > {mem_in_room}/NEW.md && echo made-by-agent > {d_iso}/home/work/agent-file.txt"])
+        run([
+            "/usr/bin/sudo", "-n", "-u", USER_A, "sh", "-c",
+            f"echo new-fact > {mem_in_room}/NEW.md && "
+            f"echo made-by-agent > {d_iso}/home/work/agent-file.txt && "
+            f"ln {d_iso}/home/work/agent-file.txt {d_iso}/home/work/agent-hardlink.txt && "
+            f"mkfifo {d_iso}/home/work/agent.fifo && "
+            f"mkdir -p {d_iso}/home/claude/hl && echo c > {d_iso}/home/claude/hl/x && ln {d_iso}/home/claude/hl/x {d_iso}/home/claude/hl/y && "
+            f"mkdir -p {d_iso}/home/.config/gh && echo host: ok > {d_iso}/home/.config/gh/hosts.yml",
+        ])
+        # Agent-owned hard links & named pipes (FIFO) must NOT block b4-agent-run chown or release
+        run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "chown", KEY_A, "claude"])
+        run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "chown", KEY_A, "work"])
 
         un_res = a.unisolate_agent(KEY_A)
         assert un_res["ok"] is True, un_res
         assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "user must be deleted on unisolate"
         assert (d_iso / "scripts" / "tool.sh").is_file()
         assert (d_iso / "work" / "agent-file.txt").read_text().strip() == "made-by-agent"
+        assert (d_iso / "work" / "agent-hardlink.txt").read_text().strip() == "made-by-agent"
         assert os.stat(d_iso / "work" / "agent-file.txt").st_uid == ctrl_uid
+        assert os.stat(d_iso / "work" / "agent-hardlink.txt").st_uid == ctrl_uid
+        assert stat.S_ISFIFO(os.lstat(d_iso / "work" / "agent.fifo").st_mode)
+        assert os.lstat(d_iso / "work" / "agent.fifo").st_uid == ctrl_uid
         assert (d_iso / "key").is_file()
         assert not (d_iso / "home").exists() and not (d_iso / "state").exists()
+        assert (d_iso / "home.unisolated" / ".config" / "gh" / "hosts.yml").read_text().strip() == "host: ok", "unisolate must preserve home/ as home.unisolated"
         assert (claude_m / "projects" / old_slug / "memory" / "NEW.md").read_text().strip() == "new-fact"
         ext_file.unlink()
         shutil.rmtree(d_iso, ignore_errors=True)

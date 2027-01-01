@@ -122,15 +122,22 @@ def main():
         real_py = old_root / "vendor" / "fakebin" / "py"
         real_py.write_text("#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n")
         os.chmod(real_py, 0o755)
+        sys_node = shutil.which("node") or "/usr/bin/node"
+        real_node = old_root / "vendor" / "fakebin" / "node"
+        real_node.write_text(f"#!/bin/sh\nexec {sys_node} \"$@\"\n")
+        os.chmod(real_node, 0o755)
         (old_root / "bin" / "buzz-acp").symlink_to(real_py)
-        (old_root / "bin" / "node").symlink_to(real_py)
+        (old_root / "bin" / "node").symlink_to(real_node)
         shutil.copy2(AGENTCTL_SRC, old_root / "bin" / "agentctl")
         os.chmod(old_root / "bin" / "agentctl", 0o755)
         mcp_dir = old_root / "vendor" / "black4-agent-mcp"
         mcp_dir.mkdir(parents=True)
         mcp_srv = mcp_dir / "black4-agent-mcp.py"
         mcp_srv.write_text(
-            "import json, sys\n"
+            "import json, os, pathlib, sys\n"
+            "d = pathlib.Path(os.environ['HOME']) / 'mcp-priv'\n"
+            "d.mkdir(mode=0o700, parents=True, exist_ok=True); os.chmod(d, 0o700)\n"
+            "f = d / 'state.json'; f.write_text('ok'); os.chmod(f, 0o600)\n"
             "req = json.loads(sys.stdin.readline())\n"
             "print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'serverInfo': {'name': 'black4'}}}), flush=True)\n"
         )
@@ -144,7 +151,10 @@ def main():
         acp_bin = acp_dir / "claude-agent-acp"
         acp_bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            "import json, os, pathlib, sys\n"
+            "d = pathlib.Path(os.environ['CODEX_HOME']) / 'tmp' / 'arg0-linux'\n"
+            "d.mkdir(mode=0o700, parents=True, exist_ok=True); os.chmod(d, 0o700)\n"
+            "f = d / 'secret.tmp'; f.write_text('ok'); os.chmod(f, 0o600)\n"
             "req = json.loads(sys.stdin.readline())\n"
             "print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': 1}}), flush=True)\n"
         )
@@ -408,7 +418,7 @@ print('DOOR_PROBE_OK')
         a.doctor = orig_doc
         assert res["ok"] is True, res
         assert a._broken_bin_symlinks(new_runtime) == [], f"broken symlinks: {a._broken_bin_symlinks(new_runtime)}"
-        assert os.readlink(new_runtime / "bin" / "node") == str(new_runtime / "vendor" / "fakebin" / "py")
+        assert os.readlink(new_runtime / "bin" / "node") == str(new_runtime / "vendor" / "fakebin" / "node")
         hcfg = json.loads(HELPER_CFG.read_text())
         assert hcfg["rootDir"] == str(new_root) and hcfg["runtimeDir"] == str(new_runtime), hcfg
         assert os.stat(HELPER_CFG).st_uid == 0 and (os.stat(HELPER_CFG).st_mode & 0o777) == 0o644
@@ -417,7 +427,7 @@ print('DOOR_PROBE_OK')
         shim_out = run([str(old_root / "bin" / "agentctl"), "move-root", "--undo"], env=shim_env)
         undo_json = json.loads(shim_out.stdout.strip().splitlines()[-1])
         assert undo_json["ok"] is True, undo_json
-        assert os.readlink(old_root / "bin" / "node") == str(old_root / "vendor" / "fakebin" / "py")
+        assert os.readlink(old_root / "bin" / "node") == str(old_root / "vendor" / "fakebin" / "node")
         assert (old_root / "agents" / key_c / "work" / "f").is_file()
         assert (browser_src / "chromium-1" / "chrome").is_file()
         assert (unit_dir / "black4-door.service").read_text() == door_unit_orig
@@ -498,7 +508,8 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         (old_root / "runner.json").write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-ci", "osIsolation": True}) + "\n")
 
         # 8a. Closed vendor folders (0700) must cause isolate to refuse naming the failing program,
-        #     without moving files or leaving an orphan b4a-* user behind.
+        #     remove the probe dir even when stand-ins created 0700/0600 files, leave home/ & state/ gone,
+        #     and release the temporary b4a-* user.
         os.chmod(old_root / "vendor" / "black4-agent-mcp", 0o700)
         try:
             a.isolate_agent(KEY_A)
@@ -506,6 +517,8 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         except a.Fail as exc:
             assert "Black 4 connector" in str(exc), str(exc)
         assert (d_iso / "work" / "note.txt").is_file(), "failed probe must leave work/ untouched"
+        assert not (d_iso / "home").exists(), "failed probe must not leave home/ behind (even with 0700 probe files)"
+        assert not (d_iso / "state").exists(), "failed probe must not leave state/ behind"
         assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "failed probe must release OS user"
         os.chmod(old_root / "vendor" / "black4-agent-mcp", 0o755)
 
@@ -516,10 +529,13 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         except a.Fail as exc:
             assert "claude" in str(exc), str(exc)
         assert (d_iso / "work" / "note.txt").is_file(), "failed harness probe must leave work/ untouched"
+        assert not (d_iso / "home").exists(), "failed harness probe must not leave home/ behind"
+        assert not (d_iso / "state").exists(), "failed harness probe must not leave state/ behind"
         assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "failed harness probe must release OS user"
         os.chmod(old_root / "vendor" / "acp", 0o755)
 
         iso_res = a.isolate_agent(KEY_A)
+        assert not (d_iso / "home" / ".b4-isolate-probe").exists(), "probe dir must be completely removed before entering room"
         assert iso_res["ok"] is True, iso_res
         assert iso_res["movedCustom"] == ["scripts"]
         assert "work/note.txt" in iso_res["oldPathRefs"]

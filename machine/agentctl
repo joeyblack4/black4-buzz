@@ -10412,13 +10412,13 @@ ISOLATE_PROBE_HARNESS_CMD = {
 }
 
 
-def _probe_one_room_program(pubkey, label, cmd_path, cmd_args, init_msg, probe_env, timeout=18):
+def _probe_one_room_program(pubkey, label, cmd_path, cmd_args, init_msg, probe_env, cwd_rel=".b4-isolate-probe/cwd", timeout=18):
     """Launch `cmd_path` as `pubkey`'s isolated OS user via `b4-agent-run spawn`,
     send a JSON-RPC `initialize` request, and verify it answers with a `result`
     for `id: 1`. Returns `(ok, detail)`."""
     if not cmd_path.is_file() or not os.access(cmd_path, os.X_OK):
         return False, f"{label}: binary missing or not executable"
-    spawn_cmd = helper_spawn_cmd(pubkey, cmd_path, cmd_args, cwd_rel="work")
+    spawn_cmd = helper_spawn_cmd(pubkey, cmd_path, cmd_args, cwd_rel=cwd_rel)
     payload = encode_helper_env(probe_env) + (json.dumps(init_msg) + "\n").encode("utf-8")
     try:
         proc = subprocess.Popen(
@@ -10506,6 +10506,39 @@ def _probe_one_room_program(pubkey, label, cmd_path, cmd_args, init_msg, probe_e
     return False, f"{label}: did not answer initialize ({detail[:220] or 'timeout'})"
 
 
+def _remove_probe_dir_as_agent(pubkey, probe_dir, probe_env):
+    """Delete `probe_dir` as the agent's own OS user via `b4-agent-run spawn`
+    + `bin/node` so `0700` subdirs created by real harnesses (whose POSIX ACL
+    mask blocks the control user) are removed cleanly. Falls back to control
+    removal when `bin/node` is absent (e.g. unit-test stubs)."""
+    node_bin = BIN / "node"
+    if node_bin.is_file() and os.access(node_bin, os.X_OK) and (probe_dir.exists() or probe_dir.is_symlink()):
+        rm_script = (
+            "const fs=require('fs'),p=process.argv[1];"
+            "const w=d=>{try{fs.chmodSync(d,0o700)}catch{}"
+            "try{for(const e of fs.readdirSync(d,{withFileTypes:true})){"
+            "const c=d+'/'+e.name;if(e.isDirectory())w(c);else try{fs.chmodSync(c,0o600)}catch{}}}catch{}};"
+            "w(p);fs.rmSync(p,{recursive:true,force:true});"
+        )
+        rm_cmd = helper_spawn_cmd(pubkey, node_bin, ("-e", rm_script, str(probe_dir)), cwd_rel="work")
+        try:
+            subprocess.run(rm_cmd, input=encode_helper_env(probe_env), capture_output=True, timeout=15)
+        except Exception:
+            pass
+    if probe_dir.exists() or probe_dir.is_symlink():
+        def _chmod_retry(func, path, _exc_info):
+            try:
+                os.chmod(os.path.dirname(path), 0o700)
+                os.chmod(path, 0o700)
+                func(path)
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(probe_dir, onerror=_chmod_retry)
+        except OSError:
+            pass
+
+
 def _probe_isolated_room_programs(d, s):
     """Verify both the Black 4 connector and this agent's own harness program
     actually start and answer `initialize` when launched as the agent's OS user.
@@ -10513,10 +10546,10 @@ def _probe_isolated_room_programs(d, s):
     pubkey = d.name
     harness = s.get("harness") or "claude"
     probe_dir = d / "home" / ".b4-isolate-probe"
-    (probe_dir / "x").mkdir(parents=True, exist_ok=True)
-    for p in (probe_dir, probe_dir / "x"):
+    for sub in (probe_dir, probe_dir / "x", probe_dir / "cwd"):
+        sub.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(p, 0o2770)
+            os.chmod(sub, 0o2770)
         except OSError:
             pass
     user = agent_os_user(pubkey)
@@ -10580,14 +10613,9 @@ def _probe_isolated_room_programs(d, s):
             if not ok_h:
                 failures.append(err_h)
     finally:
-        def _chmod_retry(func, path, _exc_info):
-            try:
-                os.chmod(os.path.dirname(path), 0o700)
-                os.chmod(path, 0o700)
-                func(path)
-            except OSError:
-                pass
-        shutil.rmtree(probe_dir, onerror=_chmod_retry)
+        _remove_probe_dir_as_agent(pubkey, probe_dir, probe_env)
+    if probe_dir.exists() or probe_dir.is_symlink():
+        failures.append(f"probe cleanup failed: {probe_dir} could not be removed")
     return failures
 
 

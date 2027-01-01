@@ -21267,6 +21267,27 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer;
   }
 
+  /** Assigns or clears the agent that runs one job at one business, checking expectedAgent so concurrent writes don't silently overwrite each other. */
+  async function setJobAgent(businessId, jobId, agentId, expectedAgentId) {
+    if (!businessId || !jobId) throw new Error("Choose a job before assigning an agent.");
+    const answer = await invoke("assign_owner", {
+      agent: agentId ?? null,
+      expectedAgent: expectedAgentId ?? null,
+      jobIds: [jobId],
+      businessId,
+    });
+    const entry = Array.isArray(answer?.results) ? answer.results[0] : null;
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!entry) throw new Error("Couldn't confirm the agent change. Refresh and try again.");
+    if (entry.status === "refused") {
+      return { status: "refused", code: entry.code ?? null, reason: entry.reason ?? "Couldn't change this job's agent." };
+    }
+    return { status: entry.status ?? "changed", agent: entry.agents?.[businessId] ?? null };
+  }
+
   function invalidate(businessId) {
     if (businessId) {
       for (const map of [goals, skills]) map.delete(businessId);
@@ -21290,6 +21311,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     createJob,
     saveJob,
     setJobStatus,
+    setJobAgent,
     graduateJob,
     setJobSendTo, setJobPrivate, setJobApprover,
     recordActivity,
@@ -21315,6 +21337,12 @@ function workAgentDirectory(ctx) {
       if (!wanted) return null;
       const hits = list().filter((agent) => agent?.pubkey && String(agent.name ?? "").trim().toLowerCase() === wanted);
       return hits.length === 1 ? { pubkey: hits[0].pubkey, name: hits[0].name, picture: hits[0].picture ?? null } : null;
+    },
+    findByPubkey(pubkey) {
+      const wanted = String(pubkey ?? "").trim().toLowerCase();
+      if (!wanted) return null;
+      const hit = list().find((agent) => typeof agent?.pubkey === "string" && agent.pubkey.trim().toLowerCase() === wanted);
+      return hit ? { pubkey: hit.pubkey, name: hit.name, picture: hit.picture ?? null } : null;
     },
     /** Opens Buzz's own agent profile; false when this Buzz can't. */
     open(pubkey) {
@@ -23410,6 +23438,227 @@ function jobEditScreens(React, store, helpers = {}) {
   return { JobEditor, ScheduleFields };
 }
 
+// ---- Black 4 Jobs: "Needs an agent" and choosing another one (4e.1) ---------
+// One reusable part used by today's JobDetail and ready unchanged for the new
+// Jobs screen (#473). Only what the server says counts: who may assign, which
+// agents can be picked, and why one can't. Drawn strictly with kit/buzz-ui.js.
+
+/** Server-reported agent state for a job at one business. Never inferred locally. */
+export function jobAgentState(job, businessId) {
+  const fromMap = businessId && job?.businessAgents && typeof job.businessAgents === "object"
+    ? job.businessAgents[businessId]
+    : null;
+  const raw = fromMap ?? job?.agent ?? null;
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : null,
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
+    needs: typeof raw.needs === "string" && raw.needs.trim() ? raw.needs.trim() : null,
+  };
+}
+
+/** True only when the server explicitly says this job "Needs an agent". */
+export function jobNeedsAgent(job, businessId) {
+  return jobAgentState(job, businessId)?.needs === "Needs an agent";
+}
+
+/** Plain-English label for an agent's scope in the chooser. */
+export function jobAgentRoleLabel(worksFor) {
+  if (worksFor === "person") return "Personal agent";
+  if (worksFor === "staff") return "Black 4 agent";
+  return "Team agent";
+}
+
+/** Turns a refused assign_owner result or error into one clear sentence. */
+export function jobAgentAssignError(problem) {
+  const code = problem?.code ?? problem?.serverCode ?? null;
+  const reason = typeof problem?.reason === "string" ? problem.reason.trim()
+    : typeof problem?.message === "string" ? problem.message.trim() : "";
+  if (reason && !/^[a-z0-9_]+$/i.test(reason)) return reason;
+  if (code === "job_agent_changed") return "Someone else just changed this job's agent. Refresh before changing it.";
+  if (code === "agent_not_here") return "That agent was turned off or no longer works at this business. Choose another agent.";
+  if (code === "standing_work_busy") return "Someone else is changing this job's agent right now. Try again in a moment.";
+  if (code === "standing_work_personal") return "This is one person's own job: only an agent of theirs can take it.";
+  if (code === "standing_work_customer_words") return "A customer wrote this job: Black 4 staff need to review it before a Black 4 agent can run it.";
+  return "Couldn't change this job's agent. Refresh and try again.";
+}
+
+/**
+ * Reusable "Needs an agent" & agent-picker component factory.
+ * Drop into today's JobDetail or the new Jobs screen (#473) unchanged:
+ *   <JobAgentControl
+ *     agent={{ id, name, needs }}           // from server businessAgents[businessId] or job.agent
+ *     choice={{ mayAssign, agents }}         // from server agentChoice
+ *     onAssign={(agentId, expectedAgentId) => Promise<{ status, code?, reason?, agent? }>}
+ *     onRefresh={() => void reload()}        // optional: refreshes server state after a conflict
+ *     onOpenAgent={(agentId) => void open()} // optional: opens the agent in Buzz
+ *   />
+ */
+function jobAgentControls(React) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+
+  function JobAgentControl({
+    agent = null,
+    choice = null,
+    onAssign = null,
+    onRefresh = null,
+    onOpenAgent = null,
+    error: controlledError = null,
+    onError = null,
+    disabled = false,
+  }) {
+    const [open, setOpen] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    const [savingId, setSavingId] = React.useState(null);
+    const [localError, setLocalError] = React.useState("");
+    const activeError = typeof onError === "function" ? (controlledError || "") : localError;
+    const setActiveError = (next) => {
+      if (typeof onError === "function") onError(next || "");
+      else setLocalError(next || "");
+    };
+
+    const currentId = agent?.id ?? null;
+    const currentName = agent?.name ?? null;
+    const needsAgent = agent?.needs === "Needs an agent";
+    const mayAssign = Boolean(choice?.mayAssign === true && typeof onAssign === "function");
+    const candidates = Array.isArray(choice?.agents) ? choice.agents : [];
+    const pickable = candidates.filter((item) => item?.can === true && typeof item.id === "string" && item.id);
+    const unavailable = candidates.filter((item) => item && item.can === false && typeof item.name === "string");
+
+    const choose = async (nextAgentId) => {
+      if (!mayAssign || saving || disabled) return;
+      setSaving(true);
+      setSavingId(nextAgentId === null ? "__none__" : nextAgentId);
+      setActiveError("");
+      try {
+        const res = await onAssign(nextAgentId, currentId);
+        if (res?.status === "refused") {
+          setActiveError(jobAgentAssignError(res));
+          return;
+        }
+        setOpen(false);
+      } catch (err) {
+        setActiveError(jobAgentAssignError(err));
+      } finally {
+        setSaving(false);
+        setSavingId(null);
+      }
+    };
+
+    const toggleLabel = open
+      ? "Close"
+      : needsAgent || !currentId
+        ? "Choose an agent"
+        : "Change agent";
+
+    const summary = needsAgent
+      ? h(ui.Notice, { title: "Needs an agent" },
+          h(ui.Stack, { gap: 2 },
+            ui.Line(mayAssign
+              ? "No active agent is assigned to this job here, so it won't run until you choose one."
+              : "No active agent is assigned to this job here. Ask an admin to choose one."),
+            mayAssign
+              ? h(ui.Actions, null,
+                  h(ui.Button, {
+                    size: "sm",
+                    variant: open ? "outline" : "prominent",
+                    disabled: disabled || saving,
+                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                  }, toggleLabel))
+              : null))
+      : h(ui.Group, null,
+          h(ui.Row, {
+            title: "Agent",
+            description: currentName
+              ? (agent?.needs ? `${currentName} · ${agent.needs}` : currentName)
+              : "No agent assigned yet",
+            trailing: h(ui.Actions, null,
+              currentId && onOpenAgent
+                ? h(ui.Button, { size: "sm", variant: "ghost", disabled: saving, onClick: () => onOpenAgent(currentId) }, "Open")
+                : null,
+              mayAssign
+                ? h(ui.Button, {
+                    size: "sm",
+                    variant: "outline",
+                    disabled: disabled || saving,
+                    onClick: () => { setActiveError(""); setOpen((was) => !was); },
+                  }, toggleLabel)
+                : null),
+          }));
+
+    const refusal = activeError
+      ? h(ui.Notice, { title: "Couldn't change agent" },
+          h(ui.Stack, { gap: 2 },
+            ui.Line(activeError),
+            h(ui.Actions, null,
+              onRefresh
+                ? h(ui.Button, {
+                    size: "sm",
+                    variant: "outline",
+                    disabled: saving,
+                    onClick: () => { setActiveError(""); onRefresh(); },
+                  }, "Refresh")
+                : null,
+              h(ui.Button, {
+                size: "sm",
+                variant: "ghost",
+                disabled: saving,
+                onClick: () => setActiveError(""),
+              }, "Dismiss"))))
+      : null;
+
+    const picker = open && mayAssign
+      ? h(ui.Stack, { gap: 3 },
+          pickable.length > 0
+            ? h(ui.ListGroup, { label: "Available agents" },
+                ...pickable.map((item) => {
+                  const isCurrent = item.id === currentId;
+                  const isBusy = saving && savingId === item.id;
+                  return h(ui.SelectRow, {
+                    key: item.id,
+                    title: item.name,
+                    subtitle: isBusy ? "Assigning…" : jobAgentRoleLabel(item.worksFor),
+                    status: isCurrent ? { label: "Current", tone: "good" } : undefined,
+                    onOpen: saving || disabled || isCurrent ? undefined : () => void choose(item.id),
+                  });
+                }))
+            : h(ui.Notice, { title: "No agent can take this job right now" },
+                ui.Line("Turn on or add an eligible agent for this business first.")),
+          unavailable.length > 0
+            ? h(ui.ListGroup, { label: "Can't take this job" },
+                ...unavailable.map((item) => h(ui.Row, {
+                  key: item.id,
+                  title: item.name,
+                  description: item.why || "Can't take this job right now.",
+                  trailing: ui.Caption(jobAgentRoleLabel(item.worksFor)),
+                })))
+            : null,
+          h(ui.Actions, null,
+            currentId
+              ? h(ui.Button, {
+                  size: "sm",
+                  variant: "outline",
+                  loading: saving && savingId === "__none__",
+                  disabled: saving || disabled,
+                  onClick: () => void choose(null),
+                }, "Unassign agent")
+              : null,
+            h(ui.Button, {
+              size: "sm",
+              variant: "ghost",
+              disabled: saving,
+              onClick: () => { setActiveError(""); setOpen(false); },
+            }, "Cancel")))
+      : null;
+
+    if (!agent && !mayAssign && !refusal) return null;
+    return h(ui.Stack, { gap: 3 }, summary, refusal, picker);
+  }
+
+  return { JobAgentControl };
+}
+
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
 // On-demand and recurring jobs for the business (living brief, embedded live Buzz
 // threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
@@ -23881,6 +24130,7 @@ export function workspacePublicThread(session, current) {
 function jobsScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const { JobAgentControl } = jobAgentControls(React);
   const now = helpers.now ?? (() => Date.now());
   const canCreate = !helpers.access || helpers.access.create !== false;
   const agents = helpers.agents ?? { find: () => null, open: () => false, subscribe: () => () => {} };
@@ -23957,9 +24207,10 @@ function jobsScreens(React, store, helpers = {}) {
     ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
 
   // `live`: the newest message in this job's conversation, when the reader is in it.
-  function jobRow(job, onOpen, selected = false, live = null) {
+  function jobRow(job, onOpen, selected = false, live = null, businessId = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const look = jobLook(job);
+    const needsAgent = jobNeedsAgent(job, businessId);
+    const look = needsAgent ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
@@ -23968,7 +24219,7 @@ function jobsScreens(React, store, helpers = {}) {
       title: job.name,
       subtitle: jobsListSubtitle(job, now()),
       // Work that is fine only says when it last moved. A word here means something to look at.
-      meta: !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
+      meta: needsAgent || !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
       chips: chips.length ? chips : undefined,
       onOpen: () => onOpen(job),
@@ -24041,6 +24292,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
+    const [agentNotice, setAgentNotice] = React.useState(null); // { scope: `${businessId}|${jobId}`, message }
     const [approverBusy, setApproverBusy] = React.useState(false);
     const [approverTyping, setApproverTyping] = React.useState(false);
     const [approverDraft, setApproverDraft] = React.useState("");
@@ -24747,6 +24999,27 @@ function jobsScreens(React, store, helpers = {}) {
                     }))
             : null)
       : null;
+    const assignedAgent = jobAgentState(full ?? job, businessId);
+    const agentChoice = fullState.data?.agentChoice ?? null;
+    const needsAgentNow = assignedAgent?.needs === "Needs an agent";
+    const agentScope = `${businessId}|${jobId}`;
+    const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
+    const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
+    const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
+      ? h(JobAgentControl, {
+          agent: assignedAgent,
+          choice: agentChoice,
+          error: activeAgentError,
+          onError: (msg) => setAgentNotice(msg ? { scope: agentScope, message: msg } : null),
+          onAssign: typeof store.setJobAgent === "function"
+            ? (nextAgentId, expectedAgentId) => store.setJobAgent(businessId, jobId, nextAgentId, expectedAgentId)
+            : null,
+          onRefresh: () => { void store.loadJob(businessId, jobId, { force: true }).catch(() => {}); },
+          onOpenAgent: assignedBuzzAgent ? () => agents.open(assignedBuzzAgent.pubkey) : null,
+          disabled: busy,
+        })
+      : null;
+    const statusLook = needsAgentNow ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
     const briefContent = h(ui.Stack, { gap: 4 },
       linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -24780,7 +25053,7 @@ function jobsScreens(React, store, helpers = {}) {
       outputs.error ? h(ui.Failure, { message: "Couldn't refresh the job's reviews or reports.", retry: outputs.refresh }) : null,
       h(ui.StatusHeader, {
         title: job.name,
-        status: pill(jobLook(job)),
+        status: pill(statusLook),
         detail: [isProject ? "On-demand" : "Recurring",
           job.approval === "auto" ? "Acts without asking" : "",
           !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(", ") : ""].filter(Boolean).join(" · "),
@@ -24788,9 +25061,11 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
+      needsAgentNow ? jobAgentPanel : null,
       // What it delivers is the first fact; without it, the start of the instructions stands in.
       briefLine && !delivers ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine), briefMore ? h(ui.Actions, null, briefMore) : null) : null,
       facts,
+      !needsAgentNow ? jobAgentPanel : null,
       reviewsSection,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {
@@ -25449,7 +25724,7 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
                 }, false,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)),
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId)),
         counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
@@ -25507,6 +25782,8 @@ function jobsScreens(React, store, helpers = {}) {
         job,
         (picked) => { setCreating(null); setView("jobs"); selectJob(picked.id); },
         view === "jobs" && !creating && job.id === effectiveJobId,
+        null,
+        businessId,
       ));
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
@@ -41573,7 +41850,10 @@ export function workspaceCall(scope, current, invoke) {
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
-      if (args.businessId !== businessId || !Array.isArray(args.jobIds) || args.jobIds.length !== 1 || !jobs.has(args.jobIds[0]) || args.reviewIds !== undefined) throw stale();
+      const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
+      const hasAgent = args.agent !== undefined;
+      const hasApprover = args.approver !== undefined;
+      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {

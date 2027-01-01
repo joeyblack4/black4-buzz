@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "job-look-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+const { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "job-look-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "job-agent-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
   .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobLook, jobsStanding, goalLook, jobRunBars, jobRunsLine, jobsScreens };").join("\n"))();
 const job = (over = {}) => ({ id: "a", name: "Weekly sweep", kind: "recurring", status: "active", health: "on_time", skills: [], goalPaths: [], ...over });
 const off = [{ name: "seo", state: "off" }];

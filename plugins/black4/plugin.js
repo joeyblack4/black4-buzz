@@ -21173,10 +21173,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   }
 
   /** Graduate a project job into a scheduled recurring job while preserving all linked threads and updates. */
-  async function graduateJob(businessId, jobId, schedule) {
+  async function graduateJob(businessId, jobId, schedule, access) {
     const fresh = await loadJob(businessId, jobId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (!jobMayRepeat(job, businessId, access)) throw new Error("This job changed. Check its current settings before scheduling it.");
     const answer = await invoke("update_standing_work", {
       standingWorkId: jobId,
       expectedVersion: job.version,
@@ -23144,6 +23145,11 @@ export function jobMayEdit(job, businessId, access) {
   return Boolean(access.manage && jobAtOneBusiness(job, businessId));
 }
 
+// A schedule changes what a job does. An Admin may pause a teammate's job without being its editor.
+function jobMayRepeat(job, businessId, access) {
+  return job?.kind === "project" && jobMayEdit(job, businessId, access) && (!job.personal || access.run === true);
+}
+
 /** Updates and conversation links both call record_job_activity. */
 export function jobMayRecord(job, businessId, access) {
   if (!job || !businessId || !access) return false;
@@ -24549,7 +24555,7 @@ function jobsScreens(React, store, helpers = {}) {
       setBusy(true);
       setError("");
       try {
-        await store.graduateJob(businessId, jobId, workSchedule(gradCadence));
+        await store.graduateJob(businessId, jobId, workSchedule(gradCadence), helpers.access);
         setGraduating(false);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't make this job recurring."));
@@ -24648,6 +24654,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
     const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const canRepeat = jobMayRepeat(full, businessId, helpers.access);
     const canRun = !helpers.access || helpers.access.run !== false;
     // Only the detail tells customers whether a job also covers other businesses.
     const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
@@ -24662,7 +24669,7 @@ function jobsScreens(React, store, helpers = {}) {
       ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(canChangeStatus && isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canRepeat && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
       ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
@@ -25083,7 +25090,7 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => change("paused") }, "Pause job"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirming(false) }, "Cancel")))
         : null,
-      graduating && canChangeStatus
+      graduating && canRepeat
         ? h(ui.Notice, { title: "Repeat this on a schedule?" },
             ui.Line("It keeps its history and runs on the schedule you pick."),
             h(ui.Row, { title: "Runs", trailing: h(ui.Pill, {

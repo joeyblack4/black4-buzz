@@ -852,7 +852,7 @@ function jobsScreens(React, store, helpers = {}) {
       setBusy(true);
       setError("");
       try {
-        await store.graduateJob(businessId, jobId, workSchedule(gradCadence));
+        await store.graduateJob(businessId, jobId, workSchedule(gradCadence), helpers.access);
         setGraduating(false);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't make this job recurring."));
@@ -951,6 +951,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     // One main action, the same on every open job; the rest in "…", beside a conversation and full page alike.
     const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const canRepeat = jobMayRepeat(full, businessId, helpers.access);
     const canRun = !helpers.access || helpers.access.run !== false;
     // Only the detail tells customers whether a job also covers other businesses.
     const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
@@ -965,7 +966,7 @@ function jobsScreens(React, store, helpers = {}) {
       ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(canChangeStatus && isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canRepeat && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
       ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
@@ -1386,7 +1387,7 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => change("paused") }, "Pause job"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirming(false) }, "Cancel")))
         : null,
-      graduating && canChangeStatus
+      graduating && canRepeat
         ? h(ui.Notice, { title: "Repeat this on a schedule?" },
             ui.Line("It keeps its history and runs on the schedule you pick."),
             h(ui.Row, { title: "Runs", trailing: h(ui.Pill, {

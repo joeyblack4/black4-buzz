@@ -267,10 +267,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   }
 
   /** Graduate a project job into a scheduled recurring job while preserving all linked threads and updates. */
-  async function graduateJob(businessId, jobId, schedule) {
+  async function graduateJob(businessId, jobId, schedule, access) {
     const fresh = await loadJob(businessId, jobId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (!jobMayRepeat(job, businessId, access)) throw new Error("This job changed. Check its current settings before scheduling it.");
     const answer = await invoke("update_standing_work", {
       standingWorkId: jobId,
       expectedVersion: job.version,

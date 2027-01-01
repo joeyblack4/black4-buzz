@@ -947,3 +947,59 @@ test("Add to a job checks personal owners, known shared jobs and company permiss
     view.close();
   }
 });
+
+test("only a personal project's owner can schedule it, including after refresh", async () => {
+  const admin = { manage: true, run: true, email: "pat@example.test" };
+  const owner = { manage: false, run: true, email: "lee@example.test" };
+  for (const compact of [true, false]) {
+    let job = { ...talk, personal: true, owner: owner.email, version: 2 };
+    const writes = [];
+    const store = workStore(async (name, args) => {
+      if (name === "get_standing_work") return { job };
+      if (name === "update_standing_work") writes.push(args);
+      return { ...goals(), unlinkedJobs: [job] };
+    });
+    await store.loadGoals("biz");
+    await store.loadJob("biz", talk.id);
+    const open = access => stage(React => jobsScreens(React, store, { access }).JobDetail,
+      { businessId: "biz", jobId: talk.id, compact });
+    const repeat = view => all(view.draw(), "div").find(row => row.props.role === "menuitem" && words(row) === "Repeat on a schedule");
+    const start = view => all(view.draw(), "button").find(button => words(button) === "Start repeating");
+    for (const access of [admin, { ...admin, staff: true }, { ...owner, run: false }]) {
+      const view = open(access);
+      assert.ok(!repeat(view), JSON.stringify({ compact, access }));
+      view.close();
+    }
+    const view = open(owner);
+    repeat(view).props.onClick();
+    start(view).props.onClick();
+    await settle();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].kind, "recurring");
+    assert.deepEqual(writes[0].schedule.days, [1]);
+    view.close();
+
+    job = { ...talk, version: 3 };
+    await store.loadJob("biz", talk.id, { force: true });
+    const company = open(admin);
+    repeat(company).props.onClick();
+    assert.ok(start(company));
+    job = { ...job, kind: "recurring", version: 4 };
+    await store.loadJob("biz", talk.id, { force: true });
+    assert.ok(!start(company));
+    assert.ok(!repeat(company));
+    company.close();
+
+    job = { ...talk, version: 5 };
+    await store.loadJob("biz", talk.id, { force: true });
+    const changed = open(admin);
+    repeat(changed).props.onClick();
+    const submit = start(changed);
+    job = { ...job, shared: true, version: 6 };
+    submit.props.onClick();
+    await settle();
+    assert.equal(writes.length, 1, "the final read caught the change before a second write");
+    assert.ok(!start(changed));
+    changed.close();
+  }
+});

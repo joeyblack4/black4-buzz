@@ -12,12 +12,27 @@ const { reviewFollowUps, reviewAfterApproval, reviewRow, reviewShort, reviewStat
 const entry = (n, extra = {}) => ({ decisionId: `d${n}`, businessId: "biz_crumb", businessName: "Crumb & Co", assetId: `rv_${n}`, key: "main", title: `Change ${n}`, age: "2d", waitingOn: null, ...extra });
 
 test("the total is the server's, until a filter narrows what is listed", () => {
-  const queue = { blocked: [entry(1, { note: "ERR 409 gid" }), entry(2, { businessId: "biz_tea", attempt: "uncertain", waitingOn: "Tea agent" })], blockedTotal: 44, stalled: [entry(3, { waitingOn: "Menu agent" })], stalledTotal: 3 };
+  const queue = {
+    blocked: [entry(1, { note: "ERR 409 gid" }), entry(2, { businessId: "biz_tea", attempt: "uncertain", waitingOn: "Tea agent" })],
+    blockedTotal: 44,
+    stalled: [
+      entry(3, { waitingOn: "Menu agent" }),
+      entry(4, { status: "in_progress", changeState: "doing", attempt: "uncertain", resultText: "Work is under way. No result yet.", waitingOn: "Menu agent" }),
+      entry(5, { status: "in_progress", changeState: "unsure", resultText: "Nobody has reported whether it went out.", waitingOn: "Menu agent" }),
+      entry(6, { status: "pending", changeState: "waiting", attempt: "uncertain", waitingOn: "Menu agent" }),
+      entry(7, { status: "in_progress", attempt: "uncertain", waitingOn: "Menu agent" }),
+    ],
+    stalledTotal: 5,
+  };
   const all = reviewFollowUps(queue);
-  assert.deepEqual([all.stuck.total, all.open.total, all.total], [44, 3, 47]);
+  assert.deepEqual([all.stuck.total, all.open.total, all.total], [44, 5, 49]);
   assert.equal(all.stuck.entries[1].why, "We're not sure it went out · Waiting on Tea agent");
+  assert.equal(all.open.entries[1].why, "Started, no report since · waiting on Menu agent", "explicit changeState doing wins over attempt uncertain and Work is under way");
+  assert.equal(all.open.entries[2].why, "Nobody has reported whether it went out. · waiting on Menu agent", "stalled unsure keeps the server sentence");
+  assert.equal(all.open.entries[3].why, "Not started · waiting on Menu agent", "explicit changeState waiting wins over attempt uncertain");
+  assert.equal(all.open.entries[4].why, "We're not sure it went out · waiting on Menu agent", "rows without changeState keep the legacy attempt fallback");
   const one = reviewFollowUps(queue, { businessId: "biz_crumb" });
-  assert.deepEqual([one.stuck.total, one.open.total], [1, 3], "a narrowed list counts what it shows");
+  assert.deepEqual([one.stuck.total, one.open.total], [1, 5], "a narrowed list counts what it shows");
   assert.doesNotMatch(all.stuck.entries.map((item) => item.why).join(), /409/, "no technical report in the list");
   assert.deepEqual(reviewFollowUps(null).total, 0);
   assert.deepEqual(reviewFollowUps({ blocked: [], stalled: [] }).total, 0);
@@ -31,6 +46,12 @@ test("decisions render server changeState and resultText directly without local 
     { tone: "approved", text: "Approved by Sam · couldn't finish" });
   assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "done" } }),
     { tone: "done", text: "Approved by Sam · done" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "completed", releaseOutcome: "went_live", changeState: "done" } }),
+    { tone: "done", text: "Approved by Sam · live" });
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "completed", releaseOutcome: "did_not_go_live", changeState: "done", resultText: "Confirmed live in Shopify." } }),
+    { tone: "done", text: "Approved by Sam · done" }, "early did_not_go_live corrected to done never shows done, not live");
+  assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "completed", releaseOutcome: "did_not_go_live" } }),
+    { tone: "done", text: "Approved by Sam · done, not live" }, "legacy server without changeState keeps did_not_go_live fallback");
   assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "pending", changeState: "doing" } }),
     { tone: "approved", text: "Approved by Sam · running" });
   assert.deepEqual(reviewState({ decision: { verdict: "approved", reviewer: "Sam", executionStatus: "in_progress", changeState: "waiting" } }),

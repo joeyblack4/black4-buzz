@@ -15,8 +15,7 @@ function reviewPastState(decision) {
   if (decision.verdict === "rejected") return { tone: "off", label: "Rejected" };
   const newer = decision.superseded || decision.hasNewerVersion;
   if (decision.verdict === "changes_requested") return newer ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
-  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
-    : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
+  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" } : { tone: "good", label: "Done" };
   if (decision.changeState === "unsure") return { tone: "attention", label: "We're not sure it went out" };
   if (decision.changeState === "failed") return { tone: "attention", label: "Couldn't finish" };
   if (decision.changeState === "doing") return { tone: "moving", label: "Being done" };

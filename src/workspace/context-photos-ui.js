@@ -30,7 +30,38 @@ function contextPhotoSourceLabel(source) {
   if (key === "sharepoint") return "SharePoint";
   if (key === "gmail") return "Email";
   if (key === "agent") return "Agent";
-  return key || "Library";
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+}
+
+function contextPhotoDate(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+}
+
+function contextPhotoCleanTitle(raw, maxLen = 80) {
+  const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  if (!firstLine) return "";
+  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+    return "";
+  }
+  if (withoutTags.length <= maxLen) return withoutTags;
+  const cut = withoutTags.slice(0, maxLen - 1);
+  const space = cut.lastIndexOf(" ");
+  const trimmed = (space >= Math.floor(maxLen * 0.5) ? cut.slice(0, space) : cut).replace(/[\s,;:.·|—–-]+$/, "");
+  return `${trimmed || cut.trim()}…`;
+}
+
+function contextPhotoHumanUpdater(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return null;
+  if (/^[a-z0-9_-]+:/i.test(name)) return null;
+  if (/^(?:agent|system|worker|bot|service|cron|import|sync|describer)(?:[_-][a-z0-9_-]+)?$/i.test(name)) return null;
+  if (/^(?:acct|usr|user|actor|op)_[a-z0-9_-]+$/i.test(name)) return null;
+  if (name.includes("@")) return null;
+  return name;
 }
 
 function contextPhotoUseLabel(use) {
@@ -49,12 +80,22 @@ function contextPhotoStatusMeta(status) {
   return { tone: "moving", label: "Candidate" };
 }
 
-function contextPhotoTitle(asset) {
-  const title = String(asset?.title ?? "").trim();
-  if (title) return title;
-  const caption = String(asset?.caption ?? "").trim();
-  if (caption) return caption.length > 72 ? `${caption.slice(0, 71)}…` : caption;
-  return String(asset?.assetId ?? "Photo");
+function contextPhotoTitle(asset, summary = null) {
+  if (summary) return contextPhotoTitle({ ...summary, kind: summary.kind ?? asset?.kind });
+  const fromAsset = contextPhotoCleanTitle(asset?.title);
+  if (fromAsset) return fromAsset;
+  const occurrences = Array.isArray(asset?.occurrences) ? asset.occurrences : [];
+  const fromFirstOcc = contextPhotoCleanTitle(occurrences[0]?.title);
+  if (fromFirstOcc) return fromFirstOcc;
+  const fromCaption = contextPhotoCleanTitle(asset?.caption);
+  if (fromCaption) return fromCaption;
+  const isVideo = asset?.kind === "video";
+  const rawSource = occurrences[0]?.source
+    || (Array.isArray(asset?.sources) && asset.sources[0])
+    || "";
+  const sourceLabel = contextPhotoSourceLabel(rawSource);
+  const noun = isVideo ? "Video" : "Photo";
+  return sourceLabel ? `${noun} from ${sourceLabel}` : noun;
 }
 
 function contextPhotoDimensions(asset) {
@@ -109,6 +150,7 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -191,7 +233,7 @@ function contextPhotosScreens(React, store) {
 
     if (selectedId) {
       const shown = detail ?? selectedSummary;
-      const title = contextPhotoTitle(shown);
+      const title = contextPhotoTitle(shown, selectedSummary);
       const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
       const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
       const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
@@ -268,7 +310,7 @@ function contextPhotosScreens(React, store) {
                   }) : null,
                   detail.updatedAt ? h(ui.Row, {
                     title: "Updated",
-                    description: [detail.updatedBy || null, contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
+                    description: [contextPhotoHumanUpdater(detail.updatedBy), contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
                   }) : null),
                 clearedUses.length
                   ? h(ui.Stack, { gap: 2 },
@@ -285,10 +327,12 @@ function contextPhotosScreens(React, store) {
                       h(ui.SectionTitle, { title: "Where it appears" }),
                       h(ui.Group, null, ...occurrences.map((occ, idx) => {
                         const occUrl = contextSafePhotoUrl(occ.url);
+                        const sourceLabel = contextPhotoSourceLabel(occ.source) || "Library";
+                        const occDate = contextPhotoDate(occ.publishedAt || occ.lastSeenAt);
                         return h(ui.Row, {
                           key: `${occ.source}:${occ.locator}:${idx}`,
-                          title: occ.title || contextPhotoSourceLabel(occ.source),
-                          description: [contextPhotoSourceLabel(occ.source), occ.locator].filter(Boolean).join(" · "),
+                          title: contextPhotoCleanTitle(occ.title) || sourceLabel,
+                          description: [sourceLabel, occDate].filter(Boolean).join(" · "),
                           trailing: openExternal && occUrl
                             ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(occUrl) }, "Open source")
                             : undefined,
@@ -332,19 +376,21 @@ function contextPhotosScreens(React, store) {
                 ...assets.map((asset) => {
                   const dims = contextPhotoDimensions(asset);
                   const duration = contextPhotoDuration(asset);
-                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).join(", ") : "";
-                  const tagText = Array.isArray(asset.tags) ? asset.tags.slice(0, 3).join(" · ") : "";
-                  const subtitle = [dims, duration, sources, tagText].filter(Boolean).join(" · ") || undefined;
+                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).filter(Boolean).join(", ") : "";
+                  const published = contextPhotoDate(asset.firstPublishedAt);
+                  const subtitle = [dims, duration, sources, published].filter(Boolean).join(" · ") || undefined;
                   const status = asset.status === "keep" || asset.status === "archive"
                     ? contextPhotoStatusMeta(asset.status)
                     : undefined;
                   const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
                     ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
                     : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail);
                   return h(ui.SelectRow, {
                     key: asset.assetId,
                     title: contextPhotoTitle(asset),
                     subtitle,
+                    media: { src: thumbnail, glyph: "photo" },
                     meta: asset.score != null ? `${asset.score}/100` : undefined,
                     status,
                     chips,

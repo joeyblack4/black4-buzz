@@ -337,6 +337,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(input.source ? { source: String(input.source) } : {}),
       ...(input.orientation ? { orientation: String(input.orientation) } : {}),
       ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
       ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
       ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
     };

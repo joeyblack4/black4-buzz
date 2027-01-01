@@ -5710,6 +5710,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
     user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
     key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
+    photo: ["M15 8h.01", "M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12z", "M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5", "M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const uiState = /** @type {any} */ (buzzUi);
@@ -6806,12 +6807,59 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * optional quiet metadata chips beside it, both beneath the subtitle;
    * `trailing`: one quick action beside the row, outside its button.
    * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  /** Fixed-size leading media tile for SelectRow (`media: { src, glyph }`):
+   * shows a centred cover picture or the same-sized fallback icon tile when missing
+   * or failed, and retries whenever a refreshed URL arrives (ignoring stale errors). */
+  const MediaThumb = ({ src, glyph = "photo" }) => {
+    const url = typeof src === "string" && src.trim() ? src.trim() : null;
+    const [failedSrc, setFailedSrc] = React.useState(null);
+    const activeUrl = React.useRef(url);
+    activeUrl.current = url;
+    const showImg = Boolean(url && failedSrc !== url);
+    return h("span", {
+      "aria-hidden": true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        flex: "none",
+        boxSizing: "border-box",
+        width: "4.5rem",
+        height: "3.5rem",
+        overflow: "hidden",
+        borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)",
+        color: "var(--text-subtle)",
+        border: "1px solid var(--border-standard)",
+        alignSelf: "center",
+        marginBlock: "var(--space-row-gap)",
+      },
+    }, showImg
+      ? h("img", {
+          key: url,
+          src: url,
+          alt: "",
+          loading: "lazy",
+          decoding: "async",
+          referrerPolicy: "no-referrer",
+          onError: () => {
+            if (activeUrl.current === url) setFailedSrc(url);
+          },
+          style: {
+            display: "block",
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+          },
+        })
+      : icon(ICON[glyph] ?? ICON.photo, 20));
+  };
   const OpenRow = ({ selected, onOpen, children }) => buzzControls.NavigationItem
     ? h(buzzControls.NavigationItem, { selected, current: "true", multiline: true, onClick: onOpen,
         label: h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } }, children) })
     : h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen }, children);
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+  const SelectRow = ({ title, subtitle, meta, avatar, media, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
@@ -6820,6 +6868,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(OpenRow, { selected, onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
             avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
+            media ? h(MediaThumb, media) : null,
             h("span", buzzControls.NavigationItem ? { style: { flex: 1, minWidth: 0 } } : { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -9104,8 +9153,14 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
  * to rerun it. */
 function reviewStalledWhy(entry) {
   const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
-  const serverText = typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
+  const inFlight = entry.changeState === "doing" || entry.changeState === "waiting";
+  const serverText = !inFlight && typeof entry.resultText === "string" ? plain(entry.resultText, 180) : "";
   if (serverText) return [serverText, who].filter(Boolean).join(" · ");
+  if (entry.changeState === "doing") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "waiting") return `Not started · ${who ?? "nobody has picked it up"}`;
+  if (entry.changeState === "unsure") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
+  if (entry.changeState === "failed") return `Couldn't finish · ${who ?? "nobody has reported it"}`;
+  if (entry.changeState === "done") return `Done · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
   if (entry.attempt === "uncertain") return `We're not sure it went out · ${who ?? "nobody has checked it"}`;
   if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
@@ -9645,7 +9700,7 @@ function reviewState(item, receipt) {
   const stateRun = {
     waiting: decision.executionStatus === "not_applicable" ? "nothing to run" : "waiting to run",
     doing: "running",
-    done: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
+    done: decision.releaseOutcome === "went_live" ? "live" : "done",
     failed: "couldn't finish",
     unsure: "we're not sure it went out",
   };
@@ -12630,8 +12685,7 @@ function reviewPastState(decision) {
   if (decision.verdict === "rejected") return { tone: "off", label: "Rejected" };
   const newer = decision.superseded || decision.hasNewerVersion;
   if (decision.verdict === "changes_requested") return newer ? { tone: "ready", label: "New version came" } : { tone: "moving", label: "Changes asked" };
-  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" }
-    : decision.outcome === "did_not_go_live" ? { tone: "off", label: "Done, not live" } : { tone: "good", label: "Done" };
+  if (decision.changeState === "done") return decision.outcome === "went_live" ? { tone: "good", label: "Live" } : { tone: "good", label: "Done" };
   if (decision.changeState === "unsure") return { tone: "attention", label: "We're not sure it went out" };
   if (decision.changeState === "failed") return { tone: "attention", label: "Couldn't finish" };
   if (decision.changeState === "doing") return { tone: "moving", label: "Being done" };
@@ -26429,6 +26483,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(input.source ? { source: String(input.source) } : {}),
       ...(input.orientation ? { orientation: String(input.orientation) } : {}),
       ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
       ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
       ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
     };
@@ -27258,7 +27313,38 @@ function contextPhotoSourceLabel(source) {
   if (key === "sharepoint") return "SharePoint";
   if (key === "gmail") return "Email";
   if (key === "agent") return "Agent";
-  return key || "Library";
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+}
+
+function contextPhotoDate(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+}
+
+function contextPhotoCleanTitle(raw, maxLen = 80) {
+  const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  if (!firstLine) return "";
+  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+    return "";
+  }
+  if (withoutTags.length <= maxLen) return withoutTags;
+  const cut = withoutTags.slice(0, maxLen - 1);
+  const space = cut.lastIndexOf(" ");
+  const trimmed = (space >= Math.floor(maxLen * 0.5) ? cut.slice(0, space) : cut).replace(/[\s,;:.·|—–-]+$/, "");
+  return `${trimmed || cut.trim()}…`;
+}
+
+function contextPhotoHumanUpdater(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return null;
+  if (/^[a-z0-9_-]+:/i.test(name)) return null;
+  if (/^(?:agent|system|worker|bot|service|cron|import|sync|describer)(?:[_-][a-z0-9_-]+)?$/i.test(name)) return null;
+  if (/^(?:acct|usr|user|actor|op)_[a-z0-9_-]+$/i.test(name)) return null;
+  if (name.includes("@")) return null;
+  return name;
 }
 
 function contextPhotoUseLabel(use) {
@@ -27277,12 +27363,22 @@ function contextPhotoStatusMeta(status) {
   return { tone: "moving", label: "Candidate" };
 }
 
-function contextPhotoTitle(asset) {
-  const title = String(asset?.title ?? "").trim();
-  if (title) return title;
-  const caption = String(asset?.caption ?? "").trim();
-  if (caption) return caption.length > 72 ? `${caption.slice(0, 71)}…` : caption;
-  return String(asset?.assetId ?? "Photo");
+function contextPhotoTitle(asset, summary = null) {
+  if (summary) return contextPhotoTitle({ ...summary, kind: summary.kind ?? asset?.kind });
+  const fromAsset = contextPhotoCleanTitle(asset?.title);
+  if (fromAsset) return fromAsset;
+  const occurrences = Array.isArray(asset?.occurrences) ? asset.occurrences : [];
+  const fromFirstOcc = contextPhotoCleanTitle(occurrences[0]?.title);
+  if (fromFirstOcc) return fromFirstOcc;
+  const fromCaption = contextPhotoCleanTitle(asset?.caption);
+  if (fromCaption) return fromCaption;
+  const isVideo = asset?.kind === "video";
+  const rawSource = occurrences[0]?.source
+    || (Array.isArray(asset?.sources) && asset.sources[0])
+    || "";
+  const sourceLabel = contextPhotoSourceLabel(rawSource);
+  const noun = isVideo ? "Video" : "Photo";
+  return sourceLabel ? `${noun} from ${sourceLabel}` : noun;
 }
 
 function contextPhotoDimensions(asset) {
@@ -27337,6 +27433,7 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -27419,7 +27516,7 @@ function contextPhotosScreens(React, store) {
 
     if (selectedId) {
       const shown = detail ?? selectedSummary;
-      const title = contextPhotoTitle(shown);
+      const title = contextPhotoTitle(shown, selectedSummary);
       const previewUrl = contextSafePhotoUrl(detail?.downloads?.preview);
       const originalUrl = contextSafePhotoUrl(detail?.downloads?.original);
       const playbackUrl = contextSafePhotoUrl(detail?.downloads?.playback);
@@ -27496,7 +27593,7 @@ function contextPhotosScreens(React, store) {
                   }) : null,
                   detail.updatedAt ? h(ui.Row, {
                     title: "Updated",
-                    description: [detail.updatedBy || null, contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
+                    description: [contextPhotoHumanUpdater(detail.updatedBy), contextFormatAge(detail.updatedAt)].filter(Boolean).join(" · "),
                   }) : null),
                 clearedUses.length
                   ? h(ui.Stack, { gap: 2 },
@@ -27513,10 +27610,12 @@ function contextPhotosScreens(React, store) {
                       h(ui.SectionTitle, { title: "Where it appears" }),
                       h(ui.Group, null, ...occurrences.map((occ, idx) => {
                         const occUrl = contextSafePhotoUrl(occ.url);
+                        const sourceLabel = contextPhotoSourceLabel(occ.source) || "Library";
+                        const occDate = contextPhotoDate(occ.publishedAt || occ.lastSeenAt);
                         return h(ui.Row, {
                           key: `${occ.source}:${occ.locator}:${idx}`,
-                          title: occ.title || contextPhotoSourceLabel(occ.source),
-                          description: [contextPhotoSourceLabel(occ.source), occ.locator].filter(Boolean).join(" · "),
+                          title: contextPhotoCleanTitle(occ.title) || sourceLabel,
+                          description: [sourceLabel, occDate].filter(Boolean).join(" · "),
                           trailing: openExternal && occUrl
                             ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(occUrl) }, "Open source")
                             : undefined,
@@ -27560,19 +27659,21 @@ function contextPhotosScreens(React, store) {
                 ...assets.map((asset) => {
                   const dims = contextPhotoDimensions(asset);
                   const duration = contextPhotoDuration(asset);
-                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).join(", ") : "";
-                  const tagText = Array.isArray(asset.tags) ? asset.tags.slice(0, 3).join(" · ") : "";
-                  const subtitle = [dims, duration, sources, tagText].filter(Boolean).join(" · ") || undefined;
+                  const sources = Array.isArray(asset.sources) ? asset.sources.map(contextPhotoSourceLabel).filter(Boolean).join(", ") : "";
+                  const published = contextPhotoDate(asset.firstPublishedAt);
+                  const subtitle = [dims, duration, sources, published].filter(Boolean).join(" · ") || undefined;
                   const status = asset.status === "keep" || asset.status === "archive"
                     ? contextPhotoStatusMeta(asset.status)
                     : undefined;
                   const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
                     ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
                     : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail);
                   return h(ui.SelectRow, {
                     key: asset.assetId,
                     title: contextPhotoTitle(asset),
                     subtitle,
+                    media: { src: thumbnail, glyph: "photo" },
                     meta: asset.score != null ? `${asset.score}/100` : undefined,
                     status,
                     chips,

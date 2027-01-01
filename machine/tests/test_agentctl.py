@@ -8690,8 +8690,10 @@ elif cmd == "cat":
 
         def fake_sudo_run(args, input_text=None, check=True, timeout=30):
             cmd = os.path.basename(args[0])
-            if fail_mode[0] == "install-fails" and cmd == "install" and str(args[-1]).endswith("door-jti.json"):
+            if fail_mode[0] in ("install-fails", "rollback-hangs") and cmd == "install" and str(args[-1]).endswith("door-jti.json"):
                 self.a.fail("sudo install failed (simulated)")
+            if fail_mode[0] == "rollback-hangs" and args[:2] == ["systemctl", "disable"]:
+                raise subprocess.TimeoutExpired(" ".join(map(str, args)), 30)
             if fail_mode[0] == "enable-fails" and args[:2] == ["systemctl", "enable"]:
                 self.a.fail("sudo systemctl enable failed (simulated)")
             if fail_mode[0] == "after-stop" and args[:2] == ["systemctl", "daemon-reload"]:
@@ -8772,6 +8774,29 @@ elif cmd == "cat":
         self.assertFalse((state_dir / "door-jti.json").exists())
         self.assertFalse(unit_file.exists() or sudoers_file.exists())
         self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1d: rollback's first command (systemctl disable --now) times out -> later steps still run and restart old door
+        fail_mode[0] = "rollback-hangs"
+        with self.assertRaises(self.a.Fail) as cm3:
+            self.a.split_door(**split_kw)
+        self.assertIn("rolled back", str(cm3.exception))
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1e: rollback finishes cleanup but old door does NOT answer /health -> must NOT claim "rolled back"
+        fail_mode[0] = "install-fails"
+        prev_h = self.a._wait_door_health
+        self.a._wait_door_health = lambda *a, **k: (False, "connection refused")
+        try:
+            with self.assertRaises(self.a.Fail) as cm4:
+                self.a.split_door(**split_kw)
+        finally:
+            self.a._wait_door_health = prev_h
+        self.assertNotIn("rolled back", str(cm4.exception))
+        self.assertIn("no door is answering", str(cm4.exception))
+        self.assertIn("door-split --undo", str(cm4.exception))
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
 
         # Case 1c: hard kill right after stop (before daemon-reload) -> user door autostart STILL enabled!
         # Simulate os._exit by intercepting before our except block runs: verify user door wasn't disabled yet.

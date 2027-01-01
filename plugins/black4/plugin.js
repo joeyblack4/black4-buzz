@@ -571,7 +571,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
   let opened = null; // the initialize result
   let nextId = 1;
 
-  const post = async (message, { timeoutMs = 60 * 1000, retried = false, reopened = false } = {}) => {
+  const post = async (message, { timeoutMs = 60 * 1000, retried = false, reopened = false, agentName = "" } = {}) => {
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
       // A refresh that could not reach the sign-in server is offline, not signed out.
@@ -583,6 +583,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       authorization: `Bearer ${token}`,
       "mcp-protocol-version": MCP_PROTOCOL,
       ...identify,
+      ...(agentName ? { "x-black4-agent": agentName } : {}),
     };
     if (sessionId && message.method !== "initialize") headers["mcp-session-id"] = sessionId;
     let response;
@@ -591,7 +592,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
     } catch (error) {
       throw Object.assign(new Error(`Could not reach Black 4 (${plain(error?.message ?? error, 120)}).`), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return post(message, { timeoutMs, retried: true, reopened });
+    if (response.status === 401 && !retried) return post(message, { timeoutMs, retried: true, reopened, agentName });
     if (response.status === 403 && jsonOf(response.body)?.error === IDLE_CODE) {
       // Unused too long: the sign-in is still good, but Black 4 wants it
       // approved again (renew_signin). Refreshing would not help.
@@ -617,7 +618,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       sessionId = null;
       opened = null;
       await open();
-      return post(message, { timeoutMs, retried, reopened: true });
+      return post(message, { timeoutMs, retried, reopened: true, agentName });
     }
     if (response.status === 202 || response.status === 204) return undefined;
     if (response.status < 200 || response.status >= 300) {
@@ -653,9 +654,10 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
   return {
     /** Opens the MCP session (again, after `reset`) and resolves with initialize's result. */
     initialize: () => opened ? Promise.resolve(opened) : open(),
-    async request(method, params, { timeoutMs } = {}) {
+    /** @param {string} method @param {object} params @param {{timeoutMs?: number, agentName?: string}} [options] */
+    async request(method, params, { timeoutMs, agentName = "" } = {}) {
       if (!opened) await open();
-      return post({ jsonrpc: "2.0", id: nextId++, method, params }, { timeoutMs });
+      return post({ jsonrpc: "2.0", id: nextId++, method, params }, { timeoutMs, agentName });
     },
     reset() { sessionId = null; opened = null; },
   };
@@ -1484,8 +1486,10 @@ export function apply(ctx) {
   };
 
   /** One MCP request. A reply that lands after a reconnect, sign-out or stop
-   * (the generation moved on) is refused; `signal` stops waiting for it. */
-  const request = (method, params, { timeoutMs = CALL_TIMEOUT_MS, signal } = {}) => {
+   * (the generation moved on) is refused; `signal` stops waiting for it.
+   * @param {string} method @param {object} params
+   * @param {{timeoutMs?: number, signal?: AbortSignal, agentName?: string}} [options] */
+  const request = (method, params, { timeoutMs = CALL_TIMEOUT_MS, signal, agentName = "" } = {}) => {
     const attempt = generation;
     const withSignal = (promise) => {
       if (!signal) return promise;
@@ -1523,7 +1527,7 @@ export function apply(ctx) {
       listBusinessesCache = next;
       return withSignal(shared.then((value) => structuredClone(value)));
     }
-    const call = mcp.request(method, params, { timeoutMs }).then((value) => {
+    const call = mcp.request(method, params, { timeoutMs, agentName }).then((value) => {
       if (attempt !== generation) throw new Error("Black 4 reconnected; ask again.");
       return value;
     }, (error) => {
@@ -1643,6 +1647,10 @@ export function apply(ctx) {
           ...(typeof client?.agent === "string" && client.agent ? { agent: client.agent } : {}),
         }
       : null;
+    const local = runningAgents().find((agent) => agent.key === client.key && agent.place === "here");
+    // Keep names that cannot travel in a header out of attribution entirely.
+    const displayName = local?.name ?? "";
+    const agentName = /[^\x20-\x7e]/.test(displayName) ? "" : displayName.replace(/ +/g, " ").trim().slice(0, 80).trim();
     const result = await request(
       "tools/call",
       {
@@ -1655,7 +1663,7 @@ export function apply(ctx) {
           ...(place ? { [REVIEW_PLACE_META]: place } : jobPlace && Object.keys(jobPlace).length ? { [REVIEW_PLACE_META]: jobPlace } : {}),
         },
       },
-      { signal: client.signal },
+      { signal: client.signal, agentName },
     );
     const text = textOf(result) || "(no content)";
     if (result?.isError) {

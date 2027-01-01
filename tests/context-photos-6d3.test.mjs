@@ -554,6 +554,12 @@ test("6d.3 polish: clean headings (never internal ids), row/detail heading match
   assert.equal(contextPhotoCleanTitle("#store#sale"), "");
   assert.equal(contextPhotoCleanTitle("Window display #store#sale"), "Window display");
   assert.equal(contextPhotoCleanTitle("Window display#store#sale"), "Window display");
+  assert.equal(contextPhotoCleanTitle("We're #1"), "We're #1");
+  assert.equal(contextPhotoCleanTitle("We're #1 #christmas #sale"), "We're #1");
+  assert.equal(contextPhotoCleanTitle("We're #1#sale"), "We're #1");
+  assert.equal(contextPhotoCleanTitle("Holiday display #éclair #2026sale"), "Holiday display");
+  assert.equal(contextPhotoCleanTitle("Store #42 — #2026sale#éclair"), "Store #42");
+  assert.equal(contextPhotoCleanTitle("#éclair #2026sale"), "");
   assert.equal(contextPhotoCleanTitle("asset_image000000000005"), "");
   const longLine = "Our new winter display at the downtown flagship storefront is ready for weekend visitors and holiday events";
   const shortened = contextPhotoCleanTitle(longLine);

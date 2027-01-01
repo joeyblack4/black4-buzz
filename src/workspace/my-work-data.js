@@ -277,28 +277,32 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
     if (!state.list) await load(businessId);
     if (!state.list || feed.closed) return;
+    const canSync = feed.canSync ? feed.canSync() !== false : true;
     const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(settingsOf(state)?.buzz?.mutedChannels ?? []);
-    let mentions = [];
-    if (session && origin) {
-      const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
-      const prefs = session.sidebarPreferences?.snapshot?.();
-      let inbox = null;
-      try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
-      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
-      await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
+    if (canSync) {
+      let mentions = [];
+      if (session && origin) {
+        const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
+        const prefs = session.sidebarPreferences?.snapshot?.();
+        let inbox = null;
+        try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
+        if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
+        await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
+      }
+      await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     }
-    await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
     if (state.rooted) { state.rooted = false; feed.poke(true); }
-    const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
+    const closed = canSync ? myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at }) : [];
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,
-   * `pings()` whether this community's mentions belong to this business. */
+   * `pings()` whether this community's mentions belong to this business, `canSync()` whether the person may save at it. */
   const follow = (businessId, sources) => {
     let feed = feeds.get(businessId);
+    if (feed && sources.canSync) feed.canSync = sources.canSync;
     if (!feed) {
       feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, soon: false, ranAt: -Infinity, off: [] };
       // `soon`: the person asked, so it doesn't wait its turn.

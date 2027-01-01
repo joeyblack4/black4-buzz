@@ -23183,6 +23183,44 @@ export function jobApprover(job, businessId) {
   return { kind: raw.kind, id: id || name || "anyone", name, can: raw.can !== false };
 }
 
+/** Approvable people from `get_business_access`, deduped by `personId` (`who.person.id`) so a person with two sign-ins appears once. */
+function jobApproverPeople(peopleData) {
+  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
+  const byPerson = new Map();
+  for (const m of memberships) {
+    if (m?.status !== "active" || !m.workosUserId || m.roleSlug === "business-viewer") continue;
+    if (m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) continue;
+    const id = String(m.workosUserId).trim();
+    if (!id) continue;
+    const personId = typeof m.personId === "string" && m.personId.trim() ? m.personId.trim() : "";
+    const key = personId || id;
+    const name = String(m.name ?? "").trim();
+    const email = String(m.email ?? "").trim();
+    const prev = byPerson.get(key);
+    if (!prev || (!prev.hasName && name)) {
+      byPerson.set(key, {
+        id,
+        personId,
+        hasName: Boolean(name),
+        label: name || email || id,
+        detail: name && email ? email : undefined,
+      });
+    }
+  }
+  return [...byPerson.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** The option id in `jobApproverOptions` matching `approver`.
+ * The server returns `who.person.id` (`acct_…`) for a named person while `assign_owner` takes a `workosUserId` (`user_…`). */
+export function jobApproverSelectedId(approver, peopleData = null) {
+  if (!approver) return "";
+  if (approver.kind === "person" && approver.id) {
+    const match = jobApproverPeople(peopleData).find((person) => person.personId === approver.id || person.id === approver.id);
+    if (match) return match.id;
+  }
+  return approver.id;
+}
+
 /** Choices for "Who approves": Anyone, named teams, people who can approve, and a typed fallback. */
 export function jobApproverOptions(approver, peopleData = null) {
   const options = [{ id: "anyone", label: "Anyone", detail: "Everyone who can approve" }];
@@ -23201,28 +23239,21 @@ export function jobApproverOptions(approver, peopleData = null) {
       detail: count == null ? "Team" : `Team · ${count} ${count === 1 ? "person" : "people"}`,
     });
   }
-  const memberships = Array.isArray(peopleData?.memberships) ? peopleData.memberships : [];
-  const people = memberships
-    .filter((m) => m?.status === "active" && m.workosUserId && !(m.agent || m.kind === "agent" || m.actorKind === "agent" || m.isAgent === true) && m.roleSlug !== "business-viewer")
-    .map((m) => ({
-      id: String(m.workosUserId),
-      label: String(m.name ?? "").trim() || String(m.email ?? "").trim() || String(m.workosUserId),
-      detail: String(m.name ?? "").trim() && m.email ? String(m.email).trim() : undefined,
-    }))
-    .sort((a, b) => a.label.localeCompare(b.label));
+  const people = jobApproverPeople(peopleData);
   for (const person of people) {
     if (seen.has(person.id)) continue;
     seen.add(person.id);
-    options.push(person);
+    options.push({ id: person.id, label: person.label, detail: person.detail });
   }
   if (approver && approver.kind !== "anyone" && approver.id) {
-    const existing = options.find((opt) => opt.id === approver.id);
+    const selectedId = jobApproverSelectedId(approver, peopleData);
+    const existing = options.find((opt) => opt.id === selectedId);
     if (existing) {
       if (approver.can === false) existing.detail = "Needs an approver";
     } else {
       options.splice(1, 0, {
         id: approver.id,
-        label: approver.name || (approver.can === false ? "Needs an approver" : "Current approver"),
+        label: approver.name || (approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Named team" : "Named person"),
         detail: approver.can === false ? "Needs an approver" : approver.kind === "team" ? "Team" : "Person",
       });
     }
@@ -24867,6 +24898,7 @@ function jobsScreens(React, store, helpers = {}) {
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
     const needsApprover = Boolean(approver && approver.kind !== "anyone" && approver.can === false);
     const approverPeople = helpers.peopleStore?.stateOf?.(businessId)?.people ?? null;
+    const approverSelectedId = approver ? jobApproverSelectedId(approver, approverPeople) : "";
     const approverOptions = approver && maySetApprover ? jobApproverOptions(approver, approverPeople) : [];
     const saveApprover = async (next) => {
       const value = String(next ?? "").trim();
@@ -24886,7 +24918,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (value === "?") { setApproverTyping(true); return; }
       setApproverTyping(false);
       setApproverDraft("");
-      if (value === approver?.id) return;
+      if (value === approverSelectedId) return;
       void saveApprover(value);
     };
     const approverChip = !approver ? undefined
@@ -24900,13 +24932,13 @@ function jobsScreens(React, store, helpers = {}) {
     const approverFact = approver ? {
       label: "Who approves",
       value: maySetApprover
-        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approver.id, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
-        : approver.kind === "anyone" ? "Anyone" : (approver.name || "Needs an approver"),
+        ? h(ui.Pill, { label: "Who approves", value: approverTyping ? "?" : approverSelectedId, disabled: approverBusy, options: approverOptions, onChange: onPickApprover })
+        : approver.kind === "anyone" ? "Anyone" : (approver.name || (needsApprover ? "Needs an approver" : approver.kind === "team" ? "Named team" : "Named person")),
       chip: approverChip,
       more: maySetApprover && (approverTyping || approverError)
         ? h(ui.Stack, { gap: 2 },
             approverTyping ? h(ui.Actions, null,
-              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person or team", "aria-label": "Approver name or email",
+              h(ui.Input, { controlSize: "sm", value: approverDraft, disabled: approverBusy, placeholder: "Person: name or email", "aria-label": "Approver name or email",
                 onChange: (event) => setApproverDraft(event.target.value),
                 onKeyDown: (event) => { if (event.key === "Enter") void saveApprover(approverDraft); } }),
               h(ui.Button, { size: "sm", variant: "prominent", loading: approverBusy, disabled: !approverDraft.trim(), onClick: () => void saveApprover(approverDraft) }, "Save"),
@@ -27912,8 +27944,8 @@ function contextPhotoDate(iso) {
 function contextPhotoCleanTitle(raw, maxLen = 80) {
   const firstLine = String(raw ?? "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
   if (!firstLine) return "";
-  const withoutTags = firstLine.replace(/(?:\s*(?:#[^\s#]+))+$/g, "").replace(/[\s·|—–-]+$/, "").trim();
-  if (!withoutTags || /^(?:#[^\s#]+\s*)+$/.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
+  const withoutTags = firstLine.replace(/(?:\s*#(?=[^\s#]*\p{L})[^\s#]+)+$/gu, "").replace(/[\s·|—–-]+$/, "").trim();
+  if (!withoutTags || /^(?:#(?=[^\s#]*\p{L})[^\s#]+\s*)+$/u.test(withoutTags) || /^(?:asset|ast)_[a-z0-9_-]+$/i.test(withoutTags)) {
     return "";
   }
   if (withoutTags.length <= maxLen) return withoutTags;
@@ -34023,7 +34055,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 header: (connection || card)
                   ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
                   : undefined,
-              }, h(ui.PanelBody, { narrow: true }, detailBody));
+              }, h(ui.PanelBody, { narrow: true },
+                narrow
+                  ? h(ui.Stack, { gap: 4 },
+                      h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
+                      detailBody)
+                  : detailBody));
             },
           })));
     }
@@ -38674,6 +38711,10 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         logLoaded: false,
         logError: null,
         timezone: null,
+        timezoneKnown: false,
+        timezoneServerConfirmed: false,
+        timezoneSavedInSession: false,
+        timezoneVersion: 0,
         exportRecord: null,
         exportError: null,
         busy: null,
@@ -38692,6 +38733,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     const s = stateOf(businessId);
     if (!force && s.access && !s.accessError && age.current(businessId)) return;
     const read = ++s.reading;
+    const tzVersionAtStart = s.timezoneVersion;
     s.accessError = null;
     emit();
     try {
@@ -38699,6 +38741,21 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (read !== s.reading) return;
       s.access = value;
       s.accessError = null;
+      const hasTimezone = Boolean(value && Object.prototype.hasOwnProperty.call(value, "reportingTimezone"));
+      if (hasTimezone) {
+        s.timezoneServerConfirmed = true;
+        s.timezoneSavedInSession = false;
+      }
+      if (tzVersionAtStart === s.timezoneVersion) {
+        if (hasTimezone) {
+          const saved = typeof value.reportingTimezone === "string" ? value.reportingTimezone.trim() : "";
+          s.timezone = saved || null;
+          s.timezoneKnown = true;
+        } else if (s.timezoneServerConfirmed || !s.timezoneSavedInSession) {
+          s.timezone = null;
+          s.timezoneKnown = false;
+        }
+      }
       age.seen(businessId);
     } catch (err) {
       if (read !== s.reading) return;
@@ -38776,7 +38833,10 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     emit();
     try {
       const res = await ask("set_reporting_timezone", { businessId, timezone: String(timezone).trim() });
+      s.timezoneVersion += 1;
       s.timezone = res?.timezone ?? String(timezone).trim();
+      s.timezoneKnown = true;
+      s.timezoneSavedInSession = !s.timezoneServerConfirmed;
       s.notice = { tone: "done", text: `Reporting timezone set to ${s.timezone}.` };
       return { ok: true };
     } catch (err) {
@@ -38984,15 +39044,24 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function TimezoneView({ businessId, state, open }) {
     const zoneId = React.useId();
-    const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
+    const [zone, setZone] = React.useState(state.timezone || "");
+    const [dirty, setDirty] = React.useState(false);
     const busy = state.busy === "timezone";
-    const problem = accessTimezoneProblem(zone);
+    React.useEffect(() => {
+      if (!dirty) setZone(state.timezone || "");
+    }, [state.timezone, dirty]);
+    const trimmed = String(zone ?? "").trim();
+    const problem = trimmed ? accessTimezoneProblem(zone) : "";
     const presetIds = new Set(ACCESS_COMMON_TIMEZONES.map((z) => z.id));
+    const editZone = (next) => { setDirty(true); setZone(next); };
 
     const save = async () => {
-      if (problem) return;
-      const res = await store.saveTimezone(businessId, zone);
-      if (res.ok) open({ section: "access" }, { keepNotice: true });
+      if (!trimmed || problem) return;
+      const res = await store.saveTimezone(businessId, trimmed);
+      if (res.ok) {
+        setDirty(false);
+        open({ section: "access" }, { keepNotice: true });
+      }
     };
 
     return h(ui.Stack, { gap: 4 },
@@ -39007,20 +39076,20 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           trailing: h(ui.Pill, {
             label: "Common timezone",
             value: presetIds.has(zone) ? zone : "",
-            placeholder: "Custom",
+            placeholder: trimmed ? "Custom" : "Choose a timezone",
             options: ACCESS_COMMON_TIMEZONES,
-            onChange: setZone,
+            onChange: editZone,
           }),
         }),
         h(ui.Row, {
           title: "IANA timezone name",
           description: "Exact zone such as America/Los_Angeles or Europe/London.",
           controlId: zoneId,
-          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+          trailing: h(ui.Input, { id: zoneId, "aria-label": "IANA timezone name", value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => editZone(e.target.value) }),
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
-        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
         small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
   }
 
@@ -39100,7 +39169,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
-    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
@@ -40599,8 +40668,9 @@ export const myWorkPushable = (item) => !!item.thread && !item.row?.sources.some
   && [item.job, item.asks].filter(Boolean).every((job) => !["paused", "done"].includes(job.status) && !(job.waitingReviews > 0));
 /** Whether an item can be given its job: a thread that has none. A direct conversation is left alone: its place isn't the team's to see. */
 export const myWorkLinkable = (item) => !!item.row && !item.row.jobId && !item.job && !item.asks && !!item.thread && !myWorkWhole(item.thread);
-/** The jobs a thread can be linked to: this business's own, still open, and not one person's. `runner`: the job that checks their tools. */
-export const myWorkLinkJobs = (data, runner = null) => workAllJobs(data).filter((job) => job.id !== runner && job.status !== "done" && !job.shared && !job.private && !job.personal)
+/** The jobs a thread can be linked to: this business's own, still open, not one person's, and ones this person may record activity on. `runner`: the job that checks their tools. */
+export const myWorkLinkJobs = (data, runner = null, { businessId = null, access = null } = {}) => workAllJobs(data)
+  .filter((job) => job.id !== runner && job.status !== "done" && !job.shared && !job.private && !job.personal && (!access || jobMayRecord(job, businessId, access)))
   .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 /** The people a message names with an @, so Buzz tells them. A name two people share tells neither. */
 export function myWorkNamed(text, people) {
@@ -40924,28 +40994,32 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
     if (!state.list) await load(businessId);
     if (!state.list || feed.closed) return;
+    const canSync = feed.canSync ? feed.canSync() !== false : true;
     const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(settingsOf(state)?.buzz?.mutedChannels ?? []);
-    let mentions = [];
-    if (session && origin) {
-      const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
-      const prefs = session.sidebarPreferences?.snapshot?.();
-      let inbox = null;
-      try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
-      if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
-      await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
+    if (canSync) {
+      let mentions = [];
+      if (session && origin) {
+        const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
+        const prefs = session.sidebarPreferences?.snapshot?.();
+        let inbox = null;
+        try { inbox = session.unread?.inbox?.() ?? null; } catch { /* An older Buzz: Reviews and jobs still show. */ }
+        if (feed.pings()) mentions = myWorkMentions(inbox, { origin, viewer, channels, roots: state.roots, muted: new Set(prefs && !prefs.cached ? prefs.data?.muted ?? [] : []) }).filter((item) => !muted.has(item.thread.channelId));
+        await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
+      }
+      await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     }
-    await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
     if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
     if (state.rooted) { state.rooted = false; feed.poke(true); }
-    const closed = myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at });
+    const closed = canSync ? myWorkClosed(rowsOf(state), { queue, businessId, answered: state.answered, at }) : [];
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,
-   * `pings()` whether this community's mentions belong to this business. */
+   * `pings()` whether this community's mentions belong to this business, `canSync()` whether the person may save at it. */
   const follow = (businessId, sources) => {
     let feed = feeds.get(businessId);
+    if (feed && sources.canSync) feed.canSync = sources.canSync;
     if (!feed) {
       feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, soon: false, ranAt: -Infinity, off: [] };
       // `soon`: the person asked, so it doesn't wait its turn.
@@ -41085,8 +41159,9 @@ const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
 function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, inBuzz = true, feedsHere = () => true, me = () => null,
-  active = () => null, subscribeActive = () => () => {}, staff = true, canRequestWork = true } = {}) {
+  active = () => null, subscribeActive = () => () => {}, staff = true, access = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
+  const canSave = !access || access.run !== false;
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
   function MyWorkSettings({ businessId, state, pinned, goals, checkJob, titleOf, close }) {
@@ -41118,7 +41193,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
-        canRequestWork && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
+        canSave && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
             disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
@@ -41130,7 +41205,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
               options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null) : null,
-        canRequestWork && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
+        canSave && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Prioritize Work automatically", description: "Your own Claude judges what matters most for your goals, in their order. It never moves pins, marks anything done or replies.",
             checked: settings.prioritize.on, disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.prioritize(on, stopped, paths)) }),
             settings.prioritize.on ? h(ui.Row, { title: "How often", trailing: h(ui.Popup, { label: "How often to prioritize", value: settings.prioritize.cadence, options: MY_WORK_CADENCES,
@@ -41256,7 +41331,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
-    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
+    if (canSave && state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     // ---- Moving threads along ----
@@ -41284,7 +41359,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pushable = new Map(running.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...running.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
-    const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
+    const { picked: ticked, more } = state.view, linkJobs = canSave ? myWorkLinkJobs(data, runner, { businessId, access }) : [];
     // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
     const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
     const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...running].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
@@ -41325,12 +41400,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
-        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
-        ...(pinned ? [
+        ...(canSave ? (row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
+          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]) : []),
+        ...(pinned && canSave ? [
           ...(staff ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") }] : []),
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
-        ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
+        ...(row && canSave ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
       if (said) chips.unshift(said);
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
@@ -41351,9 +41426,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         summary: compact ? undefined : summary, below: below.length ? below : undefined,
         meta: compact ? [pinned && staff ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
         trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
-          ...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
+          ...(row && canSave ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
-        ...(pinned ? {
+        ...(pinned && canSave ? {
           onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
           // While a reply is open, dragging would take the place of selecting its words.
           draggable: !replying, dropBefore: drag?.over === item.id && drag.id !== item.id,
@@ -41380,7 +41455,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
-        h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
+        canSave ? h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } }) : null) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
@@ -42407,6 +42482,7 @@ export function installWorkspace(ctx, options) {
   const myWorkMe = (s) => { const now = ctx.relay?.snapshot?.(), known = now?.session?.profiles?.snapshot?.()?.get?.(now.viewer); return { email: s.account?.email, names: known?.name && !known.nameIsFallback ? [known.name] : [] }; };
   function useMyWork(s) {
     const { businessId } = s.current, { myWork } = resources(s), sees = workspaceCanSee(s.account, businessId, "work");
+    const canSync = () => jobsAccess(s.account, businessId).run;
     const reviewQueue = options.getReviews?.()?.store;
     const version = React.useSyncExternalStore(myWork.subscribe, myWork.version, myWork.version);
     React.useEffect(() => {
@@ -42418,6 +42494,7 @@ export function installWorkspace(ctx, options) {
         buzz: () => { const now = here(); return { session: now?.session, origin: now ? s.origin : null, viewer: now?.viewer }; },
         queue: () => reviewQueue?.scopedQueue({ businessId }) ?? null,
         pings: () => myWorkFeeds(s),
+        canSync,
         watch: (poke) => [myWorkInbox(() => here()?.session, ctx.relay?.subscribe, poke), reviewQueue?.subscribe(poke)],
       });
     }, [businessId, sees, s]);
@@ -42613,7 +42690,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          staff: s.staff, canRequestWork: jobAccess.run,
+          staff: s.staff, access: jobAccess,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s), inBuzz: !inBrowserTab(s.origin),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,

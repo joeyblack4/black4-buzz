@@ -746,3 +746,95 @@ test("3e: Tools UI renders canonical Look/Draft/Publish card from list_integrati
   assert.match(adsText, /How to link Google Ads/);
   assert.match(adsText, /Check again/);
 });
+
+test("ToolsView Split shows notices, errors and Reconnect SignInCard while a tool is open on narrow viewports without duplicating on wide", async () => {
+  const linear = conn("lin-1", {
+    catalogId: "catalog-linear",
+    connectorName: "linear",
+    displayName: "Linear",
+    connectedAccountLabel: "Meadowlark Linear",
+  });
+  const { store } = rig({
+    get_business_connections: { connections: [linear] },
+    list_integration_catalog: { connectors: [{ catalogId: "catalog-linear", name: "linear", displayName: "Linear", authType: "oauth2", providerConfigured: true }] },
+    list_customer_access: { memberships: [], toolAccess: { people: [], groups: [] } },
+    check_ad_access: google({}, { state: "not_connected", route: "none", selected: [] }),
+  });
+  await store.load("meadowlark", { manage: true });
+  await store.loadCatalog("meadowlark");
+
+  // Render ToolsView's Split detail callback directly at narrow=true (when Split hides the list pane)
+  // and narrow=false (when Split shows both panes side by side).
+  const renderDetail = async (narrow) => {
+    const react = {
+      Fragment: "fragment",
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      createContext: () => null,
+      useState: (first) => [typeof first === "function" ? first() : first, () => {}],
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useMemo: (f) => f(),
+      useCallback: (f) => f,
+      useId: () => "id",
+      useSyncExternalStore: (_, read) => read(),
+      useContext: () => null,
+    };
+    const { ToolsView } = toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: true } });
+    const split = (() => {
+      const find = (node) => {
+        if (!node || typeof node !== "object") return null;
+        if (Array.isArray(node)) { for (const c of node) { const hit = find(c); if (hit) return hit; } return null; }
+        if (node.props?.label === "Connected tools" && typeof node.props?.detail === "function") return node;
+        return find(node.props?.children);
+      };
+      return find(ToolsView({ businessId: "meadowlark", params: { tool: "lin-1" }, compact: false, openExternal: () => {} }));
+    })();
+    assert.ok(split, "ToolsView renders ui.Split");
+    assert.equal(split.props.showing, true, "Split marks detail as showing when a tool is open");
+    const detail = split.props.detail(narrow);
+    const words = [];
+    const walk = (node) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (node == null || typeof node === "boolean") return;
+      if (typeof node !== "object") { words.push(String(node)); return; }
+      if (typeof node.type === "function") {
+        return walk(node.type({ ...node.props, children: node.props.children?.length === 1 ? node.props.children[0] : node.props.children }));
+      }
+      walk(node.props?.children);
+    };
+    walk(detail);
+    return words.join(" | ");
+  };
+
+  // 1. Verify notice appears inside narrow detail pane (when Split hides list), not duplicated in wide detail pane.
+  store.stateOf("meadowlark").notice = { tone: "done", text: "Linear is working." };
+  assert.match(await renderDetail(true), /Linear is working\./);
+  assert.doesNotMatch(await renderDetail(false), /Linear is working\./);
+
+  // 2. Failure alert appears inside narrow detail pane.
+  store.stateOf("meadowlark").notice = { tone: "problem", text: "Linear check failed." };
+  assert.match(await renderDetail(true), /Linear check failed\./);
+  assert.doesNotMatch(await renderDetail(false), /Linear check failed\./);
+
+  // 3. Disconnect notice appears inside narrow detail pane.
+  store.stateOf("meadowlark").notice = { tone: "done", text: "Linear is disconnected. Agents can't use it." };
+  assert.match(await renderDetail(true), /Linear is disconnected\. Agents can't use it\./);
+
+  // 4. Reconnect SignInCard appears inside narrow detail pane, not duplicated in wide detail pane.
+  store.stateOf("meadowlark").notice = null;
+  store.stateOf("meadowlark").signIn = {
+    label: "Linear",
+    catalogId: "catalog-linear",
+    externalConnectionId: "ext-1",
+    link: "https://connect.nango.dev/sessions/tok-1",
+    until: Date.now() + 60_000,
+    checking: false,
+    problem: null,
+  };
+  const narrowSignIn = await renderDetail(true);
+  assert.match(narrowSignIn, /Finish signing in to Linear/);
+  assert.match(narrowSignIn, /Check now/);
+  assert.match(narrowSignIn, /Cancel/);
+  assert.doesNotMatch(await renderDetail(false), /Finish signing in to Linear/);
+});

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { jobApprover, jobApproverOptions, jobMaySetApprover, workspaceCall } from "../plugins/black4/plugin.js";
+import { jobApprover, jobApproverOptions, jobApproverSelectedId, jobMaySetApprover, workspaceCall } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "job-approver-5e-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, jobsScreens };`);
@@ -18,9 +18,10 @@ const STAFF = { staff: true, manage: true, create: true, run: true, people: true
 
 const PEOPLE = {
   memberships: [
-    { workosUserId: "user_pat", status: "active", roleSlug: "business-admin", name: "Pat Lee", email: "pat@example.com" },
-    { workosUserId: "user_sam", status: "active", roleSlug: "business-reviewer", name: "Sam Roe", email: "sam@example.com" },
-    { workosUserId: "user_val", status: "active", roleSlug: "business-viewer", name: "Val View", email: "val@example.com" },
+    { workosUserId: "user_pat", personId: "acct_00000000000000000000000000000001", status: "active", roleSlug: "business-admin", name: "Pat Lee", email: "pat@example.com" },
+    { workosUserId: "user_sam_viewer", personId: "acct_00000000000000000000000000000002", status: "active", roleSlug: "business-viewer", name: "Sam Roe", email: "sam-viewer@example.com" },
+    { workosUserId: "user_sam", personId: "acct_00000000000000000000000000000002", status: "active", roleSlug: "business-reviewer", name: "Sam Roe", email: "sam@example.com" },
+    { workosUserId: "user_val", personId: "acct_00000000000000000000000000000003", status: "active", roleSlug: "business-viewer", name: "Val View", email: "val@example.com" },
     { workosUserId: "user_bot", status: "active", roleSlug: "business-reviewer", agent: {}, name: "Store Bot", email: "bot@example.com" },
   ],
   toolAccess: {
@@ -94,9 +95,25 @@ test("jobApproverOptions lists Anyone, named teams, and approvable people while 
   assert.equal(options.find((o) => o.id === "grp_000000000000000000000001")?.detail, "Team · 2 people");
   assert.equal(options.some((o) => o.id === "user_val" || o.id === "user_bot"), false);
 
-  const stale = jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "person", id: "user_val", name: "Val View", can: false } } }), "larkfield");
+  const stale = jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "person", id: "acct_00000000000000000000000000000003", name: "Val View", can: false } } }), "larkfield");
   const withStale = jobApproverOptions(stale, PEOPLE);
-  assert.deepEqual(withStale[1], { id: "user_val", label: "Val View", detail: "Needs an approver" });
+  assert.deepEqual(withStale[1], { id: "acct_00000000000000000000000000000003", label: "Val View", detail: "Needs an approver" });
+
+  // Server returns who.person.id (`acct_…`) while assign_owner takes workosUserId (`user_…`):
+  // match by personId so the dropdown selects Sam without adding a duplicate entry.
+  const samAccount = jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "person", id: "acct_00000000000000000000000000000002", name: "Sam Roe", can: true } } }), "larkfield");
+  assert.equal(jobApproverSelectedId(samAccount, PEOPLE), "user_sam");
+  const samOptions = jobApproverOptions(samAccount, PEOPLE);
+  assert.equal(samOptions.filter((o) => o.label === "Sam Roe").length, 1, "no duplicate person row when businessApprovers uses who.person.id");
+  assert.equal(samOptions.some((o) => o.id === "acct_00000000000000000000000000000002"), false);
+  assert.equal(samOptions.some((o) => o.id === "user_sam_viewer"), false, "viewer sign-in for same person is excluded");
+
+  // Person still in memberships with can: false (e.g. missing Work on a required tool) updates existing row rather than duplicating.
+  const samMissingTool = jobApprover(baseJob({ businessApprovers: { larkfield: { kind: "person", id: "acct_00000000000000000000000000000002", name: "Sam Roe", can: false } } }), "larkfield");
+  assert.equal(jobApproverSelectedId(samMissingTool, PEOPLE), "user_sam");
+  const missingToolOptions = jobApproverOptions(samMissingTool, PEOPLE);
+  assert.equal(missingToolOptions.filter((o) => o.label === "Sam Roe").length, 1);
+  assert.equal(missingToolOptions.find((o) => o.id === "user_sam")?.detail, "Needs an approver");
 });
 
 /** Render JobDetail over a fake server. */
@@ -119,7 +136,7 @@ async function openJob(initialJob, { access = ADMIN, people = PEOPLE, onAssign =
         current = { ...current, businessApprovers: { ...(current.businessApprovers ?? {}), [args.businessId]: { kind: "team", id: approver, name: g?.name ?? approver, can: true } } };
       } else {
         const m = PEOPLE.memberships.find((entry) => entry.workosUserId === approver || entry.email === approver);
-        current = { ...current, businessApprovers: { ...(current.businessApprovers ?? {}), [args.businessId]: { kind: "person", id: m?.workosUserId ?? approver, name: m?.name ?? approver, can: true } } };
+        current = { ...current, businessApprovers: { ...(current.businessApprovers ?? {}), [args.businessId]: { kind: "person", id: m?.personId ?? m?.workosUserId ?? approver, name: m?.name ?? approver, can: true } } };
       }
       return { changed: 1, unchanged: 0, refused: 0, results: [{ kind: "job", id: args.jobIds[0], status: "changed" }] };
     }
@@ -157,6 +174,10 @@ test("JobDetail shows Who approves and lets an Admin switch between Anyone, a te
   await view.choose("Who approves", "Sam Roe");
   assert.deepEqual(view.named("assign_owner").at(-1), { approver: "user_sam", jobIds: ["sw_1"], businessId: "larkfield" });
   assert.match(await view.text(), /Sam Roe.*Person|Person.*Sam Roe/);
+  // Re-choosing the already-selected person (returned as who.person.id) is a no-op.
+  const callsAfterSam = view.named("assign_owner").length;
+  await view.choose("Who approves", "Sam Roe");
+  assert.equal(view.named("assign_owner").length, callsAfterSam);
 
   await view.choose("Who approves", "Anyone");
   assert.deepEqual(view.named("assign_owner").at(-1), { approver: "anyone", jobIds: ["sw_1"], businessId: "larkfield" });
@@ -189,6 +210,22 @@ test("JobDetail shows Needs an approver and explains fallback to Anyone when bus
   assert.doesNotMatch(readText, /Name somebody else/);
   const combo = (await readOnly.settle()).find((n) => n.props?.role === "combobox" && n.props["aria-label"] === "Who approves");
   assert.equal(combo, undefined, "read-only viewer gets no approver dropdown");
+});
+
+test("JobDetail never labels a valid approver with null display name as Needs an approver", async () => {
+  const unnamed = baseJob({
+    businessApprovers: { larkfield: { kind: "person", id: "acct_00000000000000000000000000000099", name: null, can: true } },
+  });
+  const readOnly = await openJob(unnamed, { access: TEAMMATE });
+  const readText = await readOnly.text();
+  assert.match(readText, /Who approves/);
+  assert.match(readText, /Named person/);
+  assert.doesNotMatch(readText, /Needs an approver/);
+
+  const adminView = await openJob(unnamed, { access: ADMIN, people: { memberships: [], toolAccess: { groups: [] } } });
+  const adminText = await adminView.text();
+  assert.match(adminText, /Named person/);
+  assert.doesNotMatch(adminText, /Needs an approver/);
 });
 
 test("JobDetail surfaces a per-job refusal reason from assign_owner without hiding the screen", async () => {

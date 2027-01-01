@@ -149,7 +149,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         : null);
   }
 
-  function TimezoneView({ businessId, state, open }) {
+  function TimezoneView({ businessId, state, open, backSection = "details" }) {
     const zoneId = React.useId();
     const [zone, setZone] = React.useState(state.timezone || "");
     const [dirty, setDirty] = React.useState(false);
@@ -167,7 +167,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       const res = await store.saveTimezone(businessId, trimmed);
       if (res.ok) {
         setDirty(false);
-        open({ section: "access" }, { keepNotice: true });
+        open({ section: backSection }, { keepNotice: true });
       }
     };
 
@@ -197,86 +197,39 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
         small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
-        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
+        small("Cancel", () => open({ section: backSection }), { variant: "ghost", disabled: busy })));
   }
 
   function Overview({ businessId, state, open }) {
-    const groups = accessGroupsList(state.access);
-    const nameless = companyNamelessTeams(state.access, companyPeople(state.access)?.people ?? []);
-    const totalTeams = groups.length + nameless.length;
-    const teamNote = !totalTeams
-      ? "None yet"
-      : groups.length && nameless.length
-        ? `${groups.length} named · ${nameless.length} unnamed`
-        : nameless.length
-          ? `${nameless.length} without a name`
-          : "Managed on People";
-    const teamStatus = groups.length
-      ? { tone: "good", label: "Configured" }
-      : nameless.length
-        ? { tone: "attention", label: "Needs naming" }
-        : { tone: "off", label: "No teams" };
-
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
-
-      // Access overview stat tiles
-      h(ui.CardGrid, { label: "Access overview", min: "10rem", fit: true },
-        h(ui.StatTile, {
-          key: "groups",
-          label: "Teams",
-          value: String(totalTeams),
-          note: teamNote,
-          status: teamStatus,
-          onOpen: () => open({}),
-        })),
-
-      // Link to Teams on People
       h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Teams", subtitle: "Teams live alongside people on Company › People." }),
-        h(ui.ListGroup, null,
-          h(ui.SelectRow, {
-            avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
-            title: totalTeams ? `Manage ${toolsPlural(totalTeams, "team", "teams")}` : "Set up teams",
-            subtitle: "Create teams, pick their tools, and add people on the People tab.",
-            onOpen: () => open({}),
-          }))),
-
-      // Audit log & reporting timezone
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Audit & reporting" }),
+        h(ui.SectionTitle, { title: "Audit & export" }),
         h(ui.ListGroup, null,
           h(ui.SelectRow, {
             title: "Access log",
             subtitle: "See every tool call made by people and agents in this company.",
-            onOpen: () => open({ section: "access", view: "log" }),
+            onOpen: () => open({ section: "audit", view: "log" }),
           }),
           h(ui.SelectRow, {
             title: "Export business record",
             subtitle: "Copy or download goals, jobs, skills and Reviews in JSON, Markdown or CSV.",
-            onOpen: () => open({ section: "access", view: "export" }),
-          }),
-          canTimezone
-            ? h(ui.SelectRow, {
-                title: "Reporting timezone",
-                subtitle: state.timezone ? `Current: ${state.timezone}` : "Set the timezone used for daily warehouse rollups.",
-                onOpen: () => open({ section: "access", view: "timezone" }),
-              })
-            : null)));
+            onOpen: () => open({ section: "audit", view: "export" }),
+          }))));
   }
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft, copyText, openExternal } = props;
+    const { businessId, place, open, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
-      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about teams or the access log." });
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage audit controls", frame: "none", description: "Ask an admin at your company about the access log or exports." });
     }
     if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
 
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
-    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open, backSection: place.section === "details" ? "details" : "audit" });
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
@@ -285,14 +238,15 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   const head = (place) => {
     if (!manage) return null;
-    if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
-    if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
-    if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
+    if (place.view === "log") return { title: "Access log", back: "Audit", to: { section: "audit" } };
+    if (place.view === "export") return { title: "Export record", back: "Audit", to: { section: "audit" } };
+    if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Details", to: { section: "details" } };
     return null;
   };
 
   return {
     View,
+    TimezoneView,
     head,
     dismiss: store.dismiss,
     load: (businessId) => (manage ? store.load(businessId) : undefined),

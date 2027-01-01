@@ -256,7 +256,7 @@ function agentBuilderScreens(React, sourceInput) {
       : h(DecisionBar, { status: state === "accepted"
         ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
             Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Saved, but not in effect yet."))
-        : Caption("Hidden for now. It stays in Team Agents until you accept.") });
+        : Caption("Hidden for now. It stays in Agents until you accept.") });
     return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
       h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
       h(Stack, { gap: 2 },

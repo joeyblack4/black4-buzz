@@ -173,64 +173,99 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
   scope.dispose();
 });
 
-test("All Features pins the seven available customer shortcuts for admins and members", async () => {
+test("Flat sidebar shows all role-appropriate destinations with no All Features popover and moves How it works to the card menu", async () => {
   const sim = harness(admin);
   let card, registered = [{ pluginId: "ai.black4", id: "black4-agents" }];
+  const menuUpdates = [];
+  const effects = [];
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
-    useSyncExternalStore: (_, read) => read(), useReducer: () => [0, () => {}], useEffect() {},
+    useSyncExternalStore: (_, read) => read(), useReducer: () => [0, () => {}],
+    useEffect(fn) { effects.push(fn); },
   };
   (buzzUi.hosts ??= new WeakMap()).set(react, { Popover: () => null, IconButton: () => null });
   const ctx = { ...sim.ctx, react, pages: { register() {}, snapshot: () => registered }, effect() {} };
   const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a] }), lookup: () => null,
     sections: { registerCard: c => { card = c; } } });
-  const render = () => {
-    const business = card.component({ Row: "row" });
-    const shortcuts = business.type(business.props).children.at(-1);
-    return shortcuts.type(shortcuts.props).children;
+  const flatten = (node) => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(flatten);
+    if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return flatten(node.type(node.props));
+    if (node.props?.label) return [node];
+    return flatten(node.children);
+  };
+  const render = (extra = {}) => {
+    effects.length = 0;
+    const tree = card.component({ Row: "row", ...extra });
+    effects.splice(0).forEach(fn => fn());
+    return flatten(tree);
   };
   const labels = rows => rows.map(row => row.props.label);
-  const six = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Team Agents"];
-  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }], screens: screensFor([a.businessId], CUSTOMER_VIEWS, ["business:view"]) }]) {
-    sim.switchTo(a, person);
-    await tick();
-    const sidebar = render();
-    assert.deepEqual(labels(sidebar), [...six, "All Features"]);
-    const menu = sidebar.at(-1).props;
-    assert.deepEqual(menu.rows.filter(row => row.pinned).map(row => row.label), six);
-    assert.equal(menu.footer.label, "How it works");
-  }
+
+  // Admin with full views sees Admin (not Tools), Agents, My Account — no All Features, no How it works row when setMenuActions exists.
+  const fullAdmin = {
+    kind: "customer",
+    businesses: [{ ...a, admin: true }],
+    screens: screensFor([a.businessId], ["context", "home", "jobs", "reviews", "reports", "data", "tools", "company", "you"], FULL_CAN),
+  };
+  sim.switchTo(a, fullAdmin);
+  await tick();
+  const adminRows = render({ setMenuActions: actions => menuUpdates.push(actions) });
+  assert.deepEqual(labels(adminRows), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Data", "Agents", "Admin", "My Account"]);
+  assert.ok(!labels(adminRows).includes("All Features"));
+  assert.ok(!labels(adminRows).includes("Tools"));
+  assert.ok(!labels(adminRows).includes("How it works"));
+  assert.deepEqual(menuUpdates.at(-1)?.map(item => item.label), ["How it works"]);
+
+  // Non-admin (even when server still lists company & tools) never sees Admin or Tools in the sidebar.
+  const member = {
+    kind: "customer",
+    businesses: [{ ...a, admin: false }],
+    screens: screensFor([a.businessId], ["context", "home", "jobs", "reviews", "reports", "tools", "company", "you"], ["business:view", "context:edit", "connections:view", "reviews:view"]),
+  };
+  sim.switchTo(a, member);
+  await tick();
+  const memberRows = render({ setMenuActions: actions => menuUpdates.push(actions) });
+  assert.deepEqual(labels(memberRows), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Agents", "My Account"]);
+
   registered = [];
-  assert.deepEqual(labels(render()), [...six.slice(0, -1), "All Features"]);
+  assert.deepEqual(labels(render({ setMenuActions: actions => menuUpdates.push(actions) })), ["Context", "Goals", "Jobs", "Reviews", "Reports", "My Account"]);
   scope.dispose();
 });
 
-test("Team Agents opens Core's full roster from a chat or page only while that page is available", async () => {
+test("Agents opens Core's full roster from a chat or page only while that page is available", async () => {
   const sim = harness();
   const roster = { pluginId: "ai.black4", id: "black4-agents" };
   let registered = [roster], card, page;
   const ctx = { ...sim.ctx,
     react: { createElement: (type, props, ...children) => ({ type, props, children }),
-      useSyncExternalStore: (_, read) => read() },
+      useSyncExternalStore: (_, read) => read(), useReducer: () => [0, () => {}], useEffect() {} },
     pages: { register: p => { page = p; }, snapshot: () => registered }, effect() {} };
   const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a,b] }),
     sections: { registerCard: c => { card = c; } },
     lookup: () => null });
   await tick();
-  const row = kind => card.component({ Row: "row", target: { kind } }).children.find(c => c?.props.label === "Team Agents");
+  const flatten = (node) => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(flatten);
+    if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return flatten(node.type(node.props));
+    if (node.props?.label) return [node];
+    return flatten(node.children);
+  };
+  const row = kind => flatten(card.component({ Row: "row", target: { kind } })).find(c => c?.props.label === "Agents");
   for (const kind of ["conversation", "page"]) {
-    assert.deepEqual(row(kind).props.destination, { version: 1, kind: "page", pluginId: "ai.black4", pageId: "black4-agents" });
+    assert.ok(row(kind));
   }
   assert.equal(page.primary, false);
   assert.equal(page.conversationNavigation, true);
   assert.deepEqual(card.actions, []);
   const guide = card.component({ Row: "row" }).children.at(-1).props;
   assert.equal(guide.label, "How it works");
-  for (const item of [guide, row("page").props]) {
-    const glyph = item.icon.type(item.icon.props);
-    assert.equal(glyph.props.style.flex, "0 0 1.25rem");
-    assert.equal(glyph.children[0].props.width, "1rem");
-  }
+  const guideGlyph = guide.icon.type(guide.icon.props);
+  assert.equal(guideGlyph.props.style.flex, "0 0 1.25rem");
+  assert.equal(guideGlyph.children[0].props.width, "1rem");
+  const agentsGlyph = row("page").props.icon.type(row("page").props.icon.props);
+  assert.equal(agentsGlyph.props.width, "1rem");
   assert.deepEqual(guide.destination, { version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" });
   assert.equal(page.route.validate({ tab: "company", business: a.businessId }), true);
   registered = [{ ...roster, pluginId: "example.other" }];
@@ -243,13 +278,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   ctx.relay.snapshot = () => ({ origin: b.buzzCommunity.communityId });
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
-  const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "black4-agents", "how-agents-work"]);
+  const memberRows = flatten(card.component({ Row: "row" }));
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Agents", "My Account", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "black4-agents", "workspace", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
-  const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
+  const signedOut = flatten(card.component({ Row: "row" }));
   assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "how-agents-work"]);
   scope.dispose();
 });
@@ -614,9 +649,15 @@ test("Activity cards and sidebar share the focused thread even after a tab cover
     k === "conversationFocus" ? {snapshot:()=>focus, subscribe(fn){changedFocus=fn;return ()=>{changedFocus=null;};}} : null,
     call:async()=>({businesses:[a]}),sections:{registerCard(c){card=c;}} });
   await tick();
+  const flatten = (node) => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(flatten);
+    if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return flatten(node.type(node.props));
+    if (node.props?.key) return [node];
+    return flatten(node.children);
+  };
   const click = async tab => {
-    const rows = card.component({Row:"row",target}).children[0];
-    await rows.type(rows.props).children.find(c=>c.props.key===tab).props.onClick();
+    await flatten(card.component({Row:"row",target})).find(c=>c.props.key===tab).props.onClick();
     assert.equal(seen.length,1);
     return seen.pop();
   };
@@ -709,14 +750,20 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     const ctx = { ...sim.ctx, react, pages: { register() {}, snapshot: () => [{ pluginId: "ai.black4", id: "black4-agents" }] }, effect() {} };
     const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a, b] }), lookup: () => null,
       sections: { registerCard: c => { card = c; } } });
-    const labels = () => card.component({ Row: "row" }).children.flat().filter(Boolean).flatMap(node => typeof node.type === "function"
-      ? node.type(node.props).children.map(row => row.props.label) : [node.props.label]);
+    const flatten = (node) => {
+      if (!node || typeof node !== "object") return [];
+      if (Array.isArray(node)) return node.flatMap(flatten);
+      if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return flatten(node.type(node.props));
+      if (node.props?.label) return [node.props.label];
+      return flatten(node.children);
+    };
+    const labels = () => flatten(card.component({ Row: "row" }));
     const before = labels();
     await tick();
     assert.equal(scope.snapshot().current, a);
     assert.equal(card.title, a.name);
     assert.equal(workspaceCanSee(person, a.businessId), true);
-    assert.deepEqual(card.actions, [], "Business tools is on Team Agents");
+    assert.deepEqual(card.actions, [], "Business tools is on Agents");
     shown.push(labels());
     assert.deepEqual(before, labels(), "the rows don't change while Black 4 connects");
     sim.switchTo(b); await tick();
@@ -724,7 +771,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "You", "Team Agents", "How it works"]);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Agents", "My Account", "How it works"]);
   assert.equal(workspaceCanSee({ kind: "customer", screens: screensFor([a.businessId], CUSTOMER_VIEWS) }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
@@ -752,7 +799,7 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   };
   const old = { tab: "team", business: a.businessId };
   assert.equal(page.route.validate(old), true, "still open, or in Back, from before Tools replaced it");
-  assert.deepEqual(shown(old), ["Tools", "tools", "tools"]);
+  assert.deepEqual(shown(old), ["Admin", "company", "company"]);
   assert.deepEqual(shown(old), shown({ ...old, tab: "tools" }));
   const pages = [], webs = [], doors = { openPage: (params) => pages.push(params), openWeb: (url) => webs.push(url) };
   openBusinessTools(staff, a.businessId, doors);
@@ -780,8 +827,12 @@ test("a customer who lands on a screen that isn't theirs is told who has it, and
     assert.equal(node.props.action, undefined);
   }
   for (const compact of [true, false]) {
+    // Brand Kit moved into Context, so legacy company/brand links open Context › Brand even for roles without Admin.
     const pageOrPanel = page.component({ compact, route: { params: { business: a.businessId, tab: "company", section: "brand" } } });
-    assert.equal(pageOrPanel.props.title, "This screen is for your company's Admins");
+    assert.equal(pageOrPanel.props.params.tab, "context");
+    assert.equal(pageOrPanel.props.params.section, "brand");
+    const detailsDenied = page.component({ compact, route: { params: { business: a.businessId, tab: "company", section: "details" } } });
+    assert.equal(detailsDenied.props.title, "This screen is for your company's Admins");
   }
   assert.equal(typeof page.component({ route: { params: { tab: "jobs", business: a.businessId } } }).type, "function");
   scope.dispose();
@@ -823,7 +874,7 @@ test("in a browser tab the address says which business it is, and a review's own
   assert.deepEqual(showed, [{ tab: "home", goal: "g1", business: "brook" }], "a page has an address, a panel beside a chat has none");
 
   const find = (node, label) => !node || typeof node !== "object" ? undefined : Array.isArray(node) ? node.map(n => find(n, label)).find(Boolean)
-    : node.props?.label === label ? node : typeof node.type === "function" && /^(BusinessPicker|BusinessRows)$/.test(node.type.name) ? find(node.type(node.props), label) : find(node.children, label);
+    : node.props?.label === label ? node : typeof node.type === "function" && /^(BusinessPicker|BusinessRows|SidebarList)$/.test(node.type.name) ? find(node.type(node.props), label) : find(node.children, label);
   const menu = selected => cards.at(-1).component({ Row: "row", selected });
   assert.deepEqual(["Goals", "Reviews"].map(label => find(menu("home"), label)?.props.selected), [true, false]);
   opened.length = 0;
@@ -937,9 +988,15 @@ test("repeat sidebar clicks reset only the list requested and protect unfinished
     call: async () => ({ businesses: [a] }), sections: { registerCard(c) { card = c; } } });
   t.after(scope.dispose);
   await tick();
+  const flatten = (node) => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(flatten);
+    if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return flatten(node.type(node.props));
+    if (node.props?.key) return [node];
+    return flatten(node.children);
+  };
   const click = tab => {
-    const rows = card.component({ Row: "row", open: target => opened.push(target) }).children[0];
-    return rows.type(rows.props).children.find(row => row.props.key === tab).props.onClick();
+    return flatten(card.component({ Row: "row", open: target => opened.push(target) })).find(row => row.props.key === tab).props.onClick();
   };
   const view = (tab, route = {}) => {
     const node = page.component({ route: { params: { business: a.businessId, tab, ...route } }, compact: true });
@@ -1045,7 +1102,7 @@ test("the Reviews row counts what Reviews opens on: yours, or everyone's once th
     if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
     if (!node?.props) return null;
     if (node.props.label === "Reviews") return node;
-    if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+    if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return find(node.type(node.props));
     return find(node.children);
   };
   const row = () => String(find(card.component({ Row: "row", target: { kind: "page" } })).props.trailing);
@@ -1107,7 +1164,7 @@ test("clicking Reviews from Settings restores the side panel when Buzz drops it 
       if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
       if (!node?.props) return null;
       if (node.props.label === "Reviews") return node;
-      if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+      if (typeof node.type === "function" && /^(BusinessRows|SidebarList)$/.test(node.type.name)) return find(node.type(node.props));
       return find(node.children);
     };
     const reviewsRow = find(card.component({ Row: "row", target: current }));

@@ -17,11 +17,12 @@ const mod = new Function(
     "src/workspace/company-tools-model.js",
     "src/workspace/company-tools-ui.js",
     "src/workspace/company-access-ui.js",
+    "src/workspace/company-details.js",
   ]
     .map((path) => readFileSync(new URL("../" + path, import.meta.url), "utf8").replace(/^export /gm, ""))
     .concat(
       "const companyParts = () => ({}), bindingToolLogo = () => null;",
-      "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessLogOutcome, accessLogFilter, accessLogRow, accessExportDateProblem, accessExportSummary, accessFormatExport, accessGroupProblem, accessTimezoneProblem, companyPlace };",
+      "return { companyAccessStore, companyAccessScreens, companyDetailsScreens, accessGroupsList, accessMembers, accessLogOutcome, accessLogFilter, accessLogRow, accessExportDateProblem, accessExportSummary, accessFormatExport, accessGroupProblem, accessTimezoneProblem, companyPlace };",
     )
     .join("\n"),
 )();
@@ -29,6 +30,7 @@ const mod = new Function(
 const {
   companyAccessStore,
   companyAccessScreens,
+  companyDetailsScreens,
   accessGroupsList,
   accessMembers,
   accessLogOutcome,
@@ -118,7 +120,8 @@ test("company access model formats teams, log rows and validation", () => {
   };
   assert.deepEqual(accessGroupsList(access).map((g) => g.name), ["Finance", "Sales"]);
   assert.deepEqual(accessMembers(access).map((m) => m.name), ["Pat"]);
-  assert.deepEqual(companyPlace({ section: "access", view: "data-default" }, true), { section: "access" });
+  assert.deepEqual(companyPlace({ section: "access", view: "data-default" }, true), { section: "audit" });
+  assert.deepEqual(companyPlace({ section: "access", view: "timezone" }, true), { section: "details", view: "timezone" });
 
   const row = accessLogRow(
     { id: "e1", at: "2026-12-16T03:00:00Z", kind: "customer", workosUserId: "u1", agentKey: "k1", operation: "get_shopify_orders", effect: "read", outcome: "error", code: "forbidden", ms: 42 },
@@ -157,14 +160,14 @@ test("company access model formats teams, log rows and validation", () => {
   assert.match(accessFormatExport(sampleRecord, "json").text, /"Alpine Bakery"/);
   assert.match(accessFormatExport(sampleRecord, "markdown").text, /# Alpine Bakery — Record Export/);
   assert.match(accessFormatExport(sampleRecord, "csv").text, /goal,g1,Grow revenue/);
-  assert.deepEqual(companyPlace({ section: "access", view: "export" }, true), { section: "access", view: "export" });
+  assert.deepEqual(companyPlace({ section: "access", view: "export" }, true), { section: "audit", view: "export" });
 
   assert.match(accessGroupProblem({ name: "" }), /Give the team a name/);
   assert.equal(accessGroupProblem({ name: "Sales" }), "");
   assert.match(accessTimezoneProblem("bad zone!"), /IANA timezone/);
   assert.equal(accessTimezoneProblem("America/Los_Angeles"), "");
 
-  assert.deepEqual(companyPlace({ section: "access", view: "log" }, true), { section: "access", view: "log" });
+  assert.deepEqual(companyPlace({ section: "access", view: "log" }, true), { section: "audit", view: "log" });
   assert.deepEqual(companyPlace({ section: "access", view: "log" }, false), { section: "roles" });
   assert.deepEqual(companyPlace({ section: "access", group: "g1" }, true), { team: "g1" });
   assert.deepEqual(companyPlace({ section: "access", view: "new-group" }, true), { view: "new-team" });
@@ -250,67 +253,42 @@ test("companyAccessScreens renders overview, teams link and log views without da
   const react = makeReact();
   const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
   react.reset();
-  const overview = textOf(renderTree(screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-  assert.match(overview, /Teams/);
-  assert.match(overview, /Manage 1 team/);
-  assert.doesNotMatch(overview, /Data access|Data restrictions|Classified resources|Edit default/);
+  const overview = textOf(renderTree(screen.View({ businessId: "alpine", place: { section: "audit" }, open: () => {}, onDraft: () => {} })));
+  assert.match(overview, /Audit & export/);
+  assert.doesNotMatch(overview, /Data access|Data restrictions|Classified resources|Edit default|Teams live alongside/);
   assert.match(overview, /Access log/);
-  assert.match(overview, /Reporting timezone/);
+  assert.match(overview, /Export business record/);
 
   const logReact = makeReact();
   const logScreen = companyAccessScreens(logReact, store, { manage: true, canTimezone: true });
   logReact.reset();
-  const logText = textOf(renderTree(logScreen.View({ businessId: "alpine", place: { section: "access", view: "log" }, open: () => {}, onDraft: () => {} })));
+  const logText = textOf(renderTree(logScreen.View({ businessId: "alpine", place: { section: "audit", view: "log" }, open: () => {}, onDraft: () => {} })));
   assert.match(logText, /get_shopify_orders/);
   assert.match(logText, /Pat/);
 });
 
-test("companyAccessScreens counts unnamed teams so Access agrees with People and labels date/timezone inputs", async () => {
-  const makeOverview = async (toolAccess) => {
-    const store = companyAccessStore(async (name) => {
-      if (name === "list_customer_access") {
-        return {
-          businessId: "alpine",
-          memberships: [
-            { id: "om_pat", workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active", roleSlug: "business-admin" },
-            { id: "om_sam", workosUserId: "u2", name: "Sam", email: "sam@alpine.test", status: "active", roleSlug: "business-teammate" },
-          ],
-          invitations: [],
-          toolAccess,
-        };
-      }
-      return {};
-    });
-    await store.load("alpine");
-    const react = makeReact();
-    const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
-    react.reset();
-    return { screen, react };
-  };
-
-  // Unnamed team only: never claims Teams 0 / None yet while People shows a team without a name.
-  const onlyUnnamed = await makeOverview({
-    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
-    groups: [],
-    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+test("companyAccessScreens labels export date and timezone inputs without dead Teams pointer", async () => {
+  const store = companyAccessStore(async (name) => {
+    if (name === "list_customer_access") {
+      return {
+        businessId: "alpine",
+        memberships: [
+          { id: "om_pat", workosUserId: "u1", name: "Pat", email: "pat@alpine.test", status: "active", roleSlug: "business-admin" },
+          { id: "om_sam", workosUserId: "u2", name: "Sam", email: "sam@alpine.test", status: "active", roleSlug: "business-teammate" },
+        ],
+        invitations: [],
+        toolAccess: {
+          tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
+          groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }],
+          people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
+        },
+      };
+    }
+    return {};
   });
-  const unnamedText = textOf(renderTree(onlyUnnamed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-  assert.match(unnamedText, /Teams/);
-  assert.match(unnamedText, /\b1\b/);
-  assert.match(unnamedText, /1 without a name/);
-  assert.match(unnamedText, /Manage 1 team/);
-  assert.doesNotMatch(unnamedText, /None yet|Set up teams/);
-
-  // Mix of named + unnamed teams shows the combined total and breakdown.
-  const mixed = await makeOverview({
-    tools: [{ connectionId: "c1", provider: "shopify", label: "Shopify" }],
-    groups: [{ groupId: "g1", name: "Sales", all: false, allowed: ["c1"], members: ["u1"] }],
-    people: [{ workosUserId: "u2", all: false, allowed: ["c1"], readOnly: [], warehouseOnly: [] }],
-  });
-  const mixedText = textOf(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-  assert.match(mixedText, /\b2\b/);
-  assert.match(mixedText, /1 named · 1 unnamed/);
-  assert.match(mixedText, /Manage 2 teams/);
+  await store.load("alpine");
+  const react = makeReact();
+  const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
 
   // Export and timezone inputs expose accessible labels linked to their row titles.
   const collect = (node, out = []) => {
@@ -321,15 +299,15 @@ test("companyAccessScreens counts unnamed teams so Access agrees with People and
     if (Array.isArray(node.children)) node.children.forEach((n) => collect(n, out));
     return out;
   };
-  mixed.react.reset();
-  const exportNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "export" }, open: () => {}, onDraft: () => {} })));
+  react.reset();
+  const exportNodes = collect(renderTree(screen.View({ businessId: "alpine", place: { section: "audit", view: "export" }, open: () => {}, onDraft: () => {} })));
   const fromInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "From date");
   const toInput = exportNodes.find((n) => n.type === "input" && n.props["aria-label"] === "To date");
   assert.ok(fromInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === fromInput.props.id), "From date input is labeled");
   assert.ok(toInput?.props.id && exportNodes.some((n) => n.type === "label" && n.props.htmlFor === toInput.props.id), "To date input is labeled");
 
-  mixed.react.reset();
-  const tzNodes = collect(renderTree(mixed.screen.View({ businessId: "alpine", place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} })));
+  react.reset();
+  const tzNodes = collect(renderTree(screen.View({ businessId: "alpine", place: { section: "details", view: "timezone" }, open: () => {}, onDraft: () => {} })));
   const tzInput = tzNodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
   assert.ok(tzInput?.props.id && tzNodes.some((n) => n.type === "label" && n.props.htmlFor === tzInput.props.id), "IANA timezone name input is labeled");
 });
@@ -363,14 +341,21 @@ test("companyAccessStore and TimezoneView show saved reportingTimezone, leave un
     const react = makeReact();
     const screen = companyAccessScreens(react, store, { manage: true, canTimezone: true });
     react.reset();
-    const tree = renderTree(screen.View({ businessId, place: { section: "access", view: "timezone" }, open: () => {}, onDraft: () => {} }));
+    const tree = renderTree(screen.View({ businessId, place: { section: "details", view: "timezone" }, open: () => {}, onDraft: () => {} }));
     const nodes = collect(tree);
     const input = nodes.find((n) => n.type === "input" && n.props["aria-label"] === "IANA timezone name");
     const saveBtn = nodes.find((n) => n.type === "button" && textOf(n).includes("Save timezone"));
-    return { tree, text: textOf(tree), input, saveBtn, overview: (() => {
-      react.reset();
-      return textOf(renderTree(screen.View({ businessId, place: { section: "access" }, open: () => {}, onDraft: () => {} })));
-    })() };
+    const detailsStore = {
+      revision: 1,
+      subscribe: () => () => {},
+      stateOf: () => ({ details: { name: "Alpine", legalName: "", website: "", updatedAt: "2026-12-16T00:00:00Z" }, error: null, notice: null, busy: null }),
+      load: () => {},
+      dismiss: () => {},
+    };
+    const detailsScreen = companyDetailsScreens(react, detailsStore, { manage: true, accessStore: store, TimezoneView: screen.TimezoneView, canTimezone: true });
+    react.reset();
+    const overview = textOf(renderTree(detailsScreen.View({ businessId, place: { section: "details" }, open: () => {}, onDraft: () => {} })));
+    return { tree, text: textOf(tree), input, saveBtn, overview };
   };
 
   // 1. New server returns saved reportingTimezone -> loaded into store, shown on Overview and prefilled in TimezoneView.

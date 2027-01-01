@@ -71,7 +71,7 @@ export function collect() {
       h(ui.ContextBox, { label: "Context", trailing: 2 }, "body"),
       h(ui.Page, { label: "A", aurora: true, fill: true, header: h(ui.PanelHeader, { title: "R", glyph: "route", meta: "m", transparent: true }) },
         h(ui.Toolbar, { flush: true, transparent: true, trailing: "t" }, "x")),
-      h(ui.EmptyState, { title: "T", frame: "none" }), h(ui.NavItem, { label: "L", trailing: "t", selected: true, multiline: true }), h(ui.NavItem, { label: "L" }),
+      h(ui.EmptyState, { title: "T", frame: "none" }), h(ui.NavItem, { label: "L", trailing: "t", selected: true, multiline: true }), h(ui.NavItem, { label: "L" }), h(ui.Divider),
       h(ui.Tabs, { label: "L", value: "a", items: [{ value: "a", label: "A" }, { value: "b", label: "B" }], onChange() {} }),
       h(ui.Disclosure, { title: "T", defaultOpen: true }, "x"), h(ui.Disclosure, { title: "T" }, "x"),
       h(ui.CountBadge, { count: 3, label: "3" }), h(ui.Dot, { label: "L" }), h(ui.LinkChip, { label: "L" }),

@@ -347,7 +347,7 @@ function personalAssignmentScreens(React) {
       fill: true,
       header: h(PanelHeader, {
         title: "New personal assistant",
-        navigation: h(IconButton, { glyph: "back", label: "Back to Team Agents", onClick: () => onClose?.(null) }),
+        navigation: h(IconButton, { glyph: "back", label: "Back to Agents", onClick: () => onClose?.(null) }),
       }),
     },
       h(PanelBody, null,

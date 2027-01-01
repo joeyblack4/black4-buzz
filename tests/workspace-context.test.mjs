@@ -172,8 +172,8 @@ test("chat links open a specific business item, with a switch before another bus
     ["?zoom=work&item=goal%3Agoals%2Fsales.md", { tab: "home", goal: "goals/sales.md" }],
     ["?item=job:abc&zoom=jobs", { tab: "jobs", job: "abc" }],
     ["/skills", { tab: "jobs", view: "skills" }],
-    ["/context/brand", { tab: "company", section: "brand" }],
-    ["/context/brand/colors", { tab: "company", section: "brand" }],
+    ["/context/brand", { tab: "context", section: "brand" }],
+    ["/context/brand/colors", { tab: "context", section: "brand" }],
   ]) {
     const url = base + suffix;
     assert.equal(cards.filter(c => c.matches(url)).length, 1);
@@ -321,7 +321,7 @@ test("Context offers New document when editable, keeps Refresh in the list menu 
     recall(id, q) { calls.push([id, q]); return new Promise(resolve => { finish = resolve; }); },
   });
   const draw = () => render("ContextWorkspace");
-  const header = () => draw().props.header.props;
+  const header = () => elementIn(draw(), n => n.props?.glyph === "bulb" || n.props?.navigation).props;
   const menu = find(header().actions, "Context actions").items;
   assert.equal(header().glyph, "bulb");
   assert.ok(find(header().actions, "New document"));
@@ -351,8 +351,9 @@ test("a page too narrow for the list and a document gives the document a way bac
   assert.equal(split().detail(false).props.onBack, null, "the list is beside it");
   split().detail(true).props.onBack();
   assert.equal(split().showing, false);
-  const menu = elementIn(draw(), n => n.props?.label === "Context actions") ?? find(split().listHeader, "Context actions");
-  const items = (menu.props ?? menu).items;
+  const header = elementIn(draw(), n => n.props?.glyph === "bulb");
+  const menu = find(header.props.actions, "Context actions");
+  const items = menu.items;
   assert.ok(!items.some(i => / on web|in Black 4/.test(i.label)));
   items.find(i => i.label === "Brand Kit").onSelect();
   assert.deepEqual(went, [["company", { businessId: "alpine", params: { section: "brand" } }]]);
@@ -362,7 +363,8 @@ test("only somebody who may link a folder is offered it in the Context menu", ()
   const labels = (connect) => {
     const render = contextPanelFixture({ businesses: [business], businessState: () => ({ documents: [] }) },
       { sourcePermissions: { view: true, connect } });
-    return find(render("ContextWorkspace", { openExternal() {} }).props.header.props.actions, "Context actions").items.map((i) => i.label);
+    const header = elementIn(render("ContextWorkspace", { openExternal() {} }), n => n.props?.glyph === "bulb");
+    return find(header.props.actions, "Context actions").items.map((i) => i.label);
   };
   assert.ok(labels(true).includes("Link a folder"));
   assert.ok(!labels(false).includes("Link a folder"));

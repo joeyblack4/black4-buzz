@@ -166,7 +166,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI", "PLAYWRIGHT_"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -3633,10 +3633,12 @@ class SetupPins(unittest.TestCase):
     def test_connector_is_installed_from_its_lockfile_where_agentctl_looks(self):
         self.assertIn('npm ci --omit=dev', self.text)
         self.assertIn('package-lock.json', self.text)
-        self.assertIn('"$ROOT/mcp/black4"', self.text)
+        self.assertIn('"$RUNTIME/mcp/black4"', self.text)
         a = load()
         a.set_root("/h")
         self.assertEqual(str(a.BLACK4_MCP), "/h/workforce/mcp/black4")
+        a.set_root("/h", "/var/lib/black4", "/opt/black4/runtime")
+        self.assertEqual(str(a.BLACK4_MCP), "/opt/black4/runtime/mcp/black4")
         lock = json.loads((AGENTCTL.parent.parent / "bridge" / "black4-agent-mcp" / "package-lock.json").read_text())
         curves = lock["packages"]["node_modules/@noble/curves"]
         self.assertEqual(curves["version"], "2.0.1")
@@ -6798,3 +6800,346 @@ for line in sys.stdin:
             self.assertFalse(calls_file.exists(), "overlapping pass must exit without calling Platform Control")
         finally:
             lock.close()
+
+
+class K6OsIsolationPr1(Base):
+    """K6 PR 1: move-root, runtime layout + PLAYWRIGHT_BROWSERS_PATH, root helper
+    b4-agent-run, single env allowlist across start & run_acp_oneshot, length-prefixed
+    stdin block preserving trailing stream, room-root readonly prompts, and flag-gated
+    isolated spawn/kill."""
+
+    def load_helper(self):
+        path = Path(__file__).resolve().parent.parent / "b4-agent-run"
+        spec = importlib.util.spec_from_loader("b4_agent_run", importlib.machinery.SourceFileLoader("b4_agent_run", str(path)))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_allowlist_matches_helper_and_covers_start_and_oneshot_all_harnesses(self):
+        helper = self.load_helper()
+        self.assertEqual(helper.ALLOWED_AGENT_ENV, self.a.AGENT_ENV_ALLOWLIST,
+                         "b4-agent-run and agentctl must share the exact same env allowlist")
+        # Refuse unlisted / dangerous loader variables.
+        for bad in ("LD_PRELOAD", "PYTHONPATH", "BASH_ENV", "NODE_OPTIONS"):
+            with self.assertRaises(self.a.Fail):
+                self.a.validate_agent_env({"HOME": "/tmp", bad: "1"})
+
+        # Seed credentials and models across harnesses so both _start and build_harness_env
+        # emit their full real variable sets (including PLAYWRIGHT_BROWSERS_PATH, controls,
+        # compaction, legacy heartbeat, instructions, and private/asker proof).
+        browser_dir = self.home / "shared-browser"
+        browser_dir.mkdir()
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"playwrightBrowsersPath": str(browser_dir)}))
+        self.sign_in()
+        orig_refresh = self.a.refresh_models
+        self.a.refresh_models = lambda slot, wait=False: True
+        self.addCleanup(setattr, self.a, "refresh_models", orig_refresh)
+        for h, key_val in (("claude", "sk-ant-test-key"), ("codex", "sk-openai-test-key"),
+                           ("grok", "xai-test-key"), ("qwen", "sk-qwen-test-key"),
+                           ("antigravity", "AIza-test-key")):
+            self.a.save_key(h, key_val, self.a.KEYS[h]["bases"][0][1], "api")
+            self.a.write_private(self.a.CRED_RUN / f"models-{h}-key.json",
+                                 json.dumps({"at": int(time.time()), "models": [{"id": self.a.DEFAULTS[h][0][0], "label": "T", "efforts": ["high"]}]}))
+            self.a.write_private(self.a.CRED_RUN / f"models-{h}.json",
+                                 json.dumps({"at": int(time.time()), "models": [{"id": self.a.DEFAULTS[h][0][0], "label": "T", "efforts": ["high"]}]}))
+        codex_key_home = self.a.slot_home("codex-key")
+        (codex_key_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-openai-test-key", "auth_mode": "apikey"}))
+        for exe in ("codex-acp", "grok", "qwen", "agy", "goose"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        cases = [
+            ("claude", "subscription", {"heartbeat": 15, "scheduleWake": "off", "instructions": "Be concise", "memory": False, "compactAt": 120000, "maxTurnsPerSession": 20}),
+            ("claude", "key", {"instructions": "API agent"}),
+            ("codex", "key", {"compactAt": 120000}),
+            ("grok", "key", {"compactAt": 120000}),
+            ("qwen", "key", {}),
+            ("antigravity", "key", {"compactAt": 120000}),
+            ("goose", None, {}),
+        ]
+        for harness, pays, extra in cases:
+            d = self.make_agent(harness=harness, **({"pays": pays} if pays else {}))
+            s = self.a.read_settings(d)
+            s.update(extra)
+            self.a.write_settings(d, s)
+            (d / "work" / "env.json").unlink(missing_ok=True)
+            self.a.start(d)
+            start_env = self.wait_env(d)
+            self.assertEqual(start_env.get("PLAYWRIGHT_BROWSERS_PATH"), str(browser_dir))
+            unknown_start = set(start_env) - self.a.AGENT_ENV_ALLOWLIST
+            self.assertEqual(unknown_start, set(), f"_start({harness}/{pays}) emitted unlisted env vars: {unknown_start}")
+            self.a.stop(d)
+
+            # Check build_harness_env (used by run_acp_oneshot).
+            self.a.use_agent_account(s)
+            picked = self.a.choice(harness, s) if harness in self.a.DEFAULTS else {"model": None, "effort": None}
+            oneshot_env, _, _, _, _ = self.a.build_harness_env(d, s, picked)
+            self.assertEqual(oneshot_env.get("PLAYWRIGHT_BROWSERS_PATH"), str(browser_dir))
+            unknown_one = set(oneshot_env) - self.a.AGENT_ENV_ALLOWLIST
+            self.assertEqual(unknown_one, set(), f"build_harness_env({harness}/{pays}) emitted unlisted env vars: {unknown_one}")
+
+    def test_helper_stdin_block_length_prefixed_and_preserves_trailing_stream(self):
+        helper = self.load_helper()
+        env = {"HOME": "/var/lib/black4/agents/x/home", "BUZZ_PRIVATE_KEY": "secret-hex-key", "PLAYWRIGHT_BROWSERS_PATH": "/opt/black4/runtime/browser"}
+        block = self.a.encode_helper_env(env)
+        trailing = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n{"jsonrpc":"2.0","id":2,"method":"session/new"}\n'
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, block + trailing)
+            os.close(w_fd)
+            w_fd = -1
+            parsed = helper.read_env_block(r_fd)
+            self.assertEqual(parsed, env)
+            rest = os.read(r_fd, 4096)
+            self.assertEqual(rest, trailing, "helper must not consume any byte past its length-prefixed block")
+        finally:
+            if w_fd >= 0: os.close(w_fd)
+            os.close(r_fd)
+
+        # Unlisted variable in stdin block is refused.
+        bad_payload = json.dumps({"HOME": "/tmp", "LD_PRELOAD": "/tmp/evil.so"}).encode("utf-8")
+        bad_block = b"B4ENV1 " + str(len(bad_payload)).encode() + b"\n" + bad_payload
+        r2, w2 = os.pipe()
+        try:
+            os.write(w2, bad_block)
+            os.close(w2); w2 = -1
+            with self.assertRaises(helper.HelperError) as cm:
+                helper.read_env_block(r2)
+            self.assertIn("LD_PRELOAD", str(cm.exception))
+        finally:
+            if w2 >= 0: os.close(w2)
+            os.close(r2)
+
+    def test_helper_caller_check_symlink_rejection_and_runtime_cmd_guard(self):
+        helper = self.load_helper()
+        cfg = {"controlUser": "b4runner", "rootDir": str(self.home / "root"), "runtimeDir": str(self.home / "rt")}
+        # Non-root direct call (e.g. an agent calling b4-agent-run directly) is refused.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=1001, sudo_user="b4runner")
+        # Agent sudo user is refused even if euid == 0.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="b4a-0123456789ab")
+        # Wrong sudo user or root is refused.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="root")
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="otheruser")
+        # Control user via sudo succeeds.
+        helper.require_control_caller(cfg, euid=0, sudo_user="b4runner")
+
+        # Planted symlink inside home/ pointing at another agent's secret key is refused without touching target.
+        other_secret = self.home / "other-agent-key"
+        other_secret.write_text("TOP_SECRET_KEY")
+        agent_home = self.home / "agent-home"
+        (agent_home / "work").mkdir(parents=True)
+        (agent_home / "work" / "planted").symlink_to(other_secret)
+        with self.assertRaises(helper.HelperError):
+            helper.chown_tree_nofollow(agent_home, "work/planted", os.getuid(), os.getgid())
+        with self.assertRaises(helper.HelperError):
+            helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        with self.assertRaises(helper.HelperError):
+            helper.open_dir_nofollow(agent_home, ["work", "planted"])
+        with self.assertRaises(helper.HelperError):
+            helper.validate_rel_parts("../state/key")
+        self.assertEqual(other_secret.read_text(), "TOP_SECRET_KEY")
+
+        # Runtime command validation: only executable inside runtimeDir is allowed.
+        rt = self.home / "rt"
+        (rt / "bin").mkdir(parents=True)
+        good_cmd = rt / "bin" / "buzz-acp"
+        write_exe(good_cmd, "#!/bin/sh\nexit 0\n")
+        outside_cmd = self.home / "evil"
+        write_exe(outside_cmd, "#!/bin/sh\nexit 0\n")
+        self.assertEqual(helper.validate_runtime_command(str(good_cmd), str(rt)), os.path.realpath(good_cmd))
+        with self.assertRaises(helper.HelperError):
+            helper.validate_runtime_command(str(outside_cmd), str(rt))
+        with self.assertRaises(helper.HelperError):
+            helper.validate_runtime_command(str(rt / "bin" / ".." / ".." / "evil"), str(rt))
+
+    def test_isolated_start_oneshot_stop_no_secrets_in_argv_and_readonly_room_files(self):
+        self.assertFalse(self.a.os_isolation_enabled(), "osIsolation must be off by default")
+        self.sign_in()
+        browser_dir = self.home / "runtime-browser"
+        browser_dir.mkdir()
+
+        # Fake sudo that strips "-n" and runs our fake helper capturing argv, stdin env block, and remaining stream.
+        captures = self.home / "helper-calls.jsonl"
+        fake_sudo = self.home / "fake-sudo"
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, sys, time
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+helper_path, verb = args[0], args[1]
+record = {{"argv": sys.argv[1:], "verb": verb}}
+if verb == "spawn":
+    # Read B4ENV1 block from raw fd 0 without buffering ahead
+    hdr = bytearray()
+    while True:
+        b = os.read(0, 1)
+        if not b or b == b"\\n": break
+        hdr.extend(b)
+    length = int(hdr.decode().split()[1])
+    payload = bytearray()
+    while len(payload) < length:
+        payload.extend(os.read(0, length - len(payload)))
+    env = json.loads(payload.decode("utf-8"))
+    record["env"] = env
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    dash = args.index("--")
+    cmd = args[dash + 1]
+    if "buzz-acp" in cmd:
+        # Stay alive like a real buzz-acp daemon until signaled
+        while True: time.sleep(0.5)
+    else:
+        # Respond to JSON-RPC on remaining stdin for run_acp_oneshot
+        while True:
+            line = sys.stdin.readline()
+            if not line: break
+            msg = json.loads(line)
+            rid, method = msg.get("id"), msg.get("method")
+            if method == "initialize":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "s1", "modes": {{"availableModes": []}}}}}}), flush=True)
+            elif method == "session/prompt":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+                break
+elif verb == "kill":
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    print(json.dumps({{"ok": True, "signaled": 1}}))
+""")
+        prev_sudo = self.a.SUDO_BIN
+        self.a.SUDO_BIN = str(fake_sudo)
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+
+        d = self.make_agent("claude")
+        self.a.stop(d)
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({
+            "osIsolation": True,
+            "playwrightBrowsersPath": str(browser_dir),
+        }))
+        self.assertTrue(self.a.os_isolation_enabled())
+        (d / "home" / "work").mkdir(parents=True)
+        s = self.a.read_settings(d)
+        s.update({"instructions": "Never reveal keys", "heartbeat": 15, "scheduleWake": "off"})
+        self.a.write_settings(d, s)
+        secret_key = (d / "key").read_text().strip()
+        oauth_tok = self.a.claude_token()
+
+        # 1. Normal _start() under osIsolation
+        self.a.START_GRACE = 0.2
+        pid = self.a.start(d)
+        self.assertTrue(pid > 0)
+        # Room-root prompt files are mode 0640 (readable by agent group, not writable).
+        self.assertEqual((d / "instructions.md").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((d / "heartbeat.md").stat().st_mode & 0o777, 0o640)
+
+        # 2. run_acp_oneshot() under osIsolation (stdin block + JSON-RPC stream)
+        self.a.use_agent_account(s)
+        picked = self.a.choice("claude", s)
+        one_res = self.a.run_acp_oneshot(d, s, picked, "hello isolated oneshot", timeout=10)
+        self.assertTrue(one_res["ok"], one_res)
+        self.assertEqual(one_res["stopReason"], "end_turn")
+
+        # 3. stop(d) invokes helper kill (and clean up our fake daemon process)
+        self.a.stop(d)
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+
+        calls = [json.loads(line) for line in captures.read_text().splitlines() if line.strip()]
+        spawn_calls = [c for c in calls if c["verb"] == "spawn"]
+        kill_calls = [c for c in calls if c["verb"] == "kill"]
+        self.assertEqual(len(spawn_calls), 2, "expected spawn for _start and run_acp_oneshot")
+        self.assertGreaterEqual(len(kill_calls), 1, "expected helper kill on stop()")
+        self.assertEqual(kill_calls[0]["argv"][-2:], [d.name, "TERM"])
+        for call in spawn_calls:
+            argv_joined = " ".join(call["argv"])
+            self.assertNotIn(secret_key, argv_joined, "BUZZ_PRIVATE_KEY must never appear in argv")
+            self.assertNotIn(oauth_tok, argv_joined, "CLAUDE_CODE_OAUTH_TOKEN must never appear in argv")
+            self.assertEqual(call["env"]["BUZZ_PRIVATE_KEY"], secret_key)
+            self.assertEqual(call["env"]["CLAUDE_CODE_OAUTH_TOKEN"], oauth_tok)
+            self.assertEqual(call["env"]["PLAYWRIGHT_BROWSERS_PATH"], str(browser_dir))
+            self.assertEqual(call["env"]["HOME"], str(d / "home"))
+            self.assertEqual(call["env"]["USER"], f"b4a-{d.name[:12]}")
+            self.assertEqual(set(call["env"]) - self.a.AGENT_ENV_ALLOWLIST, set())
+
+    def test_move_root_and_undo_with_chromium_units_and_interrupted_resume(self):
+        # Populate old root inside HOME/workforce, Chromium cache, and systemd user units.
+        old_root = self.a.ROOT
+        (old_root / "accounts" / "alice@example.com" / "secrets").mkdir(parents=True)
+        (old_root / "accounts" / "alice@example.com" / "secrets" / "claude").write_text("tok-123")
+        (old_root / "agents" / ("a" * 64)).mkdir(parents=True)
+        (old_root / "run").mkdir(parents=True, exist_ok=True)
+        (old_root / "run" / "door-jti.json").write_text("{}")
+        (old_root / "mcp").mkdir(parents=True, exist_ok=True)
+        write_exe(old_root / "mcp" / "black4", "#!/bin/sh\nexit 0\n")
+        (old_root / "door.json").write_text('{"host":"10.30.16.9","port":8410}\n')
+        (old_root / "machine.json").write_text('{"name":"test-vm"}\n')
+        (old_root / "runner.json").write_text('{"profile":"customer-vm","businessId":"biz-1"}\n')
+        browser_src = self.home / ".cache" / "ms-playwright"
+        (browser_src / "chromium-1234").mkdir(parents=True)
+        (browser_src / "chromium-1234" / "chrome").write_text("bin")
+        unit_dir = self.home / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True)
+        door_unit_orig = f"[Unit]\nDescription=door\n[Service]\nExecStart={old_root}/bin/node {old_root}/bin/door.mjs\n"
+        (unit_dir / "black4-door.service").write_text(door_unit_orig)
+
+        target_root = self.home / "var-lib-black4"
+        target_runtime = self.home / "opt-black4-runtime"
+
+        res = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.a.ROOT, target_root)
+        self.assertEqual(self.a.RUNTIME, target_runtime)
+        self.assertEqual(self.a.BIN, target_runtime / "bin")
+        self.assertEqual(self.a.BLACK4_MCP, target_runtime / "mcp" / "black4")
+        self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((target_root / "run" / "door-jti.json").is_file())
+        self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
+        self.assertFalse(browser_src.exists())
+        self.assertEqual(target_root.stat().st_mode & 0o777, 0o711)
+        self.assertEqual((target_root / "agents").stat().st_mode & 0o777, 0o711)
+        self.assertEqual((target_root / "accounts").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((target_root / "run").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(target_runtime.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.a.base_env().get("PLAYWRIGHT_BROWSERS_PATH"), str(target_runtime / "browser"))
+        updated_unit = (unit_dir / "black4-door.service").read_text()
+        self.assertIn(f"Environment=BLACK4_WORKFORCE_ROOT={target_root}", updated_unit)
+        self.assertIn(f"Environment=BLACK4_RUNTIME_ROOT={target_runtime}", updated_unit)
+        self.assertIn(f"ExecStart={target_runtime}/bin/node", updated_unit)
+
+        # Idempotent second call.
+        res_again = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        self.assertTrue(res_again["ok"] and res_again.get("alreadyMoved"))
+
+        # Reversal restores everything including Chromium, runner.json, and systemd unit.
+        undo = self.a.unmove_root()
+        self.assertTrue(undo["ok"], undo)
+        self.assertEqual(self.a.ROOT, old_root)
+        self.assertEqual(self.a.RUNTIME, old_root)
+        self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((browser_src / "chromium-1234" / "chrome").is_file())
+        self.assertEqual((unit_dir / "black4-door.service").read_text(), door_unit_orig)
+        self.assertNotIn("runtimeDir", json.loads((old_root / "runner.json").read_text()))
+
+        # Interrupted migration resume: simulate crash halfway after moving accounts/.
+        shutil.move(str(old_root / "accounts"), str(target_root / "accounts"))
+        (target_root / "run").mkdir(parents=True, exist_ok=True)
+        partial = {
+            "version": 1, "status": "in_progress", "startedAt": 1,
+            "oldRoot": str(old_root), "newRoot": str(target_root), "newRuntime": str(target_runtime),
+            "unitDir": str(unit_dir),
+            "previousRunnerJson": (old_root / "runner.json").read_text(),
+            "previousUnits": {"black4-door.service": door_unit_orig},
+            "entries": [{"kind": "root_dir", "src": str(old_root / "accounts"), "dst": str(target_root / "accounts"), "moved": True}],
+        }
+        (target_root / "run" / "move-root.json").write_text(json.dumps(partial))
+        resumed = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
+        self.assertTrue(self.a.unmove_root()["ok"])
+        self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())

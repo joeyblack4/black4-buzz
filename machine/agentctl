@@ -131,34 +131,132 @@ LINGER_DIR = Path("/var/lib/systemd/linger")  # logind's record of the users who
 LOGINCTL = shutil.which("loginctl") or "loginctl"
 
 
-def set_root(home, root=None):
+DEFAULT_ISOLATED_ROOT = Path("/var/lib/black4")
+DEFAULT_ISOLATED_RUNTIME = Path("/opt/black4/runtime")
+HELPER_BIN = Path("/usr/local/lib/black4/b4-agent-run")
+SUDO_BIN = "/usr/bin/sudo"
+AGENT_ENV_HEADER_PREFIX = b"B4ENV1 "
+
+# Single canonical allowlist of environment variables an agent may receive across
+# both `_start()` and `run_acp_oneshot()` (`build_harness_env()`), plus
+# `PLAYWRIGHT_BROWSERS_PATH`. Must stay identical to machine/b4-agent-run's
+# ALLOWED_AGENT_ENV (enforced by unit test).
+AGENT_ENV_ALLOWLIST = frozenset({
+    # Base & OS
+    "HOME",
+    "PATH",
+    "LANG",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    # Shared runtime & browser
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "BLACK4_WORKFORCE_ROOT",
+    "BLACK4_RUNTIME_ROOT",
+    # Harness homes & browser suppression
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "QWEN_HOME",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "NO_BROWSER",
+    "BROWSER",
+    # Harness credentials (Phase A: this agent's own seat only)
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "XAI_API_KEY",
+    "GEMINI_API_KEY",
+    # Model, effort, compaction & access mode
+    "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CODEX_CONFIG",
+    "GROK_SANDBOX",
+    "GROK_AUTO_COMPACT_THRESHOLD_PERCENT",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+    "OPENAI_MODEL",
+    "INITIAL_AGENT_MODE",
+    "GOOSE_MODE",
+    # Buzz & buzz-acp runtime configuration
+    "BUZZ_PRIVATE_KEY",
+    "BUZZ_RELAY_URL",
+    "BUZZ_AUTH_TAG",
+    "BUZZ_OUTPUT_FORMAT",
+    "BUZZ_ACP_AGENT_COMMAND",
+    "BUZZ_ACP_AGENT_ARGS",
+    "BUZZ_ACP_DISPLAY_NAME",
+    "BUZZ_ACP_MODEL",
+    "BUZZ_ACP_MCP_COMMAND",
+    "BUZZ_ACP_PERMISSION_MODE",
+    "BUZZ_ACP_LAUNCH_PREFIX",
+    "BUZZ_ACP_RESPOND_TO",
+    "BUZZ_ACP_RESPOND_TO_ALLOWLIST",
+    "BUZZ_ACP_DM_RESPOND_TO",
+    "BUZZ_ACP_SYSTEM_PROMPT_FILE",
+    "BUZZ_ACP_HEARTBEAT_PROMPT_FILE",
+    "BUZZ_ACP_HEARTBEAT_INTERVAL",
+    "BUZZ_ACP_LAZY_POOL",
+    "BUZZ_ACP_IDLE_POOL_SLEEP",
+    "BUZZ_ACP_REPLAY_FLOOR",
+    "BUZZ_ACP_NO_MEMORY",
+    "BUZZ_ACP_AGENTS",
+    "BUZZ_ACP_SESSION_POLICY",
+    "BUZZ_ACP_MULTIPLE_EVENT_HANDLING",
+    "BUZZ_ACP_MAX_TURNS_PER_SESSION",
+    "BUZZ_ACP_MAX_TURN_DURATION",
+    "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT",
+    "RUST_LOG",
+    # Black 4 MCP & host-side asker/private-turn proof
+    "BLACK4_MCP_TOOLS",
+    "BLACK4_MCP_URL",
+    "BLACK4_PRIVATE_ADAPTER",
+    "BLACK4_PRIVATE_TURN_POLICY",
+    "BUZZ_ASKER_STRIP_MODEL_META",
+})
+
+
+def set_root(home, root=None, runtime=None):
     """Point every path at the runner's root: <home>/workforce, or `root`
     (BLACK4_WORKFORCE_ROOT) for a second runner beside it, e.g. a dev copy.
-    Tests use a temporary home."""
-    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
+    When `runtime` (BLACK4_RUNTIME_ROOT or runner.json `runtimeDir`) is set,
+    shared read-only binaries (`bin/`, `vendor/`, `mcp/`) live there while
+    state (`agents/`, `accounts/`, `run/`) stays under `ROOT`."""
+    global HOME, ROOT, RUNTIME, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
     HOME = Path(home)
     ROOT = (HOME / Path(root).expanduser()) if root else HOME / "workforce"
-    # Each root has its own cron lines. The default root keeps the released
-    # mark; another root's mark must not contain it (released runners drop
-    # every line that does).
-    CRON_MARK = "# black4-workforce" if ROOT == HOME / "workforce" else f"# black4-runner:{ROOT}"
+    RUNNER_FILE = ROOT / "runner.json"
+    if runtime:
+        RUNTIME = (HOME / Path(runtime).expanduser())
+    else:
+        rt_from_cfg = ""
+        try:
+            cfg = json.loads(RUNNER_FILE.read_text())
+            if isinstance(cfg, dict) and isinstance(cfg.get("runtimeDir"), str):
+                rt_from_cfg = cfg["runtimeDir"].strip()
+        except (OSError, ValueError):
+            pass
+        RUNTIME = (HOME / Path(rt_from_cfg).expanduser()) if rt_from_cfg else ROOT
+    # Each root has its own cron lines. The default root (and moved /var/lib/black4)
+    # keeps the released mark; another root's mark must not contain it.
+    primary = ROOT in (HOME / "workforce", DEFAULT_ISOLATED_ROOT)
+    CRON_MARK = "# black4-workforce" if primary else f"# black4-runner:{ROOT}"
     # On Linux, likewise its own systemd --user service (see "persistence").
-    UNIT_NAME = "black4-workforce" if ROOT == HOME / "workforce" else "black4-runner-" + re.sub(r"[^A-Za-z0-9._-]", "-", ROOT.name)
-    AGENTS, BIN = ROOT / "agents", ROOT / "bin"
-    RUN, VENDOR = ROOT / "run", ROOT / "vendor"
+    UNIT_NAME = "black4-workforce" if primary else "black4-runner-" + re.sub(r"[^A-Za-z0-9._-]", "-", ROOT.name)
+    AGENTS, RUN = ROOT / "agents", ROOT / "run"
+    BIN, VENDOR = RUNTIME / "bin", RUNTIME / "vendor"
     # buzz-acp names the MCP server after this file's stem, so the agent's
     # tools appear as black4 tools (mcp__black4__<tool> in Claude Code).
-    BLACK4_MCP = ROOT / "mcp" / "black4"
+    BLACK4_MCP = RUNTIME / "mcp" / "black4"
     # The version set this machine was installed with (machine/pins.json,
     # copied by setup.sh). doctor and machine.status check the install against it.
     PINS = ROOT / "pins.json"
     # The static staff list (machine/staff.json, copied by setup.sh): whom a
     # staff agent answers while Platform Control has no get_buzz_audience.
     STAFF_FILE = ROOT / "staff.json"
-    # What this runner is (setup.sh writes it): {"profile": "platform"} for the
-    # customer-facing runner, which runs only platform agents; {"platform":
-    # {"user", "agentctl"}} on the main runner names that runner.
-    RUNNER_FILE = ROOT / "runner.json"
     use_account(None)
 
 
@@ -211,7 +309,9 @@ def is_host_admin():
     return not customer_vm_runner()
 
 
-set_root(os.environ.get("AGENTCTL_HOME") or Path.home(), os.environ.get("BLACK4_WORKFORCE_ROOT") or None)
+set_root(os.environ.get("AGENTCTL_HOME") or Path.home(),
+         os.environ.get("BLACK4_WORKFORCE_ROOT") or None,
+         os.environ.get("BLACK4_RUNTIME_ROOT") or None)
 SELF = Path(os.path.abspath(__file__))
 PYTHON = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 
@@ -407,19 +507,127 @@ def running(d):
     return pid
 
 
+def os_isolation_enabled():
+    """Whether per-agent Linux OS isolation is enabled on this machine (opt-in
+    flag in runner.json, off by default until proven)."""
+    return runner().get("osIsolation") is True
+
+
+def agent_os_user(pubkey):
+    """Deterministic unprivileged Linux user/group name for one agent."""
+    if not isinstance(pubkey, str) or not HEX64.fullmatch(pubkey):
+        fail("invalid agent pubkey for OS user")
+    return f"b4a-{pubkey[:12]}"
+
+
+def agent_home_dir(d):
+    """The agent's writable home directory (`home/` when isolated, `d` today)."""
+    if os_isolation_enabled() and (d / "home").is_dir():
+        return d / "home"
+    return d
+
+
+def agent_work_dir(d):
+    """The agent's working directory (`home/work` when isolated, `work` today)."""
+    if os_isolation_enabled() and (d / "home").is_dir():
+        return d / "home" / "work"
+    return d / "work"
+
+
+def playwright_browsers_path():
+    """Shared read-only Chromium directory when configured or moved to runtime."""
+    cfg_val = runner().get("playwrightBrowsersPath")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        return cfg_val.strip()
+    env_val = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if env_val:
+        return env_val
+    if RUNTIME != ROOT and (RUNTIME / "browser").is_dir():
+        return str(RUNTIME / "browser")
+    return None
+
+
+def validate_agent_env(env):
+    """Refuse any environment variable outside AGENT_ENV_ALLOWLIST."""
+    if not isinstance(env, dict):
+        fail("agent environment must be a dict")
+    clean = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or key not in AGENT_ENV_ALLOWLIST:
+            fail(f"disallowed agent environment variable: {key!r}")
+        if not isinstance(value, str) or "\x00" in value:
+            fail(f"invalid value for agent environment variable: {key!r}")
+        clean[key] = value
+    return clean
+
+
+def encode_helper_env(env):
+    """Length-prefixed stdin block for b4-agent-run spawn (`B4ENV1 <len>\\n<json>`)."""
+    clean = validate_agent_env(env)
+    payload = json.dumps(clean, sort_keys=True).encode("utf-8")
+    return AGENT_ENV_HEADER_PREFIX + str(len(payload)).encode("ascii") + b"\n" + payload
+
+
+def write_room_readonly(path, content, pubkey=None):
+    """Write a file at the room root (`instructions.md`, `heartbeat.md`).
+    When OS isolation is enabled, mode 0640 control:<agent-group> lets the
+    agent read the file without being able to modify it."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(content)
+    if os_isolation_enabled() and pubkey:
+        try:
+            import grp
+            gid = grp.getgrnam(agent_os_user(pubkey)).gr_gid
+            os.chown(tmp, -1, gid)
+        except (ImportError, KeyError, PermissionError, OSError):
+            pass
+        os.chmod(tmp, 0o640)
+    os.replace(tmp, path)
+
+
+def helper_spawn_cmd(pubkey, cmd, args=(), cwd_rel="work"):
+    """Command vector for `sudo -n b4-agent-run spawn`: zero secrets in argv."""
+    agent_os_user(pubkey)  # validates pubkey
+    return [SUDO_BIN, "-n", str(HELPER_BIN), "spawn", pubkey, "--cwd", cwd_rel, "--", str(cmd), *[str(a) for a in args]]
+
+
+def helper_exec(verb, *args, timeout=30):
+    """Invoke a non-spawn b4-agent-run verb via sudo."""
+    done = subprocess.run([SUDO_BIN, "-n", str(HELPER_BIN), verb, *args], capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip()[:200]
+        fail(f"b4-agent-run {verb} failed: {detail or f'exit {done.returncode}'}")
+    return done.stdout.strip()
+
+
+def helper_kill(pubkey, sig_name="TERM"):
+    """Signal all processes belonging to `pubkey`'s isolated OS user."""
+    agent_os_user(pubkey)
+    subprocess.run([SUDO_BIN, "-n", str(HELPER_BIN), "kill", pubkey, sig_name],
+                   capture_output=True, text=True, timeout=15)
+
+
 def stop(d):
     pid = running(d)
     if pid:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except OSError:
-            os.kill(pid, signal.SIGTERM)
-        for _ in range(50):
-            if not running(d): break
-            time.sleep(0.1)
+        if os_isolation_enabled():
+            helper_kill(d.name, "TERM")
+            for _ in range(50):
+                if not running(d): break
+                time.sleep(0.1)
+            else:
+                helper_kill(d.name, "KILL")
         else:
-            try: os.killpg(pid, signal.SIGKILL)
-            except OSError: pass
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                os.kill(pid, signal.SIGTERM)
+            for _ in range(50):
+                if not running(d): break
+                time.sleep(0.1)
+            else:
+                try: os.killpg(pid, signal.SIGKILL)
+                except OSError: pass
     (d / "pid").unlink(missing_ok=True)
     stop_gate(d)
 
@@ -999,6 +1207,8 @@ def base_env():
     for key in ("USER", "LOGNAME", "SHELL", "TMPDIR"):
         if os.environ.get(key): env[key] = os.environ[key]
     env.setdefault("USER", os.environ.get("USER") or HOME.name)
+    bp = playwright_browsers_path()
+    if bp: env["PLAYWRIGHT_BROWSERS_PATH"] = bp
     return env
 
 
@@ -2901,8 +3111,9 @@ def build_harness_env(d, s, picked):
         env = base_env()
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
     model_env, args = launch(harness, picked, pays, compact_at)
-    (d / "work").mkdir(exist_ok=True)
-    model_env.update(compact_levers(harness, picked.get("model"), compact_at, d / "work"))
+    work_dir = agent_work_dir(d)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    model_env.update(compact_levers(harness, picked.get("model"), compact_at, work_dir))
     env.update(runner_env())
     env.update({
         "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
@@ -2946,14 +3157,34 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
     err_log = open(d / "schedule.log", "ab")
     try: os.chmod(d / "schedule.log", 0o600)
     except OSError: pass
+    work_dir = agent_work_dir(d)
+    work_dir.mkdir(parents=True, exist_ok=True)
     proc = None
     try:
-        proc = subprocess.Popen(
-            [command, *arg_list],
-            cwd=str(d / "work"), env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_log,
-            start_new_session=True,
-        )
+        if os_isolation_enabled():
+            os_user = agent_os_user(d.name)
+            home_dir = agent_home_dir(d)
+            env["HOME"] = str(home_dir)
+            env["USER"] = os_user
+            env["LOGNAME"] = os_user
+            env["PATH"] = f"{BIN}:{home_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            cmd_path = shutil.which(command, path=str(BIN)) or str(BIN / command)
+            env_block = encode_helper_env(env)
+            proc = subprocess.Popen(
+                helper_spawn_cmd(d.name, cmd_path, arg_list, cwd_rel="work"),
+                cwd=str(d), env={"PATH": "/usr/bin:/bin"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_log,
+                start_new_session=True,
+            )
+            proc.stdin.write(env_block)
+            proc.stdin.flush()
+        else:
+            proc = subprocess.Popen(
+                [command, *arg_list],
+                cwd=str(work_dir), env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_log,
+                start_new_session=True,
+            )
         next_id = 1
         lines = PipeLines(proc.stdout)
 
@@ -3003,7 +3234,7 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "black4-agentctl", "version": "1.0.0"},
         }, SCHEDULE_SETUP_TIMEOUT)
-        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers}, SCHEDULE_SETUP_TIMEOUT)
+        created = rpc("session/new", {"cwd": str(work_dir), "mcpServers": mcp_servers}, SCHEDULE_SETUP_TIMEOUT)
         session_id = created.get("sessionId")
         if not session_id: raise RuntimeError("ACP session/new returned no sessionId")
         available_modes = [m.get("id") for m in ((created.get("modes") or {}).get("availableModes") or []) if isinstance(m, dict)]
@@ -4982,8 +5213,9 @@ def _start(d):
     replay = replay_floor(d)  # before stop: whether the last run is up, and its log as it ended
     stop(d)
     (d / "launch.json").unlink(missing_ok=True)
-    (d / "work").mkdir(exist_ok=True)
-    model_env.update(compact_levers(harness, picked.get("model"), compact_at, d / "work"))
+    work_dir = agent_work_dir(d)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    model_env.update(compact_levers(harness, picked.get("model"), compact_at, work_dir))
     command = HARNESS[harness][0]
     env.update(runner_env())  # so the agent's own agentctl calls reach this root
     env.update(TURN_LOG)    # buzz-acp's turn lines, which a self-change waits for
@@ -5010,7 +5242,7 @@ def _start(d):
         # Legacy interval heartbeat (custom prompt, no Black 4 connector, or
         # scheduleWake explicitly off). Standard Platform Control schedules use
         # zero-token host wake (run_schedule_pass) so buzz-acp stays lazy.
-        (d / "heartbeat.md").write_text(heartbeat_prompt({**s, "model": exact_model(picked)}))
+        write_room_readonly(d / "heartbeat.md", heartbeat_prompt({**s, "model": exact_model(picked)}), pubkey=d.name)
         env.update({
             "BUZZ_ACP_LAZY_POOL": "false",
             "BUZZ_ACP_IDLE_POOL_SLEEP": "0",
@@ -5069,7 +5301,7 @@ def _start(d):
     elif dm_mode == "nobody":
         env["BUZZ_ACP_DM_RESPOND_TO"] = "nobody"
     if (s.get("instructions") or "").strip():
-        (d / "instructions.md").write_text(s["instructions"])
+        write_room_readonly(d / "instructions.md", s["instructions"], pubkey=d.name)
         env["BUZZ_ACP_SYSTEM_PROMPT_FILE"] = str(d / "instructions.md")
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
@@ -5088,10 +5320,26 @@ def _start(d):
     try: os.chmod(d / "agent.raw.log", 0o600)
     except OSError: pass
     start_at = raw.tell()
-    proc = subprocess.Popen(
-        [str(BIN / "buzz-acp"), "--agent-owner", s["auth"][1]],
-        cwd=d / "work", env=env, stdin=subprocess.DEVNULL, stdout=raw, stderr=raw,
-        start_new_session=True)
+    if os_isolation_enabled():
+        os_user = agent_os_user(d.name)
+        home_dir = agent_home_dir(d)
+        env["HOME"] = str(home_dir)
+        env["USER"] = os_user
+        env["LOGNAME"] = os_user
+        env["PATH"] = f"{BIN}:{home_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env_block = encode_helper_env(env)
+        proc = subprocess.Popen(
+            helper_spawn_cmd(d.name, BIN / "buzz-acp", ["--agent-owner", s["auth"][1]], cwd_rel="work"),
+            cwd=str(d), env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.PIPE, stdout=raw, stderr=raw,
+            start_new_session=True)
+        proc.stdin.write(env_block)
+        proc.stdin.flush()
+        proc.stdin.close()
+    else:
+        proc = subprocess.Popen(
+            [str(BIN / "buzz-acp"), "--agent-owner", s["auth"][1]],
+            cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=raw, stderr=raw,
+            start_new_session=True)
     raw.close()
     (d / "pid").write_text(str(proc.pid))
     sieve = subprocess.Popen([PYTHON, str(SELF), "log-filter", str(d / "agent.raw.log"), str(d / "agent.log"), str(proc.pid), str(start_at)],
@@ -5699,8 +5947,13 @@ def apply_change(d, me, locked=False):
 # does that with root, or prints the command); until then doctor says so.
 
 def runner_env():
-    """The environment a second runner's own processes need to find their root."""
-    return {} if ROOT == HOME / "workforce" else {"BLACK4_WORKFORCE_ROOT": str(ROOT)}
+    """The environment a second or moved runner's own processes need to find their root."""
+    out = {}
+    if ROOT != HOME / "workforce":
+        out["BLACK4_WORKFORCE_ROOT"] = str(ROOT)
+    if RUNTIME != ROOT:
+        out["BLACK4_RUNTIME_ROOT"] = str(RUNTIME)
+    return out
 
 
 def root_env():
@@ -7917,6 +8170,271 @@ def spawn_self_update():
     return {"ok": True, "started": True}
 
 
+MOVE_ROOT_DIRS = ("accounts", "run", "agents", "logins", "secrets", "homes", "private-turns")
+MOVE_ROOT_FILES = ("runner.json", "door.json", "machine.json", "release.json", "pins.json", "staff.json")
+MOVE_RUNTIME_DIRS = ("bin", "vendor", "mcp")
+MOVE_UNIT_NAMES = ("black4-workforce.service", "black4-door.service")
+
+
+def _rewrite_unit_for_move(text, old_root, new_root, new_runtime):
+    """Rewrite a systemd --user service unit for moved ROOT and RUNTIME."""
+    lines = []
+    has_root = False
+    has_runtime = False
+    for line in text.splitlines():
+        if line.startswith("Environment=BLACK4_WORKFORCE_ROOT="):
+            lines.append(f"Environment=BLACK4_WORKFORCE_ROOT={new_root}")
+            has_root = True
+            continue
+        if line.startswith("Environment=BLACK4_RUNTIME_ROOT="):
+            lines.append(f"Environment=BLACK4_RUNTIME_ROOT={new_runtime}")
+            has_runtime = True
+            continue
+        if line.startswith("ExecStart="):
+            if not has_root:
+                lines.append(f"Environment=BLACK4_WORKFORCE_ROOT={new_root}")
+                has_root = True
+            if not has_runtime:
+                lines.append(f"Environment=BLACK4_RUNTIME_ROOT={new_runtime}")
+                has_runtime = True
+            lines.append(line.replace(f"{old_root}/bin/", f"{new_runtime}/bin/"))
+            continue
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _save_move_journal(journal, *paths):
+    data = json.dumps(journal, indent=2) + "\n"
+    for p in paths:
+        if p is None:
+            continue
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_private(p, data)
+
+
+def move_root(target_root=None, target_runtime=None, browser_src=None, unit_dir=None):
+    """Idempotent, journaled move of accounts/, run/, agents/, config, runtime
+    (bin/, vendor/, mcp/) and Chromium out of the login's closed home into
+    /var/lib/black4 and /opt/black4/runtime (with Chromium at runtime/browser).
+    Reversible via unmove_root()."""
+    old_root = ROOT
+    new_root = Path(target_root) if target_root else DEFAULT_ISOLATED_ROOT
+    new_runtime = Path(target_runtime) if target_runtime else DEFAULT_ISOLATED_RUNTIME
+    if not new_root.is_absolute() or not new_runtime.is_absolute():
+        fail("move-root target root and runtime must be absolute paths")
+    browser_from = Path(browser_src) if browser_src is not None else (HOME / ".cache" / "ms-playwright")
+    browser_to = new_runtime / "browser"
+    units_path = Path(unit_dir) if unit_dir is not None else (HOME / ".config" / "systemd" / "user")
+    journal_new = new_root / "run" / "move-root.json"
+    journal_old = old_root / "move-root.json"
+
+    existing = read_json(journal_new, None) or read_json(journal_old, None)
+    if (isinstance(existing, dict) and existing.get("status") == "done"
+            and existing.get("newRoot") == str(new_root) and existing.get("newRuntime") == str(new_runtime)):
+        set_root(HOME, str(new_root), str(new_runtime))
+        return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
+                "browser": str(browser_to) if browser_to.exists() else None, "journal": str(journal_new)}
+    if old_root == new_root and RUNTIME == new_runtime:
+        return {"ok": True, "alreadyMoved": True, "root": str(new_root), "runtime": str(new_runtime),
+                "browser": str(browser_to) if browser_to.exists() else None}
+
+    if isinstance(existing, dict) and existing.get("status") == "in_progress":
+        journal = existing
+        old_root = Path(journal["oldRoot"])
+    else:
+        prev_runner_text = (old_root / "runner.json").read_text() if (old_root / "runner.json").is_file() else None
+        prev_units = {}
+        if units_path.is_dir():
+            for uname in MOVE_UNIT_NAMES:
+                ufile = units_path / uname
+                if ufile.is_file():
+                    prev_units[uname] = ufile.read_text()
+        journal = {
+            "version": 1,
+            "status": "in_progress",
+            "startedAt": int(time.time()),
+            "oldRoot": str(old_root),
+            "newRoot": str(new_root),
+            "newRuntime": str(new_runtime),
+            "unitDir": str(units_path),
+            "previousRunnerJson": prev_runner_text,
+            "previousUnits": prev_units,
+            "entries": [],
+        }
+
+    new_root.mkdir(parents=True, exist_ok=True)
+    new_runtime.mkdir(parents=True, exist_ok=True)
+    (new_root / "run").mkdir(parents=True, exist_ok=True)
+    _save_move_journal(journal, journal_new, journal_old)
+
+    planned = []
+    for name in MOVE_ROOT_DIRS:
+        planned.append(("root_dir", old_root / name, new_root / name))
+    for name in MOVE_ROOT_FILES:
+        planned.append(("root_file", old_root / name, new_root / name))
+    for name in MOVE_RUNTIME_DIRS:
+        planned.append(("runtime_dir", old_root / name, new_runtime / name))
+    if browser_from.exists() or browser_to.exists():
+        planned.append(("browser", browser_from, browser_to))
+
+    recorded = {(e["src"], e["dst"]) for e in journal["entries"]}
+    moved = []
+    for kind, src, dst in planned:
+        if src.exists() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if (str(src), str(dst)) not in recorded:
+                journal["entries"].append({"kind": kind, "src": str(src), "dst": str(dst), "moved": False})
+                recorded.add((str(src), str(dst)))
+                _save_move_journal(journal, journal_new, journal_old)
+            shutil.move(str(src), str(dst))
+            for entry in journal["entries"]:
+                if entry["src"] == str(src) and entry["dst"] == str(dst):
+                    entry["moved"] = True
+            moved.append(str(dst))
+            _save_move_journal(journal, journal_new, journal_old)
+        elif dst.exists() and not src.exists():
+            if (str(src), str(dst)) in recorded:
+                for entry in journal["entries"]:
+                    if entry["src"] == str(src) and entry["dst"] == str(dst):
+                        entry["moved"] = True
+            elif kind == "root_dir" and src.name == "run":
+                # run/ was created above for journal; if old run/ still had files, move them in.
+                pass
+        elif kind == "root_dir" and src.name == "run" and src.exists() and dst.exists():
+            # Merge remaining files from old run/ into new run/.
+            for item in list(src.iterdir()):
+                if item.name == "move-root.json":
+                    continue
+                target_item = dst / item.name
+                if not target_item.exists():
+                    if (str(item), str(target_item)) not in recorded:
+                        journal["entries"].append({"kind": "run_item", "src": str(item), "dst": str(target_item), "moved": False})
+                        recorded.add((str(item), str(target_item)))
+                        _save_move_journal(journal, journal_new, journal_old)
+                    shutil.move(str(item), str(target_item))
+                    for entry in journal["entries"]:
+                        if entry["src"] == str(item) and entry["dst"] == str(target_item):
+                            entry["moved"] = True
+                    moved.append(str(target_item))
+                    _save_move_journal(journal, journal_new, journal_old)
+
+    # Set directory modes: ROOT/agents 0711, accounts/run 0700, runtime 0755 read-only to agents.
+    try: os.chmod(new_root, 0o711)
+    except OSError: pass
+    if (new_root / "agents").is_dir():
+        try: os.chmod(new_root / "agents", 0o711)
+        except OSError: pass
+    for priv in (new_root / "accounts", new_root / "run"):
+        if priv.is_dir():
+            try: os.chmod(priv, 0o700)
+            except OSError: pass
+    for pub in (new_runtime, new_runtime / "bin", new_runtime / "vendor", new_runtime / "mcp", browser_to):
+        if pub.is_dir():
+            try: os.chmod(pub, 0o755)
+            except OSError: pass
+
+    # Update runner.json with runtimeDir and playwrightBrowsersPath (keeps osIsolation unchanged).
+    rcfg = read_json(new_root / "runner.json", {})
+    if not isinstance(rcfg, dict):
+        rcfg = {}
+    rcfg["runtimeDir"] = str(new_runtime)
+    if browser_to.is_dir():
+        rcfg["playwrightBrowsersPath"] = str(browser_to)
+    write_private(new_root / "runner.json", json.dumps(rcfg, indent=2) + "\n")
+
+    # Update systemd --user units if present.
+    for uname, prev_text in (journal.get("previousUnits") or {}).items():
+        ufile = units_path / uname
+        if ufile.parent.is_dir():
+            ufile.write_text(_rewrite_unit_for_move(prev_text, str(old_root), str(new_root), str(new_runtime)))
+
+    journal["status"] = "done"
+    journal["completedAt"] = int(time.time())
+    _save_move_journal(journal, journal_new, journal_old)
+    set_root(HOME, str(new_root), str(new_runtime))
+    return {
+        "ok": True,
+        "oldRoot": str(old_root),
+        "root": str(new_root),
+        "runtime": str(new_runtime),
+        "browser": str(browser_to) if browser_to.is_dir() else None,
+        "moved": moved,
+        "journal": str(journal_new),
+    }
+
+
+def unmove_root(journal_path=None):
+    """Reverse move_root() by replaying its journal in reverse order."""
+    candidates = []
+    if journal_path:
+        candidates.append(Path(journal_path))
+    candidates.extend([
+        ROOT / "run" / "move-root.json",
+        ROOT / "move-root.json",
+        DEFAULT_ISOLATED_ROOT / "run" / "move-root.json",
+    ])
+    jpath = next((p for p in candidates if p.is_file()), None)
+    if jpath is None:
+        fail("no move-root journal found to reverse")
+    journal = read_json(jpath, None)
+    if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
+        fail(f"invalid move-root journal: {jpath}")
+    if journal.get("status") == "reverted":
+        return {"ok": True, "alreadyReverted": True, "restoredRoot": journal.get("oldRoot")}
+
+    old_root = Path(journal["oldRoot"])
+    new_root = Path(journal["newRoot"])
+    old_root.mkdir(parents=True, exist_ok=True)
+    restored = []
+    for entry in reversed(journal["entries"]):
+        src, dst = Path(entry["src"]), Path(entry["dst"])
+        if dst.exists() and not src.exists():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored.append(str(src))
+
+    # Restore exact previous runner.json.
+    prev_runner = journal.get("previousRunnerJson")
+    if prev_runner is None:
+        (old_root / "runner.json").unlink(missing_ok=True)
+    else:
+        write_private(old_root / "runner.json", prev_runner)
+    (new_root / "runner.json").unlink(missing_ok=True)
+
+    # Restore previous systemd --user units.
+    units_path = Path(journal.get("unitDir") or (HOME / ".config" / "systemd" / "user"))
+    for uname, prev_text in (journal.get("previousUnits") or {}).items():
+        if units_path.is_dir():
+            (units_path / uname).write_text(prev_text)
+
+    journal["status"] = "reverted"
+    journal["revertedAt"] = int(time.time())
+    _save_move_journal(journal, old_root / "run" / "move-root.json", old_root / "move-root.json")
+    set_root(HOME, str(old_root), str(old_root))
+    return {"ok": True, "restoredRoot": str(old_root), "restored": restored}
+
+
+def _parse_move_root_argv(args):
+    undo = False
+    target_root = target_runtime = browser_src = journal_path = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--undo":
+            undo = True; i += 1
+        elif a == "--target" and i + 1 < len(args):
+            target_root = args[i + 1]; i += 2
+        elif a == "--runtime" and i + 1 < len(args):
+            target_runtime = args[i + 1]; i += 2
+        elif a == "--browser-src" and i + 1 < len(args):
+            browser_src = args[i + 1]; i += 2
+        elif a == "--journal" and i + 1 < len(args):
+            journal_path = args[i + 1]; i += 2
+        else:
+            fail(f"unknown move-root option: {a!r}")
+    return unmove_root(journal_path) if undo else move_root(target_root, target_runtime, browser_src)
+
+
 def main(argv=None):
     global CALLER, CALLER_ROLE
     CALLER_ROLE = None
@@ -7960,6 +8478,9 @@ def main(argv=None):
     if argv == ["self-update", "--detach"]: return print(json.dumps(spawn_self_update()))
     if argv[:2] == ["self-update", "--manual"] and len(argv) == 3:
         try: return print(json.dumps(note_manual(argv[2])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+    if argv[:1] == ["move-root"]:
+        try: return print(json.dumps(_parse_move_root_argv(argv[1:])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["doctor"]: sys.exit(print_doctor())
     if argv[:1] == ["login-helper"] and len(argv) == 2: return login_helper(argv[1])

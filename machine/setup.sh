@@ -79,13 +79,19 @@ PLAYWRIGHT_VERSION=1.65.1
 # $HOME/workforce-dev), with its own agents, sign-ins and cron lines.
 ROOT="${BLACK4_WORKFORCE_ROOT:-$HOME/workforce}"
 case "$ROOT" in /*) ;; *) ROOT="$HOME/$ROOT" ;; esac
+RUNTIME="${BLACK4_RUNTIME_ROOT:-}"
+if [ -z "$RUNTIME" ] && [ -f "$ROOT/runner.json" ]; then
+  RUNTIME=$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("runtimeDir") or "")' "$ROOT/runner.json" 2>/dev/null || true)
+fi
+RUNTIME="${RUNTIME:-$ROOT}"
+case "$RUNTIME" in /*) ;; *) RUNTIME="$HOME/$RUNTIME" ;; esac
 # Files shipped with this script by deploy.sh (absent when piped to sh -s).
 case "$0" in
   */setup.sh) SRC=$(cd "$(dirname "$0")/.." && pwd) ;;
   *) SRC=/nonexistent ;;
 esac
-VENDOR="$ROOT/vendor"
-BIN="$ROOT/bin"
+VENDOR="$RUNTIME/vendor"
+BIN="$RUNTIME/bin"
 ACP_DIR="$VENDOR/acp"
 
 # The platform: which build of each pinned download, and its hash. The pins
@@ -317,7 +323,22 @@ JSON
   fi
   ln -sfn "$BROWSER_DIR/node_modules/.bin/playwright" "$BIN/playwright"
   PLAYWRIGHT="$BIN/node $BROWSER_DIR/node_modules/playwright/cli.js"
+  BROWSER_CACHE="${PLAYWRIGHT_BROWSERS_PATH:-}"
+  if [ -z "$BROWSER_CACHE" ] && [ -f "$ROOT/runner.json" ]; then
+    BROWSER_CACHE=$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("playwrightBrowsersPath") or "")' "$ROOT/runner.json" 2>/dev/null || true)
+  fi
+  if [ -z "$BROWSER_CACHE" ] && [ "$RUNTIME" != "$ROOT" ]; then
+    BROWSER_CACHE="$RUNTIME/browser"
+  fi
+  if [ -n "$BROWSER_CACHE" ]; then
+    mkdir -p "$BROWSER_CACHE"
+    PLAYWRIGHT_BROWSERS_PATH="$BROWSER_CACHE"
+    export PLAYWRIGHT_BROWSERS_PATH
+  fi
   $PLAYWRIGHT install chromium
+  if [ -n "$BROWSER_CACHE" ]; then
+    chmod -R a+rX "$BROWSER_CACHE" 2>/dev/null || true
+  fi
   # Whether Chromium runs here is checked by running it, never remembered: its
   # libraries live in the OS, not under this folder.
   browser_runs() { "$BIN/node" -e "require('$BROWSER_DIR/node_modules/playwright').chromium.launch().then(b => b.close())" >/dev/null 2>&1; }
@@ -371,23 +392,40 @@ SH
   # enrolled reaches a community that requires federated sign-in.
   cp "$CONNECTOR/fi-gate.mjs" "$MCP_DIR/fi-gate.mjs.tmp"
   mv "$MCP_DIR/fi-gate.mjs.tmp" "$MCP_DIR/fi-gate.mjs"
-  mkdir -p "$ROOT/mcp"
-  cat > "$ROOT/mcp/black4.tmp" <<'SH'
+  mkdir -p "$RUNTIME/mcp"
+  cat > "$RUNTIME/mcp/black4.tmp" <<'SH'
 #!/bin/sh
 # The Black 4 MCP for this machine's agents. buzz-acp starts it with the
 # agent's key and owner attestation in the environment.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 exec "$ROOT/bin/node" "$ROOT/vendor/black4-agent-mcp/black4-agent-mcp.mjs" "$@"
 SH
-  chmod 755 "$ROOT/mcp/black4.tmp"
-  mv "$ROOT/mcp/black4.tmp" "$ROOT/mcp/black4"
-  echo "Black 4 connector installed at $ROOT/mcp/black4"
+  chmod 755 "$RUNTIME/mcp/black4.tmp"
+  mv "$RUNTIME/mcp/black4.tmp" "$RUNTIME/mcp/black4"
+  echo "Black 4 connector installed at $RUNTIME/mcp/black4"
 fi
 if [ -f "$SRC/machine/agentctl" ]; then
   cp "$SRC/machine/agentctl" "$BIN/agentctl.tmp"
   chmod 755 "$BIN/agentctl.tmp"
   mv "$BIN/agentctl.tmp" "$BIN/agentctl"
   echo "agentctl installed"
+fi
+# Root helper for K6 per-agent OS isolation (root-owned, not setuid, callable
+# only by the control user via sudo).
+if [ "$OS" = linux ] && [ -f "$SRC/machine/b4-agent-run" ]; then
+  if [ "$(id -u)" = 0 ] || /usr/bin/sudo -n true 2>/dev/null; then
+    HELPER_DIR=/usr/local/lib/black4
+    CTRL_USER=$(id -un)
+    /usr/bin/sudo -n mkdir -p "$HELPER_DIR"
+    /usr/bin/sudo -n install -o root -g root -m 755 "$SRC/machine/b4-agent-run" "$HELPER_DIR/b4-agent-run"
+    /usr/bin/python3 -c 'import json,sys; print(json.dumps({"controlUser": sys.argv[1], "rootDir": sys.argv[2], "runtimeDir": sys.argv[3]}, indent=2))' \
+      "$CTRL_USER" "$ROOT" "$RUNTIME" | /usr/bin/sudo -n tee "$HELPER_DIR/config.json" >/dev/null
+    /usr/bin/sudo -n chown root:root "$HELPER_DIR/config.json"
+    /usr/bin/sudo -n chmod 644 "$HELPER_DIR/config.json"
+  fi
+fi
+if [ "$RUNTIME" != "$ROOT" ]; then
+  chmod a+rx "$RUNTIME" "$BIN" "$VENDOR" "$RUNTIME/mcp" 2>/dev/null || true
 fi
 
 if [ -f "$SRC/machine/pins.json" ]; then cp "$SRC/machine/pins.json" "$ROOT/pins.json"; fi
@@ -432,7 +470,12 @@ if [ -f "$SRC/machine/door.mjs" ] && [ "${RUNNER_PROFILE:-}" != platform ]; then
   cp "$SRC/machine/door.mjs" "$BIN/door.mjs.tmp"
   chmod 644 "$BIN/door.mjs.tmp"
   mv "$BIN/door.mjs.tmp" "$BIN/door.mjs"
-  if [ "$ROOT" = "$HOME/workforce" ]; then DOOR_MARK="# black4-door"; DOOR_PORT=8410; DOOR_UNIT=black4-door; else DOOR_MARK="# black4-door:$ROOT"; DOOR_PORT=8411; DOOR_UNIT="black4-door-$(basename "$ROOT")"; fi
+  if [ "$ROOT" = "$HOME/workforce" ] || [ "$ROOT" = "/var/lib/black4" ]; then DOOR_MARK="# black4-door"; DOOR_PORT=8410; DOOR_UNIT=black4-door; else DOOR_MARK="# black4-door:$ROOT"; DOOR_PORT=8411; DOOR_UNIT="black4-door-$(basename "$ROOT")"; fi
+  DOOR_ENV_LINES=""
+  if [ "$ROOT" != "$HOME/workforce" ]; then DOOR_ENV_LINES="${DOOR_ENV_LINES}Environment=BLACK4_WORKFORCE_ROOT=$ROOT
+"; fi
+  if [ "$RUNTIME" != "$ROOT" ]; then DOOR_ENV_LINES="${DOOR_ENV_LINES}Environment=BLACK4_RUNTIME_ROOT=$RUNTIME
+"; fi
   DOOR_CMD="$BIN/node $BIN/door.mjs >/dev/null 2>&1"
   DOOR_BY_SYSTEMD=  # set when the user's systemd (re)started the door below
   if [ "$OS" = darwin ]; then
@@ -461,7 +504,7 @@ After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=$BIN/node $BIN/door.mjs
+${DOOR_ENV_LINES}ExecStart=$BIN/node $BIN/door.mjs
 Restart=always
 RestartSec=5
 KillMode=process
@@ -503,7 +546,7 @@ fi
 # the connector, cron and disk. An install that cannot run an agent fails here.
 if [ -x "$BIN/agentctl" ]; then
   echo "doctor:"
-  BLACK4_WORKFORCE_ROOT="$ROOT" "$BIN/agentctl" doctor || { echo "setup finished, but this machine cannot run agents yet (see PROBLEM above)" >&2; exit 1; }
+  BLACK4_WORKFORCE_ROOT="$ROOT" BLACK4_RUNTIME_ROOT="$RUNTIME" "$BIN/agentctl" doctor || { echo "setup finished, but this machine cannot run agents yet (see PROBLEM above)" >&2; exit 1; }
 fi
 echo "setup done"
 

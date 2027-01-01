@@ -373,9 +373,17 @@ export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env =
 
 export async function main() {
   const self = fs.realpathSync(fileURLToPath(import.meta.url));
-  const root = path.dirname(path.dirname(self));
+  const runtimeRoot = path.dirname(path.dirname(self));
   const home = os.homedir();
-  const released = root === path.join(home, "workforce");
+  const root = process.env.BLACK4_WORKFORCE_ROOT
+    ? path.resolve(home, process.env.BLACK4_WORKFORCE_ROOT)
+    : runtimeRoot;
+  const released = root === path.join(home, "workforce") || root === "/var/lib/black4";
+  const agentctlPath = path.join(runtimeRoot, "bin", "agentctl");
+  const childEnv = {
+    ...(root === path.join(home, "workforce") ? {} : { BLACK4_WORKFORCE_ROOT: root }),
+    ...(runtimeRoot === root ? {} : { BLACK4_RUNTIME_ROOT: runtimeRoot }),
+  };
   const run = path.join(root, "run");
   fs.mkdirSync(run, { recursive: true, mode: 0o700 });
   const log = fileLog(path.join(run, "door.log"));
@@ -397,7 +405,7 @@ export async function main() {
     machine,
     keys: keyRing(jwksLoader(jwksUrl)),
     replay: replayStore(path.join(run, "door-jti.json")),
-    run: agentctlRunner({ agentctl: path.join(root, "bin", "agentctl"), env: released ? {} : { BLACK4_WORKFORCE_ROOT: root } }),
+    run: agentctlRunner({ agentctl: agentctlPath, env: childEnv }),
     log,
   });
   let server;
@@ -406,7 +414,7 @@ export async function main() {
     fail(`cannot listen on ${host}:${port}: ${e.message}`);
   }
   log(`door ${process.pid} up on ${host}:${port} for ${machine}, keys ${jwksUrl === JWKS_URL ? "Platform Control" : jwksUrl}`);
-  scheduleSelfUpdate({ start: selfUpdateStarter({ agentctl: path.join(root, "bin", "agentctl"), env: released ? {} : { BLACK4_WORKFORCE_ROOT: root }, log }) });
+  scheduleSelfUpdate({ start: selfUpdateStarter({ agentctl: agentctlPath, env: childEnv, log }) });
   const born = fs.statSync(self).mtimeMs;
   const watch = setInterval(() => {
     let changed = true;

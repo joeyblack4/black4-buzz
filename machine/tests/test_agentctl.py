@@ -12,7 +12,7 @@ home). QwenCloud's GET /models (the key check and listing) is a fake in
 process: it answers 200 for the fake keys, 401 for any other, and nothing at
 all for a key starting sk-offline.
 """
-import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, textwrap, time, unittest
+import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, socket, stat, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -166,7 +166,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI", "PLAYWRIGHT_"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -3633,10 +3633,12 @@ class SetupPins(unittest.TestCase):
     def test_connector_is_installed_from_its_lockfile_where_agentctl_looks(self):
         self.assertIn('npm ci --omit=dev', self.text)
         self.assertIn('package-lock.json', self.text)
-        self.assertIn('"$ROOT/mcp/black4"', self.text)
+        self.assertIn('"$RUNTIME/mcp/black4"', self.text)
         a = load()
         a.set_root("/h")
         self.assertEqual(str(a.BLACK4_MCP), "/h/workforce/mcp/black4")
+        a.set_root("/h", "/var/lib/black4", "/opt/black4/runtime")
+        self.assertEqual(str(a.BLACK4_MCP), "/opt/black4/runtime/mcp/black4")
         lock = json.loads((AGENTCTL.parent.parent / "bridge" / "black4-agent-mcp" / "package-lock.json").read_text())
         curves = lock["packages"]["node_modules/@noble/curves"]
         self.assertEqual(curves["version"], "2.0.1")
@@ -6798,3 +6800,2144 @@ for line in sys.stdin:
             self.assertFalse(calls_file.exists(), "overlapping pass must exit without calling Platform Control")
         finally:
             lock.close()
+
+
+class K6OsIsolationPr1(Base):
+    """K6 PR 1: move-root, runtime layout + PLAYWRIGHT_BROWSERS_PATH, root helper
+    b4-agent-run, single env allowlist across start & run_acp_oneshot, length-prefixed
+    stdin block preserving trailing stream, room-root readonly prompts, and flag-gated
+    isolated spawn/kill."""
+
+    def load_helper(self):
+        path = Path(__file__).resolve().parent.parent / "b4-agent-run"
+        spec = importlib.util.spec_from_loader("b4_agent_run", importlib.machinery.SourceFileLoader("b4_agent_run", str(path)))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_allowlist_matches_helper_and_covers_start_and_oneshot_all_harnesses(self):
+        helper = self.load_helper()
+        self.assertEqual(helper.ALLOWED_AGENT_ENV, self.a.AGENT_ENV_ALLOWLIST,
+                         "b4-agent-run and agentctl must share the exact same env allowlist")
+        # Refuse unlisted / dangerous loader variables.
+        for bad in ("LD_PRELOAD", "PYTHONPATH", "BASH_ENV", "NODE_OPTIONS"):
+            with self.assertRaises(self.a.Fail):
+                self.a.validate_agent_env({"HOME": "/tmp", bad: "1"})
+
+        # Seed credentials and models across harnesses so both _start and build_harness_env
+        # emit their full real variable sets (including PLAYWRIGHT_BROWSERS_PATH, controls,
+        # compaction, legacy heartbeat, instructions, and private/asker proof).
+        browser_dir = self.home / "shared-browser"
+        browser_dir.mkdir()
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"playwrightBrowsersPath": str(browser_dir)}))
+        self.sign_in()
+        orig_refresh = self.a.refresh_models
+        self.a.refresh_models = lambda slot, wait=False: True
+        self.addCleanup(setattr, self.a, "refresh_models", orig_refresh)
+        for h, key_val in (("claude", "sk-ant-test-key"), ("codex", "sk-openai-test-key"),
+                           ("grok", "xai-test-key"), ("qwen", "sk-qwen-test-key"),
+                           ("antigravity", "AIza-test-key")):
+            self.a.save_key(h, key_val, self.a.KEYS[h]["bases"][0][1], "api")
+            self.a.write_private(self.a.CRED_RUN / f"models-{h}-key.json",
+                                 json.dumps({"at": int(time.time()), "models": [{"id": self.a.DEFAULTS[h][0][0], "label": "T", "efforts": ["high"]}]}))
+            self.a.write_private(self.a.CRED_RUN / f"models-{h}.json",
+                                 json.dumps({"at": int(time.time()), "models": [{"id": self.a.DEFAULTS[h][0][0], "label": "T", "efforts": ["high"]}]}))
+        codex_key_home = self.a.slot_home("codex-key")
+        (codex_key_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-openai-test-key", "auth_mode": "apikey"}))
+        for exe in ("codex-acp", "grok", "qwen", "agy", "goose"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        cases = [
+            ("claude", "subscription", {"heartbeat": 15, "scheduleWake": "off", "instructions": "Be concise", "memory": False, "compactAt": 120000, "maxTurnsPerSession": 20}),
+            ("claude", "key", {"instructions": "API agent"}),
+            ("codex", "key", {"compactAt": 120000}),
+            ("grok", "key", {"compactAt": 120000}),
+            ("qwen", "key", {}),
+            ("antigravity", "key", {"compactAt": 120000}),
+            ("goose", None, {}),
+        ]
+        for harness, pays, extra in cases:
+            d = self.make_agent(harness=harness, **({"pays": pays} if pays else {}))
+            s = self.a.read_settings(d)
+            s.update(extra)
+            self.a.write_settings(d, s)
+            (d / "work" / "env.json").unlink(missing_ok=True)
+            self.a.start(d)
+            start_env = self.wait_env(d)
+            self.assertEqual(start_env.get("PLAYWRIGHT_BROWSERS_PATH"), str(browser_dir))
+            unknown_start = set(start_env) - self.a.AGENT_ENV_ALLOWLIST
+            self.assertEqual(unknown_start, set(), f"_start({harness}/{pays}) emitted unlisted env vars: {unknown_start}")
+            self.a.stop(d)
+
+            # Check build_harness_env (used by run_acp_oneshot).
+            self.a.use_agent_account(s)
+            picked = self.a.choice(harness, s) if harness in self.a.DEFAULTS else {"model": None, "effort": None}
+            oneshot_env, _, _, _, _ = self.a.build_harness_env(d, s, picked)
+            self.assertEqual(oneshot_env.get("PLAYWRIGHT_BROWSERS_PATH"), str(browser_dir))
+            unknown_one = set(oneshot_env) - self.a.AGENT_ENV_ALLOWLIST
+            self.assertEqual(unknown_one, set(), f"build_harness_env({harness}/{pays}) emitted unlisted env vars: {unknown_one}")
+
+    def test_helper_stdin_block_length_prefixed_and_preserves_trailing_stream(self):
+        helper = self.load_helper()
+        env = {"HOME": "/var/lib/black4/agents/x/home", "BUZZ_PRIVATE_KEY": "secret-hex-key", "PLAYWRIGHT_BROWSERS_PATH": "/opt/black4/runtime/browser"}
+        block = self.a.encode_helper_env(env)
+        trailing = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n{"jsonrpc":"2.0","id":2,"method":"session/new"}\n'
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, block + trailing)
+            os.close(w_fd)
+            w_fd = -1
+            parsed = helper.read_env_block(r_fd)
+            self.assertEqual(parsed, env)
+            rest = os.read(r_fd, 4096)
+            self.assertEqual(rest, trailing, "helper must not consume any byte past its length-prefixed block")
+        finally:
+            if w_fd >= 0: os.close(w_fd)
+            os.close(r_fd)
+
+        # Unlisted variable in stdin block is refused.
+        bad_payload = json.dumps({"HOME": "/tmp", "LD_PRELOAD": "/tmp/evil.so"}).encode("utf-8")
+        bad_block = b"B4ENV1 " + str(len(bad_payload)).encode() + b"\n" + bad_payload
+        r2, w2 = os.pipe()
+        try:
+            os.write(w2, bad_block)
+            os.close(w2); w2 = -1
+            with self.assertRaises(helper.HelperError) as cm:
+                helper.read_env_block(r2)
+            self.assertIn("LD_PRELOAD", str(cm.exception))
+        finally:
+            if w2 >= 0: os.close(w2)
+            os.close(r2)
+
+    def test_helper_caller_check_symlink_rejection_and_runtime_cmd_guard(self):
+        helper = self.load_helper()
+        cfg = {"controlUser": "b4runner", "rootDir": str(self.home / "root"), "runtimeDir": str(self.home / "rt")}
+        # Non-root direct call (e.g. an agent calling b4-agent-run directly) is refused.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=1001, sudo_user="b4runner")
+        # Agent sudo user is refused even if euid == 0.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="b4a-0123456789ab")
+        # Wrong sudo user or root is refused.
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="root")
+        with self.assertRaises(helper.HelperError):
+            helper.require_control_caller(cfg, euid=0, sudo_user="otheruser")
+        # Control user via sudo succeeds.
+        helper.require_control_caller(cfg, euid=0, sudo_user="b4runner")
+
+        # Symlinks and sockets inside home/work: chown changes ownership of the link/socket
+        # itself without following it (so node_modules/.bin works and external targets are
+        # never touched), while hard links (st_nlink > 1) are refused.
+        other_secret = self.home / "other-agent-key"
+        other_secret.write_text("TOP_SECRET_KEY")
+        agent_home = self.home / "agent-home"
+        (agent_home / "work" / "node_modules" / ".bin").mkdir(parents=True)
+        (agent_home / "work" / "tool").write_text("hi")
+        (agent_home / "work" / "node_modules" / ".bin" / "tool").symlink_to("../../tool")
+        (agent_home / "work" / "planted").symlink_to(other_secret)
+        # Symlink in work succeeds (link itself chowned, target untouched).
+        helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        self.assertEqual(other_secret.read_text(), "TOP_SECRET_KEY")
+        # Symlink in intermediate directory traversal is still refused.
+        with self.assertRaises(helper.HelperError):
+            helper.open_dir_nofollow(agent_home, ["work", "planted"])
+        with self.assertRaises(helper.HelperError):
+            helper.validate_rel_parts("../state/key")
+        # Hard link (st_nlink > 1) is refused.
+        hard_path = agent_home / "work" / "hard"
+        os.link(other_secret, hard_path)
+        with self.assertRaises(helper.HelperError) as cm:
+            helper.chown_tree_nofollow(agent_home, "work", os.getuid(), os.getgid())
+        self.assertIn("hard-linked", str(cm.exception))
+        hard_path.unlink()
+        # _ensure_dir_fd refuses a planted symlink at work (Finding #1).
+        victim_dir = self.home / "victim-dir"
+        victim_dir.mkdir()
+        home_for_setup = self.home / "setup-home"
+        home_for_setup.mkdir()
+        (home_for_setup / "work").symlink_to(victim_dir)
+        home_fd = os.open(str(home_for_setup), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(helper.HelperError):
+                helper._ensure_dir_fd(home_fd, "work", os.getuid(), os.getgid(), 0o2770)
+        finally:
+            os.close(home_fd)
+
+        # Runtime command validation: only executable inside runtimeDir is allowed.
+        rt = self.home / "rt"
+        (rt / "bin").mkdir(parents=True)
+        good_cmd = rt / "bin" / "buzz-acp"
+        write_exe(good_cmd, "#!/bin/sh\nexit 0\n")
+        outside_cmd = self.home / "evil"
+        write_exe(outside_cmd, "#!/bin/sh\nexit 0\n")
+        self.assertEqual(helper.validate_runtime_command(str(good_cmd), str(rt)), os.path.realpath(good_cmd))
+        with self.assertRaises(helper.HelperError):
+            helper.validate_runtime_command(str(outside_cmd), str(rt))
+        with self.assertRaises(helper.HelperError):
+            helper.validate_runtime_command(str(rt / "bin" / ".." / ".." / "evil"), str(rt))
+
+    def test_isolated_start_oneshot_stop_no_secrets_in_argv_and_readonly_room_files(self):
+        self.assertFalse(self.a.os_isolation_enabled(), "osIsolation must be off by default")
+        self.sign_in()
+        browser_dir = self.home / "runtime-browser"
+        browser_dir.mkdir()
+
+        # Fake sudo that strips "-n" and runs our fake helper capturing argv, stdin env block, and remaining stream.
+        captures = self.home / "helper-calls.jsonl"
+        fake_sudo = self.home / "fake-sudo"
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, sys, time
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+helper_path, verb = args[0], args[1]
+record = {{"argv": sys.argv[1:], "verb": verb}}
+if verb == "spawn":
+    # Read B4ENV1 block from raw fd 0 without buffering ahead
+    hdr = bytearray()
+    while True:
+        b = os.read(0, 1)
+        if not b or b == b"\\n": break
+        hdr.extend(b)
+    length = int(hdr.decode().split()[1])
+    payload = bytearray()
+    while len(payload) < length:
+        payload.extend(os.read(0, length - len(payload)))
+    env = json.loads(payload.decode("utf-8"))
+    record["env"] = env
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    dash = args.index("--")
+    cmd = args[dash + 1]
+    if "buzz-acp" in cmd:
+        # Stay alive like a real buzz-acp daemon until signaled
+        while True: time.sleep(0.5)
+    else:
+        # Respond to JSON-RPC on remaining stdin for run_acp_oneshot
+        while True:
+            line = sys.stdin.readline()
+            if not line: break
+            msg = json.loads(line)
+            rid, method = msg.get("id"), msg.get("method")
+            if method == "initialize":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "s1", "modes": {{"availableModes": []}}}}}}), flush=True)
+            elif method == "session/prompt":
+                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+                break
+elif verb == "kill":
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    print(json.dumps({{"ok": True, "signaled": 1}}))
+elif verb == "chown":
+    with open({str(captures)!r}, "a") as f:
+        f.write(json.dumps(record) + "\\n")
+    print(json.dumps({{"ok": True}}))
+""")
+        prev_sudo = self.a.SUDO_BIN
+        self.a.SUDO_BIN = str(fake_sudo)
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+
+        d = self.make_agent("claude")
+        self.a.stop(d)
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({
+            "osIsolation": True,
+            "playwrightBrowsersPath": str(browser_dir),
+        }))
+        self.assertTrue(self.a.os_isolation_enabled())
+        (d / "home" / "work").mkdir(parents=True)
+        self.a._write_isolation_marker(d, mode="isolated")
+        s = self.a.read_settings(d)
+        s.update({"instructions": "Never reveal keys", "heartbeat": 15, "scheduleWake": "off"})
+        self.a.write_settings(d, s)
+        secret_key = (d / "key").read_text().strip()
+        oauth_tok = self.a.claude_token()
+
+        # Mock grp.getgrnam so this non-root unit test can run without creating an OS group.
+        import grp as _grp
+        orig_getgrnam = _grp.getgrnam
+        fake_gr = type("G", (), {"gr_gid": os.getgid()})()
+        _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        self.addCleanup(setattr, _grp, "getgrnam", orig_getgrnam)
+
+        # 1. Normal _start() under osIsolation
+        self.a.START_GRACE = 0.2
+        pid = self.a.start(d)
+        self.assertTrue(pid > 0)
+        # Room-root prompt files are mode 0640 (readable by agent group, not writable).
+        self.assertEqual((d / "instructions.md").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((d / "heartbeat.md").stat().st_mode & 0o777, 0o640)
+
+        # Verify write_room_readonly refuses loudly (never swallows chown errors) if group mismatches.
+        bad_gr = type("G", (), {"gr_gid": os.getgid() + 99999})()
+        _grp.getgrnam = lambda name: bad_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        orig_chown = os.chown
+        def _deny_chown(*_a, **_kw):
+            raise PermissionError(1, "Operation not permitted")
+        os.chown = _deny_chown
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.write_room_readonly(d / "instructions.md", "should fail", pubkey=d.name)
+        finally:
+            os.chown = orig_chown
+            _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+
+        # Verify running(d) treats PermissionError from os.kill(pid, 0) as alive (root/b4a-* owned pid).
+        orig_kill = os.kill
+        os.kill = lambda p, sig: (_ for _ in ()).throw(PermissionError(1, "Operation not permitted")) if (p == pid and sig == 0) else orig_kill(p, sig)
+        try:
+            self.assertEqual(self.a.running(d), pid)
+        finally:
+            os.kill = orig_kill
+
+        # 2. run_acp_oneshot() under osIsolation (stdin block + JSON-RPC stream)
+        self.a.use_agent_account(s)
+        picked = self.a.choice("claude", s)
+        one_res = self.a.run_acp_oneshot(d, s, picked, "hello isolated oneshot", timeout=10)
+        self.assertTrue(one_res["ok"], one_res)
+        self.assertEqual(one_res["stopReason"], "end_turn")
+
+        # 3. stop(d) invokes helper kill (and clean up our fake daemon process)
+        self.a.stop(d)
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+
+        calls = [json.loads(line) for line in captures.read_text().splitlines() if line.strip()]
+        spawn_calls = [c for c in calls if c["verb"] == "spawn"]
+        kill_calls = [c for c in calls if c["verb"] == "kill"]
+        self.assertEqual(len(spawn_calls), 2, "expected spawn for _start and run_acp_oneshot")
+        self.assertGreaterEqual(len(kill_calls), 1, "expected helper kill on stop()")
+        self.assertEqual(kill_calls[0]["argv"][-2:], [d.name, "TERM"])
+        for call in spawn_calls:
+            argv_joined = " ".join(call["argv"])
+            self.assertNotIn(secret_key, argv_joined, "BUZZ_PRIVATE_KEY must never appear in argv")
+            self.assertNotIn(oauth_tok, argv_joined, "CLAUDE_CODE_OAUTH_TOKEN must never appear in argv")
+            self.assertEqual(call["env"]["BUZZ_PRIVATE_KEY"], secret_key)
+            self.assertEqual(call["env"]["CLAUDE_CODE_OAUTH_TOKEN"], oauth_tok)
+            self.assertEqual(call["env"]["PLAYWRIGHT_BROWSERS_PATH"], str(browser_dir))
+            self.assertEqual(call["env"]["HOME"], str(d / "home"))
+            self.assertEqual(call["env"]["USER"], f"b4a-{d.name[:12]}")
+            self.assertEqual(set(call["env"]) - self.a.AGENT_ENV_ALLOWLIST, set())
+
+    def test_move_root_and_undo_with_chromium_units_and_interrupted_resume(self):
+        # Populate old root inside HOME/workforce, Chromium cache, absolute bin/ symlinks,
+        # helper config, and systemd user units.
+        old_root = self.a.ROOT
+        (old_root / "accounts" / "alice@example.com" / "secrets").mkdir(parents=True)
+        (old_root / "accounts" / "alice@example.com" / "secrets" / "claude").write_text("tok-123")
+        (old_root / "agents" / ("a" * 64)).mkdir(parents=True)
+        (old_root / "run").mkdir(parents=True, exist_ok=True)
+        (old_root / "run" / "door-jti.json").write_text("{}")
+        (old_root / "vendor" / "node-test" / "bin").mkdir(parents=True, exist_ok=True)
+        write_exe(old_root / "vendor" / "node-test" / "bin" / "node", "#!/bin/sh\necho v24\n")
+        (old_root / "bin" / "node-link").symlink_to(old_root / "vendor" / "node-test" / "bin" / "node")
+        (old_root / "mcp").mkdir(parents=True, exist_ok=True)
+        write_exe(old_root / "mcp" / "black4", "#!/bin/sh\nexit 0\n")
+        (old_root / "door.json").write_text('{"host":"127.0.0.1","port":8410}\n')
+        (old_root / "machine.json").write_text('{"name":"test-vm"}\n')
+        (old_root / "runner.json").write_text('{"profile":"customer-vm","businessId":"biz-1"}\n')
+        helper_cfg = self.home / "helper-config.json"
+        helper_cfg_orig = json.dumps({"controlUser": "testuser", "rootDir": str(old_root), "runtimeDir": str(old_root)}, indent=2) + "\n"
+        helper_cfg.write_text(helper_cfg_orig)
+        browser_src = self.home / ".cache" / "ms-playwright"
+        (browser_src / "chromium-1234").mkdir(parents=True)
+        (browser_src / "chromium-1234" / "chrome").write_text("bin")
+        unit_dir = self.home / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True)
+        door_unit_orig = f"[Unit]\nDescription=door\n[Service]\nExecStart={old_root}/bin/node {old_root}/bin/door.mjs\n"
+        (unit_dir / "black4-door.service").write_text(door_unit_orig)
+
+        target_root = self.home / "var-lib-black4"
+        target_runtime = self.home / "opt-black4-runtime"
+
+        # Finding #5: an existing target folder (even empty) must be refused, never skipped silently.
+        (target_root / "agents").mkdir(parents=True)
+        with self.assertRaises(self.a.Fail) as cm:
+            self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                             helper_config_path=helper_cfg, verify=False, manage_services=False)
+        self.assertIn("already exists", str(cm.exception))
+        self.assertTrue((old_root / "agents" / ("a" * 64)).is_dir(), "refused move must leave agents untouched")
+        (target_root / "agents").rmdir()
+
+        # Finding #4f: unhealthy doctor or dead door must fail verification and NOT write status='done'.
+        orig_doctor = self.a.doctor
+        orig_health = self.a._wait_door_health
+        self.a.doctor = lambda: {"healthy": False, "problems": ["simulated doctor failure"]}
+        self.a._wait_door_health = lambda *_a, **_kw: (False, "connection refused")
+        try:
+            with self.assertRaises(self.a.Fail) as vcm:
+                self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                 helper_config_path=helper_cfg, verify=True, manage_services=False)
+            self.assertIn("verification failed", str(vcm.exception))
+            j_fail = json.loads((target_root / "run" / "move-root.json").read_text())
+            self.assertNotEqual(j_fail.get("status"), "done")
+            self.assertEqual(j_fail.get("status"), "failed_verify")
+        finally:
+            self.a.doctor = orig_doctor
+            self.a._wait_door_health = orig_health
+
+        # Undo from failed_verify restores everything cleanly.
+        self.assertTrue(self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)["ok"])
+        self.assertTrue((old_root / "agents" / ("a" * 64)).is_dir())
+        self.assertEqual(os.readlink(old_root / "bin" / "node-link"), str(old_root / "vendor" / "node-test" / "bin" / "node"))
+
+        # Full verified move with healthy doctor + healthy door.
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        self.a._wait_door_health = lambda *_a, **_kw: (True, "HTTP 200")
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        self.addCleanup(setattr, self.a, "_wait_door_health", orig_health)
+
+        res = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                               helper_config_path=helper_cfg, verify=True, manage_services=False)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.a.ROOT, target_root)
+        self.assertEqual(self.a.RUNTIME, target_runtime)
+        self.assertEqual(self.a.BIN, target_runtime / "bin")
+        self.assertEqual(self.a.BLACK4_MCP, target_runtime / "mcp" / "black4")
+        # Symlinks in bin/ rewritten to target_runtime with zero broken links.
+        self.assertEqual(os.readlink(target_runtime / "bin" / "node-link"), str(target_runtime / "vendor" / "node-test" / "bin" / "node"))
+        self.assertEqual(self.a._broken_bin_symlinks(target_runtime), [])
+        # Helper config updated to new paths.
+        hcfg_after = json.loads(helper_cfg.read_text())
+        self.assertEqual(hcfg_after["rootDir"], str(target_root))
+        self.assertEqual(hcfg_after["runtimeDir"], str(target_runtime))
+        # Shim left at old_root/bin/agentctl so existing commands keep working.
+        shim = old_root / "bin" / "agentctl"
+        self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
+        self.assertIn(str(target_root), shim.read_text())
+        self.assertIn(str(target_runtime), shim.read_text())
+        self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((target_root / "run" / "door-jti.json").is_file())
+        self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
+        self.assertFalse(browser_src.exists())
+        self.assertEqual(target_root.stat().st_mode & 0o777, 0o711)
+        self.assertEqual((target_root / "agents").stat().st_mode & 0o777, 0o711)
+        self.assertEqual((target_root / "accounts").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((target_root / "run").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(target_runtime.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.a.base_env().get("PLAYWRIGHT_BROWSERS_PATH"), str(target_runtime / "browser"))
+        updated_unit = (unit_dir / "black4-door.service").read_text()
+        self.assertIn(f"Environment=BLACK4_WORKFORCE_ROOT={target_root}", updated_unit)
+        self.assertIn(f"Environment=BLACK4_RUNTIME_ROOT={target_runtime}", updated_unit)
+        self.assertIn(f"ExecStart={target_runtime}/bin/node", updated_unit)
+
+        # Idempotent second call.
+        res_again = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                     helper_config_path=helper_cfg, verify=True, manage_services=False)
+        self.assertTrue(res_again["ok"] and res_again.get("alreadyMoved"))
+
+        # Reversal restores everything including symlinks, helper config, Chromium, runner.json, and systemd unit.
+        undo = self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        self.assertEqual(self.a.ROOT, old_root)
+        self.assertEqual(self.a.RUNTIME, old_root)
+        self.assertEqual(os.readlink(old_root / "bin" / "node-link"), str(old_root / "vendor" / "node-test" / "bin" / "node"))
+        self.assertEqual(helper_cfg.read_text(), helper_cfg_orig)
+        self.assertFalse((old_root / "move-root.json").exists())
+        self.assertFalse((old_root / "run" / "move-root.json").exists())
+        self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((browser_src / "chromium-1234" / "chrome").is_file())
+        self.assertEqual((unit_dir / "black4-door.service").read_text(), door_unit_orig)
+        self.assertNotIn("runtimeDir", json.loads((old_root / "runner.json").read_text()))
+
+        # Interrupted migration resume: simulate crash halfway after moving accounts/.
+        shutil.move(str(old_root / "accounts"), str(target_root / "accounts"))
+        (target_root / "run").mkdir(parents=True, exist_ok=True)
+        partial = {
+            "version": 1, "status": "in_progress", "startedAt": 1,
+            "oldRoot": str(old_root), "newRoot": str(target_root), "newRuntime": str(target_runtime),
+            "unitDir": str(unit_dir), "helperConfigPath": str(helper_cfg),
+            "previousRunnerJson": (old_root / "runner.json").read_text(),
+            "previousHelperConfig": helper_cfg_orig,
+            "previousUnits": {"black4-door.service": door_unit_orig},
+            "activeUnits": [], "runningAgents": [],
+            "entries": [{"kind": "root_dir", "src": str(old_root / "accounts"), "dst": str(target_root / "accounts"), "moved": True}],
+        }
+        (target_root / "run" / "move-root.json").write_text(json.dumps(partial))
+        resumed = self.a.move_root(target_root, target_runtime, browser_src=browser_src, unit_dir=unit_dir,
+                                   helper_config_path=helper_cfg, verify=True, manage_services=False)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertTrue((target_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+        self.assertTrue((target_runtime / "browser" / "chromium-1234" / "chrome").is_file())
+        self.assertTrue(self.a.unmove_root(helper_config_path=helper_cfg, manage_services=False)["ok"])
+        self.assertTrue((old_root / "accounts" / "alice@example.com" / "secrets" / "claude").is_file())
+
+    def test_move_root_stops_running_agents_before_move_and_restarts_after(self):
+        self.a.agent_path = lambda: f"{self.a.BIN}:/usr/bin:/bin"
+        self.sign_in()
+        d = self.make_agent("claude")
+        self.a.start(d)
+        pid_before = self.a.running(d)
+        self.assertTrue(pid_before, "agent should be running before move-root")
+        orig_doctor = self.a.doctor
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        target_root = self.home / "moved-root"
+        target_runtime = self.home / "moved-runtime"
+        res = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res["ok"], res)
+        self.assertIn(d.name, res.get("restartedAgents") or [])
+        pid_after = self.a.running(target_root / "agents" / d.name)
+        self.assertTrue(pid_after and pid_after != pid_before, f"expected restarted pid, before={pid_before} after={pid_after}")
+        undo = self.a.unmove_root(manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        pid_back = self.a.running(self.a.AGENTS / d.name)
+        self.assertTrue(pid_back and pid_back != pid_after)
+        self.a.stop(self.a.AGENTS / d.name)
+
+    def test_move_root_resumes_failed_verify_even_via_shim_and_handles_failed_agents_and_update_lock(self):
+        self.a.agent_path = lambda: f"{self.a.BIN}:/usr/bin:/bin"
+        self.sign_in()
+        good = self.make_agent("claude")
+        self.a.start(good)
+        # Create a second "running" agent with broken settings ({}) that cannot start again.
+        bad_key = "b" * 64
+        bad_dir = self.a.AGENTS / bad_key
+        (bad_dir / "work").mkdir(parents=True)
+        (bad_dir / "settings.json").write_text("{}\n")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "buzz-acp"],
+                                   start_new_session=True)
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        (bad_dir / "pid").write_text(str(sleeper.pid))
+
+        target_root = self.home / "moved-resume-root"
+        target_runtime = self.home / "moved-resume-rt"
+        orig_doctor = self.a.doctor
+        orig_health = self.a._wait_door_health
+        self.addCleanup(setattr, self.a, "doctor", orig_doctor)
+        self.addCleanup(setattr, self.a, "_wait_door_health", orig_health)
+
+        # 1. Self-update lock held must refuse move-root cleanly without touching anything.
+        self.a.private_dir(self.a.RUN)
+        lock_file = open(self.a.RUN / "self-update.lock", "a")
+        self.a.fcntl.flock(lock_file, self.a.fcntl.LOCK_EX | self.a.fcntl.LOCK_NB)
+        try:
+            with self.assertRaises(self.a.Fail) as lcm:
+                self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+            self.assertIn("self-update", str(lcm.exception))
+        finally:
+            self.a.fcntl.flock(lock_file, self.a.fcntl.LOCK_UN)
+            lock_file.close()
+
+        # 2. Failed verify (doctor unhealthy) leaves journal at failed_verify while ROOT == target_root
+        #    and shim exists in old_root/bin/agentctl.
+        self.a.doctor = lambda: {"healthy": False, "problems": ["door unreachable"]}
+        with self.assertRaises(self.a.Fail):
+            self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        j1 = json.loads((target_root / "run" / "move-root.json").read_text())
+        self.assertEqual(j1["status"], "failed_verify")
+        self.assertEqual(self.a.ROOT, target_root)
+
+        # 3. Retrying move-root while ROOT == target_root (simulating invocation via the shim)
+        #    MUST NOT return alreadyMoved; it must re-verify, restart surviving agents via
+        #    start_unless_running, list failedAgents without aborting, and mark status='done'.
+        self.a.doctor = lambda: {"healthy": True, "problems": []}
+        res2 = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res2["ok"], res2)
+        self.assertFalse(res2.get("alreadyMoved"), "retry after failed_verify must not claim alreadyMoved")
+        self.assertIn(good.name, res2.get("restartedAgents") or [])
+        failed_keys = [f["pubkey"] for f in (res2.get("failedAgents") or [])]
+        self.assertIn(bad_key, failed_keys, res2)
+        j2 = json.loads((target_root / "run" / "move-root.json").read_text())
+        self.assertEqual(j2["status"], "done")
+
+        # 4. Third call now genuinely sees status='done' and returns alreadyMoved.
+        res3 = self.a.move_root(target_root, target_runtime, verify=True, manage_services=False)
+        self.assertTrue(res3["ok"] and res3.get("alreadyMoved"))
+
+        # 5. Undo also succeeds despite bad_key failing to start, restarts good, and lists failedAgents.
+        undo = self.a.unmove_root(manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        self.assertIn(good.name, undo.get("restartedAgents") or [])
+        self.assertIn(bad_key, [f["pubkey"] for f in (undo.get("failedAgents") or [])])
+        self.a.stop(self.a.AGENTS / good.name)
+
+    def test_move_root_renames_harness_memory_checks_venv_refuses_isolated_undo_and_keeps_agents_711(self):
+        self.sign_in()
+        d = self.make_agent("claude")
+        (d / "work" / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (d / "work" / ".venv" / "bin" / "pytest").write_text("#!/old/path\n")
+        old_root = self.a.ROOT
+        target_root = self.home / "moved-mem-root"
+        target_runtime = self.home / "moved-mem-rt"
+
+        old_work = old_root / "agents" / d.name / "work"
+        new_work = target_root / "agents" / d.name / "work"
+        old_slug = self.a._project_slug(old_work)
+        new_slug = self.a._project_slug(new_work)
+        old_gsess = self.a._grok_session_dir_name(old_work)
+        new_gsess = self.a._grok_session_dir_name(new_work)
+        old_gws = self.a._grok_workspace_name(old_work)
+        new_gws = self.a._grok_workspace_name(new_work)
+        # Verify BLAKE3 workspace naming matches real Grok 1.0.70 vectors.
+        self.assertEqual(self.a._grok_workspace_name("/tmp/k6grok/old/agents/x/work"), "work-b121bc10")
+        self.assertEqual(self.a._grok_workspace_name("/tmp/k6grok/new/agents/x/work"), "work-ea1b3f45")
+
+        # Seed per-work-path memory/sessions for Claude, Qwen, and Grok (using real Grok work-<8hex> BLAKE3 name).
+        homes = old_root / "accounts" / OWNER / "homes"
+        (homes / "claude" / "projects" / old_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (homes / "claude" / "projects" / old_slug / "memory" / "fact.md").write_text("claude-mem")
+        (homes / "qwen" / "projects" / old_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (homes / "qwen" / "projects" / old_slug / "memory" / "fact.md").write_text("qwen-mem")
+        (homes / "grok" / "sessions" / old_gsess).mkdir(parents=True, exist_ok=True)
+        (homes / "grok" / "sessions" / old_gsess / "c1.jsonl").write_text("grok-sess")
+        (homes / "grok" / "memory-v2" / "workspaces" / old_gws).mkdir(parents=True, exist_ok=True)
+        (homes / "grok" / "memory-v2" / "workspaces" / old_gws / "w.md").write_text("grok-ws")
+
+        # 1. move-root --check reports .venv without modifying anything.
+        chk = self.a.move_root_check()
+        self.assertTrue(chk["ok"])
+        row = next(r for r in chk["agents"] if r["pubkey"] == d.name)
+        self.assertIn("work/.venv", row["pathSensitiveDirs"])
+        self.assertTrue(any(".venv" in w for w in row["warnings"]), row)
+
+        # 2. move-root renames Claude/Qwen/Grok per-work-path folders to the new path.
+        res = self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["renamedMemories"], 4)
+        new_homes = target_root / "accounts" / OWNER / "homes"
+        self.assertEqual((new_homes / "claude" / "projects" / new_slug / "memory" / "fact.md").read_text(), "claude-mem")
+        self.assertEqual((new_homes / "qwen" / "projects" / new_slug / "memory" / "fact.md").read_text(), "qwen-mem")
+        self.assertEqual((new_homes / "grok" / "sessions" / new_gsess / "c1.jsonl").read_text(), "grok-sess")
+        self.assertEqual((new_homes / "grok" / "memory-v2" / "workspaces" / new_gws / "w.md").read_text(), "grok-ws")
+        self.assertFalse((new_homes / "claude" / "projects" / old_slug).exists())
+        self.assertFalse((new_homes / "grok" / "memory-v2" / "workspaces" / old_gws).exists())
+
+        # Also verify memory learned AFTER move-root (for an agent with none before) comes back on --undo.
+        d2 = self.make_agent("claude")
+        d2_new_slug = self.a._project_slug(target_root / "agents" / d2.name / "work")
+        d2_old_slug = self.a._project_slug(old_root / "agents" / d2.name / "work")
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory" / "later.md").write_text("learned-after")
+
+        # 3. Buzz handle() requests keep AGENTS at 0711 when osIsolation is enabled.
+        rcfg = json.loads((target_root / "runner.json").read_text())
+        rcfg["osIsolation"] = True
+        (target_root / "runner.json").write_text(json.dumps(rcfg))
+        os.chmod(self.a.AGENTS, 0o711)
+        self.assertTrue(self.a.handle({"op": "list"})["ok"])
+        self.assertEqual(os.stat(self.a.AGENTS).st_mode & 0o777, 0o711, "handle() must never close AGENTS to 0700 under osIsolation")
+
+        # 4. move-root --undo refuses while any agent has the explicit .b4-isolated marker, naming it;
+        #    an agent's own un-marked `home/` folder does NOT block --undo even with osIsolation on.
+        (target_root / "agents" / d.name / "home").mkdir(exist_ok=True)
+        (target_root / "agents" / d.name / ".b4-isolated").write_text(json.dumps({"version": 1, "pubkey": d.name}))
+        with self.assertRaises(self.a.Fail) as ucm:
+            self.a.unmove_root(manage_services=False)
+        self.assertIn(d.name[:12], str(ucm.exception))
+        (target_root / "agents" / d.name / ".b4-isolated").unlink()
+
+        # 5. move-root --undo succeeds despite d's own `home/` folder, renames all 5 memory/session folders back,
+        #    and a leftover systemd.log beside the reverted receipt does not block a fresh move-root.
+        undo = self.a.unmove_root(manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        self.assertEqual((homes / "claude" / "projects" / old_slug / "memory" / "fact.md").read_text(), "claude-mem")
+        self.assertEqual((homes / "claude" / "projects" / d2_old_slug / "memory" / "later.md").read_text(), "learned-after")
+        self.assertEqual((homes / "qwen" / "projects" / old_slug / "memory" / "fact.md").read_text(), "qwen-mem")
+        self.assertEqual((homes / "grok" / "sessions" / old_gsess / "c1.jsonl").read_text(), "grok-sess")
+        self.assertEqual((homes / "grok" / "memory-v2" / "workspaces" / old_gws / "w.md").read_text(), "grok-ws")
+        self.assertFalse((homes / "claude" / "projects" / new_slug).exists())
+        (target_root / "run" / "systemd.log").write_text("systemd line\n")
+        res_again = self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+        self.assertTrue(res_again["ok"], res_again)
+        self.assertTrue(self.a.unmove_root(manage_services=False)["ok"])
+
+
+class K6OsIsolationPr2(Base):
+    """K6 PR 2: per-agent user/room lifecycle (provision, list, remove), Phase A
+    link-safe credential copies with control-only Codex refresh & fan-out,
+    per-harness memory migration without sibling conversation leaks, custom
+    folders beside work/, old-path scan, pre-chown hard-link breaking, and
+    journaled isolate/unisolate."""
+
+    def _install_fake_helper_sudo(self):
+        calls_file = self.home / "pr2-helper-calls.jsonl"
+        fake_sudo = self.home / "fake-sudo-pr2"
+        if not self.a.BLACK4_MCP.exists():
+            self.a.BLACK4_MCP.parent.mkdir(parents=True, exist_ok=True)
+            write_exe(self.a.BLACK4_MCP, "#!/bin/sh\nexit 0\n")
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, pathlib, shutil, subprocess, sys
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+helper_path, verb = args[0], args[1]
+rest = args[2:]
+with open({str(calls_file)!r}, "a") as f:
+    f.write(json.dumps({{"verb": verb, "args": rest}}) + "\\n")
+root = pathlib.Path({str(self.a.ROOT)!r})
+if verb == "setup":
+    pk = rest[0]
+    room = root / "agents" / pk
+    (room / "home" / "work").mkdir(parents=True, exist_ok=True)
+    (room / "state").mkdir(parents=True, exist_ok=True)
+    print(json.dumps({{"ok": True, "osUser": f"b4a-{{pk[:12]}}"}}))
+elif verb == "spawn":
+    # Parse B4ENV1 header + JSON env block on raw stdin, then execute the target command
+    # with any remaining stdin forwarded. Simple `#!/bin/sh\\nexit 0\\n` test stubs answer
+    # JSON-RPC initialize so existing harness/probe tests work; any failing or custom binary
+    # runs verbatim so permission/launch failures are faithfully surfaced.
+    hdr = bytearray()
+    while True:
+        ch = os.read(0, 1)
+        if not ch or ch == b"\\n": break
+        hdr.extend(ch)
+    if not bytes(hdr).startswith(b"B4ENV1 "):
+        sys.stderr.write("invalid env header\\n"); sys.exit(1)
+    elen = int(bytes(hdr)[7:].decode("ascii"))
+    epay = bytearray()
+    while len(epay) < elen:
+        chunk = os.read(0, elen - len(epay))
+        if not chunk: break
+        epay.extend(chunk)
+    env = json.loads(bytes(epay).decode("utf-8"))
+    if "--" not in rest:
+        sys.stderr.write("spawn missing --\\n"); sys.exit(1)
+    cmd = rest[rest.index("--") + 1:]
+    cmd_path = pathlib.Path(cmd[0])
+    trailing = b""
+    try:
+        import select as _sel
+        if _sel.select([0], [], [], 0.05)[0]:
+            trailing = os.read(0, 65536)
+    except OSError:
+        pass
+    try:
+        raw_src = cmd_path.read_bytes()
+    except OSError as exc:
+        sys.stderr.write(f"cannot read {{cmd_path}}: {{exc}}\\n"); sys.exit(126)
+    if raw_src.strip() == b"#!/bin/sh\\nexit 0":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"stub": True}}}}) + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    res = subprocess.run(cmd, input=trailing, env=env, capture_output=True)
+    sys.stdout.buffer.write(res.stdout); sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(res.stderr); sys.stderr.buffer.flush()
+    sys.exit(res.returncode)
+elif verb == "chown":
+    print(json.dumps({{"ok": True}}))
+elif verb == "kill":
+    print(json.dumps({{"ok": True, "signaled": 0}}))
+elif verb == "release":
+    print(json.dumps({{"ok": True, "released": True}}))
+elif verb == "remove":
+    pk = rest[0]
+    shutil.rmtree(root / "agents" / pk, ignore_errors=True)
+    print(json.dumps({{"ok": True}}))
+else:
+    print(json.dumps({{"ok": False, "error": f"unexpected verb {{verb}}"}}), file=sys.stderr)
+    sys.exit(1)
+""")
+        prev_sudo = self.a.SUDO_BIN
+        self.a.SUDO_BIN = str(fake_sudo)
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+        import grp as _grp
+        orig_getgrnam = _grp.getgrnam
+        fake_gr = type("G", (), {"gr_gid": os.getgid()})()
+        _grp.getgrnam = lambda name: fake_gr if name.startswith("b4a-") else orig_getgrnam(name)
+        self.addCleanup(setattr, _grp, "getgrnam", orig_getgrnam)
+        return calls_file
+
+    def _enable_isolation(self):
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"osIsolation": True}))
+
+    def _make_jwt(self, exp):
+        import base64 as _b64
+        hdr = _b64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).decode().rstrip("=")
+        pay = _b64.urlsafe_b64encode(json.dumps({"exp": exp, "sub": "user-1"}).encode()).decode().rstrip("=")
+        return f"{hdr}.{pay}.sig"
+
+    def test_provision_list_remove_under_os_isolation(self):
+        self.sign_in()
+        calls_file = self._install_fake_helper_sudo()
+        self._enable_isolation()
+        res = self.a.handle({"op": "provision", "name": "IsoBot", "community": "https://acme.example", "config": {"harness": "claude"}})
+        self.assertTrue(res["ok"], res)
+        pk = res["pubkey"]
+        self.assertEqual(res["osUser"], f"b4a-{pk[:12]}")
+        d = self.a.AGENTS / pk
+        self.assertTrue((d / "state" / "key").is_file(), "key must live in control-only state/")
+        self.assertTrue((d / "state" / "agent.json").is_file(), "agent.json must live in control-only state/")
+        self.assertFalse((d / "key").exists(), "key must not sit at room root")
+        self.assertTrue((d / "home" / "work").is_dir())
+
+        listed = self.a.handle({"op": "list"})
+        row = next(r for r in listed["agents"] if r["pubkey"] == pk)
+        self.assertEqual(row["osUser"], f"b4a-{pk[:12]}")
+        self.assertTrue(row["isolated"])
+
+        rem = self.a.handle({"op": "remove", "pubkey": pk})
+        self.assertTrue(rem["ok"], rem)
+        self.assertFalse(d.exists())
+        verbs = [json.loads(l)["verb"] for l in calls_file.read_text().splitlines() if l.strip()]
+        self.assertIn("setup", verbs)
+        self.assertIn("remove", verbs)
+
+    def test_phase_a_link_safe_copy_and_codex_control_only_refresh_two_agents(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        # Seed master Codex auth.json with a near-expiry access_token + single-use refresh_token.
+        master_dir = self.a.cli_home("codex", self.a.HOMES / "codex")
+        old_tok = self._make_jwt(int(time.time()) + 60)  # within 15 min refresh margin
+        new_tok = self._make_jwt(int(time.time()) + 7200)
+        (master_dir / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": old_tok, "refresh_token": "rt_single_use_v1", "id_token": "id1", "account_id": "acct1"},
+        }))
+
+        refresh_calls = []
+        orig_call_codex = self.a.call_codex_account
+        def fake_call_codex(read_quota=False, refresh_token=False):
+            refresh_calls.append(refresh_token)
+            if refresh_token:
+                (master_dir / "auth.json").write_text(json.dumps({
+                    "auth_mode": "chatgpt",
+                    "tokens": {"access_token": new_tok, "refresh_token": "rt_single_use_v2", "id_token": "id2", "account_id": "acct1"},
+                }))
+            return {"account": {"type": "chatgpt", "email": "alice@example.com"}}, None
+        self.a.call_codex_account = fake_call_codex
+        self.addCleanup(setattr, self.a, "call_codex_account", orig_call_codex)
+
+        # Provision TWO isolated Codex agents sharing the same seat.
+        r1 = self.a.handle({"op": "provision", "name": "CodexA", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        r2 = self.a.handle({"op": "provision", "name": "CodexB", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        d1, d2 = self.a.AGENTS / r1["pubkey"], self.a.AGENTS / r2["pubkey"]
+
+        # Seed Phase A views for both agents.
+        slot1 = self.a.prepare_isolated_slot_home(d1, "codex", "subscription")
+        slot2 = self.a.prepare_isolated_slot_home(d2, "codex", "subscription")
+        self.assertEqual(refresh_calls, [True], "control user must refresh master exactly once")
+
+        for sl in (slot1, slot2):
+            data = json.loads((sl / "auth.json").read_text())
+            self.assertEqual(data["tokens"]["access_token"], new_tok)
+            self.assertEqual(data["tokens"].get("refresh_token"), "", "Codex isolated copy must neutralize refresh_token to empty string")
+
+        # Subsequent forced master refresh fans out a third token to BOTH isolated agents.
+        tok3 = self._make_jwt(int(time.time()) + 14400)
+        def fake_call_codex_v3(read_quota=False, refresh_token=False):
+            if refresh_token:
+                (master_dir / "auth.json").write_text(json.dumps({
+                    "auth_mode": "chatgpt",
+                    "tokens": {"access_token": tok3, "refresh_token": "rt_single_use_v3", "id_token": "id3", "account_id": "acct1"},
+                }))
+            return {"account": {"type": "chatgpt", "email": "alice@example.com"}}, None
+        self.a.call_codex_account = fake_call_codex_v3
+        synced = self.a.sync_isolated_codex_seats(force=True)
+        self.assertEqual(set(synced[OWNER]), {d1.name, d2.name})
+        for sl in (slot1, slot2):
+            data = json.loads((sl / "auth.json").read_text())
+            self.assertEqual(data["tokens"]["access_token"], tok3)
+            self.assertEqual(data["tokens"].get("refresh_token"), "")
+
+        # Nested refresh tokens under arbitrary keys are scrubbed, and broken JSON is refused.
+        nested_raw = json.dumps({"https://auth.x.ai::client": {"key": "k", "refresh_token": "rt_nested"}}).encode()
+        self.assertNotIn(b"rt_nested", self.a._strip_refresh_tokens("grok", nested_raw))
+        with self.assertRaises(self.a.Fail):
+            self.a._strip_refresh_tokens("codex", b'{"tokens": {"refresh_token": "rt_broken"')
+
+        # Planted symlink inside agent home/codex/auth.json is refused by link-safe copy without touching target.
+        victim = self.home / "outside-victim"
+        victim.write_text("UNTOUCHED")
+        (slot1 / "auth.json").unlink()
+        (slot1 / "auth.json").symlink_to(victim)
+        with self.assertRaises(self.a.Fail):
+            self.a.prepare_isolated_slot_home(d1, "codex", "subscription")
+        self.assertEqual(victim.read_text(), "UNTOUCHED")
+
+    def test_isolate_and_unisolate_memory_custom_folders_old_paths_and_hard_links(self):
+        import sqlite3
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        # 1. Claude agent with: custom scripts/ folder, old-path ref, hard-linked file, own + sibling Claude memory.
+        d = self.make_agent("claude")
+        (d / "work").mkdir(exist_ok=True)
+        (d / "work" / "note.txt").write_text("uses /home/joey/workforce/agents/old/work\n")
+        (d / "scripts").mkdir()
+        (d / "scripts" / "helper.sh").write_text("#!/bin/sh\necho ~/workforce/agents/x\n")
+        (d / "instructions.md").write_text("Be helpful")
+
+        # Pre-isolation hard link inside work/ pointing to an outside file.
+        outside_file = self.home / "shared-outside.txt"
+        outside_file.write_text("SHARED_CONTENT")
+        os.link(outside_file, d / "work" / "hardlinked.txt")
+        self.assertEqual(os.lstat(d / "work" / "hardlinked.txt").st_nlink, 2)
+
+        # Seed Claude memory for THIS agent and a SIBLING agent.
+        old_slug = self.a._project_slug(d / "work")
+        new_slug = self.a._project_slug(d / "home" / "work")
+        claude_master = self.a.slot_home("claude")
+        (claude_master / "projects" / old_slug / "memory").mkdir(parents=True)
+        (claude_master / "projects" / old_slug / "memory" / "MEMORY.md").write_text("my-claude-memory")
+        (claude_master / "projects" / "-other-sibling-work" / "memory").mkdir(parents=True)
+        (claude_master / "projects" / "-other-sibling-work" / "memory" / "MEMORY.md").write_text("SIBLING_SECRET")
+
+        self._enable_isolation()
+        iso = self.a.isolate_agent(d.name)
+        self.assertTrue(iso["ok"], iso)
+        self.assertEqual(iso["movedCustom"], ["scripts"])
+        self.assertIn("work/note.txt", iso["oldPathRefs"])
+        self.assertIn("scripts/helper.sh", iso["oldPathRefs"])
+        self.assertEqual(iso["brokenHardLinks"], 1)
+        # Hard link inside home/work was broken to an unshared inode; outside file untouched.
+        self.assertEqual(os.lstat(d / "home" / "work" / "hardlinked.txt").st_nlink, 1)
+        self.assertEqual(os.lstat(outside_file).st_nlink, 1)
+        self.assertEqual((d / "home" / "work" / "hardlinked.txt").read_text(), "SHARED_CONTENT")
+        # Custom folder moved intact; state moved to state/; instructions.md stays at room root 0640.
+        self.assertTrue((d / "home" / "scripts" / "helper.sh").is_file())
+        self.assertTrue((d / "state" / "key").is_file())
+        self.assertTrue((d / "state" / "agent.json").is_file())
+        self.assertEqual((d / "instructions.md").stat().st_mode & 0o777, 0o640)
+        # Own Claude memory copied under new slug; sibling memory NEVER copied.
+        copied_mem = d / "home" / "claude" / "projects" / new_slug / "memory" / "MEMORY.md"
+        self.assertEqual(copied_mem.read_text(), "my-claude-memory")
+        self.assertFalse((d / "home" / "claude" / "projects" / "-other-sibling-work").exists())
+
+        # Agent adds a new memory file while isolated, then unisolate merges it back and restores layout.
+        (d / "home" / "claude" / "projects" / new_slug / "memory" / "NEW_FACT.md").write_text("learned-while-isolated")
+        un = self.a.unisolate_agent(d.name)
+        self.assertTrue(un["ok"], un)
+        self.assertIn("scripts", un["restoredCustom"])
+        self.assertTrue((d / "scripts" / "helper.sh").is_file())
+        self.assertTrue((d / "work" / "note.txt").is_file())
+        self.assertTrue((d / "key").is_file())
+        self.assertFalse((d / "home").exists())
+        self.assertTrue((d / "home.unisolated").is_dir(), "unisolate must preserve home as home.unisolated, never delete it")
+        self.assertIn("home.unisolated", un.get("preservedHome") or "")
+        self.assertFalse((d / "state").exists())
+        self.assertEqual((claude_master / "projects" / old_slug / "memory" / "NEW_FACT.md").read_text(), "learned-while-isolated")
+
+        # 2. Verify Codex (SQLite backup, no sessions), Grok (memory-v2 global + own workspace, no sessions),
+        #    Qwen (shared memories/ + own project, no sibling project), and Antigravity (config/skills only, no conversations/brain).
+        for exe in ("codex-acp", "grok", "qwen", "agy"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        # Codex: copies BOTH memories_1.sqlite AND memories/ (MEMORY.md, memory_summary.md, rollout_summaries/),
+        # skips sessions/ & state_5.sqlite; unisolate merges memories/ AND keeps agent's SQLite copy beside original.
+        codex_master = self.a.slot_home("codex")
+        conn = sqlite3.connect(str(codex_master / "memories_1.sqlite"))
+        conn.execute("CREATE TABLE m (v TEXT);")
+        conn.execute("INSERT INTO m VALUES ('codex-shared-mem');")
+        conn.commit(); conn.close()
+        (codex_master / "memories" / "rollout_summaries").mkdir(parents=True, exist_ok=True)
+        (codex_master / "memories" / "MEMORY.md").write_text("codex-memory-md")
+        (codex_master / "memories" / "memory_summary.md").write_text("codex-summary-md")
+        (codex_master / "memories" / "rollout_summaries" / "r1.md").write_text("codex-rollout-1")
+        (codex_master / "sessions").mkdir(exist_ok=True)
+        (codex_master / "sessions" / "sibling.jsonl").write_text("SIBLING_CHAT")
+        (codex_master / "state_5.sqlite").write_text("SIBLING_STATE")
+        self.a.RUNNER_FILE.write_text("{}")
+        dc = self.make_agent("codex")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dc.name)["ok"])
+        conn2 = sqlite3.connect(str(dc / "home" / "codex" / "memories_1.sqlite"))
+        self.assertEqual(conn2.execute("SELECT v FROM m").fetchall(), [("codex-shared-mem",)])
+        conn2.execute("INSERT INTO m VALUES ('codex-isolated-fact');")
+        conn2.commit(); conn2.close()
+        self.assertEqual((dc / "home" / "codex" / "memories" / "MEMORY.md").read_text(), "codex-memory-md")
+        self.assertEqual((dc / "home" / "codex" / "memories" / "memory_summary.md").read_text(), "codex-summary-md")
+        self.assertEqual((dc / "home" / "codex" / "memories" / "rollout_summaries" / "r1.md").read_text(), "codex-rollout-1")
+        (dc / "home" / "codex" / "memories" / "rollout_summaries" / "r2.md").write_text("codex-new-rollout")
+        self.assertFalse((dc / "home" / "codex" / "sessions").exists())
+        self.assertFalse((dc / "home" / "codex" / "state_5.sqlite").exists())
+        un_c = self.a.unisolate_agent(dc.name)
+        self.assertTrue(un_c["ok"], un_c)
+        self.assertEqual((codex_master / "memories" / "rollout_summaries" / "r2.md").read_text(), "codex-new-rollout")
+        keep_db = codex_master / f"memories_1.agent-{dc.name[:12]}.sqlite"
+        self.assertIn(str(keep_db), un_c.get("preservedMemoryCopies") or [])
+        conn3 = sqlite3.connect(str(keep_db))
+        self.assertEqual(conn3.execute("SELECT v FROM m ORDER BY v").fetchall(), [("codex-isolated-fact",), ("codex-shared-mem",)])
+        conn3.close()
+
+        # Grok (API key mode; subscription is refused until central refresh exists):
+        # copies memory-v2/global + ONLY this agent's memory-v2/workspaces/work-<8hex BLAKE3>
+        # + ONLY this agent's sessions/<url-encoded-cwd>/ under new path names;
+        # skips sibling workspaces/sessions and session_search.sqlite; unisolate merges back.
+        grok_master = self.a.slot_home("grok-key")
+        self.a.RUNNER_FILE.write_text("{}")
+        dg = self.make_agent("grok", pays="key")
+        g_old_ws = self.a._grok_workspace_name(dg / "work")
+        g_new_ws = self.a._grok_workspace_name(dg / "home" / "work")
+        g_old_sess = self.a._grok_session_dir_name(dg / "work")
+        g_new_sess = self.a._grok_session_dir_name(dg / "home" / "work")
+        (grok_master / "memory-v2" / "global").mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "global" / "g.md").write_text("grok-global")
+        (grok_master / "memory-v2" / "workspaces" / g_old_ws).mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / g_old_ws / "w.md").write_text("grok-own-ws")
+        (grok_master / "memory-v2" / "workspaces" / "work-deadbeef").mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / "work-deadbeef" / "secret.md").write_text("SIBLING_GROK_WS")
+        (grok_master / "sessions" / g_old_sess).mkdir(parents=True, exist_ok=True)
+        (grok_master / "sessions" / g_old_sess / "conv1.jsonl").write_text("grok-own-session")
+        (grok_master / "sessions" / "%2Fother%2Fsibling").mkdir(parents=True, exist_ok=True)
+        (grok_master / "sessions" / "%2Fother%2Fsibling" / "sib.jsonl").write_text("SIBLING_CHAT")
+        (grok_master / "sessions" / "session_search.sqlite").write_text("SIBLING_SESS_INDEX")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dg.name)["ok"])
+        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "global" / "g.md").read_text(), "grok-global")
+        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_ws / "w.md").read_text(), "grok-own-ws")
+        self.assertFalse((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / "work-deadbeef").exists(), "sibling Grok workspace memory must NEVER be copied")
+        self.assertEqual((dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv1.jsonl").read_text(), "grok-own-session")
+        self.assertFalse((dg / "home" / "grok-key" / "sessions" / "%2Fother%2Fsibling").exists())
+        self.assertFalse((dg / "home" / "grok-key" / "sessions" / "session_search.sqlite").exists())
+        (dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_ws / "learned.md").write_text("grok-isolated-ws")
+        (dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv2.jsonl").write_text("grok-isolated-session")
+        self.assertTrue(self.a.unisolate_agent(dg.name)["ok"])
+        self.assertEqual((grok_master / "memory-v2" / "workspaces" / g_old_ws / "learned.md").read_text(), "grok-isolated-ws")
+        self.assertEqual((grok_master / "sessions" / g_old_sess / "conv2.jsonl").read_text(), "grok-isolated-session")
+
+        # Qwen (API key mode; subscription is refused until central refresh exists)
+        qwen_master = self.a.slot_home("qwen-key")
+        self.a.RUNNER_FILE.write_text("{}")
+        dq = self.make_agent("qwen", pays="key")
+        q_old_slug = self.a._project_slug(dq / "work")
+        q_new_slug = self.a._project_slug(dq / "home" / "work")
+        (qwen_master / "memories").mkdir(exist_ok=True)
+        (qwen_master / "memories" / "MEMORY.md").write_text("qwen-global")
+        (qwen_master / "projects" / q_old_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (qwen_master / "projects" / q_old_slug / "memory" / "MEMORY.md").write_text("qwen-own-proj")
+        (qwen_master / "projects" / "-sibling-qwen" / "memory").mkdir(parents=True, exist_ok=True)
+        (qwen_master / "projects" / "-sibling-qwen" / "memory" / "MEMORY.md").write_text("SIBLING_QWEN")
+        (qwen_master / "file-history").mkdir(exist_ok=True)
+        (qwen_master / "file-history" / "x").write_text("SIBLING_FH")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(dq.name)["ok"])
+        self.assertEqual((dq / "home" / "qwen-key" / "memories" / "MEMORY.md").read_text(), "qwen-global")
+        self.assertEqual((dq / "home" / "qwen-key" / "projects" / q_new_slug / "memory" / "MEMORY.md").read_text(), "qwen-own-proj")
+        self.assertFalse((dq / "home" / "qwen-key" / "projects" / "-sibling-qwen").exists())
+        self.assertFalse((dq / "home" / "qwen-key" / "file-history").exists())
+
+        # Antigravity: copies antigravity-cli/knowledge/ (Knowledge Items) + skills/config, skips conversations/brain/db;
+        # unisolate merges knowledge/ additions back.
+        agy_master = self.a.slot_home("antigravity")
+        self.a.RUNNER_FILE.write_text("{}")
+        da = self.make_agent("antigravity")
+        (agy_master / "antigravity-cli" / "knowledge" / "ki-1").mkdir(parents=True, exist_ok=True)
+        (agy_master / "antigravity-cli" / "knowledge" / "ki-1" / "overview.md").write_text("agy-ki-1")
+        (agy_master / "skills" / "demo").mkdir(parents=True, exist_ok=True)
+        (agy_master / "skills" / "demo" / "SKILL.md").write_text("agy-skill")
+        (agy_master / "conversations").mkdir(exist_ok=True)
+        (agy_master / "conversations" / "sib.pb").write_text("SIBLING_CONV")
+        (agy_master / "brain" / "sib").mkdir(parents=True, exist_ok=True)
+        (agy_master / "brain" / "sib" / "log").write_text("SIBLING_BRAIN")
+        (agy_master / "conversation_summaries.db").write_text("SIBLING_DB")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(da.name)["ok"])
+        self.assertEqual((da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-1" / "overview.md").read_text(), "agy-ki-1")
+        self.assertEqual((da / "home" / "antigravity" / "skills" / "demo" / "SKILL.md").read_text(), "agy-skill")
+        self.assertFalse((da / "home" / "antigravity" / "conversations").exists())
+        self.assertFalse((da / "home" / "antigravity" / "brain").exists())
+        self.assertFalse((da / "home" / "antigravity" / "conversation_summaries.db").exists())
+        (da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-2").mkdir(parents=True, exist_ok=True)
+        (da / "home" / "antigravity" / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").write_text("agy-ki-isolated")
+        self.assertTrue(self.a.unisolate_agent(da.name)["ok"])
+        self.assertEqual((agy_master / "antigravity-cli" / "knowledge" / "ki-2" / "overview.md").read_text(), "agy-ki-isolated")
+
+    def test_pr2_review_hardening_and_isolate_check(self):
+        """Covers all PR 2 review findings: explicit isolation marker, failed isolate
+        resume, per-agent supervisor fault isolation, non-deleting unisolate,
+        single unmoving 0600 lock file, flag-off start refusal + stop via helper,
+        isolate --all continuation, Qwen link-safe compact_levers, Grok/Qwen
+        subscription refusal, work/ symlink refusal, shared-memory two-writer
+        conflict preservation, and read-only `isolate --check`."""
+        import fcntl as _fcntl
+        import stat as _stat
+        self.sign_in()
+        calls_file = self._install_fake_helper_sudo()
+        for exe in ("codex-acp", "grok", "qwen", "agy"):
+            write_exe(self.a.BIN / exe, "#!/bin/sh\nexit 0\n")
+
+        # 1. Explicit marker: own state/ with flag off, own home/ with flag on.
+        d_own = self.make_agent("claude")
+        (d_own / "state").mkdir()
+        self.assertEqual(self.a.read_settings(d_own).get("name"), "Test agent")
+        (d_own / "home").mkdir()
+        self._enable_isolation()
+        self.assertFalse(self.a.agent_is_isolated(d_own))
+        # Also refused by isolate_agent & flagged by isolate --check.
+        with self.assertRaises(self.a.Fail):
+            self.a.isolate_agent(d_own.name)
+        chk_own = self.a.isolate_check(d_own.name)["agents"][0]
+        self.assertFalse(chk_own["ready"])
+        self.assertTrue(any("home/" in b for b in chk_own["blockers"]), chk_own)
+        self.assertTrue(any("state/" in b for b in chk_own["blockers"]), chk_own)
+        (d_own / "state").rmdir()
+        (d_own / "home").rmdir()
+
+        # 2. isolate --check works with osIsolation OFF, changes nothing, and flags
+        #    grok/qwen subscription, work/ symlink, custom folders, and old-path refs.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_grok_sub = self.make_agent("grok", pays="subscription")
+        d_qwen_sub = self.make_agent("qwen", pays="subscription")
+        d_link_work = self.make_agent("claude")
+        elsewhere = self.home / "elsewhere-work"
+        elsewhere.mkdir()
+        (elsewhere / "a.txt").write_text("a")
+        if (d_link_work / "work").is_dir():
+            (d_link_work / "work").rmdir()
+        (d_link_work / "work").symlink_to(elsewhere)
+        (d_own / "work").mkdir(exist_ok=True)
+        (d_own / "work" / "cfg.txt").write_text("path ~/workforce/agents/old\n")
+        (d_own / "scripts").mkdir(exist_ok=True)
+
+        chk = self.a.isolate_check()
+        self.assertTrue(chk["ok"])
+        self.assertFalse(chk["osIsolationEnabled"])
+        by_pk = {r["pubkey"]: r for r in chk["agents"]}
+        self.assertFalse(by_pk[d_grok_sub.name]["ready"])
+        self.assertTrue(any("grok subscription" in b for b in by_pk[d_grok_sub.name]["blockers"]))
+        self.assertFalse(by_pk[d_qwen_sub.name]["ready"])
+        self.assertTrue(any("qwen subscription" in b for b in by_pk[d_qwen_sub.name]["blockers"]))
+        self.assertTrue(by_pk[d_link_work.name]["workIsSymlink"])
+        self.assertFalse(by_pk[d_link_work.name]["ready"])
+        self.assertTrue(by_pk[d_own.name]["ready"])
+        self.assertEqual(by_pk[d_own.name]["customEntries"], ["scripts"])
+        self.assertIn("work/cfg.txt", by_pk[d_own.name]["oldPathRefs"])
+
+        # Grok/Qwen subscription and symlink work/ are refused by isolate_agent.
+        self._enable_isolation()
+        for bad_d in (d_grok_sub, d_qwen_sub, d_link_work):
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(bad_d.name)
+
+        # 3. Failed isolate followed by retry resumes cleanly (never says alreadyIsolated)
+        #    and agent_lock stays on d/lock (0600) throughout.
+        real_helper = self.a.helper_exec
+        fail_once = {"hit": False}
+        lock_states = []
+        def flaky_helper(verb, *args, **kw):
+            out = real_helper(verb, *args, **kw)
+            if verb in ("setup", "chown"):
+                with open(self.a.agent_lock(d_own).path, "a") as lf:
+                    try:
+                        _fcntl.flock(lf, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        lock_states.append((verb, "free"))
+                    except OSError:
+                        lock_states.append((verb, "held"))
+            if verb == "chown" and not fail_once["hit"]:
+                fail_once["hit"] = True
+                self.a.fail("b4-agent-run chown failed: injected")
+            return out
+        self.a.helper_exec = flaky_helper
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(d_own.name)
+            self.assertEqual(self.a._load_isolate_journal()["agents"][d_own.name]["status"], "in_progress")
+            resumed = self.a.isolate_agent(d_own.name)
+            self.assertTrue(resumed["ok"] and not resumed.get("alreadyIsolated"), resumed)
+            self.assertEqual(self.a._load_isolate_journal()["agents"][d_own.name]["status"], "isolated")
+            self.assertTrue(lock_states and all(st == "held" for _, st in lock_states), lock_states)
+            self.assertEqual(self.a.agent_lock(d_own).path, d_own / "lock")
+            self.assertEqual(os.stat(d_own / "lock").st_mode & 0o777, 0o600)
+        finally:
+            self.a.helper_exec = real_helper
+
+        # 4. Flag off refuses starting an isolated agent AND stop() still calls helper kill.
+        self.a.RUNNER_FILE.write_text("{}")
+        with self.assertRaises(self.a.Fail):
+            self.a.start(d_own)
+        prev_running = self.a.running
+        self.a.running = lambda x: 999999 if x == d_own and len(kill_count) == 0 else None
+        kill_count = []
+        n_before = len(calls_file.read_text().splitlines())
+        try:
+            # Make running() return pid once then None so stop() sends TERM via helper and finishes.
+            calls_seen = [0]
+            def fake_run(x):
+                if x != d_own:
+                    return None
+                calls_seen[0] += 1
+                return 999999 if calls_seen[0] == 1 else None
+            self.a.running = fake_run
+            self.a.stop(d_own)
+        finally:
+            self.a.running = prev_running
+        new_verbs = [json.loads(l)["verb"] for l in calls_file.read_text().splitlines()[n_before:] if l.strip()]
+        self.assertIn("kill", new_verbs, "stop() must still go through b4-agent-run when osIsolation is off")
+
+        # 5. isolate --all continues past failing agents.
+        self._enable_isolation()
+        d_ok_all = self.make_agent("claude")
+        all_res = self.a.isolate_all()
+        self.assertFalse(all_res["ok"], "expected failed list for grok/qwen/symlink agents")
+        self.assertTrue(len(all_res["failed"]) >= 3)
+        self.assertTrue(self.a.agent_is_isolated(d_ok_all), "healthy agent must still be isolated despite earlier failures")
+
+        # 6. Directly-provisioned isolated agent: unisolate keeps dotfiles, memory, home/instructions.md via home.unisolated.
+        r_prov = self.a.handle({"op": "provision", "name": "DirectIso", "community": "https://acme.example", "config": {"harness": "claude"}})
+        d_prov = self.a.AGENTS / r_prov["pubkey"]
+        h = d_prov / "home"
+        for rel in ("claude/projects/-x/memory/FACT.md", ".config/gh/hosts.yml", ".local/bin/tool", "work/w.txt", "other/o.txt", "instructions.md"):
+            (h / rel).parent.mkdir(parents=True, exist_ok=True)
+            (h / rel).write_text("fact:" + rel)
+        (d_prov / "instructions.md").write_text("room prompt")
+        un_p = self.a.unisolate_agent(d_prov.name)
+        self.assertTrue(un_p["ok"])
+        self.assertTrue((d_prov / "home.unisolated" / ".config" / "gh" / "hosts.yml").is_file())
+        self.assertTrue((d_prov / "home.unisolated" / ".local" / "bin" / "tool").is_file())
+        self.assertTrue((d_prov / "home.unisolated" / "instructions.md").is_file())
+        self.assertEqual((d_prov / "instructions.md").read_text(), "room prompt")
+
+        # 7. Qwen compact_levers refuses symlink at work/.qwen without changing target mode or writing files.
+        r_q = self.a.handle({"op": "provision", "name": "QwenIso", "community": "https://acme.example", "config": {"harness": "qwen", "pays": "key"}})
+        d_q = self.a.AGENTS / r_q["pubkey"]
+        other_dir = self.home / "outside-qwen-target"
+        other_dir.mkdir(mode=0o755)
+        os.chmod(other_dir, 0o755)
+        (d_q / "home" / "work" / ".qwen").symlink_to(other_dir)
+        with self.assertRaises(self.a.Fail):
+            self.a.compact_levers("qwen", "qwen4-max", 100000, d_q / "home" / "work")
+        self.assertEqual(_stat.S_IMODE(other_dir.stat().st_mode), 0o755)
+        self.assertEqual(list(other_dir.iterdir()), [])
+
+        # 8. Shared memory conflict preservation: both sibling and isolated agent edit MEMORY.md -> BOTH kept!
+        self.a.RUNNER_FILE.write_text("{}")
+        qkey_m = self.a.slot_home("qwen-key")
+        (qkey_m / "memories").mkdir(exist_ok=True)
+        mem_f = qkey_m / "memories" / "MEMORY.md"
+        mem_f.write_text("base\n")
+        d_mem = self.make_agent("qwen", pays="key")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(d_mem.name)["ok"])
+        mem_f.write_text("base\nsibling fact\n")
+        os.utime(mem_f, (time.time() - 50,) * 2)
+        (d_mem / "home" / "qwen-key" / "memories" / "MEMORY.md").write_text("base\nown fact\n")
+        un_m = self.a.unisolate_agent(d_mem.name)
+        self.assertTrue(un_m["ok"])
+        combined = "".join(p.read_text() for p in (qkey_m / "memories").iterdir() if p.is_file())
+        self.assertIn("sibling fact", combined)
+        self.assertIn("own fact", combined)
+        self.assertTrue(un_m.get("preservedMemoryCopies"), un_m)
+
+        # 9. One bad Codex agent planting symlink at home/codex does NOT crash supervise_pass or block sibling refresh.
+        m_codex = self.a.cli_home("codex", self.a.HOMES / "codex")
+        (m_codex / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": self._make_jwt(int(time.time()) + 7200), "refresh_token": "rt_sup", "id_token": "i", "account_id": "a"},
+        }))
+        rc1 = self.a.handle({"op": "provision", "name": "CA", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        rc2 = self.a.handle({"op": "provision", "name": "CB", "community": "https://acme.example", "config": {"harness": "codex", "pays": "subscription"}})
+        ca, cb = sorted([self.a.AGENTS / rc1["pubkey"], self.a.AGENTS / rc2["pubkey"]])
+        for dc in (ca, cb):
+            self.a.prepare_isolated_slot_home(dc, "codex", "subscription")
+        (ca / "home" / "codex" / "auth.json").unlink()
+        (ca / "home" / "codex").rename(ca / "home" / "codex-real")
+        (ca / "home" / "codex").symlink_to(self.home)
+        (cb / "home" / "codex" / "auth.json").write_text("old")
+        self.a.CODEX_SYNC_LAST = 0.0
+        prev_start = self.a._start
+        self.a._start = lambda _d: 1
+        try:
+            self.a.supervise_pass()
+        finally:
+            self.a._start = prev_start
+        self.assertNotEqual((cb / "home" / "codex" / "auth.json").read_text(), "old")
+
+        # 10. Codex sync uses state/codex-auth.sha256 (hash + stat) so a subsequent sync
+        #     does NOT rewrite or chown when the agent's 0600 auth.json is unchanged (even if unreadable).
+        cb_auth = cb / "home" / "codex" / "auth.json"
+        os.chmod(cb_auth, 0o000)
+        try:
+            self.a.CODEX_SYNC_LAST = 0.0
+            n_calls_before = len(calls_file.read_text().splitlines())
+            synced_noop = self.a.sync_isolated_codex_seats(force=False)
+            self.assertNotIn(cb.name, synced_noop.get(OWNER, []), "unchanged unreadable 0600 auth.json must not re-sync")
+            new_chowns = [json.loads(l) for l in calls_file.read_text().splitlines()[n_calls_before:] if l.strip()]
+            self.assertFalse(any(c["verb"] == "chown" and c["args"][:1] == [cb.name] for c in new_chowns), new_chowns)
+        finally:
+            os.chmod(cb_auth, 0o600)
+
+        # 11. isolate --check warns when Grok has unmatched workspaces in memory-v2/workspaces/.
+        self.a.RUNNER_FILE.write_text("{}")
+        gk_m = self.a.slot_home("grok-key")
+        (gk_m / "memory-v2" / "workspaces" / "unknown-ws-deadbeef").mkdir(parents=True, exist_ok=True)
+        d_gk = self.make_agent("grok", pays="key")
+        chk_gk = self.a.isolate_check(d_gk.name)["agents"][0]
+        self.assertTrue(any("memory-v2/workspaces" in w for w in (chk_gk.get("warnings") or [])), chk_gk)
+
+        # 12. Round-2 PR 2 invariants:
+        #     - provision refuses grok/qwen subscription under osIsolation (q04)
+        #     - settings.set refuses switching isolated grok/qwen from key -> subscription (q05)
+        #     - _start / start_unless_running refuses while isolate journal is in_progress (q03)
+        #     - unisolate resumes cleanly after mid-flight interrupt without claiming alreadyUnisolated (q02)
+        #     - second isolate does NOT move home.unisolated into the new home/ (q07)
+        #     - isolate --check reports .venv / venv / dist / build (q08)
+        #     - CLI `isolate --all` exits 1 when any agent fails (item 10)
+        self._enable_isolation()
+        for h_refuse in ("grok", "qwen"):
+            with self.assertRaises(self.a.Fail):
+                self.a.handle({"op": "provision", "name": "BadSub", "community": "https://acme.example",
+                               "config": {"harness": h_refuse, "pays": "subscription"}})
+        r_gk_iso = self.a.handle({"op": "provision", "name": "GrokKeyIso", "community": "https://acme.example",
+                                  "config": {"harness": "grok", "pays": "key"}})
+        d_gk_iso = self.a.AGENTS / r_gk_iso["pubkey"]
+        with self.assertRaises(self.a.Fail):
+            self.a.handle({"op": "settings.set", "pubkey": d_gk_iso.name, "pays": "subscription"})
+        self.assertEqual(self.a.read_settings(d_gk_iso).get("pays"), "key")
+
+        # q03: refuse start while isolate journal says in_progress.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_half = self.make_agent("claude")
+        (d_half / "work" / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (d_half / "work" / ".venv" / "bin" / "pytest").write_text("#!/home/x/workforce/agents/k/work/.venv/bin/python\n")
+        (d_half / "notes").mkdir(exist_ok=True)
+        (d_half / "notes" / "n.md").write_text("note-text")
+        chk_v = self.a.isolate_check(d_half.name)["agents"][0]
+        self.assertIn("work/.venv", chk_v["pathSensitiveDirs"])
+        self.assertTrue(any(".venv" in w for w in (chk_v.get("warnings") or [])), chk_v)
+        self._enable_isolation()
+        real_h2 = self.a.helper_exec
+        self.a.helper_exec = lambda verb, *a, **k: self.a.fail("stop") if verb == "chown" else real_h2(verb, *a, **k)
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(d_half.name)
+        finally:
+            self.a.helper_exec = real_h2
+        with self.assertRaises(self.a.Fail) as half_cm:
+            self.a.start_unless_running(d_half)
+        self.assertIn("incomplete isolate/unisolate", str(half_cm.exception))
+        # Finish isolate, then simulate interrupted unisolate (fails mid-move) and verify retry finishes cleanly (q02).
+        self.assertTrue(self.a.isolate_agent(d_half.name)["ok"])
+        orig_shutil_move = shutil.move
+        move_calls = [0]
+        def flaky_move(*a, **k):
+            move_calls[0] += 1
+            if move_calls[0] == 2:
+                raise OSError("injected mid-unisolate stop")
+            return orig_shutil_move(*a, **k)
+        shutil.move = flaky_move
+        try:
+            with self.assertRaises(OSError):
+                self.a.unisolate_agent(d_half.name)
+        finally:
+            shutil.move = orig_shutil_move
+        self.assertEqual(self.a._load_isolate_journal()["agents"][d_half.name]["status"], "unisolating")
+        resumed_un = self.a.unisolate_agent(d_half.name)
+        self.assertTrue(resumed_un["ok"] and not resumed_un.get("alreadyUnisolated"), resumed_un)
+        self.assertEqual((d_half / "notes" / "n.md").read_text(), "note-text")
+        self.assertTrue((d_half / "home.unisolated").is_dir())
+        # Second isolate must NOT move home.unisolated into home/ (q07).
+        re_iso = self.a.isolate_agent(d_half.name)
+        self.assertTrue(re_iso["ok"])
+        self.assertEqual([x for x in re_iso["movedCustom"] if "unisolated" in x], [])
+        self.assertTrue((d_half / "home.unisolated").is_dir())
+        self.assertFalse((d_half / "home" / "home.unisolated").exists())
+
+        # 13. isolate launches both Black 4 connector and harness as the agent OS user and
+        #     refuses (naming the failing program and leaving room un-moved) when either fails.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_probe = self.make_agent("grok", pays="key")
+        (d_probe / "work").mkdir(exist_ok=True)
+        (d_probe / "work" / "keep.txt").write_text("untouched")
+        self._enable_isolation()
+        orig_mcp = self.a.BLACK4_MCP.read_bytes()
+        orig_grok = (self.a.BIN / "grok").read_bytes()
+        try:
+            write_exe(self.a.BLACK4_MCP, "#!/bin/sh\necho 'EACCES: vendor/black4-agent-mcp' >&2\nexit 1\n")
+            write_exe(self.a.BIN / "grok", "#!/bin/sh\necho 'Permission denied: vendor/grok' >&2\nexit 126\n")
+            with self.assertRaises(self.a.Fail) as pcm:
+                self.a.isolate_agent(d_probe.name)
+            msg = str(pcm.exception)
+            self.assertIn("Black 4 connector", msg)
+            self.assertIn("grok", msg)
+            self.assertTrue((d_probe / "work" / "keep.txt").is_file(), "failed probe must leave work/ un-moved")
+            self.assertFalse(self.a.agent_is_isolated(d_probe), "failed probe must not mark agent isolated")
+            self.assertNotIn(d_probe.name, self.a._load_isolate_journal().get("agents", {}))
+            # Once both answer JSON-RPC initialize, isolate succeeds.
+            jsonrpc_ok = f"#!{PY}\nimport json, sys\nsys.stdin.readline()\nprint(json.dumps({{'jsonrpc':'2.0','id':1,'result':{{'ok':True}}}}), flush=True)\n"
+            write_exe(self.a.BLACK4_MCP, jsonrpc_ok)
+            write_exe(self.a.BIN / "grok", jsonrpc_ok)
+            ok_probe = self.a.isolate_agent(d_probe.name)
+            self.assertTrue(ok_probe["ok"], ok_probe)
+            self.assertTrue((d_probe / "home" / "work" / "keep.txt").is_file())
+            self.assertFalse((d_probe / "home" / ".b4-isolate-probe").exists(), "ephemeral probe dir must be cleaned up")
+        finally:
+            self.a.BLACK4_MCP.write_bytes(orig_mcp); os.chmod(self.a.BLACK4_MCP, 0o755)
+            (self.a.BIN / "grok").write_bytes(orig_grok); os.chmod(self.a.BIN / "grok", 0o755)
+
+        # Item 10: CLI `isolate --all` exits 1 when any agent fails (d_grok_sub / d_qwen_sub / d_link_work still present).
+        cli_env = {**os.environ, "AGENTCTL_HOME": str(self.home), "BLACK4_WORKFORCE_ROOT": str(self.a.ROOT)}
+        cli_all = subprocess.run([PY, str(AGENTCTL), "isolate", "--all"], env=cli_env, capture_output=True, text=True)
+        self.assertEqual(cli_all.returncode, 1, f"expected exit 1 on failed isolate --all: {cli_all.stdout} {cli_all.stderr}")
+        self.assertFalse(json.loads(cli_all.stdout.strip().splitlines()[-1])["ok"])
+
+
+class K6OsIsolationPr3(Base):
+    """K6 PR 3: b4door split (`door-exec`, `door-split` / `--undo`, `move-root --undo`
+    rollback) and `agent.sock` self-service Unix domain socket with SO_PEERCRED
+    UID -> pubkey mapping and strict self-op/settings allowlists."""
+
+    _install_fake_helper_sudo = K6OsIsolationPr2._install_fake_helper_sudo
+    _enable_isolation = K6OsIsolationPr2._enable_isolation
+
+    def _load_door_exec(self):
+        import importlib.machinery
+        door_exec_path = REPO / "machine" / "door-exec"
+        loader = importlib.machinery.SourceFileLoader("door_exec_mod", str(door_exec_path))
+        spec = importlib.util.spec_from_loader("door_exec_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_door_exec_validation_and_clean_env(self):
+        de = self._load_door_exec()
+        cfg_file = self.home / "door-exec-cfg.json"
+        rt = self.home / "rt"
+        (rt / "bin").mkdir(parents=True)
+        actl = rt / "bin" / "agentctl"
+        write_exe(actl, "#!/bin/sh\nexit 0\n")
+        import pwd as _pwd
+        me_pw = _pwd.getpwuid(os.getuid())
+        cfg_file.write_text(json.dumps({
+            "controlUser": me_pw.pw_name,
+            "rootDir": str(self.home / "var-black4"),
+            "runtimeDir": str(rt),
+        }))
+        cfg = de.load_config(cfg_file, require_root_owned=False)
+
+        # Caller identity checks: ONLY b4door running as control user is accepted
+        self.assertEqual(de.require_b4door_to_control(cfg, euid=me_pw.pw_uid, sudo_user="b4door").pw_name, me_pw.pw_name)
+        for bad_sudo_user in ("", "root", me_pw.pw_name, "b4a-111111111111", "someone"):
+            with self.assertRaises(de.DoorExecError):
+                de.require_b4door_to_control(cfg, euid=me_pw.pw_uid, sudo_user=bad_sudo_user)
+        with self.assertRaises(de.DoorExecError):
+            de.require_b4door_to_control(cfg, euid=0, sudo_user="b4door")
+        with self.assertRaises(de.DoorExecError):
+            de.require_b4door_to_control(cfg, euid=me_pw.pw_uid + 1, sudo_user="b4door")
+
+        # Strict argv grammar
+        self.assertEqual(de.validate_argv(["self-update"]), ["self-update", "--detach"])
+        self.assertEqual(de.validate_argv(["--caller", "alex@meadowlark.example"]), ["--caller", "alex@meadowlark.example"])
+        self.assertEqual(
+            de.validate_argv(["--caller", "alex@meadowlark.example", "--caller-role", "admin"]),
+            ["--caller", "alex@meadowlark.example", "--caller-role", "admin"],
+        )
+        self.assertEqual(
+            de.validate_argv(["--caller", "alex@meadowlark.example", "--caller-role", "member"]),
+            ["--caller", "alex@meadowlark.example", "--caller-role", "member"],
+        )
+        for bad_argv in (
+            [],
+            ["supervise"],
+            ["isolate", "--all"],
+            ["self-update", "--now"],
+            ["--caller", "NOT_AN_EMAIL"],
+            ["--caller", "Alex@Upper.Example"],
+            ["--caller", "alex@meadowlark.example", "--caller-role", "superadmin"],
+            ["--caller", "alex@meadowlark.example", "--extra"],
+        ):
+            with self.assertRaises(de.DoorExecError, msg=f"expected refusal for {bad_argv}"):
+                de.validate_argv(bad_argv)
+
+        # Agentctl path must stay inside runtimeDir (refuses symlink escape)
+        self.assertEqual(de.validate_agentctl_path(str(rt)), str(actl.resolve()))
+        escape = self.home / "outside-exec"
+        write_exe(escape, "#!/bin/sh\nexit 0\n")
+        actl.unlink()
+        actl.symlink_to(escape)
+        with self.assertRaises(de.DoorExecError):
+            de.validate_agentctl_path(str(rt))
+
+        # Clean environment contains only expected control-user vars, never inherited secrets
+        env = de.build_clean_env(cfg, me_pw)
+        self.assertEqual(env["USER"], me_pw.pw_name)
+        self.assertEqual(env["HOME"], me_pw.pw_dir)
+        self.assertEqual(env["BLACK4_WORKFORCE_ROOT"], str(self.home / "var-black4"))
+        self.assertEqual(env["BLACK4_RUNTIME_ROOT"], str(rt))
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertNotIn("PYTHONPATH", env)
+
+    def test_agent_sock_self_service_isolation_and_run_permissions(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        ra = self.a.handle({"op": "provision", "name": "AgentA", "community": "https://acme.example", "config": {"harness": "claude"}})
+        rb = self.a.handle({"op": "provision", "name": "AgentB", "community": "https://acme.example", "config": {"harness": "claude"}})
+        self.assertTrue(ra["ok"] and rb["ok"])
+        pk_a, pk_b = ra["pubkey"], rb["pubkey"]
+        da, db = self.a.AGENTS / pk_a, self.a.AGENTS / pk_b
+        # Also create an un-isolated agent C to verify unisolated UIDs are refused.
+        self.a.RUNNER_FILE.write_text("{}")
+        dc = self.make_agent("claude")
+        self._enable_isolation()
+
+        # Absent socket returns clean Fail error (Proof 12)
+        sock_path = self.a.RUN / "agent.sock"
+        with self.assertRaises(self.a.Fail) as acm:
+            self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+        self.assertIn("agent.sock unavailable", str(acm.exception))
+
+        # Seed a 0644 file in RUN and start _AgentSockServer -> RUN 0711, file tightened to 0600
+        self.a.RUN.mkdir(parents=True, exist_ok=True)
+        secret_run_file = self.a.RUN / "supervisor.json"
+        secret_run_file.write_text('{"pid": 123}')
+        os.chmod(secret_run_file, 0o644)
+
+        uid_map = {
+            9101: f"b4a-{pk_a[:12]}",
+            9102: f"b4a-{pk_b[:12]}",
+            9103: f"b4a-{dc.name[:12]}",
+            9104: "b4door",
+            9105: "joey",
+        }
+        active_uid = [9101]
+        srv = self.a._AgentSockServer(
+            sock_path,
+            peer_uid_fn=lambda _conn: active_uid[0],
+            lookup_username=lambda u: uid_map.get(u),
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertEqual(os.stat(self.a.RUN).st_mode & 0o777, 0o711)
+        self.assertEqual(os.stat(secret_run_file).st_mode & 0o777, 0o600)
+        # private_dir(RUN) must preserve 0711 while osIsolation / agent.sock is active
+        self.a.private_dir(self.a.RUN)
+        self.assertEqual(os.stat(self.a.RUN).st_mode & 0o777, 0o711)
+
+        # Allowed self-service ops for Agent A (uid 9101)
+        st = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["name"], "AgentA")
+        st_explicit = self.a.agent_sock_request({"op": "status", "pubkey": pk_a}, sock_path=sock_path)
+        self.assertTrue(st_explicit["ok"], st_explicit)
+        hb_set = self.a.agent_sock_request({"op": "heartbeat.set", "minutes": 45, "prompt": "check work"}, sock_path=sock_path)
+        self.assertTrue(hb_set["ok"] and hb_set["heartbeat"] == 45, hb_set)
+        hb_get = self.a.agent_sock_request({"op": "heartbeat.get"}, sock_path=sock_path)
+        self.assertTrue(hb_get["ok"] and hb_get["heartbeat"] == 45, hb_get)
+        ins_set = self.a.agent_sock_request({"op": "instructions.set", "instructions": "Self updated"}, sock_path=sock_path)
+        self.assertTrue(ins_set["ok"], ins_set)
+        ins_get = self.a.agent_sock_request({"op": "instructions.get"}, sock_path=sock_path)
+        self.assertEqual(ins_get["instructions"], "Self updated")
+        set_ok = self.a.agent_sock_request({"op": "settings.set", "effort": "low"}, sock_path=sock_path)
+        self.assertTrue(set_ok["ok"], set_ok)
+        mods = self.a.agent_sock_request({"op": "models"}, sock_path=sock_path)
+        self.assertTrue(mods["ok"], mods)
+        # Self start uses me=True (deferred restart after turn, never killing caller mid-turn)
+        st_start = self.a.agent_sock_request({"op": "start"}, sock_path=sock_path)
+        self.assertTrue(st_start["ok"] and st_start.get("applies") == "after this turn", st_start)
+
+        # Naming another pubkey (Agent B) is ALWAYS refused
+        for op in ("status", "heartbeat.get", "instructions.get", "start"):
+            bad = self.a.agent_sock_request({"op": op, "pubkey": pk_b}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"{op} on other pubkey must fail: {bad}")
+            self.assertIn("another agent", bad["error"])
+
+        # Disallowed ops refused
+        for bad_op in ("list", "provision", "remove", "activate", "logout", "login.start", "signin.grant", "machine.status", "doctor", "definition.apply"):
+            bad = self.a.agent_sock_request({"op": bad_op}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"op {bad_op} must be refused")
+            self.assertIn("not allowed", bad["error"])
+
+        # Disallowed settings.set fields refused
+        for bad_field, val in (
+            ("respondTo", "anyone"),
+            ("businessId", "biz-other"),
+            ("dmRespondTo", "allowlist"),
+            ("allow", [pk_b]),
+            ("billingAccount", "business-pool"),
+            ("managers", ["evil@example.com"]),
+            ("pays", "key"),
+        ):
+            bad = self.a.agent_sock_request({"op": "settings.set", bad_field: val}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"settings.set {bad_field} must be refused: {bad}")
+            self.assertIn("not allowed", bad["error"])
+
+        # Unisolated agent UID (9103), b4door (9104), control user (9105), root (0), unknown UID (9999) all refused
+        for bad_uid in (9103, 9104, 9105, 0, 9999):
+            active_uid[0] = bad_uid
+            bad = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path)
+            self.assertFalse(bad["ok"], f"uid {bad_uid} must be refused: {bad}")
+
+        # Non-agent caller is refused and closed IMMEDIATELY before sending any bytes
+        active_uid[0] = 9105
+        silent_non_agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        silent_non_agent.settimeout(2.0)
+        silent_non_agent.connect(str(sock_path))
+        try:
+            early = json.loads(silent_non_agent.recv(4096).decode("utf-8").strip())
+            self.assertFalse(early["ok"])
+            self.assertIn("isolated agent users only", early["error"])
+        finally:
+            silent_non_agent.close()
+
+    def test_tool_gate_as_isolated_agent_and_platform_isolation_refusal(self):
+        # 1. Claude Code PreToolUse hook (`agentctl tool-gate`) must return exit 2 for
+        #    forbidden tools and exit 0 for allowed tools even when invoked as a b4a-* user.
+        prev_cur = self.a.current_agent_os_user
+        self.a.current_agent_os_user = lambda: "b4a-0123456789ab"
+        self.addCleanup(setattr, self.a, "current_agent_os_user", prev_cur)
+        for tool_name, expected_exit in (("Bash", 2), ("mcp__black4__whoami", 0)):
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            prev_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps({"tool_name": tool_name}))
+            code = 0
+            try:
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    try:
+                        self.a.main(["tool-gate"])
+                    except SystemExit as exc:
+                        code = exc.code
+            finally:
+                sys.stdin = prev_stdin
+            self.assertEqual(code, expected_exit, f"tool-gate {tool_name} got exit {code}: {buf_out.getvalue()} {buf_err.getvalue()}")
+
+        # 2. Both isolate --check and isolate_agent refuse unisolated access=platform agents.
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        d_plat = self.make_agent("claude")
+        s = self.a.read_settings(d_plat)
+        s["access"] = "platform"
+        self.a.write_settings(d_plat, s)
+        self._enable_isolation()
+        chk = self.a.isolate_check(d_plat.name)
+        self.assertTrue(chk["ok"] and chk["summary"]["blocked"] == 1 and not chk["agents"][0]["ready"], chk)
+        self.assertTrue(any("platform" in b for b in chk["agents"][0]["blockers"]), chk)
+        with self.assertRaises(self.a.Fail) as pcm:
+            self.a.isolate_agent(d_plat.name)
+        self.assertIn("platform", str(pcm.exception))
+
+    def test_agent_sock_resilience_concurrency_disconnect_and_nonblocking_models(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        self._enable_isolation()
+        ra = self.a.handle({"op": "provision", "name": "ResA", "community": "https://acme.example", "config": {"harness": "claude"}})
+        rb = self.a.handle({"op": "provision", "name": "ResB", "community": "https://acme.example", "config": {"harness": "claude"}})
+        pk_a, pk_b = ra["pubkey"], rb["pubkey"]
+        uid_map = {9201: f"b4a-{pk_a[:12]}", 9202: f"b4a-{pk_b[:12]}"}
+        active_uid = [9201]
+        sock_path = self.a.RUN / "agent.sock"
+        srv = self.a._AgentSockServer(
+            sock_path,
+            peer_uid_fn=lambda _c: active_uid[0],
+            lookup_username=lambda u: uid_map.get(u),
+            read_timeout=0.6,
+            max_per_uid=2,
+            max_conns=8,
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.is_alive())
+
+        # 1. Deeply nested JSON (triggers RecursionError on Python 3.12+) never kills server thread
+        bad_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bad_sock.settimeout(2.0)
+        bad_sock.connect(str(sock_path))
+        bad_sock.sendall(b"[" * 60000 + b"\n")
+        bad_reply = json.loads(bad_sock.recv(4096).decode("utf-8").strip())
+        bad_sock.close()
+        self.assertFalse(bad_reply["ok"])
+        self.assertTrue(srv.is_alive())
+
+        # Also simulate an explicit RecursionError inside json.loads to prove catching independent of Python version
+        real_loads = self.a.json.loads
+        def boom_loads(s, *args, **kwargs):
+            if s.startswith("[[[["):
+                raise RecursionError("max recursion depth exceeded")
+            return real_loads(s, *args, **kwargs)
+        self.a.json.loads = boom_loads
+        try:
+            r_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            r_sock.settimeout(2.0)
+            r_sock.connect(str(sock_path))
+            r_sock.sendall(b"[[[[]]]]\n")
+            rec_reply = json.loads(r_sock.recv(4096).decode("utf-8").strip())
+            r_sock.close()
+            self.assertFalse(rec_reply["ok"])
+            self.assertTrue(srv.is_alive())
+        finally:
+            self.a.json.loads = real_loads
+
+        # 2. Silent / slow connections from Agent A hit per-UID cap (2) and total read deadline,
+        #    while Agent B gets answered immediately without head-of-line blocking!
+        active_uid[0] = 9201
+        held = []
+        for _ in range(2):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(str(sock_path))
+            c.sendall(b" ")  # slow sender: partial line without newline
+            held.append(c)
+        time.sleep(0.05)
+        # 3rd concurrent connection from Agent A is immediately rejected by per-UID cap
+        capped = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path, timeout=2.0)
+        self.assertFalse(capped["ok"])
+        self.assertIn("too many concurrent", capped["error"])
+        # Agent B is NOT blocked at all by Agent A's slow/silent connections
+        active_uid[0] = 9202
+        t0 = time.monotonic()
+        st_b = self.a.agent_sock_request({"op": "status"}, sock_path=sock_path, timeout=2.0)
+        self.assertTrue(st_b["ok"] and st_b["name"] == "ResB", st_b)
+        self.assertLess(time.monotonic() - t0, 0.4)
+        # Slow senders from Agent A get timed out by total read deadline (0.6s) and receive JSON error
+        held[0].settimeout(2.0)
+        timed_out = json.loads(held[0].recv(4096).decode("utf-8").strip())
+        self.assertFalse(timed_out["ok"])
+        self.assertIn("timed out", timed_out["error"])
+        for c in held:
+            c.close()
+
+        # 3. Caller that disconnects while waiting for SUPERVISOR_STATE_LOCK never has its mutation executed
+        active_uid[0] = 9202
+        with self.a.SUPERVISOR_STATE_LOCK:
+            drop_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            drop_conn.connect(str(sock_path))
+            drop_conn.sendall(json.dumps({"op": "heartbeat.set", "minutes": 77}).encode("utf-8") + b"\n")
+            time.sleep(0.05)
+            drop_conn.close()  # caller gives up before lock is released
+            time.sleep(0.05)
+        time.sleep(0.1)
+        hb_after = self.a.agent_sock_request({"op": "heartbeat.get"}, sock_path=sock_path, timeout=2.0)
+        self.assertTrue(hb_after["ok"])
+        self.assertNotEqual(hb_after["heartbeat"], 77, "disconnected caller's heartbeat.set must not execute")
+
+        # 4. `models` via agent.sock runs non-blocking (never calls refresh_codex_models or sleeps on MODELS_WAIT)
+        called_codex_refresh = []
+        prev_codex = self.a.refresh_codex_models
+        prev_stale = self.a.codex_cache_stale
+        prev_cred = self.a.device_cred
+        self.a.refresh_codex_models = lambda: called_codex_refresh.append(True)
+        self.a.codex_cache_stale = lambda: True
+        self.a.device_cred = lambda h: True if h == "codex" else prev_cred(h)
+        try:
+            t_mod = time.monotonic()
+            mods = self.a.agent_sock_request({"op": "models"}, sock_path=sock_path, timeout=2.0)
+            self.assertTrue(mods["ok"], mods)
+            self.assertEqual(called_codex_refresh, [], "agent.sock models must not run blocking refresh_codex_models")
+            self.assertLess(time.monotonic() - t_mod, 1.0)
+        finally:
+            self.a.refresh_codex_models = prev_codex
+            self.a.codex_cache_stale = prev_stale
+            self.a.device_cred = prev_cred
+
+    def test_door_split_and_unsplit_unit_and_sudoers_generation(self):
+        # Verify sudoers & system unit templates and split_door / unsplit_door lifecycle
+        # using fake sudo/visudo and temporary paths outside $HOME.
+        ext_tmp = Path(tempfile.mkdtemp(prefix="b4-doorsplit-test-"))
+        self.addCleanup(shutil.rmtree, ext_tmp, ignore_errors=True)
+        root_dir = ext_tmp / "var-black4"
+        rt_dir = ext_tmp / "opt-runtime"
+        state_dir = ext_tmp / "var-b4door"
+        sudoers_file = ext_tmp / "sudoers-black4-door"
+        unit_file = ext_tmp / "black4-door.service"
+        exec_bin = ext_tmp / "door-exec"
+        (root_dir / "run").mkdir(parents=True)
+        (rt_dir / "bin").mkdir(parents=True)
+        write_exe(exec_bin, "#!/bin/sh\nexit 0\n")
+        (rt_dir / "bin" / "door.mjs").write_text("// door\n")
+        (root_dir / "machine.json").write_text('{"name":"testbox"}\n')
+        (root_dir / "door.json").write_text('{"port":8410}\n')
+        (root_dir / "run" / "door-jti.json").write_text('{"jti-abc": 1999999999}\n')
+
+        sudo_log = self.home / "door-split-sudo.jsonl"
+        fake_sudo = self.home / "fake-sudo-door"
+        write_exe(fake_sudo, f"""#!{PY}
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args and args[0] == "-n": args = args[1:]
+with open({str(sudo_log)!r}, "a") as f: f.write(json.dumps(args) + "\\n")
+cmd = os.path.basename(args[0])
+if cmd == "mkdir":
+    pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)
+elif cmd in ("chown", "chgrp", "useradd", "visudo", "systemctl"):
+    pass
+elif cmd == "chmod":
+    os.chmod(args[-1], int(args[1], 8))
+elif cmd == "install":
+    src, dst = pathlib.Path(args[-2]), pathlib.Path(args[-1])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+elif cmd == "rm":
+    for p in args[1:]:
+        if not p.startswith("-"): pathlib.Path(p).unlink(missing_ok=True)
+elif cmd == "test":
+    sys.exit(0 if pathlib.Path(args[-1]).is_file() else 1)
+elif cmd == "cat":
+    sys.stdout.write(pathlib.Path(args[-1]).read_text())
+""")
+        prev_sudo, prev_linux = self.a.SUDO_BIN, self.a.LINUX
+        self.a.SUDO_BIN, self.a.LINUX = str(fake_sudo), True
+        self.addCleanup(setattr, self.a, "SUDO_BIN", prev_sudo)
+        self.addCleanup(setattr, self.a, "LINUX", prev_linux)
+
+        # Track user-level systemctl calls to verify JTI copy happens AFTER stopping the old door
+        events = []
+        prev_sc = self.a.systemctl
+        def fake_systemctl(*sc_args):
+            events.append(("user-systemctl", list(sc_args)))
+            return 0, ""
+        self.a.systemctl = fake_systemctl
+        self.addCleanup(setattr, self.a, "systemctl", prev_sc)
+
+        # Must refuse if root is still inside $HOME
+        with self.assertRaises(self.a.Fail) as hcm:
+            self.a.split_door(manage_services=False, root_dir=self.a.ROOT, runtime_dir=self.a.RUNTIME, door_exec_path=exec_bin)
+        self.assertIn("move-root", str(hcm.exception))
+
+        res = self.a.split_door(
+            manage_services=True,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            control_user="b4runner",
+            state_dir=state_dir,
+            door_exec_path=exec_bin,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=False,
+        )
+        self.assertTrue(res["ok"] and res["migratedJti"], res)
+        self.assertEqual(json.loads((root_dir / "runner.json").read_text())["doorUser"], "b4door")
+        self.assertTrue((state_dir / "door-jti.json").is_file())
+        # machine.json and door.json must be group b4door mode 0640 (never world-readable 0644)
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o640)
+        self.assertEqual(os.stat(root_dir / "door.json").st_mode & 0o777, 0o640)
+        sudo_calls = [json.loads(line) for line in sudo_log.read_text().splitlines() if line.strip()]
+        self.assertIn(["chgrp", "b4door", str(root_dir / "machine.json")], sudo_calls)
+        self.assertIn(["chgrp", "b4door", str(root_dir / "door.json")], sudo_calls)
+        # JTI install must appear AFTER unit install and BEFORE system black4-door enable --now
+        jti_idx = next(i for i, c in enumerate(sudo_calls) if c[0] == "install" and c[-1].endswith("door-jti.json"))
+        unit_idx = next(i for i, c in enumerate(sudo_calls) if c[0] == "install" and c[-1] == str(unit_file))
+        enable_idx = next(i for i, c in enumerate(sudo_calls) if c[:3] == ["systemctl", "enable", "--now"])
+        self.assertGreater(jti_idx, unit_idx)
+        self.assertLess(jti_idx, enable_idx)
+        self.assertIn(("user-systemctl", ["stop", "black4-door.service"]), events)
+
+        sudoers_text = sudoers_file.read_text()
+        self.assertNotIn("requiretty", sudoers_text)
+        self.assertEqual(sudoers_text, f"b4door ALL=(b4runner) NOPASSWD: {exec_bin}\n")
+        unit_text = unit_file.read_text()
+        self.assertIn("User=b4door", unit_text)
+        self.assertIn(f"Environment=BLACK4_DOOR_STATE_DIR={state_dir}", unit_text)
+        self.assertIn(f"Environment=BLACK4_DOOR_EXEC={exec_bin}", unit_text)
+        self.assertIn("Environment=BLACK4_CONTROL_USER=b4runner", unit_text)
+        self.assertNotIn("ProtectHome=yes", unit_text)
+        self.assertNotIn("NoNewPrivileges=yes", unit_text)
+
+        # Simulate a new JTI recorded by b4door, then unsplit_door restores it back to ROOT/run/door-jti.json
+        (state_dir / "door-jti.json").write_text('{"jti-after-split": 2000000000}\n')
+        (root_dir / "run" / "door-jti.json").unlink()
+        un = self.a.unsplit_door(
+            manage_services=False,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            state_dir=state_dir,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=False,
+        )
+        self.assertTrue(un["ok"] and un["restoredJti"], un)
+        self.assertIn("jti-after-split", (root_dir / "run" / "door-jti.json").read_text())
+        self.assertFalse((state_dir / "door-jti.json").exists(), "old b4door JTI file must be removed after copy-back")
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(root_dir / "door.json").st_mode & 0o777, 0o600)
+        self.assertFalse(sudoers_file.exists())
+        self.assertFalse(unit_file.exists())
+        self.assertNotIn("doorUser", json.loads((root_dir / "runner.json").read_text()))
+
+    def test_door_split_halfway_rollback_status_and_move_root_undo(self):
+        # Verify:
+        # 1. Any failure in split_door after stopping the old door (JTI install,
+        #    systemctl enable --now, or /health failure) rolls back cleanly so the
+        #    old user door ends active AND enabled.
+        # 2. If split_door dies right after stopping the old door (at daemon-reload),
+        #    the old user door's autostart is STILL enabled so a reboot recovers it.
+        # 3. door-split --status handles PermissionError on /etc/sudoers.d via sudo test -f.
+        # 4. move-root --undo straight from the split state leaves the user door active AND enabled.
+        ext_tmp = Path(tempfile.mkdtemp(prefix="b4-pr3-halfway-"))
+        self.addCleanup(shutil.rmtree, ext_tmp, True)
+
+        root_dir = ext_tmp / "var-black4"
+        rt_dir = ext_tmp / "opt-runtime"
+        state_dir = ext_tmp / "var-b4door"
+        sudoers_file = ext_tmp / "sudoers-black4-door"
+        unit_file = ext_tmp / "black4-door.service"
+        exec_bin = ext_tmp / "door-exec"
+        (root_dir / "run").mkdir(parents=True)
+        (rt_dir / "bin").mkdir(parents=True)
+        write_exe(exec_bin, "#!/bin/sh\nexit 0\n")
+        (rt_dir / "bin" / "door.mjs").write_text("// door\n")
+        (root_dir / "machine.json").write_text('{"name":"testbox"}\n')
+        (root_dir / "door.json").write_text('{"port":8410}\n')
+        (root_dir / "run" / "door-jti.json").write_text('{"jti-1": 1999999999}\n')
+
+        # Track user and system systemd service states across operations.
+        user_units = self.home / ".config" / "systemd" / "user"
+        user_units.mkdir(parents=True, exist_ok=True)
+        (user_units / "black4-door.service").write_text("[Unit]\nDescription=door\n")
+        svc = {
+            "user": {"active": True, "enabled": True},
+            "system": {"active": False, "enabled": False},
+        }
+        health_calls = []
+
+        def fake_user_systemctl(*sc_args):
+            args = list(sc_args)
+            if args == ["stop", "black4-door.service"]:
+                svc["user"]["active"] = False
+            elif args == ["disable", "black4-door.service"]:
+                svc["user"]["enabled"] = False
+            elif args == ["enable", "black4-door.service"]:
+                svc["user"]["enabled"] = True
+            elif args == ["enable", "--now", "black4-door.service"]:
+                svc["user"]["enabled"] = True
+                svc["user"]["active"] = True
+            elif args == ["restart", "black4-door.service"]:
+                svc["user"]["active"] = True
+            elif args == ["is-active", "black4-door.service"]:
+                return bool(svc["user"]["active"])
+            return True
+
+        fail_mode = [None]
+        orig_stat = os.stat
+
+        def fake_sudo_run(args, input_text=None, check=True, timeout=30):
+            cmd = os.path.basename(args[0])
+            if fail_mode[0] in ("install-fails", "rollback-hangs") and cmd == "install" and str(args[-1]).endswith("door-jti.json"):
+                self.a.fail("sudo install failed (simulated)")
+            if fail_mode[0] == "rollback-hangs" and args[:2] == ["systemctl", "disable"]:
+                raise subprocess.TimeoutExpired(" ".join(map(str, args)), 30)
+            if fail_mode[0] == "enable-fails" and args[:2] == ["systemctl", "enable"]:
+                self.a.fail("sudo systemctl enable failed (simulated)")
+            if fail_mode[0] == "after-stop" and args[:2] == ["systemctl", "daemon-reload"]:
+                raise RuntimeError("killed-after-stop")
+            if cmd == "mkdir":
+                Path(args[-1]).mkdir(parents=True, exist_ok=True)
+            elif cmd == "chmod":
+                os.chmod(args[-1], int(args[1], 8))
+            elif cmd == "install":
+                src, dst = Path(args[-2]), Path(args[-1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            elif cmd == "rm":
+                for p in args[1:]:
+                    if not p.startswith("-"):
+                        Path(p).unlink(missing_ok=True)
+            elif cmd == "test":
+                flag, target = args[1], str(args[2])
+                try:
+                    mode = orig_stat(target).st_mode
+                    ok = stat.S_ISREG(mode) if flag == "-f" else stat.S_ISDIR(mode)
+                except OSError:
+                    ok = False
+                return subprocess.CompletedProcess(args, 0 if ok else 1, "", "")
+            elif cmd == "cat":
+                return subprocess.CompletedProcess(args, 0, Path(args[-1]).read_text(), "")
+            elif cmd == "systemctl":
+                if args[:3] == ["systemctl", "enable", "--now"]:
+                    svc["system"]["enabled"] = True
+                    svc["system"]["active"] = True
+                elif args[:2] == ["systemctl", "stop"]:
+                    svc["system"]["active"] = False
+                elif args[:2] == ["systemctl", "disable"]:
+                    svc["system"]["enabled"] = False
+                    if "--now" in args:
+                        svc["system"]["active"] = False
+                elif args[:2] == ["systemctl", "is-active"]:
+                    rc = 0 if svc["system"]["active"] else (3 if unit_file.exists() else 4)
+                    return subprocess.CompletedProcess(args, rc, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        prev_linux = self.a.LINUX
+        prev_sc = self.a.systemctl
+        prev_sudo_run = self.a._sudo_run
+        prev_health = self.a._wait_door_health
+        self.a.LINUX = True
+        self.a.systemctl = fake_user_systemctl
+        self.a._sudo_run = fake_sudo_run
+        self.a._wait_door_health = lambda *a, **k: (health_calls.append(dict(svc["user"])), (True, "ok"))[1]
+        self.addCleanup(setattr, self.a, "LINUX", prev_linux)
+        self.addCleanup(setattr, self.a, "systemctl", prev_sc)
+        self.addCleanup(setattr, self.a, "_sudo_run", prev_sudo_run)
+        self.addCleanup(setattr, self.a, "_wait_door_health", prev_health)
+
+        split_kw = dict(
+            manage_services=True,
+            root_dir=root_dir,
+            runtime_dir=rt_dir,
+            control_user="b4runner",
+            state_dir=state_dir,
+            door_exec_path=exec_bin,
+            sudoers_path=sudoers_file,
+            unit_path=unit_file,
+            verify=True,
+        )
+
+        # Case 1a: JTI install fails after stopping old door -> rolled back, user door active AND enabled
+        fail_mode[0] = "install-fails"
+        with self.assertRaises(self.a.Fail) as cm1:
+            self.a.split_door(**split_kw)
+        self.assertIn("rolled back", str(cm1.exception))
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1b: systemctl enable --now fails after JTI copy -> rolled back, user door active AND enabled, copied JTI removed
+        fail_mode[0] = "enable-fails"
+        with self.assertRaises(self.a.Fail) as cm2:
+            self.a.split_door(**split_kw)
+        self.assertIn("rolled back", str(cm2.exception))
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertFalse((state_dir / "door-jti.json").exists())
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+        # Case 1d: rollback's first command (systemctl disable --now) times out -> _sudo_run returns 124 and unsplit_door still restarts old door
+        # Exercise real _sudo_run timeout handling via subprocess.run mock too.
+        real_sudo_run = self.a._sudo_run
+        def fake_subproc_run_for_timeout(cmd, **kw):
+            c = list(map(str, cmd))
+            if "systemctl" in c and "disable" in c and "--user" not in c:
+                raise subprocess.TimeoutExpired(c, 30)
+            if "systemctl" in c and "enable" in c and "--user" not in c:
+                return subprocess.CompletedProcess(c, 1, "", "enable failed (simulated)")
+            if "systemctl" in c and "--user" in c:
+                return subprocess.CompletedProcess(c, 0, "", "")
+            # Delegate remaining sudo commands (mkdir/chmod/install/rm/test/cat) to fake_sudo_run
+            sargs = c[2:] if len(c) >= 2 and c[1] == "-n" else c[1:]
+            return fake_sudo_run(sargs, check=False)
+
+        self.a._sudo_run = prev_sudo_run
+        try:
+            with mock.patch.object(self.a.subprocess, "run", side_effect=fake_subproc_run_for_timeout):
+                # 1d-i: split_door where enable fails AND rollback's disable hangs -> old door still restarted & rolled back
+                with self.assertRaises(self.a.Fail) as cm3:
+                    self.a.split_door(**split_kw)
+                self.assertIn("rolled back", str(cm3.exception))
+                self.assertEqual(svc["user"], {"active": True, "enabled": True})
+                self.assertFalse(unit_file.exists() or sudoers_file.exists())
+                self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+                # 1d-ii: unsplit_door directly where disable hangs -> still removes unit/sudoers and restarts old door
+                svc["user"] = {"active": False, "enabled": False}
+                unit_file.write_text("[Unit]\n")
+                sudoers_file.write_text("b4door ALL=(b4runner) NOPASSWD: /bin/true\n")
+                un_hang = self.a.unsplit_door(
+                    manage_services=True,
+                    root_dir=root_dir,
+                    runtime_dir=rt_dir,
+                    state_dir=state_dir,
+                    sudoers_path=sudoers_file,
+                    unit_path=unit_file,
+                    verify=True,
+                )
+                self.assertTrue(un_hang["ok"] and un_hang["doorHealthy"], un_hang)
+                self.assertEqual(svc["user"], {"active": True, "enabled": True})
+                self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        finally:
+            self.a._sudo_run = real_sudo_run
+
+        # Case 1e: rollback finishes cleanup but old door does NOT answer /health -> must NOT claim "rolled back"
+        fail_mode[0] = "install-fails"
+        prev_h = self.a._wait_door_health
+        self.a._wait_door_health = lambda *a, **k: (False, "connection refused")
+        try:
+            with self.assertRaises(self.a.Fail) as cm4:
+                self.a.split_door(**split_kw)
+        finally:
+            self.a._wait_door_health = prev_h
+        self.assertNotIn("rolled back", str(cm4.exception))
+        self.assertIn("NOT back", str(cm4.exception))
+        self.assertIn("door-split --undo", str(cm4.exception))
+        self.assertFalse(unit_file.exists() or sudoers_file.exists())
+
+        # Case 1f: new system door won't stop (stop hangs and system is-active stays 0) while /health answers ->
+        # unsplit_door must report doorHealthy=False and split_door must NOT claim "rolled back"!
+        def fake_subproc_run_stuck_new_door(cmd, **kw):
+            c = list(map(str, cmd))
+            if "systemctl" in c and "--user" not in c:
+                if "enable" in c:
+                    return subprocess.CompletedProcess(c, 1, "", "enable failed (simulated)")
+                if "stop" in c or "disable" in c:
+                    raise subprocess.TimeoutExpired(c, 30)
+                if "is-active" in c:
+                    return subprocess.CompletedProcess(c, 0, "", "")  # b4door is still active!
+            if "systemctl" in c and "--user" in c:
+                return subprocess.CompletedProcess(c, 0, "", "")
+            sargs = c[2:] if len(c) >= 2 and c[1] == "-n" else c[1:]
+            return fake_sudo_run(sargs, check=False)
+
+        self.a._sudo_run = prev_sudo_run
+        try:
+            with mock.patch.object(self.a.subprocess, "run", side_effect=fake_subproc_run_stuck_new_door):
+                with self.assertRaises(self.a.Fail) as cm5:
+                    self.a.split_door(**split_kw)
+                self.assertNotIn("rolled back", str(cm5.exception))
+                self.assertIn("NOT back", str(cm5.exception))
+                # Direct unsplit_door also reports doorHealthy=False when system unit stays active
+                un_stuck = self.a.unsplit_door(
+                    manage_services=True,
+                    root_dir=root_dir,
+                    runtime_dir=rt_dir,
+                    state_dir=state_dir,
+                    sudoers_path=sudoers_file,
+                    unit_path=unit_file,
+                    verify=True,
+                )
+                self.assertTrue(un_stuck["ok"])
+                self.assertFalse(un_stuck["doorHealthy"])
+        finally:
+            self.a._sudo_run = real_sudo_run
+
+        # Case 1c: hard kill right after stop (before daemon-reload) -> user door autostart STILL enabled!
+        # Simulate os._exit by intercepting before our except block runs: verify user door wasn't disabled yet.
+        disabled_before_daemon_reload = []
+        orig_fake_sc = fake_user_systemctl
+        def spy_sc(*sc_args):
+            if list(sc_args) == ["disable", "black4-door.service"]:
+                disabled_before_daemon_reload.append(True)
+            return orig_fake_sc(*sc_args)
+        self.a.systemctl = spy_sc
+        fail_mode[0] = None
+        health_calls.clear()
+        res = self.a.split_door(**split_kw)
+        self.assertTrue(res["ok"])
+        # At the moment _wait_door_health ran, the old user door was STILL enabled!
+        self.assertEqual(health_calls, [{"active": False, "enabled": True}])
+        # Only AFTER /health succeeded was the old user door disabled.
+        self.assertEqual(svc["user"], {"active": False, "enabled": False})
+        self.assertEqual(svc["system"], {"active": True, "enabled": True})
+        self.a.systemctl = fake_user_systemctl
+
+        # Case 2: door-split --status does not crash when /etc/sudoers.d raises PermissionError
+        real_stat = os.stat
+        def deny_sudoers_stat(p, *args, **kwargs):
+            if Path(p) == sudoers_file:
+                raise PermissionError("Permission denied: /etc/sudoers.d")
+            return real_stat(p, *args, **kwargs)
+        with mock.patch.object(os, "stat", deny_sudoers_stat):
+            st = self.a.door_split_status(root_dir=root_dir, unit_path=unit_file, sudoers_path=sudoers_file, state_dir=state_dir)
+        self.assertTrue(st["ok"] and st["split"] and st["sudoersPresent"] and st["stateDirPresent"], st)
+
+        # Case 3: move-root --undo straight from split state leaves user black4-door.service active AND enabled
+        old_root = self.home / "workforce-undo-split"
+        old_root.mkdir(parents=True)
+        journal = {
+            "status": "completed",
+            "oldRoot": str(old_root),
+            "newRoot": str(root_dir),
+            "newRuntime": str(rt_dir),
+            "unitDir": str(user_units),
+            "activeUnits": ["black4-door.service"],
+            "previousUnits": {"black4-door.service": "[Unit]\nDescription=door\n"},
+            "entries": [{"src": str(old_root / "machine.json"), "dst": str(root_dir / "machine.json")},
+                        {"src": str(old_root / "door.json"), "dst": str(root_dir / "door.json")},
+                        {"src": str(old_root / "run"), "dst": str(root_dir / "run")}],
+            "runningAgents": [],
+        }
+        jpath = root_dir / "run" / "move-root.json"
+        jpath.write_text(json.dumps(journal))
+        prev_door_unit, prev_door_sudoers, prev_door_state = self.a.DOOR_SYSTEM_UNIT, self.a.DOOR_SUDOERS, self.a.DOOR_STATE_DIR
+        self.a.DOOR_SYSTEM_UNIT, self.a.DOOR_SUDOERS, self.a.DOOR_STATE_DIR = unit_file, sudoers_file, state_dir
+        self.addCleanup(setattr, self.a, "DOOR_SYSTEM_UNIT", prev_door_unit)
+        self.addCleanup(setattr, self.a, "DOOR_SUDOERS", prev_door_sudoers)
+        self.addCleanup(setattr, self.a, "DOOR_STATE_DIR", prev_door_state)
+        undo_res = self.a.unmove_root(journal_path=str(jpath), manage_services=True)
+        self.assertTrue(undo_res["ok"], undo_res)
+        self.assertEqual(svc["system"], {"active": False, "enabled": False})
+        self.assertEqual(svc["user"], {"active": True, "enabled": True})
+        self.assertFalse((state_dir / "door-jti.json").exists())
+        self.assertTrue((old_root / "run" / "door-jti.json").is_file())
+        self.assertEqual(os.stat(old_root / "machine.json").st_mode & 0o777, 0o600)

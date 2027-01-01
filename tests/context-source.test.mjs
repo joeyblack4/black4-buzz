@@ -598,13 +598,17 @@ test("8h: SharePoint Way 1 signs in right in the panel, offers IT approval note,
   assert.doesNotMatch(initialText, /Link a folder|Linked SharePoint|Unlink|site approval/i);
   assert.equal(calls.some((c) => c.name === "connect_context_sharepoint" && c.args.read === "sites"), false);
 
-  // 2. Copy message for IT (#1790 wording with approvalUrl) and Open approval link
+  // 2. Copy message for IT (delegated scopes + Black 4 folder limit + approvalUrl) and Open approval link
   await screen.click("Copy message for IT");
   assert.equal(copied.length, 1);
   assert.match(copied[0], /Alpine Bakery/);
-  assert.match(copied[0], /read-only/i);
+  assert.match(copied[0], /Files\.Read\.All/);
+  assert.match(copied[0], /Sites\.Read\.All/);
+  assert.match(copied[0], /what the signed-in account can already read/i);
+  assert.match(copied[0], /limits agent reads to the specific SharePoint folders we connect/i);
   assert.match(copied[0], /Global Administrator or Cloud Application Administrator/);
   assert.ok(copied[0].includes(approvalUrl));
+  assert.doesNotMatch(initialText, /or an AADSTS error/i);
   await screen.click("Open approval link");
   assert.deepEqual(opened, [approvalUrl]);
 
@@ -686,8 +690,18 @@ test("8h: SharePoint disconnect, failing sign-in, cancel polling, and paste-addr
   assert.match(await screen.text(), /Browsing Invoices/);
   assert.equal(calls.some((c) => c.name === "connect_context_sharepoint" && c.args.read === "browse" && c.args.siteUrl === folderUrl), true);
 
-  // Disconnect calls disable_connection and returns to Sign in with Microsoft
-  await screen.click("Disconnect");
+  // Disconnect sign-in requires confirmation with Tools' impact warning before calling disable_connection
+  await screen.click("Disconnect sign-in");
+  const confirmText = await screen.text();
+  assert.match(confirmText, /Disconnect alex@alpine\.example\?/);
+  assert.match(confirmText, /Folders connected with this Microsoft sign-in stop working/);
+  assert.equal(calls.some((c) => c.name === "disable_connection"), false, "one press never disables without confirmation");
+  await screen.click("Keep it");
+  assert.doesNotMatch(await screen.text(), /Disconnect alex@alpine\.example\?/);
+  assert.equal(calls.some((c) => c.name === "disable_connection"), false);
+
+  await screen.click("Disconnect sign-in");
+  await screen.click("Confirm disconnect");
   const afterDisconnect = await screen.text();
   assert.match(afterDisconnect, /Disconnected Microsoft sign-in\./);
   assert.match(afterDisconnect, /Sign in with Microsoft/);
@@ -700,4 +714,123 @@ test("8h: SharePoint disconnect, failing sign-in, cancel polling, and paste-addr
   const countAfterCancel = finalizeCount;
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(finalizeCount, countAfterCancel);
+});
+
+test("8h: account switch clears previous browse state, drops late responses, and rejects unconfirmed sign-in or disconnect", async () => {
+  const oldSite = "https://alpine.sharepoint.com/sites/Old";
+  const newSite = "https://alpine.sharepoint.com/sites/New";
+  let currentAccount = "first@alpine.example";
+  let connectionsList = [{
+    id: "conn-sp-1",
+    catalogId: "catalog-microsoft-sharepoint",
+    connectorName: "microsoft-sharepoint",
+    connectedAccountLabel: "first@alpine.example",
+    status: "active",
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "ready",
+      disconnectEffects: {
+        stopsDependencies: ["Weekly SharePoint digest"],
+        retainsProviderGrant: true,
+        widensInheritedAccess: true,
+        wideningDetail: { parentLabel: "Business Microsoft app", parentAudience: "All admins" },
+        explanation: { reason: "Read-only SharePoint folders depend on this sign-in.", nextStep: "Sign in again to restore them." },
+      },
+    },
+  }];
+  let resolveLateBrowse;
+  let browseCalls = 0;
+  let nextAccountOnFinalize = "second@alpine.example";
+
+  const call = workspaceCall({ valid: () => true }, { current: business, staff: false, account: { name: "Pat" } }, async (name, args) => {
+    if (name === "get_business_connections") return { connections: connectionsList };
+    if (name === "disable_connection") return { ok: true };
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-sw", connectLink: "https://connect.nango.dev/sw", expiresAt: new Date(Date.now() + 600_000).toISOString() };
+    }
+    if (name === "finalize_connection") {
+      currentAccount = nextAccountOnFinalize;
+      return { connection: { id: "conn-sp-2", businessId: "alpine", status: "active" } };
+    }
+    if (name === "connect_context_sharepoint") {
+      const access = { ...(currentAccount ? { account: currentAccount, failing: false } : {}), app: false };
+      if (args.read === "links") return { step: "folder", read: { links: [], shares: [], teams: [], access } };
+      if (args.read === "sites") {
+        return {
+          step: "folder",
+          read: {
+            links: [],
+            sites: currentAccount === "first@alpine.example"
+              ? [{ name: "Old", url: oldSite }]
+              : [{ name: "New", url: newSite }],
+          },
+        };
+      }
+      if (args.read === "browse") {
+        browseCalls++;
+        if (browseCalls === 2) {
+          return new Promise((resolve) => { resolveLateBrowse = resolve; });
+        }
+        return {
+          step: "folder",
+          drive: { id: "lib-old", name: "Documents" },
+          read: { links: [], url: `${oldSite}/Documents`, parent: oldSite, items: [{ name: "Previous list", folder: true, url: `${oldSite}/Documents/Previous` }] },
+        };
+      }
+    }
+    return {};
+  });
+
+  const store = contextStore(call);
+  const screen = drawn(
+    (react) => contextSourceScreens(react, store, { pollMs: 10 }).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", initialSource: "sharepoint", permissions: admin, openExternal: () => {} },
+  );
+
+  // 1. Open Old site folder, then start a late browse on a subfolder and switch account before it resolves
+  assert.match(await screen.text(), /Signed in as first@alpine\.example/);
+  await screen.click("Open");
+  assert.match(await screen.text(), /Previous list/);
+
+  // Trigger tools disconnect guard warning and verify missing connection refuses to claim Disconnected
+  await screen.click("Disconnect sign-in");
+  const guardText = await screen.text();
+  assert.match(guardText, /Stops: Weekly SharePoint digest\./);
+  assert.match(guardText, /provider's own app permission stays active/);
+  assert.match(guardText, /Warning: disconnecting this may widen inherited access via Business Microsoft app/);
+  await screen.click("Keep it");
+
+  // Missing connection -> error, never "Disconnected Microsoft sign-in."
+  connectionsList = [];
+  await screen.click("Disconnect sign-in");
+  const missingConnText = await screen.text();
+  assert.match(missingConnText, /couldn't find an active Microsoft sign-in/i);
+  assert.doesNotMatch(missingConnText, /Disconnected Microsoft sign-in\./);
+
+  // Start late browse, then switch account -> old browse cleared & late response ignored
+  const lateClick = screen.click("Open");
+  await new Promise((r) => setTimeout(r, 5));
+  await screen.click("Switch account");
+  await screen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  resolveLateBrowse?.({
+    step: "folder",
+    drive: { id: "lib-old", name: "Documents" },
+    read: { links: [], url: `${oldSite}/Documents/Previous`, parent: `${oldSite}/Documents`, items: [{ name: "Stale folder", folder: true }] },
+  });
+  await lateClick.catch(() => {});
+  const switchedText = await screen.text();
+  assert.match(switchedText, /Signed in as second@alpine\.example/);
+  assert.match(switchedText, /New/);
+  assert.doesNotMatch(switchedText, /Previous list|Stale folder|Browsing Old/);
+
+  // 2. Switch account where refresh returns no account -> never announces Signed in
+  nextAccountOnFinalize = null;
+  await screen.click("Switch account");
+  await screen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  const unconfirmedText = await screen.text();
+  assert.match(unconfirmedText, /Could not confirm your Microsoft sign-in/);
+  assert.doesNotMatch(unconfirmedText, /Signed in as|Signed in to SharePoint/);
 });

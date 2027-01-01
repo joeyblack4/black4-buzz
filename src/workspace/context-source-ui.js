@@ -47,8 +47,9 @@ function sharePointItApprovalNote({ businessName = "our company", approvalUrl })
     "",
     `I'm connecting SharePoint to Black 4 for ${businessName}, and Microsoft says our company needs an admin to approve it first. This is a one-time approval for the whole company.`,
     "",
-    "What is being approved: Black 4 SharePoint (read-only).",
-    "What it allows: read-only access to the SharePoint folders we choose in Black 4. Files stay in SharePoint and nothing is changed.",
+    "What is being approved: Black 4 SharePoint (delegated read-only).",
+    "What Microsoft allows: read-only delegated permissions (Files.Read.All, Sites.Read.All, User.Read) covering what the signed-in account can already read. Files stay in SharePoint and nothing can be changed, moved, or deleted.",
+    "What Black 4 agents can read: Black 4 limits agent reads to the specific SharePoint folders we connect in Black 4, for the people or teams we allow on each folder.",
     "Who can approve: a Global Administrator or Cloud Application Administrator.",
     "How long it takes: about a minute.",
     "",
@@ -150,7 +151,10 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     const [spSignIn, setSpSignIn] = React.useState(null); // { externalConnectionId, link, until, checking, problem }
     const [spStarting, setSpStarting] = React.useState(false);
     const [spDisconnecting, setSpDisconnecting] = React.useState(false);
+    const [spDisconnectConfirm, setSpDisconnectConfirm] = React.useState(null); // { connectionId, accountLabel, guard }
+    const [spDisconnectLoading, setSpDisconnectLoading] = React.useState(false);
     const signInAttempt = React.useRef(0);
+    const browseSeq = React.useRef(0);
     const pollTimer = React.useRef(null);
 
     // Google Drive browse state (populated strictly from server responses)
@@ -182,25 +186,29 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     };
 
     const loadSpSites = async () => {
+      const seq = ++browseSeq.current;
       setLoading(true);
       setError("");
       try {
         const res = await store.connectSharePoint(businessId, { read: "sites" });
+        if (browseSeq.current !== seq) return;
         const sites = Array.isArray(res?.read?.sites) ? res.read.sites : [];
         setSpSites(sites);
         setSpSitesLoaded(true);
         if (res?.step === "grant" && res?.consentUrl) setSpGrantUrl(res.consentUrl);
       } catch (err) {
+        if (browseSeq.current !== seq) return;
         const code = err?.serverCode ?? err?.code;
         if (code === "sign_in_required") {
           setSpSites([]);
           setSpSitesLoaded(false);
+          setSpBrowse(null);
           setSpAccess((prev) => ({ ...(prev && typeof prev === "object" ? prev : {}), account: null, failing: false }));
           return;
         }
         setError(String(err?.message ?? err ?? "Could not list SharePoint sites."));
       } finally {
-        setLoading(false);
+        if (browseSeq.current === seq) setLoading(false);
       }
     };
 
@@ -236,6 +244,7 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     React.useEffect(() => {
       let alive = true;
       stopSignIn();
+      browseSeq.current++;
       setSaved(null);
       setSpRead(null);
       setSpAccess(undefined);
@@ -245,6 +254,8 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       setSpBrowse(null);
       setSpGrantUrl(null);
       setSpPasteUrl("");
+      setSpDisconnectConfirm(null);
+      setSpDisconnectLoading(false);
       setDriveStatus(null);
       setDriveShared([]);
       setDriveSharedError("");
@@ -328,14 +339,26 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
         if (signInAttempt.current !== attemptId) return;
         clearPoll();
         setSpSignIn(null);
+        // Clear any previous account's browse/sites view and invalidate in-flight reads before loading the new account.
+        browseSeq.current++;
+        setSpBrowse(null);
+        setSpSites([]);
+        setSpSitesLoaded(false);
+        setSpGrantUrl(null);
+        setSpPasteUrl("");
+        setSpDisconnectConfirm(null);
         const refreshed = await loadSpLinks();
         if (signInAttempt.current !== attemptId) return;
         const access = refreshed?.read?.access ?? null;
-        if (!access || (Boolean(access.account) && !access.failing)) {
-          await loadSpSites();
+        if (!access?.account || access.failing) {
+          setError(access?.failing
+            ? "That Microsoft sign-in isn't working yet. Check IT approval or sign in again."
+            : "Could not confirm your Microsoft sign-in. Refresh and try again.");
+          return;
         }
+        await loadSpSites();
         if (signInAttempt.current !== attemptId) return;
-        setNotice("Signed in to SharePoint. Choose a folder to connect.");
+        setNotice(`Signed in as ${access.account}. Choose a folder to connect.`);
       } catch (err) {
         if (signInAttempt.current !== attemptId) return;
         const code = err?.serverCode ?? err?.code;
@@ -354,9 +377,10 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     };
 
     const startSharePointSignIn = async () => {
-      if (spStarting || spDisconnecting || typeof store.startSharePointSignIn !== "function") return;
+      if (spStarting || spDisconnecting || spDisconnectLoading || typeof store.startSharePointSignIn !== "function") return;
       const attemptId = ++signInAttempt.current;
       clearPoll();
+      setSpDisconnectConfirm(null);
       setSpStarting(true);
       setSpSignIn(null);
       setError("");
@@ -378,18 +402,56 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       }
     };
 
-    const disconnectSharePointAccount = async () => {
-      if (spDisconnecting || spStarting || typeof store.disconnectSharePointSignIn !== "function") return;
+    const askDisconnectSharePointAccount = async () => {
+      if (spDisconnecting || spDisconnectLoading || spStarting || typeof store.disconnectSharePointSignIn !== "function") return;
+      setSpDisconnectLoading(true);
+      setError("");
+      setNotice("");
+      try {
+        const connection = typeof store.getSharePointSignInConnection === "function"
+          ? await store.getSharePointSignInConnection(businessId)
+          : null;
+        if (!connection?.id) {
+          await loadSpLinks().catch(() => {});
+          setError("Black 4 couldn't find an active Microsoft sign-in to disconnect. Refresh and try again.");
+          return;
+        }
+        const guard = typeof connectionDisconnectGuard === "function"
+          ? connectionDisconnectGuard(connection.connectionView)
+          : null;
+        setSpDisconnectConfirm({
+          connectionId: connection.id,
+          accountLabel: connection.connectedAccountLabel || spAccess?.account || "Microsoft",
+          guard,
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not check the Microsoft sign-in before disconnecting."));
+      } finally {
+        setSpDisconnectLoading(false);
+      }
+    };
+
+    const confirmDisconnectSharePointAccount = async () => {
+      if (!spDisconnectConfirm?.connectionId || spDisconnecting || spStarting || typeof store.disconnectSharePointSignIn !== "function") return;
+      const targetConnectionId = spDisconnectConfirm.connectionId;
       stopSignIn();
+      browseSeq.current++;
       setSpDisconnecting(true);
       setError("");
       setNotice("");
       try {
-        await store.disconnectSharePointSignIn(businessId);
+        await store.disconnectSharePointSignIn(businessId, targetConnectionId);
+        setSpDisconnectConfirm(null);
         setSpSites([]);
         setSpSitesLoaded(false);
         setSpBrowse(null);
-        await loadSpLinks();
+        setSpGrantUrl(null);
+        setSpPasteUrl("");
+        const refreshed = await loadSpLinks();
+        if (refreshed?.read?.access?.account) {
+          setError("Could not confirm Microsoft sign-in was disconnected. Refresh and try again.");
+          return;
+        }
         setNotice("Disconnected Microsoft sign-in.");
       } catch (err) {
         setError(String(err?.message ?? err ?? "Could not disconnect Microsoft sign-in."));
@@ -401,11 +463,13 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
     const browseSharePoint = async (siteUrl) => {
       const target = String(siteUrl ?? "").trim();
       if (!target) return;
+      const seq = ++browseSeq.current;
       setError("");
       setNotice("");
       setLoading(true);
       try {
         const res = await store.connectSharePoint(businessId, { read: "browse", siteUrl: target });
+        if (browseSeq.current !== seq) return;
         if (res?.step === "grant") {
           setSpGrantUrl(res?.consentUrl ?? null);
           setError(res?.next || "Microsoft has not granted access to this site yet.");
@@ -418,9 +482,10 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
           items: Array.isArray(res?.read?.items) ? res.read.items : [],
         });
       } catch (err) {
+        if (browseSeq.current !== seq) return;
         setError(String(err?.message ?? err ?? "Could not open SharePoint folder."));
       } finally {
-        setLoading(false);
+        if (browseSeq.current === seq) setLoading(false);
       }
     };
 
@@ -607,12 +672,26 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
           tone: "attention",
           eyebrow: "One-time IT approval",
           title: "If Microsoft asks for IT approval",
-          detail: "Stuck on “Need admin approval”, “Approval required”, or an AADSTS error? That's your company's one-time IT approval step, not a problem with Black 4. Send IT this note; once they approve, sign in again.",
+          detail: "If Microsoft shows “Need admin approval” or “Approval required” (for example AADSTS90097), your company requires a one-time IT admin approval before signing in. Send IT this note; once they approve, sign in again.",
           action: h(ui.Actions, null,
             h(CopyAction, { text: spItNote, label: "Copy message for IT", onCopy, variant: "prominent" }),
             openExternal ? small("Open approval link", () => openExternal(spApprovalUrl)) : null,
             h(CopyAction, { text: spApprovalUrl, label: "Copy approval link", onCopy })),
         })
+      : null;
+
+    const spDisconnectConfirmCard = spDisconnectConfirm
+      ? h(ui.Notice, { title: `Disconnect ${spDisconnectConfirm.accountLabel}?` },
+          h(ui.Stack, { gap: 2 },
+            ui.Line("Folders connected with this Microsoft sign-in stop working until someone signs in again. Nothing in SharePoint is deleted."),
+            ...(spDisconnectConfirm.guard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },
+              spDisconnectConfirm.guard.widensInheritedAccess && warning.startsWith("Warning:") ? ui.ErrorLine(warning) : ui.Caption(warning))),
+            spDisconnectConfirm.guard?.explanation
+              ? ui.Caption([spDisconnectConfirm.guard.explanation.reason, spDisconnectConfirm.guard.explanation.nextStep ? `Next: ${spDisconnectConfirm.guard.explanation.nextStep}` : null].filter(Boolean).join(" "))
+              : null,
+            h(ui.Actions, null,
+              small("Confirm disconnect", () => void confirmDisconnectSharePointAccount(), { variant: "destructive", loading: spDisconnecting, disabled: spDisconnecting }),
+              small("Keep it", () => setSpDisconnectConfirm(null), { disabled: spDisconnecting }))))
       : null;
 
     const spSignInWaiting = spSignIn
@@ -635,15 +714,16 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
       const spVia = spSignedIn ? "signin" : undefined;
       return h(ui.Stack, { gap: 3 },
         h(ui.Actions, null,
-          small("All sources", () => { stopSignIn(); setPicker(null); setError(""); setNotice(""); }),
+          small("All sources", () => { stopSignIn(); browseSeq.current++; setSpDisconnectConfirm(null); setPicker(null); setError(""); setNotice(""); }),
           spBrowse?.parent ? small("Up one level", () => void browseSharePoint(spBrowse.parent), { disabled: loading })
-            : spBrowse ? small("All sites", () => { setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
+            : spBrowse ? small("All sites", () => { browseSeq.current++; setSpBrowse(null); setError(""); }, { disabled: loading }) : null,
           spBrowse?.url && inLibrary && !linkedSet.has(normalizeLinkUrl(spBrowse.url))
             ? small("Connect this folder", () => void connectSharePointFolder(spBrowse.url, { via: spVia }), { variant: "prominent", loading: busyUrl === spBrowse.url, disabled: Boolean(busyUrl) })
             : null),
         notice ? h(ui.Notice, { title: notice }) : null,
         error ? ui.ErrorLine(error) : null,
         spSignInWaiting,
+        spDisconnectConfirmCard,
         spNeedsSignIn
           ? h(ui.Stack, { gap: 3 },
               !spSignIn
@@ -657,11 +737,11 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
                         ? small(spAccess?.failing ? "Sign in again" : "Sign in", () => void startSharePointSignIn(), {
                             variant: "prominent",
                             loading: spStarting,
-                            disabled: spStarting || spDisconnecting,
+                            disabled: spStarting || spDisconnecting || spDisconnectLoading,
                           })
                         : openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "prominent" }) : null,
                       spAccess?.account && typeof store.disconnectSharePointSignIn === "function"
-                        ? small("Disconnect", () => void disconnectSharePointAccount(), { variant: "ghost", loading: spDisconnecting, disabled: spStarting || spDisconnecting })
+                        ? small("Disconnect sign-in", () => void askDisconnectSharePointAccount(), { variant: "ghost", loading: spDisconnectLoading, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spDisconnectConfirm) })
                         : null),
                   }))
                 : null,
@@ -672,8 +752,8 @@ function contextSourceScreens(React, store, { pollMs = 4000, providerDownMs = 10
               title: `Signed in as ${spAccess.account}`,
               description: "Read only. Agents only read the folders you connect.",
               trailing: h(ui.Stack, { gap: 2 },
-                canSignInHere ? small("Switch account", () => void startSharePointSignIn(), { loading: spStarting, disabled: spStarting || spDisconnecting || Boolean(spSignIn) }) : null,
-                typeof store.disconnectSharePointSignIn === "function" ? small("Disconnect", () => void disconnectSharePointAccount(), { variant: "ghost", loading: spDisconnecting, disabled: spStarting || spDisconnecting }) : null),
+                canSignInHere ? small("Switch account", () => void startSharePointSignIn(), { loading: spStarting, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spSignIn) }) : null,
+                typeof store.disconnectSharePointSignIn === "function" ? small("Disconnect sign-in", () => void askDisconnectSharePointAccount(), { variant: "ghost", loading: spDisconnectLoading, disabled: spStarting || spDisconnecting || spDisconnectLoading || Boolean(spDisconnectConfirm) }) : null),
             }))
           : null,
         spSignIn && !spNeedsSignIn ? spItApprovalCard : null,

@@ -347,17 +347,27 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     return data;
   }
 
-  /** Disconnect the business's SharePoint Microsoft sign-in (`catalog-microsoft-sharepoint`). */
-  async function disconnectSharePointSignIn(businessId) {
+  /** Find the business's active/warning SharePoint Microsoft sign-in connection (`catalog-microsoft-sharepoint`). */
+  async function getSharePointSignInConnection(businessId) {
     if (!businessId) return null;
     const list = await invoke("get_business_connections", { businessId });
     const connections = Array.isArray(list?.connections) ? list.connections : [];
-    const match = connections.find((c) =>
+    return connections.find((c) =>
       (c?.catalogId === "catalog-microsoft-sharepoint" || c?.connectorName === "microsoft-sharepoint")
       && !c?.disablement
-      && ["active", "warning"].includes(c?.status));
-    if (!match?.id) return null;
-    return invoke("disable_connection", { businessId, connectionId: match.id });
+      && ["active", "warning"].includes(c?.status)) ?? null;
+  }
+
+  /** Disconnect the business's SharePoint Microsoft sign-in (`catalog-microsoft-sharepoint`). */
+  async function disconnectSharePointSignIn(businessId, connectionId = null) {
+    if (!businessId) return null;
+    const targetId = typeof connectionId === "string" && connectionId.trim()
+      ? connectionId.trim()
+      : (await getSharePointSignInConnection(businessId))?.id ?? null;
+    if (!targetId) {
+      throw new Error("Black 4 couldn't find an active Microsoft sign-in to disconnect. Refresh and try again.");
+    }
+    return invoke("disable_connection", { businessId, connectionId: targetId });
   }
 
   /** Browse and link permitted Google Drive folders shared with this business. */
@@ -600,6 +610,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
     connectSharePoint,
     startSharePointSignIn,
     finalizeSharePointSignIn,
+    getSharePointSignInConnection,
     disconnectSharePointSignIn,
     connectGoogleDrive,
     searchAssets,

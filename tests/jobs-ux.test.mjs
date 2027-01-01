@@ -526,3 +526,69 @@ test("Back restores the filtered panel and selection across a remount, only for 
   assert.equal(buttons(list).find(row => words(row).startsWith("Job 1")).props["aria-current"], "true");
   assert.equal(field(screen(jobs).draw(), "Search jobs").props.value, "");
 });
+
+for (const compact of [true, false]) {
+  const place = compact ? "beside chat" : "full page";
+  test(`${place}: counts running jobs missing an agent across everyone and Show switches to them`, () => {
+    const mine = job("mine-1", "recurring", {
+      name: "My weekly ads check",
+      mine: true,
+      assigneeUserId: "me",
+      assigneeName: "Pat",
+      agent: { id: "a".repeat(64), name: "Storefront Ops" },
+    });
+    const colleagueMissing = job("col-1", "recurring", {
+      name: "Colleague inventory watch",
+      mine: false,
+      assigneeUserId: "sam",
+      assigneeName: "Sam Lee",
+      agent: { needs: "Needs an agent" },
+    });
+    const colleagueProjectMissing = job("col-2", "project", {
+      name: "Colleague seasonal audit",
+      mine: false,
+      assigneeUserId: "sam",
+      assigneeName: "Sam Lee",
+      agent: { needs: "Needs an agent" },
+    });
+    const doneMissing = job("done-1", "project", {
+      name: "Old finished work",
+      mine: false,
+      status: "done",
+      health: "done",
+      agent: { needs: "Needs an agent" },
+    });
+
+    // Opens on My jobs: colleague's jobs are hidden, yet the top line counts both running jobs needing an agent.
+    const view = screen([mine, colleagueMissing, colleagueProjectMissing, doneMissing], {
+      compact,
+      businessId: `biz-missing-agent-${compact}`,
+      params: { type: "recurring" },
+    });
+    const before = words(view.draw());
+    assert.match(before, /My weekly ads check/);
+    assert.doesNotMatch(before, /Colleague inventory watch/);
+    assert.match(before, /2 jobs need an agent Show/);
+
+    // Show switches to Everyone's, All types, and Needs an agent, listing both missing-agent jobs and hiding the line.
+    press(view.draw(), "Show");
+    const after = words(view.draw());
+    assert.match(after, /Colleague inventory watch/);
+    assert.match(after, /Colleague seasonal audit/);
+    assert.doesNotMatch(after, /My weekly ads check/);
+    assert.doesNotMatch(after, /Old finished work/);
+    assert.doesNotMatch(after, /2 jobs need an agent/);
+    assert.equal(field(view.draw(), "Job status").props.value, "needs_agent");
+
+    // Returning to All statuses brings the line back; choosing Needs an agent in Job status filters again.
+    changeField(view, "Job status", "all");
+    assert.match(words(view.draw()), /2 jobs need an agent Show/);
+    changeField(view, "Job status", "needs_agent");
+    assert.doesNotMatch(words(view.draw()), /2 jobs need an agent/);
+    assert.match(words(view.draw()), /Colleague inventory watch/);
+
+    // Singular grammar when exactly one job needs an agent.
+    const single = screen([mine, colleagueMissing], { compact, businessId: `biz-missing-agent-one-${compact}` });
+    assert.match(words(single.draw()), /1 job needs an agent Show/);
+  });
+}

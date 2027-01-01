@@ -25756,9 +25756,25 @@ function jobsScreens(React, store, helpers = {}) {
     const showOwners = !onlyMine && people.size > 1;
     const chosenOwner = showOwners && people.has(owner) ? owner : "";
     const matchesWhose = job => onlyMine ? job.mine === true : !chosenOwner || ownerKey(job) === chosenOwner;
-    const matchesStatus = job => !status || (status === "attention" ? workNeedsAttention(job)
+    const matchesStatus = job => !status || (status === "needs_agent" ? workMissingAgent(job)
+      : status === "attention" ? workNeedsAttention(job)
       : status === "open" ? !["paused", "done"].includes(job.status) : job.status === status);
     const counts = jobsFilterCounts(goalJobs);
+    const missingAgentCount = goalJobs.filter(workMissingAgent).length;
+    const showNeedsAgent = () => {
+      searchJobs("");
+      listPlace.status = "needs_agent";
+      setStatus("needs_agent");
+      selectFilter({ whose: "all", type: "all" });
+    };
+    const missingAgentLine = missingAgentCount > 0 && status !== "needs_agent"
+      ? h(ui.Group, null,
+          h(ui.Row, {
+            icon: h(ui.Glyph, { name: "alert" }),
+            title: missingAgentCount === 1 ? "1 job needs an agent" : `${missingAgentCount} jobs need an agent`,
+            trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: showNeedsAgent }, "Show"),
+          }))
+      : null;
     // Counts what the tiles count: paused and finished jobs are folded away below.
     const running = goalJobs.filter((job) => workNeedsAttention(job) || !["paused", "done"].includes(job.status)), ofType = (jobs, type) => jobs.filter((job) => type === "all" || (type === "projects") === workIsProject(job));
     const mineCount = running.filter((job) => job.mine === true).length;
@@ -25789,9 +25805,10 @@ function jobsScreens(React, store, helpers = {}) {
       options: [{ id: "all", label: "All owners" }, ...Array.from(people, ([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label))],
       onChange: value => { clearReturn(); listPlace.owner = value === "all" ? "" : value; setOwner(listPlace.owner); },
     }) : null;
-    const states = counts.all > 4 || status ? h(ui.Native, {
+    const states = counts.all > 4 || status || missingAgentCount > 0 ? h(ui.Native, {
       label: "Job status", value: status || "all",
-      options: [{ id: "all", label: "All statuses" }, { id: "attention", label: "Needs attention" },
+      options: [{ id: "all", label: "All statuses" }, { id: "needs_agent", label: "Needs an agent" },
+        { id: "attention", label: "Needs attention" },
         { id: "open", label: "Open" }, { id: "paused", label: "Paused" }, { id: "done", label: "Finished" }],
       onChange: value => { clearReturn(); listPlace.status = value === "all" ? "" : value; setStatus(listPlace.status); },
     }) : null;
@@ -25921,7 +25938,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       const body = h(ui.PanelBody, { place: listPlace, snug: true },
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
-        goalFilterBanner, reviewWarning,
+        goalFilterBanner, missingAgentLine, reviewWarning,
         counts.all > 0
           ? h(ui.Stack, { gap: 4 }, summary, h(ui.Stack, { gap: 2 },
               counts.all > 4 || search ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs or people", value: search, onChange: searchJobs }) : null,
@@ -25964,6 +25981,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     const listHeader = h(ui.Stack, { gap: 2 },
       goalFilterBanner,
+      missingAgentLine,
       linkDraft?.url
         ? h(ui.Notice, { title: "Pick a job for this conversation" },
             ui.Line(linkDraft.title || linkDraft.url),

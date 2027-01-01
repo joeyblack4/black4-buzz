@@ -528,7 +528,7 @@ test("agentBuilderScreens with a source getter keeps stable component types acro
     state: "declined",
   })).join(" ");
   assert.ok(text.includes("Dana Whitlock"), "reads updated people from live source getter");
-  assert.ok(text.includes("Hidden for now. It stays in Team Agents until you accept."), "Not now wording is honest");
+  assert.ok(text.includes("Hidden for now. It stays in Agents until you accept."), "Not now wording is honest");
 });
 
 test("bindingShouldUpdate keeps Accept on equal revision, allows personalAccess updates, and takes strictly higher revisions", () => {

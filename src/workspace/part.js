@@ -6,8 +6,7 @@ const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["data", "Data", "database"],
-  ["company", "Admin", "settings"], ["you", "My Account", "user"],
-  ["tools", "Tools", "key"],
+  ["admin", "Admin", "settings"], ["you", "My Account", "user"],
 ];
 /** Sidebar sections in display order. Tools lives inside Admin › Tools. */
 const SIDEBAR_DAILY_IDS = new Set(["work", "context", "home", "jobs", "reviews", "reports", "data"]);
@@ -15,7 +14,7 @@ const SIDEBAR_DAILY_IDS = new Set(["work", "context", "home", "jobs", "reviews",
 export function workspaceAdminVisible(account, businessId) {
   if (!account || !businessId) return false;
   const has = (permission) => workspaceCan(account, businessId, permission);
-  return (workspaceCanSee(account, businessId, "company") || workspaceCanSee(account, businessId, "tools"))
+  return workspaceCanSee(account, businessId, "admin")
     && (has("users:manage") || has("business:manage") || has("connections:manage"));
 }
 /** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
@@ -68,6 +67,12 @@ export function workspaceChatTarget(value) {
     return !url.search && validBiz(business) && (!rest || valid(rest))
       ? { tab: "context", business, section: "brand" } : null;
   }
+  const photos = /^\/businesses\/([^/]+)\/context\/photos$/.exec(path);
+  if (photos) {
+    let business;
+    try { business = decodeURIComponent(photos[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "context", business, section: "photos" } : null;
+  }
   const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
     let business;
@@ -81,7 +86,7 @@ export function workspaceChatTarget(value) {
   if (settings) {
     let business;
     try { business = decodeURIComponent(settings[1]); } catch { return null; }
-    return !url.search && validBiz(business) ? { tab: "company", business, section: "details" } : null;
+    return !url.search && validBiz(business) ? { tab: "admin", business, section: "details" } : null;
   }
   const bareBusiness = /^\/businesses\/([^/]+)$/.exec(path);
   if (bareBusiness && !url.search) {
@@ -94,10 +99,10 @@ export function workspaceChatTarget(value) {
     if (!bizKey) return null;
     const business = url.searchParams.get(bizKey);
     if (!validBiz(business)) return null;
-    if (keys === bizKey) return { tab: "tools", business };
+    if (keys === bizKey) return { tab: "admin", business, section: "tools" };
     const tool = url.searchParams.get("connection");
     const expected = [bizKey, "connection"].sort().join(",");
-    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+    return keys === expected && valid(tool) ? { tab: "admin", business, section: "tools", tool } : null;
   }
   if (path === "/data" || path === "/data/sources") {
     const business = singleBizQuery();
@@ -305,9 +310,11 @@ function requireMoneyMapAccess(account, businessId, name) {
   }
 }
 
-/** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
+/** Where Team Agents' Business tools button goes: Admin › Tools for Admins, or the web page otherwise. */
 export function openBusinessTools(account, businessId, { openPage, openWeb }) {
-  return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
+  return workspaceAdminVisible(account, businessId)
+    ? openPage({ tab: "admin", section: "tools", business: businessId })
+    : openWeb(toolsWebUrl(businessId));
 }
 
 /** These screens opened in a browser tab, without Buzz (browser/README.md): Black 4's own address stands where a community's would. */
@@ -927,7 +934,7 @@ export function installWorkspace(ctx, options) {
     const daily = choices.filter(row => SIDEBAR_DAILY_IDS.has(row.id));
     const setup = [
       ...(showRoster ? [{ id: "agents", label: "Agents", glyph: "robot" }] : []),
-      ...choices.filter(row => row.id === "company" || row.id === "you"),
+      ...choices.filter(row => row.id === "admin" || row.id === "you"),
     ];
     return h(React.Fragment, null,
       ...daily.map(renderItem),
@@ -995,11 +1002,10 @@ export function installWorkspace(ctx, options) {
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
-      company: toolsAttention || undefined,
+      admin: toolsAttention || undefined,
       data: dataAttention || undefined };
     const choices = WORKSPACE_ROWS.filter(([id]) => {
-      if (id === "tools") return false;
-      if (id === "company") return workspaceAdminVisible(s.account, businessId);
+      if (id === "admin") return workspaceAdminVisible(s.account, businessId);
       return workspaceCanSee(s.account, businessId, id);
     }).map(([id, label, glyph]) => {
       const count = id === "reviews" ? waiting : counts[id];
@@ -1061,8 +1067,7 @@ export function installWorkspace(ctx, options) {
       if (!union) return [];
       const anyAdmin = Object.keys(s.account.screens ?? {}).some((id) => workspaceAdminVisible(s.account, id));
       return WORKSPACE_ROWS.filter(([id]) => {
-        if (id === "tools") return false;
-        if (id === "company") return anyAdmin;
+        if (id === "admin") return anyAdmin;
         return union.has(id);
       });
     };
@@ -1115,13 +1120,18 @@ export function installWorkspace(ctx, options) {
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
-    const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
+    const canOpen = (tab) => (tab === "admin" || tab === "company" || tab === "tools" || tab === "team")
+      ? workspaceAdminVisible(s.account, businessId)
+      : workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
-      if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      const raw = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
+      const targetTab = (tab === "company" || tab === "admin") && raw.section === "brand" ? "context"
+        : (tab === "company" || tab === "tools" || tab === "team") ? "admin" : tab;
+      const clean = (tab === "tools" || tab === "team") ? { ...raw, section: "tools" } : raw;
+      if (!scope.valid(s) || !canOpen(targetTab) || (opts.businessId && opts.businessId !== businessId)) return;
       // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
-      if (tab === "context" && editing(s)) return;
-      const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
-      const dest = target(tab, { ...clean, business: businessId });
+      if (targetTab === "context" && editing(s)) return;
+      const dest = target(targetTab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
@@ -1188,7 +1198,7 @@ export function installWorkspace(ctx, options) {
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPerms.people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
+        admin: companyTabScreens(React, company, { manage: toolsPerms.people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPerms.manage ? { tools: { ToolsView: toolsView, head: () => null, dismiss: tools.dismiss, load: () => undefined } } : {}),
           ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand, accessStore: toolsPerms.manage ? companyAccess : null, TimezoneView: accessPart?.TimezoneView ?? null, canTimezone: toolsPerms.manage && Boolean(accessPart) }) } : {}),
           ...(toolsPerms.people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}),
@@ -1245,7 +1255,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Screens that draw their own PanelHeader/Tabs bar live directly inside PanelFrame.
-      return ["work", "context", "home", "jobs", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+      return ["work", "context", "home", "jobs", "data", "admin", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
@@ -1353,13 +1363,15 @@ export function installWorkspace(ctx, options) {
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
-    const normalized = asked.tab === "company" && asked.section === "brand"
+    const params = (asked.tab === "company" || asked.tab === "admin") && asked.section === "brand"
       ? { ...asked, tab: "context", section: "brand" }
-      : asked.tab === "team" ? { ...asked, tab: "tools" }
-      : asked.tab === "roadmap" ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) } : asked;
-    const params = normalized.tab === "tools" && s.current && workspaceAdminVisible(s.account, s.current.businessId) && toolsPermissions(s.account, s.current.businessId).manage
-      ? { ...normalized, tab: "company", section: "tools" }
-      : normalized;
+      : asked.tab === "company"
+        ? { ...asked, tab: "admin" }
+        : asked.tab === "tools" || asked.tab === "team"
+          ? { ...asked, tab: "admin", section: "tools" }
+          : asked.tab === "roadmap"
+            ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) }
+            : asked;
     const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
@@ -1387,7 +1399,10 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      const choiceAllowed = choice && (params.tab === "admin"
+        ? workspaceAdminVisible(s.account, choice.businessId)
+        : workspaceCanSee(s.account, choice.businessId, params.tab));
+      return choiceAllowed
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
@@ -1396,12 +1411,12 @@ export function installWorkspace(ctx, options) {
       // Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
       const allowedHere = pageFor(params.tab)
         ? workspaceCanSee(s.account, s.current.businessId)
-        : params.tab === "company"
+        : params.tab === "admin"
           ? workspaceAdminVisible(s.account, s.current.businessId)
           : workspaceCanSee(s.account, s.current.businessId, params.tab);
       if (!allowedHere) {
         // An old tab or link can still ask for a screen that isn't listed for them (Admin and Data are for a company's Admins).
-        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+        const knownView = params.tab !== "money-map" && (WORKSPACE_ROWS.some(([id]) => id === params.tab) || ["company", "tools", "team"].includes(params.tab));
         const theirs = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, theirs
           ? { title: "This screen is for your company's Admins", description: "Ask one of them for what you need from here.", frame: "none" }
@@ -1459,7 +1474,7 @@ export function installWorkspace(ctx, options) {
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
   // "money-map" is gone, so its old links still open and say so.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "company", "tools", "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"
@@ -1504,12 +1519,12 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Admin", you: "My Account" };
+    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Admin", admin: "Admin", you: "My Account" };
     const linkLabel = ref => !ref ? "Black 4"
       : ref.tab === "context" ? (ref.section === "brand" ? "Brand" : ref.section === "photos" ? "Photos" : "Context")
       : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
       : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
-      : ref.tab === "company" ? (ref.section === "brand" ? "Brand" : ref.section === "tools" ? "Tools" : "Admin")
+      : ref.tab === "admin" || ref.tab === "company" ? (ref.section === "brand" ? "Brand" : ref.section === "tools" ? "Tools" : "Admin")
       : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };

@@ -18,7 +18,7 @@ const {
 const site = "https://app.black4.ai";
 const meadow = { businessId: "meadow", name: "Meadow", status: "active", buzzCommunity: { communityId: "wss://meadow.example.test" } };
 const larkfield = { businessId: "larkfield", name: "Larkfield", status: "active", buzzCommunity: { communityId: "wss://larkfield.example.test" } };
-const ALL_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "you"];
+const ALL_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "admin", "team", "you"];
 const FULL_CAN = ["business:view", "business:manage", "context:edit", "connections:view", "connections:manage", "data:view", "work:request", "reviews:view", "reviews:approve", "reviews:publish", "users:manage", "agents:build"];
 const screensFor = (businesses, views = ALL_VIEWS, can = FULL_CAN) =>
   Object.fromEntries(businesses.map((b) => [b.businessId, { views, can }]));
@@ -169,7 +169,7 @@ test("8b: all 36 legacy bookmarks route in Buzz (every one except /w/meadow) in 
       ["/businesses/meadow/roadmap", { tab: "jobs", business: "meadow", view: "list" }],
       ["/businesses/meadow/roadmap?item=card-42", { tab: "jobs", business: "meadow", view: "list" }],
       ["/buzz-workspace?tab=roadmap&business=meadow", { tab: "jobs", business: "meadow", view: "list" }],
-      ["/buzz-workspace?tab=team&business=meadow", { tab: "company", business: "meadow", section: "tools" }],
+      ["/buzz-workspace?tab=team&business=meadow", { tab: "admin", business: "meadow", section: "tools" }],
       ["/buzz-workspace?tab=jobs&business=meadow&job=sw_42", { tab: "jobs", business: "meadow", job: "sw_42" }],
       // 17 legacy bookmarks
       ["/standing-work?businessId=meadow", { tab: "jobs", business: "meadow", view: "list" }],
@@ -181,12 +181,12 @@ test("8b: all 36 legacy bookmarks route in Buzz (every one except /w/meadow) in 
       ["/businesses/meadow/context/", { tab: "context", business: "meadow" }],
       ["/businesses/meadow/brain?doc=ctx_42", { tab: "context", business: "meadow", doc: "ctx_42" }],
       ["/context?business=meadow&doc=ctx_42", { tab: "context", business: "meadow", doc: "ctx_42" }],
-      ["/integrations?businessId=meadow", { tab: "company", business: "meadow", section: "tools" }],
-      ["/integrations?businessId=meadow&connection=conn_42", { tab: "company", business: "meadow", section: "tools", tool: "conn_42" }],
+      ["/integrations?businessId=meadow", { tab: "admin", business: "meadow", section: "tools" }],
+      ["/integrations?businessId=meadow&connection=conn_42", { tab: "admin", business: "meadow", section: "tools", tool: "conn_42" }],
       ["/data?businessId=meadow", { tab: "data", business: "meadow" }],
       ["/data/sources?businessId=meadow", { tab: "data", business: "meadow" }],
       ["/data/datasets/reporting/sales?businessId=meadow", { tab: "data", business: "meadow", section: "explorer", layer: "reporting", table: "sales" }],
-      ["/businesses/meadow/settings", { tab: "company", business: "meadow", section: "details" }],
+      ["/businesses/meadow/settings", { tab: "admin", business: "meadow", section: "details" }],
       ["/agent-activity?businessId=meadow", { tab: "jobs", business: "meadow", view: "activity" }],
       ["/businesses/meadow", { tab: "work", business: "meadow" }],
       // 2 Brand Kit bookmarks (Context > Brand)

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceChatTarget, openBusinessTools, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
-const STAFF_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "team", "you"];
+const STAFF_VIEWS = ["work", "context", "home", "jobs", "reviews", "reports", "tools", "data", "company", "admin", "team", "you"];
 const CUSTOMER_VIEWS = ["context", "home", "jobs", "reviews", "reports", "you"];
 const FULL_CAN = ["business:view", "business:manage", "context:edit", "connections:view", "connections:manage", "data:view", "work:request", "reviews:view", "reviews:approve", "reviews:publish", "users:manage", "agents:build"];
 const screensFor = (ids, views, can = FULL_CAN) => Object.fromEntries(ids.map(id => [id, { views, can }]));
@@ -206,7 +206,7 @@ test("Flat sidebar shows all role-appropriate destinations with no All Features 
   const fullAdmin = {
     kind: "customer",
     businesses: [{ ...a, admin: true }],
-    screens: screensFor([a.businessId], ["context", "home", "jobs", "reviews", "reports", "data", "tools", "company", "you"], FULL_CAN),
+    screens: screensFor([a.businessId], ["context", "home", "jobs", "reviews", "reports", "data", "tools", "company", "admin", "you"], FULL_CAN),
   };
   sim.switchTo(a, fullAdmin);
   await tick();
@@ -799,14 +799,14 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   };
   const old = { tab: "team", business: a.businessId };
   assert.equal(page.route.validate(old), true, "still open, or in Back, from before Tools replaced it");
-  assert.deepEqual(shown(old), ["Admin", "company", "company"]);
+  assert.deepEqual(shown(old), ["Admin", "admin", "admin"]);
   assert.deepEqual(shown(old), shown({ ...old, tab: "tools" }));
   const pages = [], webs = [], doors = { openPage: (params) => pages.push(params), openWeb: (url) => webs.push(url) };
   openBusinessTools(staff, a.businessId, doors);
-  assert.deepEqual(pages, [{ tab: "tools", business: a.businessId }]);
+  assert.deepEqual(pages, [{ tab: "admin", section: "tools", business: a.businessId }]);
   assert.ok(page.route.validate(pages[0]));
   openBusinessTools(admin, a.businessId, doors);
-  assert.equal(pages.length, 1, "Tools isn't out for customers yet");
+  assert.equal(pages.length, 1, "Admin isn't granted when admin screen is absent");
   assert.deepEqual(webs, [`https://app.black4.ai/integrations?businessId=${a.businessId}`]);
   scope.dispose();
 });

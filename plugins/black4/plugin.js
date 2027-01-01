@@ -26271,6 +26271,7 @@ function contextStore(call, { now = () => Date.now(), sync = null, changes = nul
       ...(input.source ? { source: String(input.source) } : {}),
       ...(input.orientation ? { orientation: String(input.orientation) } : {}),
       ...(input.sort ? { sort: String(input.sort) } : {}),
+      ...(input.thumbnails === true ? { thumbnails: true } : {}),
       ...(Number.isInteger(input.limit) ? { limit: input.limit } : {}),
       ...(Number.isInteger(input.offset) ? { offset: input.offset } : {}),
     };
@@ -27224,6 +27225,7 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -27458,10 +27460,12 @@ function contextPhotosScreens(React, store) {
                   const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
                     ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
                     : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail) ?? undefined;
                   return h(ui.SelectRow, {
                     key: asset.assetId,
                     title: contextPhotoTitle(asset),
                     subtitle,
+                    thumbnail,
                     meta: asset.score != null ? `${asset.score}/100` : undefined,
                     status,
                     chips,

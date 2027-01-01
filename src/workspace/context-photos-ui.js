@@ -154,6 +154,7 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -388,10 +389,12 @@ function contextPhotosScreens(React, store) {
                   const chips = Array.isArray(asset.clearedUses) && asset.clearedUses.length
                     ? asset.clearedUses.slice(0, 3).map((use) => ({ label: contextPhotoUseLabel(use), tone: "good" }))
                     : undefined;
+                  const thumbnail = contextSafePhotoUrl(asset.thumbnail) ?? undefined;
                   return h(ui.SelectRow, {
                     key: asset.assetId,
                     title: contextPhotoTitle(asset),
                     subtitle,
+                    thumbnail,
                     meta: asset.score != null ? `${asset.score}/100` : undefined,
                     status,
                     chips,

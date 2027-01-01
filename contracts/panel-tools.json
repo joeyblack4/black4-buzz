@@ -21,7 +21,7 @@
     "get_context_defaults": { "tabs": ["context"], "sends": ["businessId"] },
     "connect_context_sharepoint": { "tabs": ["context"], "sends": ["businessId", "read", "siteUrl", "via", "teams", "agent", "model", "requestedBy"] },
     "connect_google_drive": { "tabs": ["context"], "sends": ["businessId", "action", "url", "teams", "agent", "model", "requestedBy"] },
-    "search_assets": { "tabs": ["context"], "sends": ["businessId", "query", "kind", "status", "source", "orientation", "sort", "limit", "offset"] },
+    "search_assets": { "tabs": ["context"], "sends": ["businessId", "query", "kind", "status", "source", "orientation", "sort", "thumbnails", "limit", "offset"] },
     "get_asset": { "tabs": ["context"], "sends": ["businessId", "assetId", "image"] },
     "get_context_document": { "tabs": ["context"], "sends": ["businessId", "path"] },
     "get_context_history": { "tabs": ["context"], "sends": ["businessId", "path", "revision"] },

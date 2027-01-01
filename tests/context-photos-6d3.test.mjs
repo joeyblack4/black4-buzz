@@ -105,7 +105,7 @@ test("6d.3: search and open a photo in Buzz with preview, metadata, tags, cleare
   assert.match(listText, /2400 × 1600/);
   assert.match(listText, /92\/100/);
   assert.match(listText, /Website/);
-  assert.deepEqual(calls[0], ["search_assets", { businessId: "meadowlark", kind: "image", limit: 40 }]);
+  assert.deepEqual(calls[0], ["search_assets", { businessId: "meadowlark", kind: "image", thumbnails: true, limit: 40 }]);
 
   // Open the photo detail view.
   const nodes = await view.settle();
@@ -298,7 +298,7 @@ test("6d.3: videos show duration and prefer playback URL, and Load more paginate
   const page2 = await view.text();
   assert.match(page2, /Holiday promo cut/);
   assert.match(page2, /Second photo/);
-  assert.deepEqual(calls[1], ["search_assets", { businessId: "meadowlark", kind: "image", limit: 40, offset: 1 }]);
+  assert.deepEqual(calls[1], ["search_assets", { businessId: "meadowlark", kind: "image", thumbnails: true, limit: 40, offset: 1 }]);
 
   const nodes = await view.settle();
   const videoRow = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row");
@@ -440,7 +440,7 @@ test("6d.3: typing a query without submitting keeps Load more paging the submitt
   const afterMore = await view.text();
   assert.match(afterMore, /Photo 41/);
   assert.doesNotMatch(afterMore, /Winter banner/);
-  assert.deepEqual(calls[1], ["search_assets", { businessId: "meadowlark", kind: "image", limit: 40, offset: 40 }]);
+  assert.deepEqual(calls[1], ["search_assets", { businessId: "meadowlark", kind: "image", thumbnails: true, limit: 40, offset: 40 }]);
 
   // Submitting the search form starts "winter" cleanly at offset 0.
   const formNodes = await view.settle();
@@ -450,7 +450,7 @@ test("6d.3: typing a query without submitting keeps Load more paging the submitt
   const afterSubmit = await view.text();
   assert.match(afterSubmit, /Winter banner/);
   assert.doesNotMatch(afterSubmit, /Photo 41/);
-  assert.deepEqual(calls[2], ["search_assets", { businessId: "meadowlark", query: "winter", kind: "image", limit: 40 }]);
+  assert.deepEqual(calls[2], ["search_assets", { businessId: "meadowlark", query: "winter", kind: "image", thumbnails: true, limit: 40 }]);
 });
 
 test("6d.3: thumbnail-only reel uses Open preview for header and image while videos with playback stay Open video", async () => {
@@ -650,7 +650,7 @@ test("6d.3 polish: clean headings (never internal ids), row/detail heading match
   assert.doesNotMatch(listText, /asset_image000000000006/, "never show internal asset id in list");
   assert.doesNotMatch(listText, /#christmas|Come visit this weekend/, "strip multi-line post body and trailing hashtags from row title");
   assert.doesNotMatch(listText, /people:none|quality:good/, "leave raw tag codes out of list rows");
-  assert.equal("thumbnails" in calls[0][1], false, "do not send thumbnails before server support is live");
+  assert.equal(calls[0][1].thumbnails, true, "requests signed thumbnails from search_assets");
 
   const listNodes = await view.settle();
   const rows = listNodes.filter((n) => n.type === "button" && n.props?.["data-variant"] === "row");
@@ -664,4 +664,36 @@ test("6d.3 polish: clean headings (never internal ids), row/detail heading match
   assert.doesNotMatch(detailText, /agent:describer/, "hide machine updater name");
   assert.doesNotMatch(detailText, /17900000000000000/, "never show raw numeric Instagram id under Where it appears");
   assert.match(detailText, /Instagram · Dec 14, 2026/, "show source and date under Where it appears");
+});
+
+test("6d.3 thumbnails: renders only safe HTTPS row thumbnails and ignores null or unsafe URLs", async () => {
+  const safeThumb = "https://storage.black4.example/signed/thumb-ast_01.jpg?expires=900";
+  const store = contextStore(async (name, args) => {
+    if (name === "search_assets") {
+      return {
+        businessId: args.businessId,
+        assets: [
+          { ...sampleSummary, assetId: "ast_safe", title: "Safe thumb photo", thumbnail: safeThumb },
+          { ...sampleSummary, assetId: "ast_null", title: "No thumb photo", thumbnail: null },
+          { ...sampleSummary, assetId: "ast_http", title: "Unsafe http photo", thumbnail: "http://storage.black4.example/thumb.jpg" },
+          { ...sampleSummary, assetId: "ast_cred", title: "Unsafe cred photo", thumbnail: "https://user:pass@storage.black4.example/thumb.jpg" },
+        ],
+        total: 4,
+        closest: false,
+      };
+    }
+    return {};
+  });
+
+  const view = drawn((React) => contextPhotosScreens(React, store).ContextPhotosView, {
+    businessId: "meadowlark",
+    businessName: "Meadowlark",
+    onBack: () => {},
+    openExternal: () => {},
+  });
+
+  const nodes = await view.settle();
+  const imgs = nodes.filter((n) => n.type === "img");
+  assert.equal(imgs.length, 1, "only the credential-free HTTPS thumbnail renders an img");
+  assert.equal(imgs[0].props.src, safeThumb);
 });

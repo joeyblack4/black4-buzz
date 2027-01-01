@@ -12,6 +12,8 @@ const WORK_HEALTH = Object.freeze({
   blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  not_doing: Object.freeze({ word: "Not doing", tone: "stopped", rank: 6 }),
+  joined: Object.freeze({ word: "Joined", tone: "stopped", rank: 6 }),
   idea: Object.freeze({ word: "Idea", tone: "stopped", rank: 7 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
 });
@@ -64,6 +66,8 @@ const WORK_SKIP = Object.freeze({
 
 function workHealth(job) {
   if (job?.status === "idea") return WORK_HEALTH.idea;
+  if (job?.status === "done" && job?.ending === "not_doing") return WORK_HEALTH.not_doing;
+  if (job?.status === "done" && job?.ending === "joined") return WORK_HEALTH.joined;
   if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
     return WORK_PROJECT_ACTIVE;
   }
@@ -210,7 +214,12 @@ function workResultText(job, now = Date.now()) {
       links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
     ].filter(Boolean);
     if (bits.length) return bits.join(" · ");
-    return job?.status === "done" ? "Done" : job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
+    if (job?.status === "done") {
+      if (job?.ending === "not_doing") return "Not doing";
+      if (job?.ending === "joined") return "Joined another job";
+      return "Done";
+    }
+    return job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
   }
   const last = job?.lastResult;
   if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Open it to see past runs";

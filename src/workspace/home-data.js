@@ -287,6 +287,24 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea"). */
+  async function restoreIdea(businessId, ideaId) {
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: job.version,
+      status: "idea",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
   /** Close an idea and link it into an existing job (`joinJobId`). */
   async function joinIdea(businessId, ideaId, joinJobId) {
     if (!joinJobId) throw new Error("Choose a job to join this idea into.");
@@ -539,6 +557,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     reorderIdea,
     startIdea,
     dismissIdea,
+    restoreIdea,
     joinIdea,
     saveJob,
     setJobStatus,

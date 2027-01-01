@@ -19929,6 +19929,8 @@ const WORK_HEALTH = Object.freeze({
   blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  not_doing: Object.freeze({ word: "Not doing", tone: "stopped", rank: 6 }),
+  joined: Object.freeze({ word: "Joined", tone: "stopped", rank: 6 }),
   idea: Object.freeze({ word: "Idea", tone: "stopped", rank: 7 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
 });
@@ -19981,6 +19983,8 @@ const WORK_SKIP = Object.freeze({
 
 function workHealth(job) {
   if (job?.status === "idea") return WORK_HEALTH.idea;
+  if (job?.status === "done" && job?.ending === "not_doing") return WORK_HEALTH.not_doing;
+  if (job?.status === "done" && job?.ending === "joined") return WORK_HEALTH.joined;
   if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
     return WORK_PROJECT_ACTIVE;
   }
@@ -20127,7 +20131,12 @@ function workResultText(job, now = Date.now()) {
       links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
     ].filter(Boolean);
     if (bits.length) return bits.join(" · ");
-    return job?.status === "done" ? "Done" : job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
+    if (job?.status === "done") {
+      if (job?.ending === "not_doing") return "Not doing";
+      if (job?.ending === "joined") return "Joined another job";
+      return "Done";
+    }
+    return job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
   }
   const last = job?.lastResult;
   if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Open it to see past runs";
@@ -20875,7 +20884,8 @@ function workJobSearchItems(data, now = Date.now()) {
 const JOB_LOOKS = Object.freeze({
   failing: { tone: "bad", label: "Not working" }, late: { tone: "attention", label: "Running late" }, blocked: { tone: "attention", label: "Stuck" },
   running: { tone: "moving", label: "Running now", busy: true }, never_run: { tone: "off", label: "Not run yet" },
-  paused: { tone: "off", label: "Paused" }, done: { tone: "good", label: "Done" }, idea: { tone: "off", label: "Idea" },
+  paused: { tone: "off", label: "Paused" }, done: { tone: "good", label: "Done" },
+  not_doing: { tone: "off", label: "Not doing" }, joined: { tone: "off", label: "Joined" }, idea: { tone: "off", label: "Idea" },
 });
 
 /** One job's state: { tone, label, busy }. A state Black 4 doesn't know is never drawn as good. */
@@ -20883,7 +20893,13 @@ export function jobLook(job) {
   if (job?.status === "idea") return JOB_LOOKS.idea;
   const is = (state) => job?.status === state || job?.health === state;
   if (workMissingAgent(job)) return { tone: "attention", label: "Needs an agent" };
-  for (const state of ["blocked", "done", "paused"]) if (is(state)) return JOB_LOOKS[state];
+  if (is("blocked")) return JOB_LOOKS.blocked;
+  if (is("done")) {
+    if (job?.ending === "not_doing") return JOB_LOOKS.not_doing;
+    if (job?.ending === "joined") return JOB_LOOKS.joined;
+    return JOB_LOOKS.done;
+  }
+  if (is("paused")) return JOB_LOOKS.paused;
   if (job?.health === "failing") return JOB_LOOKS.failing;
   if (workMissingSkills(job).length) return { tone: "attention", label: "A skill is off" };
   if (job?.health === "late") return JOB_LOOKS.late;
@@ -20896,7 +20912,8 @@ export function jobsStanding(jobs) {
   const count = { attention: 0, moving: 0, good: 0, waiting: 0, rest: 0 };
   for (const job of jobs) {
     const look = jobLook(job);
-    count[workNeedsAttention(job) ? "attention" : look === JOB_LOOKS.paused || look === JOB_LOOKS.done || look === JOB_LOOKS.idea ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
+    const atRest = look === JOB_LOOKS.paused || look === JOB_LOOKS.done || look === JOB_LOOKS.not_doing || look === JOB_LOOKS.joined || look === JOB_LOOKS.idea;
+    count[workNeedsAttention(job) ? "attention" : atRest ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
   }
   return [{ tone: "attention", label: count.attention === 1 ? "needs attention" : "need attention", count: count.attention }, { tone: "moving", label: "active", count: count.moving },
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];
@@ -21399,6 +21416,24 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea"). */
+  async function restoreIdea(businessId, ideaId) {
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: job.version,
+      status: "idea",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
   /** Close an idea and link it into an existing job (`joinJobId`). */
   async function joinIdea(businessId, ideaId, joinJobId) {
     if (!joinJobId) throw new Error("Choose a job to join this idea into.");
@@ -21651,6 +21686,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     reorderIdea,
     startIdea,
     dismissIdea,
+    restoreIdea,
     joinIdea,
     saveJob,
     setJobStatus,
@@ -25305,10 +25341,15 @@ function jobsScreens(React, store, helpers = {}) {
     ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
 
   // `live`: the newest message in this job's conversation, when the reader is in it.
-  function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null) {
+  function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null, goalsData = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const needsAgent = job.status !== "done" && jobNeedsAgent(job, businessId);
+    const needsAgent = job.status !== "done" && job.status !== "idea" && jobNeedsAgent(job, businessId);
     const look = needsAgent ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
+    const joinedTarget = job.status === "done" && job.ending === "joined" && job.joinedJobId && goalsData
+      ? workFindJob(goalsData, job.joinedJobId) : null;
+    const subtitle = job.status === "done" && job.ending === "joined"
+      ? (joinedTarget ? `Joined ${joinedTarget.name}` : "Joined another job")
+      : jobsListSubtitle(job, now());
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
@@ -25316,7 +25357,7 @@ function jobsScreens(React, store, helpers = {}) {
       avatar: jobMark(job),
       title: selected && restoreFocus && React.cloneElement
         ? React.cloneElement(ui.Strong(job.name), { ref: restoreFocus }) : job.name,
-      subtitle: jobsListSubtitle(job, now()),
+      subtitle,
       // Work that is fine only says when it last moved. A word here means something to look at.
       meta: needsAgent || !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
@@ -25340,6 +25381,8 @@ function jobsScreens(React, store, helpers = {}) {
     leaveWarning = null,
     onBack,
     onCopied,
+    onSelectJob = null,
+    onRestoredIdea = null,
     fromGoal = null,
     onSkills,
     openTab,
@@ -25570,6 +25613,18 @@ function jobsScreens(React, store, helpers = {}) {
         setBusy(false);
       }
     };
+    const restoreToIdeas = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        await store.restoreIdea(businessId, jobId);
+        onRestoredIdea?.(jobId);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't return this to Ideas."));
+      } finally {
+        setBusy(false);
+      }
+    };
     const submitActivity = async (event) => {
       event?.preventDefault?.();
       if (!canLog) return;
@@ -25727,12 +25782,19 @@ function jobsScreens(React, store, helpers = {}) {
     const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
     const canChangeStatus = !helpers.access || ((helpers.access.staff || jobAtOneBusiness(full, businessId)) &&
       (mayEdit || helpers.access.manage));
+    const ending = full?.ending ?? job?.ending ?? null;
+    const joinedJobId = full?.joinedJobId ?? job?.joinedJobId ?? null;
+    const joinedTarget = joinedJobId ? workFindJob(goalsData, joinedJobId) : null;
+    const canRestoreIdea = Boolean(canChangeStatus && done && ending === "not_doing" && typeof store.restoreIdea === "function");
     const resting = isProject ? done : paused;
-    const mainAction = resting
-      ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
-      : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
+    const mainAction = canRestoreIdea
+      ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => void restoreToIdeas() }, "Back to ideas")
+      : resting
+        ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
+        : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
     const moreActions = [
       ...(compact && mayEdit ? [{ label: "Edit", disabled: busy, onSelect: () => setEditing("edit") }] : []),
+      ...(canRestoreIdea && canChangeStatus ? [{ label: "Start as job", onSelect: () => change("active") }] : []),
       ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
       ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
@@ -26141,7 +26203,22 @@ function jobsScreens(React, store, helpers = {}) {
         })
       : null;
     const statusLook = jobLook({ ...job, agent: assignedAgent });
+    const joinedNotice = done && ending === "joined"
+      ? h(ui.ContextBox, { label: "Joined another job" },
+          ui.Note(joinedTarget ? `This idea joined ${joinedTarget.name}.` : "This idea joined another job."),
+          joinedJobId && (onSelectJob || openTab)
+            ? h(ui.Actions, null, h(ui.Button, {
+                size: "sm",
+                variant: "outline",
+                onClick: () => {
+                  if (onSelectJob) onSelectJob(joinedJobId);
+                  else openTab?.("jobs", { businessId, params: { job: joinedJobId } });
+                },
+              }, joinedTarget ? `Open ${joinedTarget.name}` : "Open job"))
+            : null)
+      : null;
     const briefContent = h(ui.Stack, { gap: 4 },
+      joinedNotice,
       canLog && linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
             ui.Line(linkDraft.title || linkDraft.url),
@@ -26907,7 +26984,7 @@ function jobsScreens(React, store, helpers = {}) {
             setBackTo(jobId);
             selectJob(null);
             keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }), listPlace);
-          }, onCopied: (made) => selectJob(made.id), onSkills: showSkills,
+          }, onCopied: (made) => selectJob(made.id), onSelectJob: (id) => selectJob(id), onRestoredIdea: () => { selectJob(null); setView("ideas"); }, onSkills: showSkills,
         });
       }
       if (view === "skills") {
@@ -26973,7 +27050,7 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }), listPlace);
                 }, backTo === job.id,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId, focusRow)),
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId, focusRow, data)),
         counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
@@ -27026,6 +27103,8 @@ function jobsScreens(React, store, helpers = {}) {
         view === "jobs" && !creating && job.id === effectiveJobId,
         null,
         businessId,
+        null,
+        data,
       ));
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
@@ -27061,7 +27140,7 @@ function jobsScreens(React, store, helpers = {}) {
           openTab,
           openExternal,
           onBack: narrow ? () => { if (mayLeave()) selectJob(null); } : undefined,
-          onCopied: (made) => selectJob(made.id), onSkills: showSkills,
+          onCopied: (made) => selectJob(made.id), onSelectJob: (id) => selectJob(id), onRestoredIdea: () => { selectJob(null); setView("ideas"); }, onSkills: showSkills,
         });
       }
       return h(ui.PanelBody, { narrow: true },

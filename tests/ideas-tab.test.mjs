@@ -321,3 +321,89 @@ test("JobsView shows Ideas tab with count badge and IdeasView renders backlog, a
   assert.equal(startCall.args.standingWorkId, "sw_idea01");
   assert.equal(openedJob, "sw_idea01");
 });
+
+test("done job endings show Not doing, Joined (with link), or Done, and only Not doing returns to Ideas", async () => {
+  const notDoing = { id: "sw_nd01", kind: "project", name: "Skipped campaign", status: "done", ending: "not_doing", version: 4, businessIds: [BIZ] };
+  const joined = { id: "sw_jn01", kind: "project", name: "Duplicate referral idea", status: "done", ending: "joined", joinedJobId: "sw_job01", version: 5, businessIds: [BIZ] };
+  const finished = { id: "sw_fin01", kind: "project", name: "Shipped campaign", status: "done", ending: "finished", version: 6, businessIds: [BIZ] };
+  const legacyDone = { id: "sw_old01", kind: "project", name: "Old done job", status: "done", version: 2, businessIds: [BIZ] };
+
+  assert.deepEqual(jobLook(notDoing), { tone: "off", label: "Not doing" });
+  assert.deepEqual(jobLook(joined), { tone: "off", label: "Joined" });
+  assert.deepEqual(jobLook(finished), { tone: "good", label: "Done" });
+  assert.deepEqual(jobLook(legacyDone), { tone: "good", label: "Done" });
+  assert.equal(workHealth(notDoing).word, "Not doing");
+  assert.equal(workHealth(joined).word, "Joined");
+  assert.equal(jobsStanding([notDoing, joined, finished]).reduce((sum, item) => sum + item.count, 0), 0);
+
+  const calls = [];
+  const goalsData = sampleGoalsData({
+    unlinkedJobs: [...sampleGoalsData().unlinkedJobs, notDoing, joined, finished],
+  });
+  const byId = { sw_nd01: notDoing, sw_jn01: joined, sw_fin01: finished };
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "get_goals_and_jobs") return goalsData;
+    if (name === "get_standing_work") return { job: byId[args.standingWorkId] ?? finished };
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 0, jobs: [] };
+    if (name === "update_standing_work") return { job: { ...notDoing, status: args.status, version: (args.expectedVersion ?? 4) + 1 } };
+    return {};
+  });
+  await store.loadGoals(BIZ);
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+
+  // 1. Not doing detail offers "Back to ideas" and calls update_standing_work(status: "idea")
+  let restoredId = null;
+  const ndScreen = drawn(
+    (React) => jobsScreens(React, store, { access }).JobDetail,
+    { businessId: BIZ, jobId: "sw_nd01", compact: false, onRestoredIdea: (id) => { restoredId = id; } },
+  );
+  const ndText = await ndScreen.text();
+  assert.match(ndText, /Not doing/);
+  assert.match(ndText, /Back to ideas/);
+  await ndScreen.click("Back to ideas");
+  await ndScreen.settle();
+  const restoreCall = calls.find((c) => c.name === "update_standing_work" && c.args.status === "idea");
+  assert.ok(restoreCall, "Back to ideas called update_standing_work with status: idea");
+  assert.equal(restoreCall.args.standingWorkId, "sw_nd01");
+  assert.equal(restoreCall.args.expectedVersion, 4);
+  assert.equal(restoredId, "sw_nd01");
+
+  // 2. Joined detail shows "Joined", links to target job, and does NOT offer "Back to ideas"
+  let openedTarget = null;
+  const jnScreen = drawn(
+    (React) => jobsScreens(React, store, { access }).JobDetail,
+    { businessId: BIZ, jobId: "sw_jn01", compact: false, onSelectJob: (id) => { openedTarget = id; } },
+  );
+  const jnText = await jnScreen.text();
+  assert.match(jnText, /Joined/);
+  assert.match(jnText, /Referral landing page refresh/);
+  assert.doesNotMatch(jnText, /Back to ideas/);
+  await jnScreen.click("Open Referral landing page refresh");
+  assert.equal(openedTarget, "sw_job01");
+
+  // 3. Finished job shows Done / Reopen and never offers "Back to ideas"
+  const finScreen = drawn(
+    (React) => jobsScreens(React, store, { access }).JobDetail,
+    { businessId: BIZ, jobId: "sw_fin01", compact: false },
+  );
+  const finText = await finScreen.text();
+  assert.match(finText, /Reopen/);
+  assert.doesNotMatch(finText, /Back to ideas/);
+});
+
+test("panel degrades cleanly on a pre-696 server without ideaCount or status=idea", async () => {
+  const store = workStore(async (name) => {
+    if (name === "get_goals_and_jobs") return sampleGoalsData({ ideaCount: undefined });
+    if (name === "list_standing_work") throw new Error("Unknown status: idea");
+    if (name === "get_business_skills") return { folders: [] };
+    return {};
+  });
+  await store.loadGoals(BIZ);
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+  const jobsScreen = drawn((React) => jobsScreens(React, store, { access }).JobsView, { businessId: BIZ, compact: false, params: {} });
+  const text = await jobsScreen.text();
+  assert.match(text, /Referral landing page refresh/);
+  assert.match(text, /Ideas/);
+  assert.doesNotMatch(text, /Ideas · /);
+});

@@ -113,7 +113,7 @@ async function start() {
 
   /** What became of it, once Core has nothing left to ask: a message in Buzz gives its room back, a card in a chat can't. */
   const Done = ({ review }) => {
-    const over = review.items.filter(item => item.decision || review.shelved || !item.decidable);
+    const over = review.items.filter(item => item.decision || review.shelved || !(item.decidable || item.maySendBack));
     return h("div", { className: "done" }, ...over.map(item => h(ui.MessageCard, { key: item.key, label: item.title },
       h(ui.MessageRow, { title: core.reviewHeadline({ question: item.card?.question, title: item.title, reviewTitle: review.title }),
         subtitle: !item.decision && review.shelved ? "Shelved" : core.reviewState(item).text,

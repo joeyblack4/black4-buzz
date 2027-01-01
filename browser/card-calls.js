@@ -22,9 +22,11 @@ export function cardCalls(first, app, { now = Date.now, send = globalThis.fetch.
   let revision = 0;
   const changed = () => { revision += 1; for (const listener of listeners) listener(); };
 
+  /** Black 4 answers twice: who may approve it, and who may send it back. Either one is something to do here. */
+  const open = item => item.decidable || item.maySendBack === true;
   const good = token => typeof token?.token === "string" && Date.parse(token.expiresAt) - now() > RENEW_MS;
   /** Whether everything still open in it can be decided with what came along. A card scrolled back to a day later can't. */
-  const usable = result => (dataOf(result).items ?? []).every(item => !item.decidable || good(extrasOf(result).decisionTokens?.[item.key]));
+  const usable = result => (dataOf(result).items ?? []).every(item => !open(item) || good(extrasOf(result).decisionTokens?.[item.key]));
   /** Without tool calls: only what this page can send by itself is offered, the rest is done in Black 4. */
   const alone = result => {
     const data = dataOf(result), { voidToken: _shelving, ...extras } = extrasOf(result);
@@ -50,7 +52,7 @@ export function cardCalls(first, app, { now = Date.now, send = globalThis.fetch.
     if (queue && app.call && pressed()) { const next = await app.call("review_queue", { ...args, ...narrowed }); if (!next.isError) queue = next; }
     if (queue) return queue;
     const { audience, businessId, businessName, assetId, title, items = [] } = review() ?? {};
-    const waiting = items.filter(item => item.decidable && !item.decision);
+    const waiting = items.filter(item => open(item) && !item.decision);
     return answer({ kind: "black4_review_queue", audience, total: waiting.length, reviews: waiting.length ? [{ businessId, businessName, assetId, title, items: waiting }] : [] });
   };
 
@@ -68,7 +70,7 @@ export function cardCalls(first, app, { now = Date.now, send = globalThis.fetch.
   /** What was decided here, for the screen and for the agent: ids only, never a title an agent wrote. */
   const decided = ({ businessId, assetId, itemKey, version, verdict }, saved) => {
     const result = held.get(assetId);
-    if (result) held.set(assetId, answer({ ...dataOf(result), items: dataOf(result).items.map(item => (item.key === itemKey ? { ...item, decidable: false, status: "decided", decision: { ...saved?.decision, verdict } } : item)) }, extrasOf(result)));
+    if (result) held.set(assetId, answer({ ...dataOf(result), items: dataOf(result).items.map(item => (item.key === itemKey ? { ...item, decidable: false, mayApprove: false, maySendBack: false, status: "decided", decision: { ...saved?.decision, verdict } } : item)) }, extrasOf(result)));
     told.push(`- ${verdict}: item ${itemKey} (version ${version}) of review ${assetId} (businessId ${businessId})`);
     app.note?.(`Decisions the person made in the Black 4 review card:\n${told.join("\n")}`);
     changed();

@@ -77,6 +77,21 @@ test("review links are locators: business, item and version, and nothing else", 
   assert.deepEqual(reviewGroups(QUEUE).map((group) => [group.businessName, group.items.length]), [["Crumb & Co", 2], ["Tide Surf", 1]]);
 });
 
+test("who may send it back is asked apart from who may approve it: no yes goes out, a change request does", async () => {
+  const back = () => { const value = bakery(); Object.assign(value.items[0], { status: "another_approver", decidable: false, mayApprove: false, maySendBack: true }); return value; };
+  const opened = (value) => tool(value, { decisionTokens: Object.fromEntries(value.items.map((item, n) => [item.key, { token: token(n + 1), version: item.version, expiresAt: new Date(1_000_000 + 15 * 60 * 1000).toISOString() }])) });
+  const { store, calls, advance } = data({ open_review: () => opened(back()) });
+  const review = await store.open({ assetId: "rv_bakery", businessId: "business-crumb" }), [hero, price] = review.items;
+  assert.deepEqual([store.canDecide(review, hero), store.canSendBack(review, hero), store.canDecide(review, price), store.canSendBack(review, price)], [false, true, true, true]);
+  assert.equal(store.propose({ review, item: hero, verdict: "approved" }), null, "a key or a menu can't approve it either");
+  assert.equal(store.propose({ review, item: hero, verdict: "changes_requested", feedback: " " }), null, "it still needs words");
+  assert.equal(store.propose({ review, item: hero, verdict: "changes_requested", feedback: "Shorter, please." }).state, "pending");
+  await advance(REVIEW_UNDO_MS + 10);
+  assert.deepEqual(decideCalls(calls).map(({ args }) => [args.itemKey, args.verdict, args.feedback]), [["hero", "changes_requested", "Shorter, please."]]);
+  const after = store.cachedReview("business-crumb", "rv_bakery"), done = after.items[0];
+  assert.deepEqual([done.decidable, done.mayApprove, done.maySendBack, store.canSendBack(after, done)], [false, false, false, false]);
+});
+
 test("a link without its business opens through open_review without one, else the queue, and an unknown one is not a fault", async () => {
   // Today's server needs businessId: one refusal, then the queue, and never again.
   const old = data({ open_review: (args) => args.businessId ? tool(bakery(), { decisionTokens: {} }) : Promise.reject(Object.assign(new Error("MCP error -32602: businessId required"), { code: "rpc" })) });

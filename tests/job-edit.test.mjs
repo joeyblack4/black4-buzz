@@ -6,13 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { jobTimes, jobScheduleFrom, jobScheduleSaid, jobMayEdit, jobDraft, jobDraftProblem, jobChanges, jobConflictWords, jobChangedSaid, jobSetupSaid, jobsAccess, workspaceCall } from "../plugins/black4/plugin.js";
+import { jobTimes, jobScheduleFrom, jobScheduleSaid, jobMayEdit, jobMayRecord, jobDraft, jobDraftProblem, jobChanges, jobConflictWords, jobChangedSaid, jobSetupSaid, jobsAccess, workspaceCall } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "job-edit-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, jobEditScreens };`);
 const { workStore, jobEditScreens } = await import(pathToFileURL(copy));
 
-const ZONE = "America/New_York", ADMIN = { staff: false, manage: true, people: true, email: "pat@example.com" };
+const ZONE = "America/New_York", ADMIN = { staff: false, manage: true, run: true, people: true, email: "pat@example.com" };
 const job = (over = {}) => ({ id: "sw_1", kind: "recurring", name: "Weekly ads check", instructions: "Check the week.", skills: ["ads"], goalPaths: ["goals/grow.md"], contextPaths: ["brand/voice.md"],
   allActive: false, businessIds: ["larkfield"], approval: "review", schedule: { times: ["09:00"], days: [1], timezone: ZONE }, endsAt: null, version: 4, owner: "pat@example.com", ...over });
 const change = (from, edit, id = "larkfield") => jobChanges(from, { ...jobDraft(from, id), ...edit }, id);
@@ -84,6 +84,40 @@ test("Edit is there for who can save: an Admin for their own jobs, and a person 
     },
   };
   assert.deepEqual([jobsAccess(account, "larkfield").manage, jobsAccess(account, "other").manage, jobsAccess(account, "gone").manage, jobsAccess(account, "other").email], [false, true, false, "pat@example.com"]);
+});
+
+test("jobMayRecord matches server customerActivityScope across staff, Admin, Member and Viewer", () => {
+  const STAFF = { staff: true, manage: true, run: true, email: "ops@black4.test" };
+  const MEMBER = { staff: false, manage: false, run: true, email: "pat@example.com" };
+  const VIEWER = { staff: false, manage: false, run: false, email: "pat@example.com" };
+  const repeating = job({ kind: "recurring" });
+  const project = job({ kind: "project" });
+  const shared = job({ kind: "project", shared: true });
+  const allActive = job({ kind: "project", allActive: true });
+  const multi = job({ kind: "project", businessIds: ["larkfield", "other"] });
+  const ownPersonal = job({ kind: "recurring", personal: true, owner: "pat@example.com" });
+  const otherPersonal = job({ kind: "recurring", personal: true, owner: "sam@example.com" });
+
+  // Staff who may manage: allowed everywhere; staff without manage: refused.
+  for (const one of [repeating, project, shared, allActive, multi, ownPersonal, otherPersonal]) {
+    assert.equal(jobMayRecord(one, "larkfield", STAFF), true);
+    assert.equal(jobMayRecord(one, "larkfield", { ...STAFF, manage: false }), false);
+  }
+  // Admin: company recurring + project + own personal; never shared/allActive/multi or someone else's personal.
+  assert.equal(jobMayRecord(repeating, "larkfield", ADMIN), true);
+  assert.equal(jobMayRecord(project, "larkfield", ADMIN), true);
+  assert.equal(jobMayRecord(ownPersonal, "larkfield", ADMIN), true);
+  for (const one of [shared, allActive, multi, otherPersonal]) assert.equal(jobMayRecord(one, "larkfield", ADMIN), false);
+  // Member: project + own personal; never company recurring, shared, or someone else's personal.
+  assert.equal(jobMayRecord(project, "larkfield", MEMBER), true);
+  assert.equal(jobMayRecord(ownPersonal, "larkfield", MEMBER), true);
+  for (const one of [repeating, shared, allActive, multi, otherPersonal]) assert.equal(jobMayRecord(one, "larkfield", MEMBER), false);
+  // Viewer: refused on every job; manage without run still cannot record on a project or personal job.
+  for (const one of [repeating, project, shared, allActive, multi, ownPersonal, otherPersonal]) assert.equal(jobMayRecord(one, "larkfield", VIEWER), false);
+  assert.equal(jobMayRecord(project, "larkfield", { ...ADMIN, run: false }), false);
+  assert.equal(jobMayRecord(ownPersonal, "larkfield", { ...ADMIN, run: false }), false);
+  assert.equal(jobMayRecord(repeating, "larkfield", { ...ADMIN, run: false }), true);
+  assert.equal(jobMayRecord(project, "larkfield", undefined), false);
 });
 
 /** The editor over a fake server. */

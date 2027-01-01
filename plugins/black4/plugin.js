@@ -23094,13 +23094,28 @@ export function jobsAccess(account, businessId) {
   return { staff: account?.kind === "staff", manage: has("business:manage"), create: has("business:manage") || has("work:request"), run: has("work:request"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
 }
 
+// A customer's detail may list only their company even when other companies share the job.
+function jobAtOneBusiness(job, businessId) {
+  const ids = job?.businessIds ?? [businessId];
+  return Boolean(job && !job.shared && !job.allActive && ids.length === 1 && ids[0] === businessId);
+}
+
 /** Who may open the editor: Platform Control checks every save again. */
 export function jobMayEdit(job, businessId, access) {
   if (!job || !access) return false;
   // Someone's own job: only they change what it does.
   if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
   if (access.staff) return access.manage !== false;
-  return Boolean(access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+  return Boolean(access.manage && jobAtOneBusiness(job, businessId));
+}
+
+/** Updates and conversation links both call record_job_activity. */
+export function jobMayRecord(job, businessId, access) {
+  if (!job || !businessId || !access) return false;
+  if (access.staff) return Boolean(access.manage);
+  if (!jobAtOneBusiness(job, businessId)) return false;
+  if (job.personal) return Boolean(access.run && jobMayEdit(job, businessId, access));
+  return Boolean(job.kind === "project" ? access.run : access.manage);
 }
 
 /** Who may change who approves a job for this business: matches `assign_owner` on the server.
@@ -40233,8 +40248,9 @@ export const myWorkPushable = (item) => !!item.thread && !item.row?.sources.some
   && [item.job, item.asks].filter(Boolean).every((job) => !["paused", "done"].includes(job.status) && !(job.waitingReviews > 0));
 /** Whether an item can be given its job: a thread that has none. A direct conversation is left alone: its place isn't the team's to see. */
 export const myWorkLinkable = (item) => !!item.row && !item.row.jobId && !item.job && !item.asks && !!item.thread && !myWorkWhole(item.thread);
-/** The jobs a thread can be linked to: this business's own, still open, and not one person's. `runner`: the job that checks their tools. */
-export const myWorkLinkJobs = (data, runner = null) => workAllJobs(data).filter((job) => job.id !== runner && job.status !== "done" && !job.shared && !job.private && !job.personal)
+/** The jobs a thread can be linked to: this business's own, still open, not one person's, and ones this person may record activity on. `runner`: the job that checks their tools. */
+export const myWorkLinkJobs = (data, runner = null, { businessId = null, access = null } = {}) => workAllJobs(data)
+  .filter((job) => job.id !== runner && job.status !== "done" && !job.shared && !job.private && !job.personal && (!access || jobMayRecord(job, businessId, access)))
   .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 /** The people a message names with an @, so Buzz tells them. A name two people share tells neither. */
 export function myWorkNamed(text, people) {
@@ -40723,19 +40739,13 @@ const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
 function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, inBuzz = true, feedsHere = () => true, me = () => null,
-  active = () => null, subscribeActive = () => () => {}, staff = true, access = null, canRequestWork = true } = {}) {
+  active = () => null, subscribeActive = () => () => {}, staff = true, access = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
-  /** Whether the signed-in person may save Work changes at `id`, strictly from the server's `access.run` (`work:request`). */
-  const canRun = (id) => {
-    const resolved = typeof access === "function" ? access(id) : access;
-    if (resolved && typeof resolved === "object" && "run" in resolved) return resolved.run !== false;
-    return canRequestWork !== false;
-  };
+  const canSave = !access || access.run !== false;
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
   function MyWorkSettings({ businessId, state, pinned, goals, checkJob, titleOf, close }) {
     const [query, setQuery] = React.useState("");
-    const canSave = canRun(businessId);
     const act = store.actions(businessId), settings = store.settingsOf(state), muted = settings.buzz?.mutedChannels ?? [];
     let known = []; try { known = session()?.channels?.list?.()?.channels ?? []; } catch {}
     const channels = myWorkChannels(known, muted), off = channels.filter((channel) => !channel.on).length;
@@ -40749,14 +40759,13 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const reread = (saving) => void saving.then(() => goalsStore.loadGoals(businessId, { force: true })).catch(() => {});
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Work settings", navigation: h(ui.BackButton, { label: "Work", onClick: close }) }) },
       h(ui.PanelBody, { narrow: true },
-        ui.Caption(canSave ? "Changes save as you make them, and follow you to your other computers." : "Read only at this company. Your role doesn't include changing Work settings."),
+        ui.Caption("Changes save as you make them, and follow you to your other computers."),
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice, h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         h(ui.Section, { title: "What feeds Work" },
           h(ui.Group, null,
             h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
             h(ui.Row, { title: "Reviews and job alerts", description: "Always on. Reviews waiting for your decision, and your jobs that have stopped moving." })),
-          !canSave ? null
-            : !inBuzz ? ui.Note("You choose its channels in Buzz, on this same screen.")
+          !inBuzz ? ui.Note("You choose its channels in Buzz, on this same screen.")
             : !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
             : !channels.length ? ui.Note("Buzz hasn't loaded your channels yet.")
             : h(ui.Disclosure, { title: "Channels", summary: off ? `${off} of ${channels.length} off` : `All ${channels.length} on` }, h(ui.Stack, { gap: 2 },
@@ -40769,7 +40778,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
             disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
           settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
-        staff && canSave ? h(ui.Section, { title: "Pinned threads and jobs" },
+        staff ? h(ui.Section, { title: "Pinned threads and jobs" },
           h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
             options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
           ui.Note("The daily run isn't built yet, so no agent acts on this today. Your choice shows on each pinned item."),
@@ -40783,14 +40792,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               onChange: (cadence) => void act.settings({ prioritize: { ...settings.prioritize, cadence } }) }) }) : null),
           settings.prioritize.on ? ui.Note(`Sort by Goal impact to see it. ${myWorkChecked(checkJob)}`) : null) : null,
         // Shown once Black 4 can keep the order.
-        canSave && settings.goalOrder && goals.length > 1 ? h(ui.Section, { title: "Goal order" },
+        settings.goalOrder && goals.length > 1 ? h(ui.Section, { title: "Goal order" },
           ui.Note("Most important first. Sorting Work by goal impact follows this order."),
           h(ui.Group, null, ...goals.map((goal, at) => h(ui.Row, { key: goal.path, title: goal.title, trailing: h(React.Fragment, null,
             h(ui.IconButton, { label: `Move ${goal.title} up`, glyph: "up", disabled: at === 0, onClick: () => moveGoal(goal.path, -1) }),
             h(ui.IconButton, { label: `Move ${goal.title} down`, glyph: "down", disabled: at === goals.length - 1, onClick: () => moveGoal(goal.path, 1) })) })))) : null,
-        canSave ? h(ui.Section, { title: "Clearing" },
+        h(ui.Section, { title: "Clearing" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
-            onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) }))) : null));
+            onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
   }
 
   /** Answers a thread, or asks an agent there to carry on, without opening it. What is typed is kept outside the panel. */
@@ -40900,8 +40909,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       else setProblem({ id: item.id, text: "This has no thread yet." });
     };
     const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
+    const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
-    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
+    if (canSave && state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     // ---- Moving threads along ----
@@ -40928,15 +40938,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const justAsked = (item) => { const last = wordsOf(item)?.live; return !!last && last.pubkey === viewer() && now - last.at < MY_WORK_NUDGED_MS; };
     const pushable = new Map(running.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...running.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
-    // Each row's own company decides whether the person may save changes to it, not whichever company is on screen.
-    const rowBusinessOf = (item) => item.row?.businessId ?? item.businessId ?? item.job?.businessId
-      ?? (item.job?.businessIds?.length === 1 ? item.job.businessIds[0] : null) ?? businessId;
-    const rowCanSave = (item) => canRun(rowBusinessOf(item));
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
-    const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
+    const { picked: ticked, more } = state.view, linkJobs = canSave ? myWorkLinkJobs(data, runner, { businessId, access }) : [];
     // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
     const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
-    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...running].filter((item) => rowCanSave(item) && untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
+    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...running].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
     const chosen = [...new Set([...pushable.keys(), ...linkable.keys()])].filter((id) => ticked.has(id)).slice(0, MY_WORK_PUSH);
     const toPush = chosen.map((id) => pushable.get(id)).filter(Boolean), toLink = chosen.map((id) => linkable.get(id)).filter(Boolean);
     const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; if (!ticked.size) state.view.linkTo = null; tick(); };
@@ -40962,8 +40968,6 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
-      const rowBusinessId = rowBusinessOf(item), canSaveRow = canRun(rowBusinessId), rowAct = rowBusinessId === businessId ? act : store.actions(rowBusinessId);
-      const moveRow = (to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void rowAct.order(ids); };
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
       const chips = [myWorkUrgent(item, now) ? { label: "Urgent", tone: "amber", title: "A Review to decide, or a job that is stuck, late or due soon" } : null, ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned && staff ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
@@ -40976,12 +40980,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
-        ...(canSaveRow ? (row ? [pinned ? { label: "Unpin", onSelect: () => rowAct.unpin(row) } : { label: "Pin", onSelect: () => rowAct.pin(row) }]
-          : [{ label: "Pin", onSelect: () => rowAct.pinJob(item.job, item.thread, item.goal?.path ?? null) }]) : []),
-        ...(pinned && canSaveRow ? [
-          ...(staff ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => rowAct.mode(row, mode === "next_step" ? "check_in" : "next_step") }] : []),
-          { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => moveRow(-1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => moveRow(1) }] : []),
-        ...(row && canSaveRow ? [{ label: "Mark done", onSelect: () => rowAct.done(row, title) }] : [])];
+        ...(canSave ? (row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
+          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]) : []),
+        ...(pinned && canSave ? [
+          ...(staff ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") }] : []),
+          { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
+        ...(row && canSave ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
       if (said) chips.unshift(said);
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
@@ -41002,10 +41006,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         summary: compact ? undefined : summary, below: below.length ? below : undefined,
         meta: compact ? [pinned && staff ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
         trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
-          ...(row && canSaveRow ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => rowAct.done(row, title) })] : []),
+          ...(row && canSave ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
-        ...(pinned && canSaveRow ? {
-          onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); moveRow(event.key === "ArrowUp" ? -1 : 1); },
+        ...(pinned && canSave ? {
+          onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
           // While a reply is open, dragging would take the place of selecting its words.
           draggable: !replying, dropBefore: drag?.over === item.id && drag.id !== item.id,
           onDragStart: (event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-black4-work", item.id); setDrag({ id: item.id, over: null }); },
@@ -41015,10 +41019,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
             event.preventDefault();
             const from = pinnedIds.indexOf(drag.id);
             // Dropped on a row below, it takes that row's place; the line above a row means just before it.
-            if (drag.id !== item.id) {
-              const ids = myWorkMove(pinnedIds, drag.id, from < at ? pinnedIds[at + 1] ?? null : item.id);
-              if (ids) void rowAct.order(ids);
-            }
+            if (drag.id !== item.id) move({ id: drag.id }, from < at ? pinnedIds[at + 1] ?? null : item.id);
             setDrag(null);
           },
           onDragEnd: () => setDrag(null) } : {}) });
@@ -41034,7 +41035,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
-        h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
+        canSave ? h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } }) : null) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
@@ -42252,7 +42253,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          staff: s.staff, access: (id = businessId) => jobsAccess(s.account, id),
+          staff: s.staff, access: jobAccess,
           origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s), inBuzz: !inBrowserTab(s.origin),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,

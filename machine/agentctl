@@ -11526,7 +11526,10 @@ def agent_sock_request(req, sock_path=None, timeout=30.0):
 
 def _sudo_run(args, input_text=None, check=True, timeout=30):
     cmd = [SUDO_BIN, "-n", *[str(a) for a in args]]
-    res = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+    try:
+        res = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        res = subprocess.CompletedProcess(cmd, 124, "", f"{type(exc).__name__}")
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()[:240]
         fail(f"sudo {' '.join(str(a) for a in args[:3])} failed: {detail or f'exit {res.returncode}'}")
@@ -11731,55 +11734,28 @@ def split_door(
                 if not door_ok:
                     fail(f"b4door did not answer /health ({door_detail})")
     except Exception as exc:
-        # Roll back to the control-user door step by step so one failing or
-        # timed-out command never skips restarting the old door.
-        if manage_services:
-            try:
-                _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
-            except Exception:
-                pass
+        # Roll back through unsplit_door so cleanup, JTI preservation, and
+        # restarting the control-user door share one resilient path.
+        back = {}
         try:
-            _sudo_run(["rm", "-f", str(sys_unit), str(sudoers), str(sdir / "door-jti.json")], check=False)
+            back = unsplit_door(
+                manage_services=manage_services,
+                root_dir=rdir,
+                runtime_dir=rtdir,
+                state_dir=sdir,
+                sudoers_path=sudoers,
+                unit_path=sys_unit,
+                verify=verify,
+            )
         except Exception:
             pass
         if manage_services:
-            try:
-                _sudo_run(["systemctl", "daemon-reload"], check=False)
-            except Exception:
-                pass
-        for cfg_name in ("machine.json", "door.json"):
-            cp = rdir / cfg_name
-            if cp.is_file():
-                try:
-                    os.chmod(cp, 0o600)
-                except OSError:
-                    pass
-        user_started = False
-        if manage_services:
-            try:
-                systemctl("reset-failed", "black4-door.service")
-            except Exception:
-                pass
-            try:
-                rc, _ = systemctl("enable", "--now", "black4-door.service")
-                user_started = (rc == 0)
-            except Exception:
-                user_started = False
-            if verify:
-                try:
-                    restored_ok, restored_detail = _wait_door_health(rdir / "door.json", timeout=10.0)
-                except Exception as health_exc:
-                    restored_ok, restored_detail = False, str(health_exc)
-                if restored_ok:
-                    fail(f"door-split failed ({exc}); rolled back to control-user door")
+            user_active = bool(systemctl("is-active", "black4-door.service"))
+            restored = (bool(back.get("doorHealthy")) if verify else True) and user_active
+            if not restored:
                 fail(
-                    f"door-split failed ({exc}); no door is answering /health ({restored_detail}); "
-                    "a reboot or `agentctl door-split --undo` brings it back"
-                )
-            if not user_started:
-                fail(
-                    f"door-split failed ({exc}); no door is running; "
-                    "a reboot or `agentctl door-split --undo` brings it back"
+                    f"door-split failed ({exc}) and NO DOOR IS RUNNING: "
+                    "reboot, or run `agentctl door-split --undo`"
                 )
         fail(f"door-split failed ({exc}); rolled back to control-user door")
     if manage_services:

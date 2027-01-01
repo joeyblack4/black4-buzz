@@ -8662,6 +8662,9 @@ elif cmd == "cat":
         (root_dir / "run" / "door-jti.json").write_text('{"jti-1": 1999999999}\n')
 
         # Track user and system systemd service states across operations.
+        user_units = self.home / ".config" / "systemd" / "user"
+        user_units.mkdir(parents=True, exist_ok=True)
+        (user_units / "black4-door.service").write_text("[Unit]\nDescription=door\n")
         svc = {
             "user": {"active": True, "enabled": True},
             "system": {"active": False, "enabled": False},
@@ -8682,8 +8685,8 @@ elif cmd == "cat":
             elif args == ["restart", "black4-door.service"]:
                 svc["user"]["active"] = True
             elif args == ["is-active", "black4-door.service"]:
-                return (0, "active") if svc["user"]["active"] else (3, "inactive")
-            return 0, ""
+                return bool(svc["user"]["active"])
+            return True
 
         fail_mode = [None]
         orig_stat = os.stat
@@ -8775,14 +8778,50 @@ elif cmd == "cat":
         self.assertFalse(unit_file.exists() or sudoers_file.exists())
         self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
 
-        # Case 1d: rollback's first command (systemctl disable --now) times out -> later steps still run and restart old door
-        fail_mode[0] = "rollback-hangs"
-        with self.assertRaises(self.a.Fail) as cm3:
-            self.a.split_door(**split_kw)
-        self.assertIn("rolled back", str(cm3.exception))
-        self.assertEqual(svc["user"], {"active": True, "enabled": True})
-        self.assertFalse(unit_file.exists() or sudoers_file.exists())
-        self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+        # Case 1d: rollback's first command (systemctl disable --now) times out -> _sudo_run returns 124 and unsplit_door still restarts old door
+        # Exercise real _sudo_run timeout handling via subprocess.run mock too.
+        real_sudo_run = self.a._sudo_run
+        def fake_subproc_run_for_timeout(cmd, **kw):
+            c = list(map(str, cmd))
+            if "systemctl" in c and "disable" in c and "--user" not in c:
+                raise subprocess.TimeoutExpired(c, 30)
+            if "systemctl" in c and "enable" in c and "--user" not in c:
+                return subprocess.CompletedProcess(c, 1, "", "enable failed (simulated)")
+            if "systemctl" in c and "--user" in c:
+                return subprocess.CompletedProcess(c, 0, "", "")
+            # Delegate remaining sudo commands (mkdir/chmod/install/rm/test/cat) to fake_sudo_run
+            sargs = c[2:] if len(c) >= 2 and c[1] == "-n" else c[1:]
+            return fake_sudo_run(sargs, check=False)
+
+        self.a._sudo_run = prev_sudo_run
+        try:
+            with mock.patch.object(self.a.subprocess, "run", side_effect=fake_subproc_run_for_timeout):
+                # 1d-i: split_door where enable fails AND rollback's disable hangs -> old door still restarted & rolled back
+                with self.assertRaises(self.a.Fail) as cm3:
+                    self.a.split_door(**split_kw)
+                self.assertIn("rolled back", str(cm3.exception))
+                self.assertEqual(svc["user"], {"active": True, "enabled": True})
+                self.assertFalse(unit_file.exists() or sudoers_file.exists())
+                self.assertEqual(os.stat(root_dir / "machine.json").st_mode & 0o777, 0o600)
+
+                # 1d-ii: unsplit_door directly where disable hangs -> still removes unit/sudoers and restarts old door
+                svc["user"] = {"active": False, "enabled": False}
+                unit_file.write_text("[Unit]\n")
+                sudoers_file.write_text("b4door ALL=(b4runner) NOPASSWD: /bin/true\n")
+                un_hang = self.a.unsplit_door(
+                    manage_services=True,
+                    root_dir=root_dir,
+                    runtime_dir=rt_dir,
+                    state_dir=state_dir,
+                    sudoers_path=sudoers_file,
+                    unit_path=unit_file,
+                    verify=True,
+                )
+                self.assertTrue(un_hang["ok"] and un_hang["doorHealthy"], un_hang)
+                self.assertEqual(svc["user"], {"active": True, "enabled": True})
+                self.assertFalse(unit_file.exists() or sudoers_file.exists())
+        finally:
+            self.a._sudo_run = real_sudo_run
 
         # Case 1e: rollback finishes cleanup but old door does NOT answer /health -> must NOT claim "rolled back"
         fail_mode[0] = "install-fails"
@@ -8794,9 +8833,24 @@ elif cmd == "cat":
         finally:
             self.a._wait_door_health = prev_h
         self.assertNotIn("rolled back", str(cm4.exception))
-        self.assertIn("no door is answering", str(cm4.exception))
+        self.assertIn("NO DOOR IS RUNNING", str(cm4.exception))
         self.assertIn("door-split --undo", str(cm4.exception))
         self.assertFalse(unit_file.exists() or sudoers_file.exists())
+
+        # Case 1f: /health answers (e.g. unstopped b4door) but user door is NOT active -> must NOT claim "rolled back"
+        fail_mode[0] = "enable-fails"
+        def inactive_user_sc(*sc_args):
+            if list(sc_args) == ["is-active", "black4-door.service"]:
+                return False
+            return fake_user_systemctl(*sc_args)
+        self.a.systemctl = inactive_user_sc
+        try:
+            with self.assertRaises(self.a.Fail) as cm5:
+                self.a.split_door(**split_kw)
+        finally:
+            self.a.systemctl = fake_user_systemctl
+        self.assertNotIn("rolled back", str(cm5.exception))
+        self.assertIn("NO DOOR IS RUNNING", str(cm5.exception))
 
         # Case 1c: hard kill right after stop (before daemon-reload) -> user door autostart STILL enabled!
         # Simulate os._exit by intercepting before our except block runs: verify user door wasn't disabled yet.
@@ -8831,9 +8885,6 @@ elif cmd == "cat":
         # Case 3: move-root --undo straight from split state leaves user black4-door.service active AND enabled
         old_root = self.home / "workforce-undo-split"
         old_root.mkdir(parents=True)
-        user_units = self.home / ".config" / "systemd" / "user"
-        user_units.mkdir(parents=True, exist_ok=True)
-        (user_units / "black4-door.service").write_text("[Unit]\nDescription=door\n")
         journal = {
             "status": "completed",
             "oldRoot": str(old_root),

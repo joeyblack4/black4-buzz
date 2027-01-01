@@ -565,6 +565,17 @@ export const coreOutdated = (plugin) => Number(plugin?.oldest) > CORE_CONTRACT;
 /** When Black 4 doesn't have what a screen asked for: what to do about it, and only blame the account when Core is current. */
 export const featureMissing = (outdated) => (outdated ? "This needs a newer Black 4. Update it in Buzz under Settings, Plugins." : "This feature isn't available for your account. Try refreshing Black 4.");
 
+function agentNameHeaders(displayName) {
+  if (typeof displayName !== "string" || /\p{Cc}/u.test(displayName)) return {};
+  const name = displayName.trim();
+  if (!name) return {};
+  if (!/[^\x20-\x7e]/.test(name)) return { "x-black4-agent": name.replace(/ +/g, " ").slice(0, 80).trim() };
+  if (name.length > 80) return {};
+  // Old servers look only for x-black4-agent, so they never save the encoded text.
+  try { return { "x-black4-agent-utf8": `v1:${encodeURIComponent(name)}` }; }
+  catch { return {}; }
+}
+
 export function createMcp({ request, session, url = MCP_URL, clientInfo = { name: "black4-buzz", version: "2.0.0" }, identify = {} } = {}) {
   let sessionId = null;
   let opening = null;
@@ -583,7 +594,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       authorization: `Bearer ${token}`,
       "mcp-protocol-version": MCP_PROTOCOL,
       ...identify,
-      ...(agentName ? { "x-black4-agent": agentName } : {}),
+      ...agentNameHeaders(agentName),
     };
     if (sessionId && message.method !== "initialize") headers["mcp-session-id"] = sessionId;
     let response;
@@ -1648,9 +1659,6 @@ export function apply(ctx) {
         }
       : null;
     const local = runningAgents().find((agent) => agent.key === client.key && agent.place === "here");
-    // Keep names that cannot travel in a header out of attribution entirely.
-    const displayName = local?.name ?? "";
-    const agentName = /[^\x20-\x7e]/.test(displayName) ? "" : displayName.replace(/ +/g, " ").trim().slice(0, 80).trim();
     const result = await request(
       "tools/call",
       {
@@ -1663,7 +1671,7 @@ export function apply(ctx) {
           ...(place ? { [REVIEW_PLACE_META]: place } : jobPlace && Object.keys(jobPlace).length ? { [REVIEW_PLACE_META]: jobPlace } : {}),
         },
       },
-      { signal: client.signal, agentName },
+      { signal: client.signal, agentName: local?.name },
     );
     const text = textOf(result) || "(no content)";
     if (result?.isError) {

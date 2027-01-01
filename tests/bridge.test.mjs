@@ -156,11 +156,14 @@ test("names each local caller from Buzz on direct and wrapped Black 4 tool calls
       { key: "notes", name: "Notes helper", place: "here" },
       { key: "company", name: "Company helper", place: "hosted" },
       { key: "emoji", name: "Desk helper 🌿", place: "here" },
+      { key: "accent", name: "Zoë  Helper", place: "here" },
+      { key: "invalid", name: "Zoë\ud800", place: "here" },
     ],
     beforeRequest(input) {
       if (new URL(input.url).origin !== MCP || !input.body) return;
       const { method, params } = JSON.parse(input.body);
-      requests.push({ method, name: params?.name, label: new Headers(input.headers).get("x-black4-agent") });
+      const headers = new Headers(input.headers);
+      requests.push({ method, name: params?.name, label: headers.get("x-black4-agent"), encoded: headers.get("x-black4-agent-utf8") });
     },
   });
   await settle();
@@ -174,9 +177,15 @@ test("names each local caller from Buzz on direct and wrapped Black 4 tool calls
   await call("get_standing_work", "company", {});
   await call("get_standing_work", "unknown", { agent: "Someone else" });
   assert.equal(await call("get_standing_work", "emoji", {}), "readable result");
+  assert.equal(await call("get_standing_work", "accent", {}), "readable result");
+  assert.equal(await call("get_standing_work", "invalid", {}), "readable result");
 
   const labels = (name) => requests.filter((r) => r.method === "tools/call" && r.name === name).map((r) => r.label);
-  assert.deepEqual(labels("get_standing_work"), ["Desk helper", null, null, null]);
+  assert.deepEqual(labels("get_standing_work"), ["Desk helper", null, null, null, null, null]);
+  assert.deepEqual(requests.filter((r) => r.encoded !== null), [
+    { method: "tools/call", name: "get_standing_work", label: null, encoded: "v1:Desk%20helper%20%F0%9F%8C%BF" },
+    { method: "tools/call", name: "get_standing_work", label: null, encoded: "v1:Zo%C3%AB%20%20Helper" },
+  ]);
   assert.deepEqual(labels("assign_owner"), ["Notes helper"]);
   assert.deepEqual(labels("start_next_standing_run"), ["Desk helper"]);
   assert.deepEqual(labels("call_tool"), ["Notes helper"]);

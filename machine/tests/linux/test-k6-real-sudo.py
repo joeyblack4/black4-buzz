@@ -488,11 +488,13 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / "state" / "key")], check=False).returncode != 0
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / "lock")], check=False).returncode != 0
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(d_iso / ".b4-isolated")], check=False).returncode != 0
-        # Agent reads its migrated Claude memory, creates dotfiles AND hard links of its OWN files
-        # (matching uv pip / pnpm / git clone) in both work/ and a sign-in slot dir, and chown/release still succeed.
+        # Agent reads its migrated Claude memory, creates dotfiles, temp files in /tmp + /var/tmp + /dev/shm,
+        # AND hard links of its OWN files (matching uv pip / pnpm / git clone) + a FIFO in work/ and slot dir.
         mem_in_room = d_iso / "home" / "claude" / "projects" / new_slug / "memory"
         assert run(["/usr/bin/sudo", "-n", "-u", USER_A, "cat", str(mem_in_room / "MEMORY.md")]).stdout == "real-mem-v1"
         assert not (d_iso / "home" / "claude" / "projects" / "-other-sib").exists()
+        rel_tag = f"k6-rel-tmp-{os.getpid()}"
+        rel_tmps = [f"/tmp/{rel_tag}", f"/var/tmp/{rel_tag}", f"/dev/shm/{rel_tag}"]
         run([
             "/usr/bin/sudo", "-n", "-u", USER_A, "sh", "-c",
             f"echo new-fact > {mem_in_room}/NEW.md && "
@@ -500,8 +502,11 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
             f"ln {d_iso}/home/work/agent-file.txt {d_iso}/home/work/agent-hardlink.txt && "
             f"mkfifo {d_iso}/home/work/agent.fifo && "
             f"mkdir -p {d_iso}/home/claude/hl && echo c > {d_iso}/home/claude/hl/x && ln {d_iso}/home/claude/hl/x {d_iso}/home/claude/hl/y && "
-            f"mkdir -p {d_iso}/home/.config/gh && echo host: ok > {d_iso}/home/.config/gh/hosts.yml",
+            f"mkdir -p {d_iso}/home/.config/gh && echo host: ok > {d_iso}/home/.config/gh/hosts.yml && "
+            + " && ".join(f"(umask 077 && echo rel-secret > {p})" for p in rel_tmps),
         ])
+        for p in rel_tmps:
+            assert Path(p).exists(), f"expected {p}"
         # Agent-owned hard links & named pipes (FIFO) must NOT block b4-agent-run chown or release
         run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "chown", KEY_A, "claude"])
         run(["/usr/bin/sudo", "-n", str(HELPER_BIN), "chown", KEY_A, "work"])
@@ -509,6 +514,8 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         un_res = a.unisolate_agent(KEY_A)
         assert un_res["ok"] is True, un_res
         assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "user must be deleted on unisolate"
+        for p in rel_tmps:
+            assert not Path(p).exists(), f"{p} must be cleaned on release so a reused UID cannot read it"
         assert (d_iso / "scripts" / "tool.sh").is_file()
         assert (d_iso / "work" / "agent-file.txt").read_text().strip() == "made-by-agent"
         assert (d_iso / "work" / "agent-hardlink.txt").read_text().strip() == "made-by-agent"

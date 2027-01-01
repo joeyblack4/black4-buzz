@@ -533,6 +533,46 @@ ISOLATED_MARKER = ".b4-isolated"
 ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES = frozenset({"grok", "qwen"})
 
 
+def _isolation_harness_blocker(harness, pays):
+    """Single source of truth for harnesses/billing modes refused in isolated
+    rooms (enforced across provision, activate, settings.set, isolate --check,
+    and isolate)."""
+    if harness in ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES and pays == "subscription":
+        return f"{harness} subscription has no central token refresh yet; keep unisolated or switch to API key until central refresh is implemented"
+    return None
+
+
+def _is_unisolated_archive_name(name):
+    return (
+        name == "home.unisolated"
+        or name.startswith("home.unisolated.")
+        or name == "state.unisolated"
+        or name.startswith("state.unisolated.")
+    )
+
+
+def _isolate_journal_status(pubkey):
+    """Return this agent's status from run/isolate.json if present, else None."""
+    data = read_json(RUN / "isolate.json", None)
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), dict):
+        return None
+    rec = data["agents"].get(pubkey)
+    return rec.get("status") if isinstance(rec, dict) else None
+
+
+def _require_agent_startable(d):
+    """Refuse to start an agent whose room is mid-isolate/unisolate or whose
+    locked room has `osIsolation` toggled off."""
+    status = _isolate_journal_status(d.name)
+    if status in ("in_progress", "unisolating"):
+        fail(
+            f"agent {d.name[:12]} has an incomplete isolate/unisolate operation ({status}); "
+            f"finish it with `agentctl isolate {d.name}` or `agentctl unisolate {d.name}` before starting"
+        )
+    if agent_is_isolated(d) and not os_isolation_enabled():
+        fail(f"agent {d.name[:12]} is isolated in a locked room, but osIsolation is disabled in runner.json; re-enable osIsolation or run `agentctl unisolate {d.name}`")
+
+
 def os_isolation_enabled():
     """Whether per-agent Linux OS isolation is enabled on this machine (opt-in
     flag in runner.json, off by default until proven)."""
@@ -3201,8 +3241,7 @@ def schedule_log(d, line):
 
 def build_harness_env(d, s, picked):
     """Shared credentials, harness env, and args for running one agent turn."""
-    if agent_is_isolated(d) and not os_isolation_enabled():
-        fail(f"agent {d.name[:12]} is isolated in a locked room, but osIsolation is disabled in runner.json; re-enable osIsolation or run `agentctl unisolate {d.name}`")
+    _require_agent_startable(d)
     harness, pays = s.get("harness") or "claude", pays_of(s)
     slot, label = slot_of(harness, pays), LABEL.get(harness, harness)
     if pays == "key":
@@ -5307,8 +5346,7 @@ def as_agent(d, s=None):
 
 
 def _start(d):
-    if agent_is_isolated(d) and not os_isolation_enabled():
-        fail(f"agent {d.name[:12]} is isolated in a locked room, but osIsolation is disabled in runner.json; re-enable osIsolation or run `agentctl unisolate {d.name}`")
+    _require_agent_startable(d)
     s = read_settings(d)
     if not s.get("auth"): fail("agent has no owner attestation yet")
     use_agent_account(s)
@@ -7702,6 +7740,10 @@ def handle(req):
         elif audience == "business":
             fail(BUSINESS_NEEDS_PLATFORM)
         definition = checked_definition(config.get("definition"))
+        if os_isolation_enabled():
+            iso_err = _isolation_harness_blocker(harness, pays)
+            if iso_err:
+                fail(iso_err)
         secret = secrets.token_hex(32)
         while not 0 < int(secret, 16) < N: secret = secrets.token_hex(32)
         pubkey = pubkey_of(secret)
@@ -7829,6 +7871,10 @@ def handle(req):
         harness = s.get("harness") or "claude"
         if harness not in HARNESS: fail(f"unknown harness {str(harness)[:40]!r}")
         s["pays"] = checked_pays(harness, s.get("pays"))
+        if agent_is_isolated(d):
+            iso_err = _isolation_harness_blocker(harness, s["pays"])
+            if iso_err:
+                fail(iso_err)
         next_model = s.get("model").strip() if isinstance(s.get("model"), str) else ""
         keep_legacy = (
             prev_harness == "claude" and harness == "claude"
@@ -7975,6 +8021,10 @@ def handle(req):
                 else: s.pop("managers", None)
             harness = s.get("harness") or "claude"
             pays = checked_pays(harness, req["pays"]) if "pays" in req else pays_of(s)
+            if agent_is_isolated(d):
+                iso_err = _isolation_harness_blocker(harness, pays)
+                if iso_err:
+                    fail(iso_err)
             changed = pays != pays_of(s) or ("billingAccount" in req and next_billing != (current.get("billingAccount") or ""))
             model = req["model"] if "model" in req else ("" if changed else s.get("model"))
             effort = req["effort"] if "effort" in req else ("" if changed else s.get("effort"))
@@ -9361,11 +9411,6 @@ OLD_PATH_SCAN_MAX_BYTES = 2 * 1024 * 1024
 OLD_PATH_SCAN_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
 
 
-def _project_slug(path_str):
-    """Path slug used by Claude Code and Qwen Code under `projects/<slug>/`."""
-    return re.sub(r"[^A-Za-z0-9-]", "-", str(path_str))
-
-
 def _safe_open_dir_nofollow(base_dir, rel_parts=(), create=False, mode=0o700):
     """Open `base_dir/rel_parts...` rejecting any symlink along the way.
     Caller must close the returned fd."""
@@ -9861,12 +9906,6 @@ def _break_hard_links_nofollow(base_dir):
     return broken
 
 
-def _grok_session_dir_name(work_path):
-    """Grok stores per-work-path sessions under `~/.grok/sessions/<url-encoded-cwd>/`."""
-    import urllib.parse
-    return urllib.parse.quote(str(work_path), safe="")
-
-
 def _record_tree_baselines(src_dir, prefix, baselines):
     """Record SHA-256 digests of regular files under `src_dir` keyed by
     `prefix/<relpath>` so `unisolate` can tell whether a shared memory file
@@ -10193,8 +10232,9 @@ def _isolate_blockers(d, s, resuming=False):
     blockers = []
     harness = s.get("harness") or "claude"
     pays = pays_of(s)
-    if harness in ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES and pays == "subscription":
-        blockers.append(f"{harness} subscription has no central token refresh yet; keep unisolated or switch to API key until central refresh is implemented")
+    harness_err = _isolation_harness_blocker(harness, pays)
+    if harness_err:
+        blockers.append(harness_err)
     if harness == "goose" and not installed("goose"):
         blockers.append("goose is not installed on this machine")
     if not agent_is_isolated(d) and not resuming:
@@ -10217,6 +10257,25 @@ def _isolate_blockers(d, s, resuming=False):
             except Fail as exc:
                 blockers.append(f"codex master auth.json invalid: {exc}")
     return blockers
+
+
+def _merge_move_dir(src, dst):
+    """Move `src` to `dst` resumably: if `dst` does not exist, move wholesale;
+    if `src` and `dst` are both directories (after an interrupted mid-move),
+    recursively move remaining children into `dst` and remove empty `src`."""
+    if not (src.exists() or src.is_symlink()):
+        return
+    if not (dst.exists() or dst.is_symlink()):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return
+    if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
+        for child in sorted(src.iterdir()):
+            _merge_move_dir(child, dst / child.name)
+        try:
+            src.rmdir()
+        except OSError:
+            pass
 
 
 def isolate_check(pubkey=None):
@@ -10253,7 +10312,8 @@ def isolate_check(pubkey=None):
             else:
                 custom_entries = [
                     name for name in top_entries
-                    if name not in AGENT_STATE_NAMES and name not in ROOM_ROOT_NAMES and name not in (ISOLATED_MARKER, "work")
+                    if name not in AGENT_STATE_NAMES and name not in ROOM_ROOT_NAMES
+                    and name not in (ISOLATED_MARKER, "work") and not _is_unisolated_archive_name(name)
                 ]
                 scan_base = d
                 scan_targets = [*([ "work" ] if (d / "work").exists() and not (d / "work").is_symlink() else []), *custom_entries]
@@ -10264,9 +10324,13 @@ def isolate_check(pubkey=None):
                 try: work_target = os.readlink(work_p)
                 except OSError: work_target = "?"
             old_path_refs = _scan_old_path_refs(scan_base, scan_targets, ["workforce/agents", str(d)])
+            path_sensitive_dirs = _scan_path_sensitive_dirs(scan_base, scan_targets)
             hard_links = _count_hard_links(scan_base, scan_targets)
             blockers = [] if (isolated and not resuming) else _isolate_blockers(d, s, resuming=resuming)
-            warnings = []
+            warnings = [
+                f"{rel}: virtualenv/build directory may contain hardcoded old paths and need recreating after move"
+                for rel in path_sensitive_dirs
+            ]
             if harness == "grok" and not isolated:
                 grok_slot = HOMES / slot_of(harness, pays)
                 own_ws, unmatched_ws = _grok_find_own_workspace(grok_slot / "memory-v2" / "workspaces", d / "work")
@@ -10288,6 +10352,7 @@ def isolate_check(pubkey=None):
                 **({"workTarget": work_target} if work_target is not None else {}),
                 "customEntries": custom_entries,
                 "oldPathRefs": old_path_refs,
+                "pathSensitiveDirs": path_sensitive_dirs,
                 "hardLinks": hard_links,
                 "blockers": blockers,
                 **({"warnings": warnings} if warnings else {}),
@@ -10322,6 +10387,10 @@ def isolate_agent(pubkey):
         journal = _load_isolate_journal()
         prev_rec = journal["agents"].get(pubkey)
         resuming = isinstance(prev_rec, dict) and prev_rec.get("status") == "in_progress"
+        # If a prior isolate failed after moving agent.json into state/ and before
+        # writing .b4-isolated, restore the marker so read_settings finds state/agent.json.
+        if resuming and not agent_is_isolated(d) and (d / "state" / "agent.json").is_file():
+            _write_isolation_marker(d, mode="isolated")
         s = read_settings(d)
         as_agent(d, s)
 
@@ -10334,11 +10403,14 @@ def isolate_agent(pubkey):
         if blockers:
             fail(f"cannot isolate {pubkey[:12]}: " + "; ".join(blockers))
 
-        # Identify everything in d: state files, room-root prompts, work/, and custom sibling entries.
+        # Identify everything in d: state files, room-root prompts, work/, and custom sibling entries
+        # (never moving prior home.unisolated / state.unisolated archives into the new room).
         top_entries = sorted(e.name for e in d.iterdir())
         custom_entries = [
             name for name in top_entries
-            if name not in AGENT_STATE_NAMES and name not in ROOM_ROOT_NAMES and name not in (ISOLATED_MARKER, "home", "state", "work")
+            if name not in AGENT_STATE_NAMES and name not in ROOM_ROOT_NAMES
+            and name not in (ISOLATED_MARKER, "home", "state", "work")
+            and not _is_unisolated_archive_name(name)
         ]
         scan_targets = [*([ "work" ] if (d / "work").exists() and not (d / "work").is_symlink() else []), *custom_entries]
         old_work = d / "work"
@@ -10377,35 +10449,39 @@ def isolate_agent(pubkey):
         # Create OS user, group, 2750 room, 2770 home/ & home/work (with control POSIX ACL), 0700 state/.
         helper_exec("setup", pubkey)
 
-        # Move work/ contents into home/work/ (preserving symlinks/dotfiles).
+        # Move work/ contents into home/work/ (resumable across mid-move interrupts).
         if old_work.is_dir() and not old_work.is_symlink():
             for item in sorted(old_work.iterdir()):
-                dst = new_work / item.name
-                if not dst.exists() and not dst.is_symlink():
-                    shutil.move(str(item), str(dst))
+                _merge_move_dir(item, new_work / item.name)
             try: old_work.rmdir()
             except OSError: pass
 
-        # Move every non-agentctl sibling folder/file beside work/ into home/.
+        # Move every non-agentctl sibling folder/file beside work/ into home/ (resumable).
         for name in custom_entries:
             src = d / name
             dst = d / "home" / name
-            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
-                shutil.move(str(src), str(dst))
+            if src.exists() or src.is_symlink():
+                _merge_move_dir(src, dst)
                 if name not in record["movedCustom"]:
                     record["movedCustom"].append(name)
 
         # Move agentctl-owned state files into state/ (0700 control-only).
         # Never move `lock` (stays at d/lock 0600 across isolate/unisolate).
+        # Move `agent.json` LAST so read_settings stays valid until the final file.
         state_dir = d / "state"
-        for name in sorted(e.name for e in d.iterdir()):
-            if name in AGENT_STATE_NAMES and name != "lock":
-                src = d / name
-                dst = state_dir / name
-                if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
-                    shutil.move(str(src), str(dst))
-                    if name not in record["movedState"]:
-                        record["movedState"].append(name)
+        state_names = [
+            name for name in sorted(e.name for e in d.iterdir())
+            if name in AGENT_STATE_NAMES and name != "lock"
+        ]
+        if "agent.json" in state_names:
+            state_names = [n for n in state_names if n != "agent.json"] + ["agent.json"]
+        for name in state_names:
+            src = d / name
+            dst = state_dir / name
+            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
+                shutil.move(str(src), str(dst))
+                if name not in record["movedState"]:
+                    record["movedState"].append(name)
 
         # Write the explicit control-only isolation marker now that state/agent.json is in place.
         _write_isolation_marker(d, mode="isolated")
@@ -10495,82 +10571,68 @@ def _unique_archive_path(d, base_name):
 
 
 def unisolate_agent(pubkey):
-    """Reverse `isolate_agent(pubkey)` (or unisolate a directly-provisioned
-    isolated agent): stop agent, release OS user and chown home/ back to
-    control user, merge new memory additions back to shared slot home, restore
-    work/, custom sibling folders, and state files, and rename `home/` to
-    `home.unisolated` (never deleting `home/` or any agent-created dotfiles)."""
+    """Idempotent, journaled, crash-resumable reversal of `isolate_agent` (or
+    of a directly-provisioned isolated agent): stop agent, release OS user and
+    chown home/ back to control user, merge new memory additions back to shared
+    slot home, restore work/ and custom sibling folders, rename `home/` to
+    `home.unisolated` (never deleting `home/`), restore state files, and remove
+    the `.b4-isolated` marker."""
     d = folder(pubkey)
     if not d.is_dir():
         fail(f"no such agent on this machine: {pubkey}")
     with agent_lock(d):
         journal = _load_isolate_journal()
-        record = journal["agents"].get(pubkey) or {}
-        in_progress = record.get("status") == "in_progress"
-        if not agent_is_isolated(d) and not in_progress:
+        record = dict(journal["agents"].get(pubkey) or {})
+        resuming_unisolate = record.get("status") == "unisolating"
+        in_progress_isolate = record.get("status") == "in_progress"
+        if not agent_is_isolated(d) and not resuming_unisolate and not in_progress_isolate:
             return {"ok": True, "alreadyUnisolated": True, "pubkey": pubkey}
-        s = read_settings(d)
+
+        s = read_settings(d) or read_json(d / "agent.json", {})
         as_agent(d, s)
-        was_running = bool(running(d))
-        if was_running:
+        was_running = bool(record.get("unisolateWasRunning")) if resuming_unisolate else bool(running(d))
+        if running(d):
             stop(d)
             stop_sieve(d)
         else:
             stop_gate(d)
 
+        # Persist in-progress unisolate state BEFORE modifying anything on disk
+        # so an interrupt at ANY step resumes cleanly on the next call.
+        record["status"] = "unisolating"
+        record["pubkey"] = pubkey
+        record["unisolateWasRunning"] = was_running
+        record.setdefault("unisolateStartedAt", int(time.time()))
+        record.setdefault("restoredCustom", [])
+        record.setdefault("restoredState", [])
+        journal["agents"][pubkey] = record
+        _save_isolate_journal(journal)
+
         # Release OS user/group and chown home/ back to control user without deleting d.
         helper_exec("release", pubkey)
 
-        merged_memory, preserved_memory = _merge_memory_back(d, s, record)
+        # Merge memory once (while home/ is still in place).
+        if not record.get("memoryMerged"):
+            merged_memory, preserved_memory = _merge_memory_back(d, s, record)
+            record["mergedMemoryFiles"] = merged_memory
+            record["preservedMemoryCopies"] = preserved_memory
+            record["memoryMerged"] = True
+            journal["agents"][pubkey] = record
+            _save_isolate_journal(journal)
+        else:
+            merged_memory = int(record.get("mergedMemoryFiles") or 0)
+            preserved_memory = list(record.get("preservedMemoryCopies") or [])
 
-        # Restore state files from state/ back into d/.
-        state_dir = d / "state"
-        restored_state = []
-        preserved_state = None
-        if state_dir.is_dir():
-            for item in sorted(state_dir.iterdir()):
-                if item.name == "lock":
-                    continue
-                dst = d / item.name
-                if dst.exists() or dst.is_symlink():
-                    if dst.is_dir() and not dst.is_symlink():
-                        shutil.rmtree(dst)
-                    else:
-                        dst.unlink()
-                shutil.move(str(item), str(dst))
-                restored_state.append(item.name)
-
-        # Remove explicit isolation marker now that state files are restored to d/.
-        (d / ISOLATED_MARKER).unlink(missing_ok=True)
-
-        if state_dir.is_dir():
-            # Remove stale state/lock if present; never delete unexpected files.
-            (state_dir / "lock").unlink(missing_ok=True)
-            try:
-                state_dir.rmdir()
-            except OSError:
-                archived_state = _unique_archive_path(d, "state.unisolated")
-                state_dir.rename(archived_state)
-                preserved_state = str(archived_state)
-
-        # Restore work/ and custom sibling folders from home/ back into d/.
-        # NEVER delete home/: rename it to home.unisolated so dotfiles,
-        # harness homes, unmerged memory, and any colliding files stay intact.
+        # Restore work/ and custom sibling folders from home/ back into d/ FIRST,
+        # then rename home/ to home.unisolated (0700 control-only; NEVER delete home/).
         home_dir = d / "home"
-        restored_custom = []
-        preserved_home = None
+        preserved_home = record.get("preservedHome")
         if home_dir.is_dir():
             if (home_dir / "work").is_dir() and not (home_dir / "work").is_symlink():
                 dst_work = d / "work"
                 if dst_work.exists() and dst_work.is_dir() and not any(dst_work.iterdir()):
                     dst_work.rmdir()
-                if not dst_work.exists() and not dst_work.is_symlink():
-                    shutil.move(str(home_dir / "work"), str(dst_work))
-                else:
-                    for item in sorted((home_dir / "work").iterdir()):
-                        dst_item = dst_work / item.name
-                        if not dst_item.exists() and not dst_item.is_symlink():
-                            shutil.move(str(item), str(dst_item))
+                _merge_move_dir(home_dir / "work", dst_work)
             moved_custom = set(record.get("movedCustom") or [])
             for item in sorted(home_dir.iterdir()):
                 if item.name == "work":
@@ -10581,20 +10643,58 @@ def unisolate_agent(pubkey):
                 dst = d / item.name
                 if not dst.exists() and not dst.is_symlink():
                     shutil.move(str(item), str(dst))
-                    restored_custom.append(item.name)
+                    if item.name not in record["restoredCustom"]:
+                        record["restoredCustom"].append(item.name)
+                elif item.is_dir() and not item.is_symlink() and dst.is_dir() and not dst.is_symlink() and item.name not in ROOM_ROOT_NAMES:
+                    _merge_move_dir(item, dst)
+                    if item.name not in record["restoredCustom"]:
+                        record["restoredCustom"].append(item.name)
             archived_home = _unique_archive_path(d, "home.unisolated")
             home_dir.rename(archived_home)
+            try: os.chmod(archived_home, 0o700)
+            except OSError: pass
             preserved_home = str(archived_home)
+            record["preservedHome"] = preserved_home
+            journal["agents"][pubkey] = record
+            _save_isolate_journal(journal)
+
+        # Restore state files from state/ back into d/ (moving agent.json LAST).
+        state_dir = d / "state"
+        preserved_state = record.get("preservedState")
+        if state_dir.is_dir():
+            state_items = [item for item in sorted(state_dir.iterdir()) if item.name != "lock"]
+            state_items.sort(key=lambda p: (1 if p.name == "agent.json" else 0, p.name))
+            for item in state_items:
+                dst = d / item.name
+                if dst.exists() or dst.is_symlink():
+                    if dst.is_dir() and not dst.is_symlink():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                shutil.move(str(item), str(dst))
+                if item.name not in record["restoredState"]:
+                    record["restoredState"].append(item.name)
+
+        # Remove explicit isolation marker now that work/, custom dirs, and state/ are restored.
+        (d / ISOLATED_MARKER).unlink(missing_ok=True)
+
+        if state_dir.is_dir():
+            (state_dir / "lock").unlink(missing_ok=True)
+            try:
+                state_dir.rmdir()
+            except OSError:
+                archived_state = _unique_archive_path(d, "state.unisolated")
+                state_dir.rename(archived_state)
+                try: os.chmod(archived_state, 0o700)
+                except OSError: pass
+                preserved_state = str(archived_state)
+                record["preservedState"] = preserved_state
 
         record["status"] = "unisolated"
         record["unisolatedAt"] = int(time.time())
-        record["mergedMemoryFiles"] = merged_memory
-        if preserved_memory:
-            record["preservedMemoryCopies"] = preserved_memory
-        if preserved_home:
-            record["preservedHome"] = preserved_home
-        if preserved_state:
-            record["preservedState"] = preserved_state
+        record.pop("memoryMerged", None)
+        record.pop("unisolateWasRunning", None)
+        record.pop("unisolateStartedAt", None)
         journal["agents"][pubkey] = record
         _save_isolate_journal(journal)
 
@@ -10604,8 +10704,8 @@ def unisolate_agent(pubkey):
         return {
             "ok": True,
             "pubkey": pubkey,
-            "restoredCustom": restored_custom,
-            "restoredState": restored_state,
+            "restoredCustom": list(record.get("restoredCustom") or []),
+            "restoredState": list(record.get("restoredState") or []),
             "mergedMemoryFiles": merged_memory,
             "preservedMemoryCopies": preserved_memory,
             **({"preservedHome": preserved_home} if preserved_home else {}),
@@ -10676,8 +10776,14 @@ def main(argv=None):
         try: return print(json.dumps(_parse_move_root_argv(argv[1:])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["isolate"]:
-        try: return print(json.dumps(_parse_isolate_argv(argv[1:])))
-        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+        try:
+            res = _parse_isolate_argv(argv[1:])
+            print(json.dumps(res))
+            if not res.get("ok", True):
+                sys.exit(1)
+            return
+        except Fail as e:
+            print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["unisolate"] and len(argv) == 2 and HEX64.match(argv[1]):
         try: return print(json.dumps(unisolate_agent(argv[1])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)

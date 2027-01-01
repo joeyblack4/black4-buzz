@@ -8009,3 +8009,77 @@ else:
         d_gk = self.make_agent("grok", pays="key")
         chk_gk = self.a.isolate_check(d_gk.name)["agents"][0]
         self.assertTrue(any("memory-v2/workspaces" in w for w in (chk_gk.get("warnings") or [])), chk_gk)
+
+        # 12. Round-2 PR 2 invariants:
+        #     - provision refuses grok/qwen subscription under osIsolation (q04)
+        #     - settings.set refuses switching isolated grok/qwen from key -> subscription (q05)
+        #     - _start / start_unless_running refuses while isolate journal is in_progress (q03)
+        #     - unisolate resumes cleanly after mid-flight interrupt without claiming alreadyUnisolated (q02)
+        #     - second isolate does NOT move home.unisolated into the new home/ (q07)
+        #     - isolate --check reports .venv / venv / dist / build (q08)
+        #     - CLI `isolate --all` exits 1 when any agent fails (item 10)
+        self._enable_isolation()
+        for h_refuse in ("grok", "qwen"):
+            with self.assertRaises(self.a.Fail):
+                self.a.handle({"op": "provision", "name": "BadSub", "community": "https://acme.example",
+                               "config": {"harness": h_refuse, "pays": "subscription"}})
+        r_gk_iso = self.a.handle({"op": "provision", "name": "GrokKeyIso", "community": "https://acme.example",
+                                  "config": {"harness": "grok", "pays": "key"}})
+        d_gk_iso = self.a.AGENTS / r_gk_iso["pubkey"]
+        with self.assertRaises(self.a.Fail):
+            self.a.handle({"op": "settings.set", "pubkey": d_gk_iso.name, "pays": "subscription"})
+        self.assertEqual(self.a.read_settings(d_gk_iso).get("pays"), "key")
+
+        # q03: refuse start while isolate journal says in_progress.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_half = self.make_agent("claude")
+        (d_half / "work" / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (d_half / "work" / ".venv" / "bin" / "pytest").write_text("#!/home/x/workforce/agents/k/work/.venv/bin/python\n")
+        (d_half / "notes").mkdir(exist_ok=True)
+        (d_half / "notes" / "n.md").write_text("note-text")
+        chk_v = self.a.isolate_check(d_half.name)["agents"][0]
+        self.assertIn("work/.venv", chk_v["pathSensitiveDirs"])
+        self.assertTrue(any(".venv" in w for w in (chk_v.get("warnings") or [])), chk_v)
+        self._enable_isolation()
+        real_h2 = self.a.helper_exec
+        self.a.helper_exec = lambda verb, *a, **k: self.a.fail("stop") if verb == "chown" else real_h2(verb, *a, **k)
+        try:
+            with self.assertRaises(self.a.Fail):
+                self.a.isolate_agent(d_half.name)
+        finally:
+            self.a.helper_exec = real_h2
+        with self.assertRaises(self.a.Fail) as half_cm:
+            self.a.start_unless_running(d_half)
+        self.assertIn("incomplete isolate/unisolate", str(half_cm.exception))
+        # Finish isolate, then simulate interrupted unisolate (fails mid-move) and verify retry finishes cleanly (q02).
+        self.assertTrue(self.a.isolate_agent(d_half.name)["ok"])
+        orig_shutil_move = shutil.move
+        move_calls = [0]
+        def flaky_move(*a, **k):
+            move_calls[0] += 1
+            if move_calls[0] == 2:
+                raise OSError("injected mid-unisolate stop")
+            return orig_shutil_move(*a, **k)
+        shutil.move = flaky_move
+        try:
+            with self.assertRaises(OSError):
+                self.a.unisolate_agent(d_half.name)
+        finally:
+            shutil.move = orig_shutil_move
+        self.assertEqual(self.a._load_isolate_journal()["agents"][d_half.name]["status"], "unisolating")
+        resumed_un = self.a.unisolate_agent(d_half.name)
+        self.assertTrue(resumed_un["ok"] and not resumed_un.get("alreadyUnisolated"), resumed_un)
+        self.assertEqual((d_half / "notes" / "n.md").read_text(), "note-text")
+        self.assertTrue((d_half / "home.unisolated").is_dir())
+        # Second isolate must NOT move home.unisolated into home/ (q07).
+        re_iso = self.a.isolate_agent(d_half.name)
+        self.assertTrue(re_iso["ok"])
+        self.assertEqual([x for x in re_iso["movedCustom"] if "unisolated" in x], [])
+        self.assertTrue((d_half / "home.unisolated").is_dir())
+        self.assertFalse((d_half / "home" / "home.unisolated").exists())
+
+        # Item 10: CLI `isolate --all` exits 1 when any agent fails (d_grok_sub / d_qwen_sub / d_link_work still present).
+        cli_env = {**os.environ, "AGENTCTL_HOME": str(self.home), "BLACK4_WORKFORCE_ROOT": str(self.a.ROOT)}
+        cli_all = subprocess.run([PY, str(AGENTCTL), "isolate", "--all"], env=cli_env, capture_output=True, text=True)
+        self.assertEqual(cli_all.returncode, 1, f"expected exit 1 on failed isolate --all: {cli_all.stdout} {cli_all.stderr}")
+        self.assertFalse(json.loads(cli_all.stdout.strip().splitlines()[-1])["ok"])

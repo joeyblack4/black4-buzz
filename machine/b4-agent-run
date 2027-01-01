@@ -814,6 +814,7 @@ def verb_release(cfg, args):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        _cleanup_uid_temp_files(uid, ctrl_pw.pw_uid)
     root = Path(cfg["rootDir"])
     agents_dir = root / "agents"
     room = agents_dir / pubkey

@@ -21389,6 +21389,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       ...(Array.isArray(goalPaths) && JSON.stringify(goalPaths) !== JSON.stringify(job.goalPaths ?? []) ? { goalPaths } : {}),
     };
     const chosenAgent = typeof agentId === "string" && agentId.trim() ? agentId.trim() : null;
+    const currentAgent = jobAgentState(job, businessId)?.id ?? null;
+    if (!chosenAgent && agentId === null && (currentAgent || expectedAgentId)) {
+      await reread();
+      throw new Error("Remove the agent on the idea before starting it without one.");
+    }
     let started = job;
     let agentResult = null;
 
@@ -21408,7 +21413,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         businessId,
         jobIds: [ideaId],
         agent: chosenAgent,
-        expectedAgent: expectedAgentId ?? null,
+        expectedAgent: expectedAgentId ?? currentAgent ?? null,
         start: true,
       });
       const row = Array.isArray(answer?.results)
@@ -21429,22 +21434,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       agentResult = row;
       started = refreshed?.job ?? { ...started, status: "active" };
     } else {
-      if (agentId === null && expectedAgentId) {
-        const cleared = await invoke("assign_owner", {
-          businessId,
-          jobIds: [ideaId],
-          agent: null,
-          expectedAgent: expectedAgentId,
-        });
-        const row = Array.isArray(cleared?.results)
-          ? (cleared.results.find((item) => item?.id === ideaId) ?? cleared.results[0])
-          : null;
-        if (!row || row.status === "refused" || (Number(cleared?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
-          await reread();
-          const reason = typeof row?.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
-          throw new Error(reason);
-        }
-      }
+      // Start never clears an existing agent — removing an agent stays on the idea's own agent picker.
       const answer = await invoke("update_standing_work", {
         standingWorkId: ideaId,
         expectedVersion: baseVersion,
@@ -24314,9 +24304,9 @@ export function ideasScreens(React, store, helpers = {}) {
       if (openedAgentRef.current === undefined && fullData?.job) {
         const nextAssigned = jobAgentState(fullData.job, businessId)?.id ?? null;
         openedAgentRef.current = nextAssigned;
-        if (!agentTouchedRef.current && nextAssigned) setAgentId(nextAssigned);
+        if ((!agentTouchedRef.current || !agentId) && nextAssigned) setAgentId(nextAssigned);
       }
-    }, [fullData?.job, businessId]);
+    }, [fullData?.job, businessId, agentId]);
     const [asks, setAsks] = React.useState(full?.approval !== "auto");
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
@@ -24369,8 +24359,16 @@ export function ideasScreens(React, store, helpers = {}) {
       h(ui.Button, { key: "start", variant: "prominent", loading: saving, disabled: movedAway, onClick: start }, "Start job"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
 
+    const existingAgentId = openedAgentRef.current ?? (assigned?.id ?? null);
+    const hasExistingAgent = Boolean(existingAgentId);
+    const existingAgentInPickable = hasExistingAgent && pickable.some((a) => a.id === existingAgentId);
     const agentOptions = [
-      { id: "", label: "Choose later" },
+      ...(!hasExistingAgent ? [{ id: "", label: "Choose later" }] : []),
+      ...(hasExistingAgent && !existingAgentInPickable ? [{
+        id: existingAgentId,
+        label: assigned?.name || existingAgentId,
+        detail: "Current agent",
+      }] : []),
       ...pickable.map((a) => ({ id: a.id, label: a.name || a.id, detail: jobAgentRoleLabel(a.worksFor) })),
     ];
 
@@ -24400,9 +24398,11 @@ export function ideasScreens(React, store, helpers = {}) {
           }),
           recurring && ScheduleFields ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule }) : null,
           h(ui.Group, null,
-            choice?.mayAssign && pickable.length ? h(ui.Row, {
+            choice?.mayAssign && (pickable.length || hasExistingAgent) ? h(ui.Row, {
               title: "Agent",
-              description: "Who runs this job once it starts.",
+              description: hasExistingAgent
+                ? "Keep this agent or pick another. To remove it, use the idea's agent picker."
+                : "Who runs this job once it starts.",
               trailing: h(ui.Pill, {
                 label: "Agent",
                 value: agentId,

@@ -408,21 +408,39 @@ test("done job endings show Not doing, Joined (with link), or Done, and only Not
 });
 
 test("startIdea with an agent refuses cleanly on person-required or agent refusal and blocks stale concurrent starts", async () => {
-  const PERSON_REQUIRED = "Only a person can start an idea. Press Start in Ideas, or ask again in a new message.";
+  const PERSON_REQUIRED = "Press Start in Ideas, or ask again in a new chat message. A scheduled run cannot start an idea.";
   const idea1 = sampleIdea({ id: "sw_idea01", version: 3, instructions: "" });
   const calls = [];
   let currentJob = idea1;
   let refusalReason = PERSON_REQUIRED;
+  let concurrentStartAfterRead = false;
 
   const store = workStore(async (name, args) => {
     calls.push({ name, args });
     if (name === "get_goals_and_jobs") return sampleGoalsData({ ideaCount: 1 });
     if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 1, jobs: [currentJob] };
-    if (name === "get_standing_work") return {
-      job: currentJob,
-      agentChoice: { mayAssign: true, agents: [{ id: "ag1", name: "Scout", worksFor: "team", can: true }] },
-    };
+    if (name === "get_standing_work") {
+      const snapshot = currentJob;
+      if (concurrentStartAfterRead) {
+        // Simulate another person starting the idea right after the form's read, before our write lands.
+        concurrentStartAfterRead = false;
+        currentJob = { ...currentJob, status: "active", version: snapshot.version + 1, businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } };
+      }
+      return {
+        job: snapshot,
+        agentChoice: {
+          mayAssign: true,
+          agents: [
+            { id: "ag1", name: "Scout", worksFor: "team", can: true },
+            { id: "ag2", name: "Relay", worksFor: "team", can: true },
+          ],
+        },
+      };
+    }
     if (name === "update_standing_work") {
+      if (typeof args.expectedVersion === "number" && args.expectedVersion !== currentJob.version) {
+        throw new Error("Version conflict: this job was updated by someone else.");
+      }
       currentJob = { ...currentJob, ...args, status: args.status ?? currentJob.status, version: (args.expectedVersion ?? 3) + 1 };
       return { job: currentJob };
     }
@@ -439,9 +457,11 @@ test("startIdea with an agent refuses cleanly on person-required or agent refusa
   await store.loadGoals(BIZ);
   await store.loadIdeas(BIZ);
 
-  // 1. UI Start with agent propagates the server's exact person-required refusal reason and never calls onStarted
+  // 1. UI Start with pre-assigned agent hides "Choose later", shows the existing agent,
+  // propagates the exact 696 person-required refusal, and never calls onStarted
   let openedJob = null;
   currentJob = sampleIdea({ id: "sw_idea01", version: 3, instructions: "", businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } });
+  await store.loadIdeas(BIZ, { force: true });
   const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
   const ideasScreen = drawn(
     (React) => ideasScreens(React, store, { access }).IdeasView,
@@ -449,12 +469,28 @@ test("startIdea with an agent refuses cleanly on person-required or agent refusa
   );
   await ideasScreen.click("Start");
   await ideasScreen.settle();
+  const formWithAgentText = await ideasScreen.text();
+  assert.match(formWithAgentText, /Scout/);
+  assert.doesNotMatch(formWithAgentText, /Choose later/, "Start form omits Choose later when an idea already has a planned agent");
   await ideasScreen.click("Start job");
   await ideasScreen.settle();
   const uiAfterRefusal = await ideasScreen.text();
-  assert.match(uiAfterRefusal, /Only a person can start an idea/);
+  assert.match(uiAfterRefusal, /Press Start in Ideas, or ask again in a new chat message\. A scheduled run cannot start an idea\./);
   assert.equal(openedJob, null, "refused UI start never reports success or opens the job");
   assert.ok(calls.some((c) => c.name === "assign_owner" && c.args.start === true), "UI Start with agent called assign_owner({ start: true })");
+
+  // 1b. UI Start on an idea with NO planned agent keeps "Choose later"
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3, instructions: "" });
+  await store.loadIdeas(BIZ, { force: true });
+  await store.loadJob(BIZ, "sw_idea01", { force: true });
+  const unassignedScreen = drawn(
+    (React) => ideasScreens(React, store, { access }).IdeasView,
+    { businessId: BIZ, goalsData: store.goals(BIZ).data, compact: false },
+  );
+  await unassignedScreen.click("Start");
+  await unassignedScreen.settle();
+  const formWithoutAgentText = await unassignedScreen.text();
+  assert.match(formWithoutAgentText, /Choose later/, "Start form offers Choose later when an idea has no agent yet");
 
   // Also assert store-level refusal with edits: edits stay status="idea", assign_owner({ start: true }) fails with person-required text
   calls.length = 0;
@@ -485,7 +521,33 @@ test("startIdea with an agent refuses cleanly on person-required or agent refusa
     },
   );
 
-  // 3. Another person already started the idea while the form was open -> refuses without writing edits to the active job
+  // 3. Start NEVER clears an existing planned agent (even if someone tries agentId: null or races with another person's Start)
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3, businessAgents: { [BIZ]: { id: "ag1", name: "Scout" } } });
+  concurrentStartAfterRead = true;
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, agentId: null, expectedAgentId: "ag1" }),
+    /Remove the agent on the idea/i,
+  );
+  assert.equal(calls.some((c) => c.name === "assign_owner"), false, "Start never calls assign_owner to clear a planned agent");
+  assert.equal(calls.some((c) => c.name === "update_standing_work"), false, "Start never writes when trying to clear a planned agent");
+  assert.equal(currentJob.status, "active");
+  assert.equal(currentJob.businessAgents[BIZ].id, "ag1", "concurrently started active job keeps its agent intact");
+
+  // 3b. Race after form read when starting an unassigned idea ("Choose later"): another person starts and assigns ag1
+  // between get_standing_work and update_standing_work -> update_standing_work fails on expectedVersion, assign_owner is never called
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", version: 3 });
+  concurrentStartAfterRead = true;
+  await assert.rejects(
+    () => store.startIdea(BIZ, "sw_idea01", { expectedVersion: 3, agentId: null, expectedAgentId: null }),
+    /Version conflict/i,
+  );
+  assert.equal(calls.some((c) => c.name === "assign_owner"), false, "Choose later Start never calls assign_owner");
+  assert.equal(currentJob.status, "active");
+  assert.equal(currentJob.businessAgents[BIZ].id, "ag1", "active job keeps the agent assigned by the winning Start");
+
+  // 4. Another person already started the idea while the form was open -> refuses without writing edits to the active job
   calls.length = 0;
   currentJob = sampleIdea({ id: "sw_idea01", status: "active", version: 4 });
   await assert.rejects(
@@ -495,7 +557,7 @@ test("startIdea with an agent refuses cleanly on person-required or agent refusa
   assert.equal(calls.some((c) => c.name === "update_standing_work"), false, "never writes edits to an already-active job");
   assert.equal(calls.some((c) => c.name === "assign_owner"), false, "never reassigns an already-active job");
 
-  // 4. Another person edited the idea (still status="idea", version bumped 3 -> 4) -> refuses on original form version
+  // 5. Another person edited the idea (still status="idea", version bumped 3 -> 4) -> refuses on original form version
   calls.length = 0;
   currentJob = sampleIdea({ id: "sw_idea01", status: "idea", version: 4 });
   await assert.rejects(

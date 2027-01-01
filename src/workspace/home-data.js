@@ -260,6 +260,11 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       ...(Array.isArray(goalPaths) && JSON.stringify(goalPaths) !== JSON.stringify(job.goalPaths ?? []) ? { goalPaths } : {}),
     };
     const chosenAgent = typeof agentId === "string" && agentId.trim() ? agentId.trim() : null;
+    const currentAgent = jobAgentState(job, businessId)?.id ?? null;
+    if (!chosenAgent && agentId === null && (currentAgent || expectedAgentId)) {
+      await reread();
+      throw new Error("Remove the agent on the idea before starting it without one.");
+    }
     let started = job;
     let agentResult = null;
 
@@ -279,7 +284,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         businessId,
         jobIds: [ideaId],
         agent: chosenAgent,
-        expectedAgent: expectedAgentId ?? null,
+        expectedAgent: expectedAgentId ?? currentAgent ?? null,
         start: true,
       });
       const row = Array.isArray(answer?.results)
@@ -300,22 +305,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       agentResult = row;
       started = refreshed?.job ?? { ...started, status: "active" };
     } else {
-      if (agentId === null && expectedAgentId) {
-        const cleared = await invoke("assign_owner", {
-          businessId,
-          jobIds: [ideaId],
-          agent: null,
-          expectedAgent: expectedAgentId,
-        });
-        const row = Array.isArray(cleared?.results)
-          ? (cleared.results.find((item) => item?.id === ideaId) ?? cleared.results[0])
-          : null;
-        if (!row || row.status === "refused" || (Number(cleared?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
-          await reread();
-          const reason = typeof row?.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
-          throw new Error(reason);
-        }
-      }
+      // Start never clears an existing agent — removing an agent stays on the idea's own agent picker.
       const answer = await invoke("update_standing_work", {
         standingWorkId: ideaId,
         expectedVersion: baseVersion,

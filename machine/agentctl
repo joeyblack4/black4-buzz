@@ -11749,14 +11749,11 @@ def split_door(
             )
         except Exception:
             pass
-        if manage_services:
-            user_active = bool(systemctl("is-active", "black4-door.service"))
-            restored = (bool(back.get("doorHealthy")) if verify else True) and user_active
-            if not restored:
-                fail(
-                    f"door-split failed ({exc}) and NO DOOR IS RUNNING: "
-                    "reboot, or run `agentctl door-split --undo`"
-                )
+        if manage_services and verify and not back.get("doorHealthy"):
+            fail(
+                f"door-split failed ({exc}) and the control-user door is NOT back: "
+                "run `agentctl door-split --undo`, or reboot"
+            )
         fail(f"door-split failed ({exc}); rolled back to control-user door")
     if manage_services:
         systemctl("disable", "black4-door.service")
@@ -11796,7 +11793,9 @@ def unsplit_door(
     sys_unit = Path(unit_path) if unit_path is not None else DOOR_SYSTEM_UNIT
 
     if manage_services and LINUX:
-        _sudo_run(["systemctl", "disable", "--now", "black4-door.service"], check=False)
+        # Its own stop: `disable --now` refuses, and stops nothing, once the unit file is gone.
+        _sudo_run(["systemctl", "stop", "black4-door.service"], check=False)
+        _sudo_run(["systemctl", "disable", "black4-door.service"], check=False)
     _sudo_run(["rm", "-f", str(sys_unit), str(sudoers)], check=False)
     if manage_services and LINUX:
         _sudo_run(["systemctl", "daemon-reload"], check=False)
@@ -11838,6 +11837,10 @@ def unsplit_door(
             systemctl("enable", "--now", "black4-door.service")
             if verify:
                 door_healthy, _ = _wait_door_health(rdir / "door.json", timeout=10.0)
+                # A b4door that could not be stopped answers /health too. The user unit can't tell:
+                # it reads "active" for a moment even when the port is taken.
+                if _sudo_run(["systemctl", "is-active", "--quiet", "black4-door.service"], check=False).returncode not in (3, 4):  # 3 inactive, 4 no such unit
+                    door_healthy = False
     return {
         "ok": True,
         "restoredJti": restored_jti,

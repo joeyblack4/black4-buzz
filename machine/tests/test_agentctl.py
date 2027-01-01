@@ -8727,9 +8727,15 @@ elif cmd == "cat":
                 if args[:3] == ["systemctl", "enable", "--now"]:
                     svc["system"]["enabled"] = True
                     svc["system"]["active"] = True
-                elif args[:3] == ["systemctl", "disable", "--now"]:
-                    svc["system"]["enabled"] = False
+                elif args[:2] == ["systemctl", "stop"]:
                     svc["system"]["active"] = False
+                elif args[:2] == ["systemctl", "disable"]:
+                    svc["system"]["enabled"] = False
+                    if "--now" in args:
+                        svc["system"]["active"] = False
+                elif args[:2] == ["systemctl", "is-active"]:
+                    rc = 0 if svc["system"]["active"] else (3 if unit_file.exists() else 4)
+                    return subprocess.CompletedProcess(args, rc, "", "")
             return subprocess.CompletedProcess(args, 0, "", "")
 
         prev_linux = self.a.LINUX
@@ -8833,24 +8839,47 @@ elif cmd == "cat":
         finally:
             self.a._wait_door_health = prev_h
         self.assertNotIn("rolled back", str(cm4.exception))
-        self.assertIn("NO DOOR IS RUNNING", str(cm4.exception))
+        self.assertIn("NOT back", str(cm4.exception))
         self.assertIn("door-split --undo", str(cm4.exception))
         self.assertFalse(unit_file.exists() or sudoers_file.exists())
 
-        # Case 1f: /health answers (e.g. unstopped b4door) but user door is NOT active -> must NOT claim "rolled back"
-        fail_mode[0] = "enable-fails"
-        def inactive_user_sc(*sc_args):
-            if list(sc_args) == ["is-active", "black4-door.service"]:
-                return False
-            return fake_user_systemctl(*sc_args)
-        self.a.systemctl = inactive_user_sc
+        # Case 1f: new system door won't stop (stop hangs and system is-active stays 0) while /health answers ->
+        # unsplit_door must report doorHealthy=False and split_door must NOT claim "rolled back"!
+        def fake_subproc_run_stuck_new_door(cmd, **kw):
+            c = list(map(str, cmd))
+            if "systemctl" in c and "--user" not in c:
+                if "enable" in c:
+                    return subprocess.CompletedProcess(c, 1, "", "enable failed (simulated)")
+                if "stop" in c or "disable" in c:
+                    raise subprocess.TimeoutExpired(c, 30)
+                if "is-active" in c:
+                    return subprocess.CompletedProcess(c, 0, "", "")  # b4door is still active!
+            if "systemctl" in c and "--user" in c:
+                return subprocess.CompletedProcess(c, 0, "", "")
+            sargs = c[2:] if len(c) >= 2 and c[1] == "-n" else c[1:]
+            return fake_sudo_run(sargs, check=False)
+
+        self.a._sudo_run = prev_sudo_run
         try:
-            with self.assertRaises(self.a.Fail) as cm5:
-                self.a.split_door(**split_kw)
+            with mock.patch.object(self.a.subprocess, "run", side_effect=fake_subproc_run_stuck_new_door):
+                with self.assertRaises(self.a.Fail) as cm5:
+                    self.a.split_door(**split_kw)
+                self.assertNotIn("rolled back", str(cm5.exception))
+                self.assertIn("NOT back", str(cm5.exception))
+                # Direct unsplit_door also reports doorHealthy=False when system unit stays active
+                un_stuck = self.a.unsplit_door(
+                    manage_services=True,
+                    root_dir=root_dir,
+                    runtime_dir=rt_dir,
+                    state_dir=state_dir,
+                    sudoers_path=sudoers_file,
+                    unit_path=unit_file,
+                    verify=True,
+                )
+                self.assertTrue(un_stuck["ok"])
+                self.assertFalse(un_stuck["doorHealthy"])
         finally:
-            self.a.systemctl = fake_user_systemctl
-        self.assertNotIn("rolled back", str(cm5.exception))
-        self.assertIn("NO DOOR IS RUNNING", str(cm5.exception))
+            self.a._sudo_run = real_sudo_run
 
         # Case 1c: hard kill right after stop (before daemon-reload) -> user door autostart STILL enabled!
         # Simulate os._exit by intercepting before our except block runs: verify user door wasn't disabled yet.

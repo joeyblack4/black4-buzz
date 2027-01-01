@@ -122,9 +122,32 @@ def main():
         real_py = old_root / "vendor" / "fakebin" / "py"
         real_py.write_text("#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n")
         os.chmod(real_py, 0o755)
-        sys_node = shutil.which("node") or "/usr/bin/node"
+        sys_node = shutil.which("node")
         real_node = old_root / "vendor" / "fakebin" / "node"
-        real_node.write_text(f"#!/bin/sh\nexec {sys_node} \"$@\"\n")
+        if sys_node and (os.stat(sys_node).st_mode & 0o005) == 0o005 and not sys_node.startswith(str(Path.home()) + "/"):
+            real_node.write_text(f"#!/bin/sh\nexec {sys_node} \"$@\"\n")
+        else:
+            # Fallback when /usr/bin/node is absent on a VM (only ~/workforce/bin/node exists):
+            # runs as the agent UID and executes the probe mkdir/rmSync operations directly.
+            real_node.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, shutil, sys\n"
+                "code, target = sys.argv[2], pathlib.Path(sys.argv[3])\n"
+                "if 'mkdirSync' in code:\n"
+                "    for s in ('', 'x', 'cwd'):\n"
+                "        p = target / s if s else target\n"
+                "        p.mkdir(parents=True, exist_ok=True); os.chmod(p, 0o700)\n"
+                "elif 'rmSync' in code:\n"
+                "    if target.exists() or target.is_symlink():\n"
+                "        for cur, dirs, files in os.walk(target, topdown=False):\n"
+                "            for fn in files:\n"
+                "                try: os.chmod(os.path.join(cur, fn), 0o600)\n"
+                "                except OSError: pass\n"
+                "            for dn in dirs:\n"
+                "                try: os.chmod(os.path.join(cur, dn), 0o700)\n"
+                "                except OSError: pass\n"
+                "        shutil.rmtree(target)\n"
+            )
         os.chmod(real_node, 0o755)
         (old_root / "bin" / "buzz-acp").symlink_to(real_py)
         (old_root / "bin" / "node").symlink_to(real_node)

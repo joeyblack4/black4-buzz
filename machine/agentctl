@@ -10506,6 +10506,36 @@ def _probe_one_room_program(pubkey, label, cmd_path, cmd_args, init_msg, probe_e
     return False, f"{label}: did not answer initialize ({detail[:220] or 'timeout'})"
 
 
+def _prepare_probe_dir_as_agent(pubkey, probe_dir, probe_env):
+    """Create `probe_dir` (`x/`, `cwd/`) as the agent's own OS user via
+    `b4-agent-run spawn` + `bin/node` so the agent owns the directory tree even
+    before the control process reloads supplementary groups. Falls back to
+    control creation when `bin/node` is absent (unit-test stubs). Returns
+    `(ok, error_detail)`."""
+    node_bin = BIN / "node"
+    if node_bin.is_file() and os.access(node_bin, os.X_OK):
+        mk_script = (
+            "const fs=require('fs'),p=process.argv[1];"
+            "for(const s of ['','/x','/cwd'])fs.mkdirSync(p+s,{recursive:true,mode:0o700});"
+        )
+        mk_cmd = helper_spawn_cmd(pubkey, node_bin, ("-e", mk_script, str(probe_dir)), cwd_rel="work")
+        try:
+            res = subprocess.run(mk_cmd, input=encode_helper_env(probe_env), capture_output=True, timeout=15)
+        except Exception as exc:
+            return False, f"node ({node_bin}): failed to prepare probe dir ({exc})"
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()[-180:]
+            return False, f"node ({node_bin}): failed to prepare probe dir ({detail or f'exit {res.returncode}'})"
+        return True, ""
+    for sub in (probe_dir, probe_dir / "x", probe_dir / "cwd"):
+        sub.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(sub, 0o2770)
+        except OSError:
+            pass
+    return True, ""
+
+
 def _remove_probe_dir_as_agent(pubkey, probe_dir, probe_env):
     """Delete `probe_dir` as the agent's own OS user via `b4-agent-run spawn`
     + `bin/node` so `0700` subdirs created by real harnesses (whose POSIX ACL
@@ -10546,12 +10576,6 @@ def _probe_isolated_room_programs(d, s):
     pubkey = d.name
     harness = s.get("harness") or "claude"
     probe_dir = d / "home" / ".b4-isolate-probe"
-    for sub in (probe_dir, probe_dir / "x", probe_dir / "cwd"):
-        sub.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(sub, 0o2770)
-        except OSError:
-            pass
     user = agent_os_user(pubkey)
     probe_env = {
         "HOME": str(probe_dir),
@@ -10591,6 +10615,11 @@ def _probe_isolated_room_programs(d, s):
 
     failures = []
     try:
+        ok_prep, err_prep = _prepare_probe_dir_as_agent(pubkey, probe_dir, probe_env)
+        if not ok_prep:
+            failures.append(err_prep)
+            return failures
+
         ok_mcp, err_mcp = _probe_one_room_program(
             pubkey, f"Black 4 connector ({BLACK4_MCP})", BLACK4_MCP, (), mcp_init, probe_env,
         )

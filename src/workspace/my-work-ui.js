@@ -9,8 +9,9 @@ const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
 function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, inBuzz = true, feedsHere = () => true, me = () => null,
-  active = () => null, subscribeActive = () => () => {}, staff = true, canRequestWork = true } = {}) {
+  active = () => null, subscribeActive = () => () => {}, staff = true, access = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
+  const canSave = !access || access.run !== false;
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
   function MyWorkSettings({ businessId, state, pinned, goals, checkJob, titleOf, close }) {
@@ -42,7 +43,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
-        canRequestWork && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
+        canSave && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
             disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
@@ -54,7 +55,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
               options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null) : null,
-        canRequestWork && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
+        canSave && settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Prioritize Work automatically", description: "Your own Claude judges what matters most for your goals, in their order. It never moves pins, marks anything done or replies.",
             checked: settings.prioritize.on, disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.prioritize(on, stopped, paths)) }),
             settings.prioritize.on ? h(ui.Row, { title: "How often", trailing: h(ui.Popup, { label: "How often to prioritize", value: settings.prioritize.cadence, options: MY_WORK_CADENCES,
@@ -180,7 +181,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
-    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
+    if (canSave && state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     // ---- Moving threads along ----
@@ -208,7 +209,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pushable = new Map(running.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...running.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
-    const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
+    const { picked: ticked, more } = state.view, linkJobs = canSave ? myWorkLinkJobs(data, runner, { businessId, access }) : [];
     // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
     const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
     const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...running].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
@@ -249,12 +250,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
-        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
-        ...(pinned ? [
+        ...(canSave ? (row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
+          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]) : []),
+        ...(pinned && canSave ? [
           ...(staff ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") }] : []),
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
-        ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
+        ...(row && canSave ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
       if (said) chips.unshift(said);
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
@@ -275,9 +276,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         summary: compact ? undefined : summary, below: below.length ? below : undefined,
         meta: compact ? [pinned && staff ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
         trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
-          ...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
+          ...(row && canSave ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
-        ...(pinned ? {
+        ...(pinned && canSave ? {
           onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
           // While a reply is open, dragging would take the place of selecting its words.
           draggable: !replying, dropBefore: drag?.over === item.id && drag.id !== item.id,
@@ -304,7 +305,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
-        h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
+        canSave ? h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } }) : null) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),

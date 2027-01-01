@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkStuck, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation , myWorkRootOf, myWorkJoin, myWorkUrgent, myWorkOlder } from "../plugins/black4/plugin.js";
+import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkStuck, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkLinkJobs, myWorkTitle, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation , myWorkRootOf, myWorkJoin, myWorkUrgent, myWorkOlder, jobsAccess } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -1035,41 +1035,190 @@ test("each row says where it came from, opens it there, and From narrows by pers
   assert.doesNotMatch(await page.text(), /Invoice question/);
 });
 
-test("customers don't see unfinished pinned daily choices, and roles without work:request don't see job-backed Work controls", async () => {
+test("customers don't see unfinished pinned daily choices, and roles without access.run see Work read-only", async () => {
   const pinnedRow = row("p", { title: "Spring prices", pin: 0, pinnedMode: "next_step" });
 
-  // Customer Viewer: no work:request and not staff
+  // Customer Viewer: access.run is false (no work:request) and not staff
   const viewerRig = rig([pinnedRow]);
   await viewerRig.store.load("larkfield");
-  const viewerView = screen(viewerRig.store, { staff: false, canRequestWork: false }).page;
+  const viewerView = screen(viewerRig.store, { staff: false, access: { staff: false, manage: false, run: false, email: "pat@larkfield.example" }, session: () => withChannels }).page;
   const viewerListText = await viewerView.text();
   assert.match(viewerListText, /Spring prices/);
   assert.doesNotMatch(viewerListText, /Daily check-in|Auto next step/);
-  const viewerMenus = (await viewerView.settle()).filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
-  assert.ok(viewerMenus.some((m) => m.includes("Unpin")), "pinning stays available");
-  assert.ok(!viewerMenus.some((m) => m.includes("Switch to daily check-in") || m.includes("Switch to auto next step")), "pinned daily switch hidden for customers");
+  const viewerNodes = await viewerView.settle();
+  const viewerLabels = viewerNodes.map((n) => n.props?.["aria-label"]).filter(Boolean);
+  assert.ok(!viewerLabels.includes("Mark Spring prices done"), "Tick button hidden without access.run");
+  assert.ok(!viewerLabels.includes("Work settings"), "Work settings button hidden without access.run");
+  const viewerMenus = viewerNodes.filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(!viewerMenus.some((m) => /Unpin|Pin|Move up|Move down|Mark done|Link to a job|Switch to daily check-in|Switch to auto next step/.test(m)), "save menu items hidden without access.run");
   await viewerView.click("Compact view"); await tick();
   assert.doesNotMatch(await viewerView.text(), /\bDaily\b|\bAuto\b/);
-  await viewerView.click("Work settings"); await tick();
-  const viewerSettingsText = await viewerView.text();
-  assert.match(viewerSettingsText, /What feeds Work/);
-  assert.doesNotMatch(viewerSettingsText, /Your own tools|Slack|Gmail|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
 
-  // Customer Admin / Teammate: has work:request, not staff
-  const adminRig = rig([pinnedRow]);
+  // Customer Member: access.run is true (has work:request), not staff
+  const memberRig = rig([pinnedRow]);
+  await memberRig.store.load("larkfield");
+  const memberView = screen(memberRig.store, { staff: false, access: { staff: false, manage: false, run: true, email: "pat@larkfield.example" }, session: () => withChannels }).page;
+  assert.doesNotMatch(await memberView.text(), /Daily check-in|Auto next step/);
+  const memberNodes = await memberView.settle();
+  const memberLabels = memberNodes.map((n) => n.props?.["aria-label"]).filter(Boolean);
+  assert.ok(memberLabels.includes("Mark Spring prices done"), "Member keeps Tick button");
+  assert.ok(memberLabels.includes("Work settings"), "Member keeps Work settings button");
+  const memberMenus = memberNodes.filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(memberMenus.some((m) => m.includes("Unpin")), "Member keeps Unpin");
+  assert.ok(memberMenus.some((m) => m.includes("Move up")), "Member keeps Move up");
+  assert.ok(memberMenus.some((m) => m.includes("Move down")), "Member keeps Move down");
+  assert.ok(memberMenus.some((m) => m.includes("Mark done")), "Member keeps Mark done");
+  assert.ok(!memberMenus.some((m) => m.includes("Switch to daily check-in") || m.includes("Switch to auto next step")), "pinned daily switch stays staff-only");
+  await memberView.click("Work settings"); await tick();
+  const memberSettingsNodes = await memberView.settle();
+  const memberSettingsText = await memberView.text();
+  assert.match(memberSettingsText, /Your own tools/);
+  assert.match(memberSettingsText, /Prioritize Work automatically/);
+  assert.match(memberSettingsText, /Clear items by themselves/);
+  assert.ok(memberSettingsNodes.some((n) => n.props?.role === "switch" && n.props["aria-label"] === "Clear items by themselves"), "Member keeps Clearing switch");
+  assert.doesNotMatch(memberSettingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+});
+
+test("Link to a job offers only jobs jobMayRecord allows, and hides when none qualify", async () => {
+  const memberAccess = { staff: false, manage: false, run: true, email: "pat@larkfield.example" };
+  const adminAccess = { staff: false, manage: true, run: true, email: "pat@larkfield.example" };
+  const viewerAccess = { staff: false, manage: false, run: false, email: "pat@larkfield.example" };
+  const mixedJobs = { unlinkedJobs: [
+    job("proj", { name: "Launch checklist", kind: "project" }),
+    job("rec", { name: "Weekly check", kind: "recurring" }),
+    job("shared", { name: "All-store check", kind: "project", shared: true }),
+  ] };
+  assert.deepEqual(myWorkLinkJobs(mixedJobs, null, { businessId: "larkfield", access: memberAccess }).map((j) => j.id), ["proj"]);
+  assert.deepEqual(myWorkLinkJobs(mixedJobs, null, { businessId: "larkfield", access: adminAccess }).map((j) => j.id), ["proj", "rec"]);
+  assert.deepEqual(myWorkLinkJobs(mixedJobs, null, { businessId: "larkfield", access: viewerAccess }).map((j) => j.id), []);
+
+  // When a business has only a company repeating job, a Member sees no "Link to a job" action at all.
+  const onlyRepeating = { unlinkedJobs: [job("rec", { name: "Weekly check", kind: "recurring" })] };
+  const publicSession = { ...withChannels, channels: { list: () => ({ channels: [{ id: "sales", name: "sales", channelType: "stream", visibility: "public" }] }), get: () => ({ id: "sales", name: "sales", channelType: "stream", visibility: "public" }) } };
+  const untiedRow = row("u", { title: "Question in sales", thread: thread(hex("e")) });
+
+  const memberRig = rig([untiedRow]);
+  await memberRig.store.load("larkfield");
+  const memberPage = screen(memberRig.store, {
+    staff: false, access: memberAccess, session: () => publicSession,
+    goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: onlyRepeating }) },
+  }).page;
+  const memberMenus = (await memberPage.settle()).filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(!memberMenus.some((m) => m.includes("Link to a job")), "Member sees no Link to a job when only repeating company jobs exist");
+
+  // An Admin at the same business still sees "Link to a job" for that repeating job.
+  const adminRig = rig([untiedRow]);
   await adminRig.store.load("larkfield");
-  const adminView = screen(adminRig.store, { staff: false, canRequestWork: true }).page;
-  assert.doesNotMatch(await adminView.text(), /Daily check-in|Auto next step/);
-  await adminView.click("Work settings"); await tick();
-  const adminSettingsText = await adminView.text();
-  assert.match(adminSettingsText, /Your own tools/);
-  assert.match(adminSettingsText, /Prioritize Work automatically/);
-  assert.doesNotMatch(adminSettingsText, /Pinned threads and jobs|The daily run isn't built yet/);
+  const adminPage = screen(adminRig.store, {
+    staff: false, access: adminAccess, session: () => publicSession,
+    goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: onlyRepeating }) },
+  }).page;
+  const adminMenus = (await adminPage.settle()).filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(adminMenus.some((m) => m.includes("Link to a job")), "Admin sees Link to a job for a company repeating job");
+});
+
+test("when a person is Viewer at one company and Member at another, Viewer stays read-only and never calls sync_my_work while Member keeps everything", async () => {
+  const viewerPerms = ["business:view", "data:view", "workspace:view", "reviews:view"];
+  const memberPerms = ["business:view", "context:edit", "connections:view", "data:view", "work:request", "reviews:view", "reviews:approve-own", "reviews:publish"];
+  const person = {
+    kind: "customer",
+    email: "pat@harbor.example",
+    businesses: [
+      { businessId: "harbor", permissions: viewerPerms },
+      { businessId: "meadow", permissions: memberPerms },
+    ],
+    screens: {
+      harbor: { views: ["work", "jobs"], can: viewerPerms },
+      meadow: { views: ["work", "jobs"], can: memberPerms },
+    },
+  };
+  assert.equal(jobsAccess(person, "harbor").run, false);
+  assert.equal(jobsAccess(person, "meadow").run, true);
+  const twoGoals = { goals: [{ id: "g1", path: "goals/growth.md", title: "Growth", jobs: [] }, { id: "g2", path: "goals/retention.md", title: "Retention", jobs: [] }], unlinkedJobs: [] };
+
+  // 1. Direct feed check: canSync() === false never calls sync_my_work (for mentions or answered threads), while still loading rows and reading live thread words.
+  const events = [
+    event(hex("a"), hex("b"), seconds - 60, "Harbor question", [["h", "sales"]]),
+    event(hex("2"), hex("b"), seconds + 5, "Status?", inThread),
+    event(hex("3"), viewer, seconds + 60, "Answered", inThread),
+  ];
+  const noSyncRig = rig([row("r")], { session: buzz(events) });
+  const offNoSync = noSyncRig.store.follow("harbor", {
+    buzz: () => ({ session: buzz(events), origin, viewer }),
+    queue: () => null,
+    pings: () => true,
+    canSync: () => jobsAccess(person, "harbor").run,
+    watch: () => [],
+  });
+  await noSyncRig.run();
+  assert.equal(noSyncRig.named("get_my_work").length, 1, "Viewer still reads get_my_work");
+  assert.equal(noSyncRig.named("sync_my_work").length, 0, "Viewer never calls sync_my_work");
+  assert.equal([...noSyncRig.store.stateOf("harbor").words.values()][0]?.title, "Harbor question", "Viewer still reads live thread titles");
+  offNoSync();
+
+  // 2. Full installWorkspace check opening Harbor (Viewer) then Meadow (Member) for the same signed-in person.
+  const businesses = [
+    { businessId: "harbor", status: "active", name: "Harbor Goods", buzzCommunity: { communityId: "relay:wss://harbor.example" } },
+    { businessId: "meadow", status: "active", name: "Meadow Studio", buzzCommunity: { communityId: "relay:wss://meadow.example" } },
+  ];
+  const openAs = async (bizId, { openSettings = false } = {}) => {
+    let page, scope;
+    const called = [];
+    const bizOrigin = `wss://${bizId}.example`;
+    const liveSession = { ...withChannels, unread: { inbox: () => ({ items: [inboxItem()] }), subscribeInbox: () => () => {} } };
+    const view = drawn((React) => {
+      const ctx = { react: React, effect() {}, relay: { snapshot: () => ({ origin: bizOrigin, viewer, session: liveSession }), subscribe: () => () => {} }, reflect: { get: () => undefined },
+        pages: { register(p) { page = p; } }, panels: { register() {} } };
+      scope = installWorkspace(ctx, { list: () => businesses, account: () => person, listen: () => () => {}, lookup: () => undefined,
+        sections: { registerCard() {} },
+        call: async (name) => {
+          called.push(name);
+          if (name.endsWith("_my_work")) return { rows: [row("p", { title: `${bizId} priority`, pin: 0, pinnedMode: "next_step", thread: { communityOrigin: bizOrigin, channelId: "sales", rootId: hex("a") } })], more: false, settings };
+          if (name === "get_goals_and_jobs") return twoGoals;
+          return { businesses };
+        } });
+      return () => page.component({ route: { params: { tab: "work", business: bizId } } });
+    }, {});
+    // Wait past the 1500ms myWork settle timer so any scheduled sync_my_work runs.
+    await new Promise((done) => setTimeout(done, 1700));
+    await tick();
+    const listNodes = await view.settle();
+    const listText = await view.text();
+    let settingsNodes = [], settingsText = "";
+    if (openSettings) {
+      await view.click("Work settings"); await tick();
+      settingsNodes = await view.settle();
+      settingsText = await view.text();
+    }
+    scope?.dispose?.();
+    return { called, listNodes, listText, settingsNodes, settingsText };
+  };
+
+  const harbor = await openAs("harbor");
+  assert.ok(harbor.called.includes("get_my_work"), "Harbor (Viewer) reads Work");
+  assert.ok(!harbor.called.includes("sync_my_work"), "Harbor (Viewer) never calls sync_my_work");
+  assert.ok(!harbor.listNodes.some((n) => n.props?.["aria-label"] === "Mark harbor priority done"), "Harbor (Viewer) hides Tick");
+  assert.ok(!harbor.listNodes.some((n) => n.props?.["aria-label"] === "Work settings"), "Harbor (Viewer) hides Work settings button");
+  assert.ok(!harbor.listNodes.some((n) => n.props?.role === "menuitem" && /Unpin|Move up|Move down|Mark done/.test(JSON.stringify(n.props.children))), "Harbor (Viewer) hides Unpin/Move/Done");
+
+  const meadow = await openAs("meadow", { openSettings: true });
+  assert.ok(meadow.called.includes("sync_my_work"), "Meadow (Member) calls sync_my_work on unread mentions");
+  assert.ok(meadow.listNodes.some((n) => n.props?.["aria-label"] === "Mark meadow priority done"), "Meadow (Member) keeps Tick");
+  assert.ok(meadow.listNodes.some((n) => n.props?.["aria-label"] === "Work settings"), "Meadow (Member) keeps Work settings button");
+  const meadowMenus = meadow.listNodes.filter((n) => n.props?.role === "menuitem").map((n) => JSON.stringify(n.props.children));
+  assert.ok(meadowMenus.some((m) => m.includes("Unpin")), "Meadow (Member) keeps Unpin");
+  assert.ok(meadowMenus.some((m) => m.includes("Move up")), "Meadow (Member) keeps Move up");
+  assert.ok(meadowMenus.some((m) => m.includes("Move down")), "Meadow (Member) keeps Move down");
+  assert.ok(meadowMenus.some((m) => m.includes("Mark done")), "Meadow (Member) keeps Mark done");
+  assert.ok(meadow.settingsNodes.some((n) => n.props?.role === "switch" && n.props["aria-label"] === "Clear items by themselves"), "Meadow (Member) keeps Clearing switch");
+  assert.ok(meadow.settingsNodes.some((n) => n.props?.role === "switch" && n.props["aria-label"] === "Slack"), "Meadow (Member) keeps Your own tools switches");
+  assert.ok(meadow.settingsNodes.some((n) => n.props?.role === "switch" && n.props["aria-label"] === "Prioritize Work automatically"), "Meadow (Member) keeps Priorities switch");
+  assert.ok(meadow.settingsNodes.some((n) => n.props?.["aria-label"] === "Move Growth up"), "Meadow (Member) keeps Goal order buttons");
 });
 
 test("workspace wires staff and work:request permissions into Work for customer roles", async () => {
   const biz = { businessId: "larkfield", status: "active", name: "Larkfield", buzzCommunity: { communityId: "relay:wss://larkfield.example" } };
-  const openSettings = async (can) => {
+  const openWork = async (can, { openSettings = false } = {}) => {
     let page;
     const person = { kind: "customer", email: "pat@larkfield.example", businesses: [{ businessId: "larkfield", permissions: can }], screens: { larkfield: { views: ["work", "jobs"], can } } };
     const view = drawn((React) => {
@@ -1082,18 +1231,24 @@ test("workspace wires staff and work:request permissions into Work for customer 
           : name === "get_goals_and_jobs" ? data : { businesses: [biz] } });
       return () => page.component({ route: { params: { tab: "work", business: "larkfield" } } });
     }, {});
+    const listNodes = await view.settle();
     const listText = await view.text();
-    await view.click("Work settings"); await tick();
-    return { listText, settingsText: await view.text() };
+    let settingsText = "";
+    if (openSettings) {
+      await view.click("Work settings"); await tick();
+      settingsText = await view.text();
+    }
+    return { listNodes, listText, settingsText };
   };
 
-  const viewerOut = await openSettings(["business:view"]);
+  const viewerOut = await openWork(["business:view"]);
   assert.doesNotMatch(viewerOut.listText, /Daily check-in|Auto next step/);
-  assert.doesNotMatch(viewerOut.settingsText, /Your own tools|Prioritize Work automatically|Pinned threads and jobs|The daily run isn't built yet/);
+  assert.ok(!viewerOut.listNodes.some((n) => n.props?.["aria-label"] === "Work settings"), "Viewer has no Work settings button");
 
-  const adminOut = await openSettings(["business:view", "work:request"]);
+  const adminOut = await openWork(["business:view", "work:request"], { openSettings: true });
   assert.doesNotMatch(adminOut.listText, /Daily check-in|Auto next step/);
   assert.match(adminOut.settingsText, /Your own tools/);
   assert.match(adminOut.settingsText, /Prioritize Work automatically/);
+  assert.match(adminOut.settingsText, /Clear items by themselves/);
   assert.doesNotMatch(adminOut.settingsText, /Pinned threads and jobs|The daily run isn't built yet/);
 });

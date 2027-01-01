@@ -558,9 +558,24 @@ for (const compact of [true, false]) {
       health: "done",
       agent: { needs: "Needs an agent" },
     });
+    const pausedMissing = job("paused-1", "recurring", {
+      name: "Paused work without agent",
+      mine: false,
+      status: "paused",
+      health: "paused",
+      agent: { needs: "Needs an agent" },
+    });
+    const needsBlack4Ok = job("ok-1", "recurring", {
+      name: "Customer-edited job waiting OK",
+      mine: false,
+      status: "active",
+      health: "on_time",
+      agent: { id: "b".repeat(64), name: "Black 4 Ops", needs: "Needs Black 4's OK" },
+    });
 
-    // Opens on My jobs: colleague's jobs are hidden, yet the top line counts both running jobs needing an agent.
-    const view = screen([mine, colleagueMissing, colleagueProjectMissing, doneMissing], {
+    // Opens on My jobs: colleague's jobs are hidden, yet the top line counts only active jobs needing an agent
+    // (leaving out paused jobs, finished jobs, and jobs with other agent.needs reasons like "Needs Black 4's OK").
+    const view = screen([mine, colleagueMissing, colleagueProjectMissing, doneMissing, pausedMissing, needsBlack4Ok], {
       compact,
       businessId: `biz-missing-agent-${compact}`,
       params: { type: "recurring" },
@@ -577,6 +592,8 @@ for (const compact of [true, false]) {
     assert.match(after, /Colleague seasonal audit/);
     assert.doesNotMatch(after, /My weekly ads check/);
     assert.doesNotMatch(after, /Old finished work/);
+    assert.doesNotMatch(after, /Paused work without agent/);
+    assert.doesNotMatch(after, /Customer-edited job waiting OK/);
     assert.doesNotMatch(after, /2 jobs need an agent/);
     assert.equal(field(view.draw(), "Job status").props.value, "needs_agent");
 

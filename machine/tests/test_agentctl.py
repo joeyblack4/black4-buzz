@@ -744,7 +744,7 @@ class Definitions(Base):
         (self.home / "turn.txt").write_text("x")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        time.sleep(0.5)
+        self.wait_agent_log(agent, "agentctl: turn opened")
         spawned = []
         self.a.spawn_apply = lambda d: spawned.append(d.name)
         r = self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp-orders", "revision": 2}, instructions="Be brief.")
@@ -1277,7 +1277,7 @@ class SelfChange(Base):
         (self.home / "turn.txt").write_text("x")  # a mention being answered
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        time.sleep(0.5)
+        self.wait_agent_log(agent, "agentctl: turn opened")
         self.assertEqual(self.a.turns_in_flight(agent), 1)
         spawned = []
         self.a.spawn_apply = lambda d: spawned.append(d.name)
@@ -3241,6 +3241,7 @@ class Restarts(Base):
             self.assertEqual(self.a.restarts(d)["count"], len(delays))
             t += r["delay"]
         self.assertEqual(delays, [5, 10, 20, 40])
+        self.wait_agent_log(d, "relay refused the connection")
         status = self.req(op="status", pubkey=d.name)
         self.assertEqual((status["running"], status["keepsStopping"], status["restarts"]), (False, True, 4))
         self.assertEqual(status["nextRestart"], int(t))

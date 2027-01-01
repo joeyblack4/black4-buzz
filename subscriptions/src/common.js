@@ -934,6 +934,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
+  /** A quiet hairline rule separating sidebar or list groups. */
+  const Divider = () =>
+    h("hr", { "data-buzz-ui": "", style: { border: 0, borderTop: "1px solid var(--border-standard)", margin: "var(--space-1) var(--space-2)" } });
+
   // Buzz exposes Popover, NavigationItem and IconButton, but not AllPlugins.
   // Keep focus on the same control when moving its row in the keyed list.
   const ShortcutMenu = ({ label, rows, onChange, footer }) => {
@@ -3352,7 +3356,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   };
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Divider, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,

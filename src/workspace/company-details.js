@@ -56,7 +56,7 @@ function companyDetailsStore(call) {
   };
 }
 
-function companyDetailsScreens(React, store, { manage = false } = {}) {
+function companyDetailsScreens(React, store, { manage = false, accessStore = null, TimezoneView = null, canTimezone = false } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
   /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
@@ -76,15 +76,41 @@ function companyDetailsScreens(React, store, { manage = false } = {}) {
         dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
   }
 
-  function View({ businessId, onDraft }) {
+  function View({ businessId, place = {}, open, onDraft }) {
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    React.useSyncExternalStore(
+      accessStore ? accessStore.subscribe : () => () => {},
+      () => (accessStore ? accessStore.revision : 0),
+      () => (accessStore ? accessStore.revision : 0),
+    );
     const state = store.stateOf(businessId), { details, error, notice } = state;
+    const accessState = accessStore ? accessStore.stateOf(businessId) : null;
+    if (canTimezone && /** @type {any} */ (place)?.view === "timezone" && TimezoneView && accessState) {
+      return h(TimezoneView, { key: businessId, businessId, state: accessState, open, backSection: "details" });
+    }
     if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 4 },
       notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
+      accessState?.notice?.tone === "done" ? ui.Line(accessState.notice.text, { role: "status" }) : null,
       manage ? h(Form, { key: businessId, businessId, state, onDraft })
         : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
+      canTimezone && accessState && open
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Reporting" }),
+            h(ui.ListGroup, null,
+              h(ui.SelectRow, {
+                title: "Reporting timezone",
+                subtitle: accessState.timezone ? `Current: ${accessState.timezone}` : "Set the timezone used for daily warehouse rollups.",
+                onOpen: () => open({ section: "details", view: "timezone" }),
+              })))
+        : null,
       ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }
-  return { View, head: () => null, dismiss: store.dismiss, load: store.load };
+  const head = (place) => (canTimezone && place?.view === "timezone" ? { title: "Reporting timezone", back: "Details", to: { section: "details" } } : null);
+  const dismiss = (businessId) => { store.dismiss(businessId); accessStore?.dismiss?.(businessId); };
+  const load = (businessId) => {
+    void store.load(businessId);
+    if (canTimezone && accessStore) void accessStore.load(businessId);
+  };
+  return { View, head, dismiss, load };
 }

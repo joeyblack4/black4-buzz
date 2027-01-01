@@ -1153,6 +1153,19 @@ export function installWorkspace(ctx, options) {
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewQueue: options.getReviews?.()?.store, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
+      const tellAgent = inBrowserTab(s.origin) ? null : jobAgentMessenger({
+        messages: resources(s).myWork,
+        here: () => {
+          const relay = ctx.relay?.snapshot?.();
+          return workspaceHost(relay?.origin) === workspaceHost(s.origin) ? relay : null;
+        },
+        roster: () => ctx.agents?.snapshot?.(),
+        valid: () => scope.valid(s),
+        originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s),
+        openThread: ({ channelId, rootId }) => workThreads.openChannelBesidePanel({
+          channelId, messageId: rootId === channelId ? undefined : rootId, jobThread: true,
+        }),
+      });
       const jobAccess = jobsAccess(s.account, businessId);
       const canEditContext = workspaceCan(s.account, businessId, "context:edit");
       const toolsPerms = toolsPermissions(s.account, businessId);
@@ -1161,7 +1174,7 @@ export function installWorkspace(ctx, options) {
       const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,
           keepPanel: (url, list) => {
             const target = nav?.snapshot?.()?.entry?.target;
             if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });

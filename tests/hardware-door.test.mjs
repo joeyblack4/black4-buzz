@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  createDoor, listen, keyRing, replayStore, agentctlRunner, bodyDigest, allowedBindHost, MAX_BODY, ISSUER, TYP,
+  createDoor, listen, keyRing, replayStore, agentctlRunner, selfUpdateStarter, bodyDigest, allowedBindHost, MAX_BODY, ISSUER, TYP,
   scheduleSelfUpdate, SELF_UPDATE_EVERY,
 } from "../machine/door.mjs";
 
@@ -433,4 +433,47 @@ test("checkPass validates optional boolean admin claim and forwards --caller-rol
   assert.deepEqual(JSON.parse(await run("alex@meadowlark.example", LIST, { admin: false })).argv, ["--caller", "alex@meadowlark.example", "--caller-role", "member"]);
   assert.deepEqual(JSON.parse(await run("admin@meadowlark.example", LIST, { admin: true })).argv, ["--caller", "admin@meadowlark.example", "--caller-role", "admin"]);
   assert.deepEqual(JSON.parse(await run("legacy@black4.ai", LIST)).argv, ["--caller", "legacy@black4.ai"]);
+});
+
+test("agentctlRunner and selfUpdateStarter invoke sudo -n -u <controlUser> <doorExec> when b4door split is configured", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "door-exec-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logFile = path.join(dir, "sudo-calls.jsonl");
+  const fakeSudo = path.join(dir, "fake-sudo");
+  fs.writeFileSync(
+    fakeSudo,
+    `#!${process.execPath}\n` +
+    `const fs = require("fs");\n` +
+    `const body = fs.readFileSync(0, "utf8");\n` +
+    `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), body }) + "\\n");\n` +
+    `if (!process.argv.includes("self-update")) process.stdout.write(JSON.stringify({ ok: true, via: "door-exec", argv: process.argv.slice(2) }) + "\\n");\n`,
+    { mode: 0o755 },
+  );
+  const run = agentctlRunner({
+    agentctl: "/unused/agentctl",
+    doorExec: "/usr/local/lib/black4/door-exec",
+    controlUser: "b4runner",
+    sudoBin: fakeSudo,
+    timeout: 10,
+  });
+  const reply = JSON.parse(await run("alex@meadowlark.example", LIST, { admin: true }));
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.argv, [
+    "-n", "-u", "b4runner", "/usr/local/lib/black4/door-exec",
+    "--caller", "alex@meadowlark.example", "--caller-role", "admin",
+  ]);
+  const noCtrlRun = agentctlRunner({ agentctl: "/unused", doorExec: "/usr/local/lib/black4/door-exec", sudoBin: fakeSudo });
+  await assert.rejects(() => noCtrlRun("alex@meadowlark.example", LIST), /controlUser is required/);
+
+  const startUpdate = selfUpdateStarter({
+    agentctl: "/unused/agentctl",
+    doorExec: "/usr/local/lib/black4/door-exec",
+    controlUser: "b4runner",
+    sudoBin: fakeSudo,
+  });
+  startUpdate();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const lines = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines[1].argv, ["-n", "-u", "b4runner", "/usr/local/lib/black4/door-exec", "self-update"]);
 });

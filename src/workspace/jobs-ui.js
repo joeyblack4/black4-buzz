@@ -580,6 +580,8 @@ function jobsScreens(React, store, helpers = {}) {
   }) {
     useWorkStore(React, store);
     useAgents();
+    const [, tickTell] = React.useState(0);
+    React.useEffect(() => helpers.tellAgent?.subscribe?.(() => tickTell((revision) => revision + 1)), [helpers.tellAgent]);
     const currentConv = useActiveConversation();
     const outputs = useJobOutputs(businessId, jobId);
     useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
@@ -1412,6 +1414,22 @@ function jobsScreens(React, store, helpers = {}) {
     const agentScope = `${businessId}|${jobId}`;
     const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
     const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
+    const tellAgent = helpers.tellAgent;
+    const recipient = tellAgent?.agentFor(agentChoice, assignedAgent);
+    const tellAssignment = fullState.assignment;
+    const tell = recipient && tellAssignment ? {
+      recipient,
+      post: tellAgent.posted(businessId, job, assignedAgent.id, tellAssignment),
+      due: jobAgentCanTellNow(job, now()),
+      repeating: job.status === "active" && !isProject && Boolean(job.schedule),
+      open: tellAgent.openThread,
+      send: (retry) => tellAgent.askAgent({ businessId, job, id: assignedAgent.id, assignment: tellAssignment, retry, latest: () => {
+        const current = store.job(businessId, jobId);
+        const snapshot = workFindJob(store.goals(businessId).data, jobId);
+        return { job: { ...snapshot, ...current.data?.job }, choice: current.data?.agentChoice,
+          assigned: jobAgentState(current.data?.job, businessId), assignment: current.assignment };
+      } }),
+    } : null;
     const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
       ? h(JobAgentControl, {
           key: agentScope,
@@ -1424,6 +1442,7 @@ function jobsScreens(React, store, helpers = {}) {
             : null,
           onRefresh: () => { void store.loadJob(businessId, jobId, { force: true }).catch(() => {}); },
           onOpenAgent: assignedBuzzAgent ? () => agents.open(assignedBuzzAgent.pubkey) : null,
+          tell,
           disabled: busy,
         })
       : null;

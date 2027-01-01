@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Sudoers-invoked wrapper letting the unprivileged `b4door` user run ONLY
+`agentctl` as the configured control user, with strictly validated arguments
+and a clean environment.
+
+Installed root-owned (0755, NOT setuid) at /usr/local/lib/black4/door-exec.
+Sudoers grants ONLY `b4door` permission to run it as `<controlUser>`:
+  b4door ALL=(<controlUser>) NOPASSWD: /usr/local/lib/black4/door-exec --caller *, /usr/local/lib/black4/door-exec self-update
+
+Accepted invocations:
+  door-exec --caller <email>
+  door-exec --caller <email> --caller-role <admin|member>
+  door-exec self-update
+
+Anything else, or any caller other than `b4door` running as `<controlUser>`,
+is refused.
+"""
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import sys
+
+CONFIG_PATH = Path("/usr/local/lib/black4/config.json")
+DOOR_USER = "b4door"
+# Same email grammar enforced by machine/door.mjs and machine/agentctl.
+EMAIL_RE = re.compile(r"^(?=.{3,254}$)[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9-]+(\.[a-z0-9-]+)+$")
+ROLES = frozenset({"admin", "member"})
+
+
+class DoorExecError(Exception):
+    pass
+
+
+def load_config(path=CONFIG_PATH, require_root_owned=True):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise DoorExecError(f"helper config missing at {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise DoorExecError(f"helper config must be a regular file: {path}")
+    if require_root_owned and (st.st_uid != 0 or (st.st_mode & 0o022)):
+        raise DoorExecError(f"helper config must be root-owned and non-writable by group/other: {path}")
+    try:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DoorExecError(f"helper config unreadable: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise DoorExecError("helper config must be a JSON object")
+    for field in ("controlUser", "rootDir", "runtimeDir"):
+        val = cfg.get(field)
+        if not isinstance(val, str) or not val or "\x00" in val:
+            raise DoorExecError(f"helper config missing {field}")
+    ctrl = cfg["controlUser"]
+    if ctrl in ("root", DOOR_USER) or ctrl.startswith("b4a-"):
+        raise DoorExecError(f"invalid controlUser in helper config: {ctrl!r}")
+    if not cfg["rootDir"].startswith("/") or not cfg["runtimeDir"].startswith("/"):
+        raise DoorExecError("rootDir and runtimeDir must be absolute paths")
+    return cfg
+
+
+def require_b4door_to_control(cfg, euid=None, sudo_user=None):
+    """Verify this wrapper is running AS `controlUser` via sudo from `b4door`."""
+    ctrl_user = cfg["controlUser"]
+    try:
+        ctrl_pw = pwd.getpwnam(ctrl_user)
+    except KeyError as exc:
+        raise DoorExecError(f"configured control user does not exist: {ctrl_user!r}") from exc
+    if ctrl_pw.pw_uid == 0:
+        raise DoorExecError("refused: control user cannot be root")
+    actual_euid = os.geteuid() if euid is None else euid
+    if actual_euid != ctrl_pw.pw_uid:
+        raise DoorExecError(f"refused: must run as control user {ctrl_user!r} (uid {ctrl_pw.pw_uid}), got uid {actual_euid}")
+    caller = os.environ.get("SUDO_USER", "") if sudo_user is None else sudo_user
+    if caller != DOOR_USER:
+        raise DoorExecError(f"refused: caller {caller!r} is not {DOOR_USER!r}")
+    return ctrl_pw
+
+
+def validate_argv(argv):
+    """Strictly allow only `--caller <email> [--caller-role admin|member]` or `self-update`."""
+    args = list(argv)
+    if args == ["self-update"]:
+        return ["self-update", "--detach"]
+    if len(args) == 2 and args[0] == "--caller":
+        email = args[1]
+        if not isinstance(email, str) or not EMAIL_RE.fullmatch(email):
+            raise DoorExecError(f"refused: invalid caller email {email!r}")
+        return ["--caller", email]
+    if len(args) == 4 and args[0] == "--caller" and args[2] == "--caller-role":
+        email, role = args[1], args[3]
+        if not isinstance(email, str) or not EMAIL_RE.fullmatch(email):
+            raise DoorExecError(f"refused: invalid caller email {email!r}")
+        if role not in ROLES:
+            raise DoorExecError(f"refused: invalid caller role {role!r}")
+        return ["--caller", email, "--caller-role", role]
+    raise DoorExecError("refused: door-exec accepts only `--caller <email> [--caller-role admin|member]` or `self-update`")
+
+
+def validate_agentctl_path(runtime_dir):
+    rt_real = os.path.realpath(runtime_dir)
+    cand = os.path.join(rt_real, "bin", "agentctl")
+    actl_real = os.path.realpath(cand)
+    if not actl_real.startswith(rt_real + os.sep):
+        raise DoorExecError(f"refused: agentctl escapes runtime {rt_real!r}: {actl_real!r}")
+    try:
+        st = os.stat(actl_real)
+    except OSError as exc:
+        raise DoorExecError(f"agentctl missing at {actl_real}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode) or not os.access(actl_real, os.X_OK):
+        raise DoorExecError(f"agentctl is not an executable regular file: {actl_real}")
+    return actl_real
+
+
+def build_clean_env(cfg, ctrl_pw):
+    """Clean control-user environment matching cron/systemd; inherits nothing from b4door."""
+    ctrl_home = ctrl_pw.pw_dir
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": ctrl_home,
+        "USER": ctrl_pw.pw_name,
+        "LOGNAME": ctrl_pw.pw_name,
+        "SHELL": ctrl_pw.pw_shell or "/bin/sh",
+    }
+    xdg = f"/run/user/{ctrl_pw.pw_uid}"
+    if os.path.isdir(xdg):
+        env["XDG_RUNTIME_DIR"] = xdg
+    default_root = os.path.join(ctrl_home, "workforce")
+    if os.path.normpath(cfg["rootDir"]) != os.path.normpath(default_root):
+        env["BLACK4_WORKFORCE_ROOT"] = cfg["rootDir"]
+    if os.path.normpath(cfg["runtimeDir"]) != os.path.normpath(cfg["rootDir"]):
+        env["BLACK4_RUNTIME_ROOT"] = cfg["runtimeDir"]
+    return env
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        cfg = load_config(require_root_owned=(sys.platform == "linux"))
+        ctrl_pw = require_b4door_to_control(cfg)
+        agentctl_args = validate_argv(argv)
+        agentctl_path = validate_agentctl_path(cfg["runtimeDir"])
+        clean_env = build_clean_env(cfg, ctrl_pw)
+        os.execve("/usr/bin/python3", ["/usr/bin/python3", agentctl_path, *agentctl_args], clean_env)
+    except DoorExecError as exc:
+        print(f"door-exec: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"door-exec: exec failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

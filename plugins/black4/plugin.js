@@ -565,6 +565,17 @@ export const coreOutdated = (plugin) => Number(plugin?.oldest) > CORE_CONTRACT;
 /** When Black 4 doesn't have what a screen asked for: what to do about it, and only blame the account when Core is current. */
 export const featureMissing = (outdated) => (outdated ? "This needs a newer Black 4. Update it in Buzz under Settings, Plugins." : "This feature isn't available for your account. Try refreshing Black 4.");
 
+function agentNameHeaders(displayName) {
+  if (typeof displayName !== "string" || /\p{Cc}/u.test(displayName)) return {};
+  const name = displayName.trim();
+  if (!name) return {};
+  if (!/[^\x20-\x7e]/.test(name)) return { "x-black4-agent": name.replace(/ +/g, " ").slice(0, 80).trim() };
+  if (name.length > 80) return {};
+  // Old servers look only for x-black4-agent, so they never save the encoded text.
+  try { return { "x-black4-agent-utf8": `v1:${encodeURIComponent(name)}` }; }
+  catch { return {}; }
+}
+
 export function createMcp({ request, session, url = MCP_URL, clientInfo = { name: "black4-buzz", version: "2.0.0" }, identify = {} } = {}) {
   let sessionId = null;
   let opening = null;
@@ -583,7 +594,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       authorization: `Bearer ${token}`,
       "mcp-protocol-version": MCP_PROTOCOL,
       ...identify,
-      ...(agentName ? { "x-black4-agent": agentName } : {}),
+      ...agentNameHeaders(agentName),
     };
     if (sessionId && message.method !== "initialize") headers["mcp-session-id"] = sessionId;
     let response;
@@ -1648,9 +1659,6 @@ export function apply(ctx) {
         }
       : null;
     const local = runningAgents().find((agent) => agent.key === client.key && agent.place === "here");
-    // Keep names that cannot travel in a header out of attribution entirely.
-    const displayName = local?.name ?? "";
-    const agentName = /[^\x20-\x7e]/.test(displayName) ? "" : displayName.replace(/ +/g, " ").trim().slice(0, 80).trim();
     const result = await request(
       "tools/call",
       {
@@ -1663,7 +1671,7 @@ export function apply(ctx) {
           ...(place ? { [REVIEW_PLACE_META]: place } : jobPlace && Object.keys(jobPlace).length ? { [REVIEW_PLACE_META]: jobPlace } : {}),
         },
       },
-      { signal: client.signal, agentName },
+      { signal: client.signal, agentName: local?.name },
     );
     const text = textOf(result) || "(no content)";
     if (result?.isError) {
@@ -20983,6 +20991,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const goals = new Map();
   const skills = new Map();
   const jobs = new Map();
+  let assignment = 0;
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
@@ -21029,6 +21038,12 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       let changed = !silent;
       try {
         const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
+        // The Jobs API reports the agent ID, without an assignment revision.
+        // Remember changes across detail visits and refreshes, even when the original agent is picked again.
+        if (kind === "job" && (!state.assignment ||
+          jobAgentState(data?.job, args.businessId)?.id !== jobAgentState(state.data?.job, args.businessId)?.id)) {
+          state.assignment = ++assignment;
+        }
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
@@ -23606,6 +23621,126 @@ export function jobAgentAssignError(problem) {
   return "Couldn't change this job's agent. Refresh and try again.";
 }
 
+/** Resolve a personal job assignment to one of the viewer's own local Buzz agents. */
+export function jobAgentToTell(choice, assigned, roster, viewer, origin) {
+  const host = workspaceHost(origin);
+  if (!host || !viewer || !choice?.mayAssign || !assigned?.id || !assigned.name || assigned.needs) return null;
+  const nameKey = (name) => {
+    const label = String(name ?? "").trim();
+    return (/^[\x20-\x7e]*$/.test(label) ? label.replace(/ +/g, " ") : label).toLowerCase();
+  };
+  const named = nameKey(assigned.name);
+  const choices = choice.agents?.filter((item) => item.id === assigned.id || nameKey(item.name) === named) ?? [];
+  const picked = choices[0];
+  if (choices.length !== 1 || picked.id !== assigned.id || picked.worksFor !== "person" || !picked.can) return null;
+  const localCommunity = (agent) => workspaceHost(agent.relay) === host;
+  const running = (roster?.running ?? []).filter(localCommunity);
+  const agents = [...new Map([...(roster?.agents ?? []).filter(localCommunity), ...running]
+    .map((agent) => [agent.key || agent.pubkey, agent])).values()];
+  const matches = agents.filter((agent) => nameKey(agent.name) === named);
+  const agent = matches[0];
+  if (matches.length !== 1 || agent.place !== "here" || agent.owner !== viewer || !agent.pubkey || !agent.key ||
+      agents.some((other) => other.pubkey === assigned.id && other.pubkey !== agent.pubkey)) return null;
+  return { ...agent, running: running.some((entry) => entry.key === agent.key && entry.pubkey === agent.pubkey && entry.owner === viewer && entry.place === "here") };
+}
+
+/** The server's job summary describes the current slot and when it is due. */
+export function jobAgentCanTellNow(job, now) {
+  if (job?.status !== "active" || job.lastRun?.state === "running") return false;
+  if (workIsProject(job)) return true;
+  const slot = Date.parse(job.slotAt), next = Date.parse(job.nextSlotAt), due = Date.parse(job.dueBy);
+  // When the schedule only starts counting at the next slot, dueBy is that slot plus its grace period.
+  const minutes = job.schedule?.everyMinutes;
+  const grace = (minutes ? Math.max(15, Math.min(minutes / 2, 60)) : 60) * 60_000;
+  return job.slotCovered === false && slot <= now && now < next && due === slot + grace;
+}
+
+/** Use Buzz's normal sender for both a job thread and the fallback chat. */
+export function jobAgentMessenger({ messages, here, roster, valid, originOf, openThread, now = Date.now }) {
+  const sending = new Set();
+  const slotOf = (job) => workIsProject(job) ? null : job.slotAt;
+  const postKey = (job, id, assignment) => `tell-job-agent:${JSON.stringify([workspaceHost(here()?.origin), job.id, id, assignment, slotOf(job)])}`;
+  const posted = (businessId, job, id, assignment) => messages.stateOf(businessId).posts.get(postKey(job, id, assignment));
+  const agentFor = (choice, assigned) => {
+    const state = here();
+    return myWorkCanPost(state?.session) ? jobAgentToTell(choice, assigned, roster(), state.viewer, state.origin) : null;
+  };
+
+  function sourceThread(job, { session, origin, viewer }, agent) {
+    const url = job.sourceThreadUrl ?? "";
+    if (job.private || !/^buzz:\/\/(message|channel)\b/i.test(url)) return null;
+    let native;
+    try { native = new URL(url); } catch { return null; }
+    const link = workParseBuzzLink(url) ?? (native.hostname === "channel" ? { channelId: native.searchParams.get("id"), messageId: null } : null);
+    if (!link?.channelId || !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(link.channelId) ||
+      workspaceHost(originOf(link.channelId)) !== workspaceHost(origin) ||
+      (link.messageId && !/^[a-f0-9]{64}$/i.test(link.messageId))) return null;
+    const source = session.channels?.get?.(link.channelId);
+    if (!source || source.cached || source.metadataCached || source.metadataPending || source.archived || source.readOnly ||
+      !source.viewerMembership?.joined || source.viewerMembership.pubkey !== viewer || !source.members?.includes(agent.pubkey)) return null;
+    return { channelId: link.channelId, rootId: link.messageId || link.channelId, place: source.name || "the job conversation" };
+  }
+
+  function isAgentChat(channelId, { session, viewer }, agent) {
+    const chat = session.channels?.get?.(channelId);
+    return chat?.channelType === "dm" && chat.members?.length === 2 && chat.members.includes(viewer) && chat.members.includes(agent.pubkey);
+  }
+
+  async function askAgent({ businessId, job, id, assignment, latest, retry = false }) {
+    const state = here(), key = postKey(job, id, assignment);
+    if (!state || !assignment || !valid() || !myWorkCanPost(state.session) || sending.has(key)) return;
+    const prior = posted(businessId, job, id, assignment);
+    if (retry ? prior?.state !== "failed" : prior) return;
+    const read = () => {
+      const current = here();
+      if (!valid() || current?.session !== state.session || current?.viewer !== state.viewer || current?.origin !== state.origin) return null;
+      const latestAssignment = latest();
+      const { job: fresh, choice, assigned } = latestAssignment;
+      if (latestAssignment.assignment !== assignment || assigned?.id !== id || !fresh ||
+        slotOf(fresh) !== slotOf(job) || !jobAgentCanTellNow(fresh, now())) return null;
+      const agent = agentFor(choice, assigned);
+      return agent?.running ? { job: fresh, agent } : null;
+    };
+    const seen = read();
+    if (!seen) throw new Error("The job or agent changed. Check the assignment before sending.");
+    sending.add(key);
+    try {
+      const { agent } = seen, { session, origin } = state;
+      const source = sourceThread(seen.job, state, agent);
+      const channelId = prior?.thread.channelId ?? source?.channelId ??
+        await session.directMessages?.open?.([agent.pubkey], AbortSignal.timeout(15_000));
+      const rootId = prior?.thread.rootId ?? source?.rootId ?? channelId;
+      if (!channelId || (!source && !isAgentChat(channelId, state, agent))) {
+        throw new Error("Buzz couldn't confirm a chat with only you and this agent.");
+      }
+      const checked = () => {
+        const current = read();
+        if (current?.agent.key !== agent.key) return null;
+        const target = sourceThread(current.job, state, current.agent);
+        if (target ? target.channelId !== channelId || target.rootId !== rootId
+          : channelId !== rootId || !isAgentChat(channelId, state, current.agent)) return null;
+        return current.job;
+      };
+      const fresh = checked();
+      if (!fresh || (prior && (!prior.people.includes(agent.pubkey) || prior.thread.communityOrigin !== origin))) {
+        throw new Error("The job or conversation changed. Check the assignment before sending.");
+      }
+      const stillHere = () => checked() ? state : null;
+      if (retry) {
+        await messages.retryPost(businessId, key, stillHere);
+        return;
+      }
+      const title = jobsSanitizeLine(fresh.name, 200);
+      const place = source?.place ?? `chat with ${agent.name}`;
+      await messages.post(businessId, [key], { kind: "tell-job-agent", thread: { communityOrigin: origin, channelId, rootId }, place,
+        text: `@${agent.name} you have the job “${title}”. Please start it now.\n${workWebUrl(businessId, { jobId: job.id })}`,
+        people: [agent.pubkey] }, stillHere);
+    } finally { sending.delete(key); }
+  }
+
+  return { agentFor, askAgent, posted, openThread, subscribe: messages.subscribe };
+}
+
 /**
  * Reusable "Needs an agent" & agent-picker component factory.
  * Drop into today's JobDetail or the new Jobs screen (#473) unchanged:
@@ -23627,6 +23762,7 @@ function jobAgentControls(React) {
     onAssign = null,
     onRefresh = null,
     onOpenAgent = null,
+    tell = null,
     error: controlledError = null,
     onError = null,
     disabled = false,
@@ -23637,6 +23773,8 @@ function jobAgentControls(React) {
     const [saving, setSaving] = React.useState(false);
     const [savingId, setSavingId] = React.useState(null);
     const [localError, setLocalError] = React.useState("");
+    const [telling, setTelling] = React.useState(false);
+    const [tellError, setTellError] = React.useState("");
     const activeError = typeof onError === "function" ? (controlledError || "") : localError;
     const setActiveError = (next) => {
       if (typeof onError === "function") onError(next || "");
@@ -23673,6 +23811,7 @@ function jobAgentControls(React) {
           setActiveError(jobAgentAssignError(res));
           return;
         }
+        if (res?.status === "changed") setTellError("");
         setPickerStart(null);
       } catch (err) {
         setPickerStart(null);
@@ -23794,8 +23933,25 @@ function jobAgentControls(React) {
             }, "Cancel")))
       : null;
 
+    const recipient = tell?.recipient;
+    const post = recipient ? tell.post : null;
+    const tellNow = async (retry = false) => {
+      setTelling(true);
+      setTellError("");
+      try { await tell.send(retry); }
+      catch (error) { setTellError(String(error?.message ?? "Buzz couldn't send the message.")); }
+      finally { setTelling(false); }
+    };
+    const invitation = !recipient ? null
+      : post?.state === "sent" ? h(ui.Row, { title: `Sent to ${post.place}`, trailing: h(ui.Button, { size: "sm", variant: "ghost", onClick: () => tell.open(post.thread) }, "Open conversation") })
+      : post?.state === "failed" ? h(ui.Row, { title: post.error,
+        trailing: recipient.running && tell.due ? h(ui.Button, { size: "sm", variant: "outline", loading: telling,
+          disabled: disabled || saving || telling, onClick: () => tellNow(true) }, "Try again") : null })
+      : !recipient.running ? ui.Line(`${recipient.name} isn't running.`)
+      : tell.due ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", loading: telling || post?.state === "sending", disabled: disabled || saving || telling || post?.state === "sending", onClick: () => tellNow() }, `Tell ${recipient.name} now`))
+      : tell.repeating ? ui.Line(`${recipient.name} takes it at the next time, if this computer is on.`) : null;
     if (!agent && !mayAssign && !refusal) return null;
-    return h(ui.Stack, { gap: 3 }, summary, refusal, picker);
+    return h(ui.Stack, { gap: 3 }, summary, refusal, picker, invitation, recipient && tellError ? ui.Line(tellError) : null);
   }
 
   return { JobAgentControl };
@@ -24383,6 +24539,8 @@ function jobsScreens(React, store, helpers = {}) {
   }) {
     useWorkStore(React, store);
     useAgents();
+    const [, tickTell] = React.useState(0);
+    React.useEffect(() => helpers.tellAgent?.subscribe?.(() => tickTell((revision) => revision + 1)), [helpers.tellAgent]);
     const currentConv = useActiveConversation();
     const outputs = useJobOutputs(businessId, jobId);
     useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
@@ -25215,6 +25373,22 @@ function jobsScreens(React, store, helpers = {}) {
     const agentScope = `${businessId}|${jobId}`;
     const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
     const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
+    const tellAgent = helpers.tellAgent;
+    const recipient = tellAgent?.agentFor(agentChoice, assignedAgent);
+    const tellAssignment = fullState.assignment;
+    const tell = recipient && tellAssignment ? {
+      recipient,
+      post: tellAgent.posted(businessId, job, assignedAgent.id, tellAssignment),
+      due: jobAgentCanTellNow(job, now()),
+      repeating: job.status === "active" && !isProject && Boolean(job.schedule),
+      open: tellAgent.openThread,
+      send: (retry) => tellAgent.askAgent({ businessId, job, id: assignedAgent.id, assignment: tellAssignment, retry, latest: () => {
+        const current = store.job(businessId, jobId);
+        const snapshot = workFindJob(store.goals(businessId).data, jobId);
+        return { job: { ...snapshot, ...current.data?.job }, choice: current.data?.agentChoice,
+          assigned: jobAgentState(current.data?.job, businessId), assignment: current.assignment };
+      } }),
+    } : null;
     const jobAgentPanel = (assignedAgent || agentChoice?.mayAssign || activeAgentError)
       ? h(JobAgentControl, {
           key: agentScope,
@@ -25227,6 +25401,7 @@ function jobsScreens(React, store, helpers = {}) {
             : null,
           onRefresh: () => { void store.loadJob(businessId, jobId, { force: true }).catch(() => {}); },
           onOpenAgent: assignedBuzzAgent ? () => agents.open(assignedBuzzAgent.pubkey) : null,
+          tell,
           disabled: busy,
         })
       : null;
@@ -41907,8 +42082,14 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       const left = await outbox.recovery(recovery.key);
       if (left && left.event.id !== sending.eventId) {
         if (left.delivery === "accepted" || left.delivery === "seen") await outbox.acknowledge(left.event.id);
-        else { sending = { ...sending, text: left.event.content, draft: null, eventId: left.event.id }; throw new Error("An earlier message to this thread hasn't gone through. Retry sends that one."); }
+        else {
+          if (message.kind === "tell-job-agent") throw new Error("An earlier message to this conversation is still pending. Try again after it goes through.");
+          sending = { ...sending, text: left.event.content, draft: null, eventId: left.event.id };
+          throw new Error("An earlier message to this thread hasn't gone through. Retry sends that one.");
+        }
       }
+      // A recovery read can outlast the scope in which the person pressed Send.
+      if (postable(message.thread, here) !== session) throw new Error("The Buzz connection changed. Try again.");
       if (!sending.eventId) sending.eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people), recovery);
       else if (["failed", "unknown"].includes(heldIn(session, sending.eventId)?.delivery)) outbox.retry(sending.eventId);
       await settled(session, sending.eventId, here);
@@ -43505,6 +43686,19 @@ export function installWorkspace(ctx, options) {
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewQueue: options.getReviews?.()?.store, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
+      const tellAgent = inBrowserTab(s.origin) ? null : jobAgentMessenger({
+        messages: resources(s).myWork,
+        here: () => {
+          const relay = ctx.relay?.snapshot?.();
+          return workspaceHost(relay?.origin) === workspaceHost(s.origin) ? relay : null;
+        },
+        roster: () => ctx.agents?.snapshot?.(),
+        valid: () => scope.valid(s),
+        originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s),
+        openThread: ({ channelId, rootId }) => workThreads.openChannelBesidePanel({
+          channelId, messageId: rootId === channelId ? undefined : rootId, jobThread: true,
+        }),
+      });
       const jobAccess = jobsAccess(s.account, businessId);
       const canEditContext = workspaceCan(s.account, businessId, "context:edit");
       const toolsPerms = toolsPermissions(s.account, businessId);
@@ -43513,7 +43707,7 @@ export function installWorkspace(ctx, options) {
       const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,
           keepPanel: (url, list) => {
             const target = nav?.snapshot?.()?.entry?.target;
             if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });

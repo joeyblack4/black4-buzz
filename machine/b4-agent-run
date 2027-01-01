@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""Root helper for Black 4 K6 per-agent OS isolation on Linux customer VMs.
+
+Installed root-owned (0755, NOT setuid) at /usr/local/lib/black4/b4-agent-run.
+Callable ONLY by the configured control user through sudo. Agent users have no
+sudo and direct calls are refused.
+
+Verbs:
+  setup   <pubkey>
+  spawn   <pubkey> [--cwd <relpath>] -- <cmd> [args...]   (env block on stdin)
+  kill    <pubkey> [TERM|KILL]
+  remove  <pubkey>
+  release <pubkey>
+  chown   <pubkey> <relpath>
+"""
+import errno
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+ACL_XATTR_VERSION = 2
+ACL_USER_OBJ = 0x01
+ACL_USER = 0x02
+ACL_GROUP_OBJ = 0x04
+ACL_MASK = 0x10
+ACL_OTHER = 0x20
+ACL_UNDEFINED_ID = 0xFFFFFFFF
+
+CONFIG_PATH = Path("/usr/local/lib/black4/config.json")
+PUBKEY_RE = re.compile(r"^[0-9a-f]{64}$")
+AGENT_USER_RE = re.compile(r"^b4a-[0-9a-f]{12}$")
+ENV_HEADER_PREFIX = b"B4ENV1 "
+MAX_ENV_HEADER_BYTES = 64
+MAX_ENV_BLOCK_BYTES = 256 * 1024
+FORBIDDEN_GROUPS = frozenset({"root", "sudo", "wheel", "adm", "google-sudoers", "docker"})
+
+# Single canonical allowlist of environment variables an agent may receive.
+# Must match machine/agentctl's AGENT_ENV_ALLOWLIST (enforced by unit test).
+ALLOWED_AGENT_ENV = frozenset({
+    # Base & OS
+    "HOME",
+    "PATH",
+    "LANG",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    # Shared runtime & browser
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "BLACK4_WORKFORCE_ROOT",
+    "BLACK4_RUNTIME_ROOT",
+    # Harness homes & browser suppression
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "QWEN_HOME",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "NO_BROWSER",
+    "BROWSER",
+    # Harness credentials (Phase A: this agent's own seat only)
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "XAI_API_KEY",
+    "GEMINI_API_KEY",
+    # Model, effort, compaction & access mode
+    "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CODEX_CONFIG",
+    "GROK_SANDBOX",
+    "GROK_AUTO_COMPACT_THRESHOLD_PERCENT",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+    "OPENAI_MODEL",
+    "INITIAL_AGENT_MODE",
+    "GOOSE_MODE",
+    # Buzz & buzz-acp runtime configuration
+    "BUZZ_PRIVATE_KEY",
+    "BUZZ_RELAY_URL",
+    "BUZZ_AUTH_TAG",
+    "BUZZ_OUTPUT_FORMAT",
+    "BUZZ_ACP_AGENT_COMMAND",
+    "BUZZ_ACP_AGENT_ARGS",
+    "BUZZ_ACP_DISPLAY_NAME",
+    "BUZZ_ACP_MODEL",
+    "BUZZ_ACP_MCP_COMMAND",
+    "BUZZ_ACP_PERMISSION_MODE",
+    "BUZZ_ACP_LAUNCH_PREFIX",
+    "BUZZ_ACP_RESPOND_TO",
+    "BUZZ_ACP_RESPOND_TO_ALLOWLIST",
+    "BUZZ_ACP_DM_RESPOND_TO",
+    "BUZZ_ACP_SYSTEM_PROMPT_FILE",
+    "BUZZ_ACP_HEARTBEAT_PROMPT_FILE",
+    "BUZZ_ACP_HEARTBEAT_INTERVAL",
+    "BUZZ_ACP_LAZY_POOL",
+    "BUZZ_ACP_IDLE_POOL_SLEEP",
+    "BUZZ_ACP_REPLAY_FLOOR",
+    "BUZZ_ACP_NO_MEMORY",
+    "BUZZ_ACP_AGENTS",
+    "BUZZ_ACP_SESSION_POLICY",
+    "BUZZ_ACP_MULTIPLE_EVENT_HANDLING",
+    "BUZZ_ACP_MAX_TURNS_PER_SESSION",
+    "BUZZ_ACP_MAX_TURN_DURATION",
+    "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT",
+    "RUST_LOG",
+    # Black 4 MCP & host-side asker/private-turn proof
+    "BLACK4_MCP_TOOLS",
+    "BLACK4_MCP_URL",
+    "BLACK4_PRIVATE_ADAPTER",
+    "BLACK4_PRIVATE_TURN_POLICY",
+    "BUZZ_ASKER_STRIP_MODEL_META",
+})
+
+
+class HelperError(Exception):
+    pass
+
+
+def validate_pubkey(pubkey):
+    if not isinstance(pubkey, str) or not PUBKEY_RE.fullmatch(pubkey):
+        raise HelperError("invalid agent pubkey")
+    return pubkey
+
+
+def agent_os_user(pubkey):
+    validate_pubkey(pubkey)
+    user = f"b4a-{pubkey[:12]}"
+    if not AGENT_USER_RE.fullmatch(user):
+        raise HelperError("invalid agent OS user name")
+    return user
+
+
+def validate_rel_parts(relpath, allow_empty=False):
+    if not isinstance(relpath, str) or "\x00" in relpath:
+        raise HelperError("invalid relative path")
+    if relpath == "":
+        if allow_empty:
+            return []
+        raise HelperError("relative path must not be empty")
+    if relpath.startswith("/") or relpath.startswith("\\"):
+        raise HelperError("path must be relative, not absolute")
+    parts = relpath.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise HelperError(f"path traversal or empty component refused: {relpath!r}")
+    return parts
+
+
+def read_env_block(fd=0, allowlist=ALLOWED_AGENT_ENV):
+    """Read a length-prefixed JSON environment block from raw `fd` without
+    buffering ahead, leaving any remaining stdin bytes untouched on `fd`."""
+    header = bytearray()
+    while True:
+        chunk = os.read(fd, 1)
+        if not chunk:
+            raise HelperError("unexpected EOF reading env block header")
+        if chunk == b"\n":
+            break
+        header.extend(chunk)
+        if len(header) > MAX_ENV_HEADER_BYTES:
+            raise HelperError("env block header too long")
+    if not bytes(header).startswith(ENV_HEADER_PREFIX):
+        raise HelperError("invalid env block header prefix")
+    len_text = bytes(header)[len(ENV_HEADER_PREFIX):].decode("ascii", errors="strict")
+    if not len_text.isdigit():
+        raise HelperError("invalid env block length")
+    total = int(len_text)
+    if total < 2 or total > MAX_ENV_BLOCK_BYTES:
+        raise HelperError(f"env block length out of bounds: {total}")
+    payload = bytearray()
+    while len(payload) < total:
+        chunk = os.read(fd, total - len(payload))
+        if not chunk:
+            raise HelperError("unexpected EOF reading env block payload")
+        payload.extend(chunk)
+    try:
+        data = json.loads(bytes(payload).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HelperError(f"invalid env block JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HelperError("env block must be a JSON object")
+    clean = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or key not in allowlist:
+            raise HelperError(f"disallowed environment variable: {key!r}")
+        if not isinstance(value, str) or "\x00" in value:
+            raise HelperError(f"invalid value for environment variable: {key!r}")
+        clean[key] = value
+    return clean
+
+
+def load_config(path=CONFIG_PATH):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise HelperError(f"helper config missing at {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise HelperError(f"helper config must be a regular file: {path}")
+    if os.geteuid() == 0 and (st.st_uid != 0 or (st.st_mode & 0o022)):
+        raise HelperError(f"helper config must be root-owned and non-writable by group/other: {path}")
+    try:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HelperError(f"helper config unreadable: {exc}") from exc
+    for field in ("controlUser", "rootDir", "runtimeDir"):
+        val = cfg.get(field)
+        if not isinstance(val, str) or not val or "\x00" in val:
+            raise HelperError(f"helper config missing {field}")
+    if cfg["controlUser"] == "root" or cfg["controlUser"].startswith("b4a-"):
+        raise HelperError("controlUser must be a non-root, non-agent user")
+    if not cfg["rootDir"].startswith("/") or not cfg["runtimeDir"].startswith("/"):
+        raise HelperError("rootDir and runtimeDir must be absolute paths")
+    return cfg
+
+
+def require_control_caller(cfg, euid=None, sudo_user=None):
+    euid = os.geteuid() if euid is None else euid
+    if euid != 0:
+        raise HelperError("refused: only the control user may invoke b4-agent-run via sudo")
+    caller = os.environ.get("SUDO_USER", "") if sudo_user is None else sudo_user
+    if not caller or caller != cfg["controlUser"] or caller == "root" or caller.startswith("b4a-"):
+        raise HelperError(f"refused: caller {caller!r} is not the control user")
+
+
+def open_dir_nofollow(base_dir, rel_parts=()):
+    """Open `base_dir/rel_parts...` rejecting any symlink along rel_parts."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(str(base_dir), flags)
+    try:
+        for part in rel_parts:
+            try:
+                nxt = os.open(part, flags, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise HelperError(f"refused symlink or non-directory component: {part!r}") from exc
+                raise HelperError(f"cannot open {part!r}: {exc}") from exc
+            os.close(dfd)
+            dfd = nxt
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def _set_posix_acl_fd(fd, ctrl_uid, is_dir, owner_perm=7, group_perm=7, raw_mode=None):
+    """Grant the control user direct POSIX ACL access (and default ACL on dirs)
+    on an already-open fd, keeping OTHER at 0. For regular files, never grant
+    the control user more than the group already had so `0600` files (such as
+    SSH private keys) stay `0600` and are never widened to `0660`."""
+    if sys.platform != "linux" or ctrl_uid is None:
+        return
+    owner_p = owner_perm & 7
+    group_p = group_perm & 7
+    if not is_dir and group_p == 0:
+        try:
+            os.removexattr(fd, "system.posix_acl_access")
+        except OSError:
+            pass
+        keep_mode = (raw_mode & 0o7770) if raw_mode is not None else (owner_p << 6)
+        os.fchmod(fd, keep_mode)
+        return
+    ctrl_p = 7 if is_dir else group_p
+    mask_p = (ctrl_p | group_p) & 7
+    header = struct.pack("=I", ACL_XATTR_VERSION)
+    entries = [
+        (ACL_USER_OBJ, owner_p, ACL_UNDEFINED_ID),
+        (ACL_USER, ctrl_p, int(ctrl_uid)),
+        (ACL_GROUP_OBJ, group_p, ACL_UNDEFINED_ID),
+        (ACL_MASK, mask_p, ACL_UNDEFINED_ID),
+        (ACL_OTHER, 0, ACL_UNDEFINED_ID),
+    ]
+    blob = header + b"".join(struct.pack("=HHI", tag, perm, ident) for tag, perm, ident in entries)
+    try:
+        os.setxattr(fd, "system.posix_acl_access", blob)
+        if is_dir:
+            def_entries = [
+                (ACL_USER_OBJ, 7, ACL_UNDEFINED_ID),
+                (ACL_USER, 7, int(ctrl_uid)),
+                (ACL_GROUP_OBJ, 7, ACL_UNDEFINED_ID),
+                (ACL_MASK, 7, ACL_UNDEFINED_ID),
+                (ACL_OTHER, 0, ACL_UNDEFINED_ID),
+            ]
+            def_blob = header + b"".join(struct.pack("=HHI", tag, perm, ident) for tag, perm, ident in def_entries)
+            os.setxattr(fd, "system.posix_acl_default", def_blob)
+    except OSError as exc:
+        raise HelperError(f"cannot set POSIX ACL on agent directory/file: {exc}") from exc
+
+
+def _open_root_dir_nofollow(root_path, uid, gid, mode):
+    """Ensure `root_path` exists as a real directory (never a symlink), open it
+    with O_DIRECTORY|O_NOFOLLOW, and apply fchown + fchmod via the open fd."""
+    p = Path(root_path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        os.makedirs(p, exist_ok=True)
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused symlink or non-directory at root: {p}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HelperError(f"refused symlink or non-directory at root: {p}") from exc
+        raise HelperError(f"cannot open root directory {p}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused non-directory at root: {p}")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _ensure_dir_fd(parent_fd, name, uid, gid, mode, acl_ctrl_uid=None):
+    """Create `name` inside `parent_fd` if missing, open it with
+    O_DIRECTORY|O_NOFOLLOW (refusing symlinks and non-directories), and apply
+    fchown/fchmod (plus optional POSIX ACL) strictly through the open fd."""
+    validate_rel_parts(name)
+    try:
+        os.mkdir(name, mode & 0o777, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HelperError(f"refused symlink or non-directory at {name!r}") from exc
+        raise HelperError(f"cannot open directory {name!r}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise HelperError(f"refused non-directory at {name!r}")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        if acl_ctrl_uid is not None:
+            _set_posix_acl_fd(fd, acl_ctrl_uid, is_dir=True, owner_perm=(mode >> 6) & 7, group_perm=(mode >> 3) & 7)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _chown_entry(parent_fd, name, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
+    """Change ownership of one directory entry `name` inside `parent_fd` without
+    following symlinks. Refuses hard-linked files (st_nlink > 1) unless the
+    inode is already owned by an allowed UID (e.g. the agent itself during
+    chown/release) so no shared inode belonging to another user can ever be
+    given away. Changes ownership of symlinks and sockets themselves without
+    following them."""
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except OSError as exc:
+        raise HelperError(f"chown target not found: {name!r}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            sub_fd = os.open(name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise HelperError(f"refused symlink directory: {name!r}: {exc}") from exc
+        try:
+            _chown_dir_fd(sub_fd, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
+        finally:
+            os.close(sub_fd)
+        return
+    if st.st_nlink > 1 and st.st_uid not in allowed_hardlink_uids:
+        raise HelperError(f"refused hard-linked entry (st_nlink={st.st_nlink}): {name!r}")
+    if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+        os.chown(name, uid, gid, dir_fd=parent_fd, follow_symlinks=False)
+        return
+    if stat.S_ISREG(st.st_mode):
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            ffd = os.open(name, open_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise HelperError(f"refused symlink race at {name!r}") from exc
+            raise HelperError(f"cannot open file for chown {name!r}: {exc}") from exc
+        try:
+            fst = os.fstat(ffd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise HelperError(f"refused file type change during chown: {name!r}")
+            if fst.st_nlink > 1 and fst.st_uid not in allowed_hardlink_uids:
+                raise HelperError(f"refused hard-linked file (st_nlink={fst.st_nlink}): {name!r}")
+            os.fchown(ffd, uid, gid)
+            if ctrl_uid is not None:
+                _set_posix_acl_fd(
+                    ffd,
+                    ctrl_uid,
+                    is_dir=False,
+                    owner_perm=(fst.st_mode >> 6) & 7,
+                    group_perm=(fst.st_mode >> 3) & 7,
+                    raw_mode=fst.st_mode & 0o7777,
+                )
+        finally:
+            os.close(ffd)
+        return
+    raise HelperError(f"refused special file at chown target: {name!r}")
+
+
+def chown_tree_nofollow(base_dir, relpath, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
+    """Change ownership of `base_dir/relpath` (file or directory tree) without
+    ever following symlinks. Refuses hard links (st_nlink > 1) unless owned by
+    an allowed UID, and changes symlinks/sockets themselves without following."""
+    parts = validate_rel_parts(relpath, allow_empty=True)
+    parent_parts = parts[:-1] if parts else []
+    target_name = parts[-1] if parts else None
+    parent_fd = open_dir_nofollow(base_dir, parent_parts)
+    try:
+        if target_name is None:
+            _chown_dir_fd(parent_fd, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
+            return
+        _chown_entry(parent_fd, target_name, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
+    finally:
+        os.close(parent_fd)
+
+
+def _chown_dir_fd(dfd, uid, gid, ctrl_uid=None, allowed_hardlink_uids=()):
+    st = os.fstat(dfd)
+    os.fchown(dfd, uid, gid)
+    if st.st_mode & stat.S_ISGID:
+        os.fchmod(dfd, st.st_mode & 0o7777)
+    if ctrl_uid is not None:
+        _set_posix_acl_fd(
+            dfd,
+            ctrl_uid,
+            is_dir=True,
+            owner_perm=((st.st_mode >> 6) & 7) or 7,
+            group_perm=((st.st_mode >> 3) & 7) or 7,
+        )
+    for name in os.listdir(dfd):
+        _chown_entry(dfd, name, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=allowed_hardlink_uids)
+
+
+def remove_tree_nofollow(parent_dir, name):
+    """Delete `parent_dir/name` recursively without following symlinks."""
+    validate_rel_parts(name)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    pfd = os.open(str(parent_dir), flags)
+    try:
+        try:
+            st = os.lstat(name, dir_fd=pfd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            dfd = os.open(name, flags, dir_fd=pfd)
+            try:
+                _clear_dir_fd(dfd)
+            finally:
+                os.close(dfd)
+            os.rmdir(name, dir_fd=pfd)
+        else:
+            os.unlink(name, dir_fd=pfd)
+    finally:
+        os.close(pfd)
+
+
+def _clear_dir_fd(dfd):
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    for name in os.listdir(dfd):
+        st = os.lstat(name, dir_fd=dfd)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            sub_fd = os.open(name, flags, dir_fd=dfd)
+            try:
+                _clear_dir_fd(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(name, dir_fd=dfd)
+        else:
+            os.unlink(name, dir_fd=dfd)
+
+
+def validate_runtime_command(cmd, runtime_dir):
+    if not isinstance(cmd, str) or not cmd.startswith("/") or "\x00" in cmd:
+        raise HelperError(f"command must be an absolute path inside runtime: {cmd!r}")
+    if ".." in Path(cmd).parts:
+        raise HelperError(f"command path must not contain '..': {cmd!r}")
+    rt_real = os.path.realpath(runtime_dir)
+    cmd_real = os.path.realpath(cmd)
+    if not (cmd_real.startswith(rt_real + os.sep)):
+        raise HelperError(f"refused command outside runtime {rt_real!r}: {cmd!r} -> {cmd_real!r}")
+    if not os.access(cmd_real, os.X_OK):
+        raise HelperError(f"command is not executable: {cmd_real!r}")
+    return cmd_real
+
+
+def _run_cmd(args, check=True):
+    res = subprocess.run(args, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise HelperError(f"{args[0]} failed ({res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+    return res
+
+
+def _resolve_agent_ids(pubkey, control_user):
+    user = agent_os_user(pubkey)
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError as exc:
+        raise HelperError(f"agent OS user does not exist: {user}") from exc
+    if pw.pw_uid == 0 or pw.pw_gid == 0 or pw.pw_name == control_user:
+        raise HelperError(f"refused privileged user: {user}")
+    for g in grp.getgrall():
+        if g.gr_name in FORBIDDEN_GROUPS and user in g.gr_mem:
+            raise HelperError(f"refused agent user in privileged group {g.gr_name!r}: {user}")
+    return user, pw.pw_uid, pw.pw_gid
+
+
+def pids_for_uid(target_uid, proc_root=Path("/proc")):
+    """Return all live PIDs in /proc whose real or effective UID is target_uid."""
+    if not isinstance(target_uid, int) or target_uid <= 0:
+        raise HelperError("refused invalid target_uid")
+    found = []
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return found
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        try:
+            text = (proc_root / name / "status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith("Uid:"):
+                cols = line.split()[1:]
+                uids = {int(c) for c in cols[:2] if c.isdigit()}
+                if target_uid in uids:
+                    found.append(pid)
+                break
+    return found
+
+
+def verb_setup(cfg, pubkey):
+    validate_pubkey(pubkey)
+    user = agent_os_user(pubkey)
+    ctrl_pw = pwd.getpwnam(cfg["controlUser"])
+    root = Path(cfg["rootDir"])
+    agents_dir = root / "agents"
+    room = agents_dir / pubkey
+    home = room / "home"
+    work = home / "work"
+    state = room / "state"
+
+    try:
+        grp.getgrnam(user)
+    except KeyError:
+        _run_cmd(["/usr/sbin/groupadd", "--system", user])
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        _run_cmd([
+            "/usr/sbin/useradd",
+            "--system",
+            "--no-create-home",
+            "--home-dir", str(home),
+            "--shell", "/bin/bash",
+            "--gid", user,
+            user,
+        ])
+    _, uid, gid = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    # Ensure control user is in this agent's primary group (and no forbidden groups).
+    group_entry = grp.getgrnam(user)
+    if cfg["controlUser"] not in group_entry.gr_mem:
+        _run_cmd(["/usr/sbin/usermod", "-aG", user, cfg["controlUser"]])
+
+    # Directory layout and permissions (all opened with O_DIRECTORY|O_NOFOLLOW
+    # and modified strictly via fchown/fchmod on open fds so planted symlinks
+    # can never hijack ownership):
+    # ROOT (0711), ROOT/agents (0711), ROOT/agents/<key> (2750 control:group),
+    # home/ (2770 control:group + ctrl ACL), home/work (2770 agent:group + ctrl ACL),
+    # state/ (0700 control).
+    fds = []
+    try:
+        root_fd = _open_root_dir_nofollow(root, ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o711)
+        fds.append(root_fd)
+        agents_fd = _ensure_dir_fd(root_fd, "agents", ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o711)
+        fds.append(agents_fd)
+        room_fd = _ensure_dir_fd(agents_fd, pubkey, ctrl_pw.pw_uid, gid, 0o2750)
+        fds.append(room_fd)
+        home_fd = _ensure_dir_fd(room_fd, "home", ctrl_pw.pw_uid, gid, 0o2770, acl_ctrl_uid=ctrl_pw.pw_uid)
+        fds.append(home_fd)
+        work_fd = _ensure_dir_fd(home_fd, "work", uid, gid, 0o2770, acl_ctrl_uid=ctrl_pw.pw_uid)
+        fds.append(work_fd)
+        state_fd = _ensure_dir_fd(room_fd, "state", ctrl_pw.pw_uid, ctrl_pw.pw_gid, 0o700)
+        fds.append(state_fd)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+    print(json.dumps({"ok": True, "osUser": user, "uid": uid, "gid": gid}))
+
+
+def verb_spawn(cfg, args):
+    if not args:
+        raise HelperError("spawn requires <pubkey> [--cwd <relpath>] -- <cmd> [args...]")
+    pubkey = validate_pubkey(args[0])
+    rest = args[1:]
+    cwd_rel = "work"
+    while rest and rest[0] != "--":
+        if rest[0] == "--cwd" and len(rest) >= 2:
+            cwd_rel = rest[1]
+            rest = rest[2:]
+        else:
+            raise HelperError(f"unknown spawn option: {rest[0]!r}")
+    if not rest or rest[0] != "--" or len(rest) < 2:
+        raise HelperError("spawn requires '-- <cmd> [args...]'")
+    cmd = rest[1]
+    cmd_args = rest[2:]
+
+    user, uid, gid = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    cmd_real = validate_runtime_command(cmd, cfg["runtimeDir"])
+    cwd_parts = validate_rel_parts(cwd_rel, allow_empty=True)
+    home_dir = Path(cfg["rootDir"]) / "agents" / pubkey / "home"
+    cwd_fd = open_dir_nofollow(home_dir, cwd_parts)
+
+    # Read allowlisted env block from raw fd 0 before dropping privileges,
+    # leaving all subsequent bytes on fd 0 untouched for the exec'd child.
+    clean_env = read_env_block(0)
+
+    os.setgroups([gid])
+    os.setgid(gid)
+    os.setuid(uid)
+    os.umask(0o007)
+    try:
+        os.setsid()
+    except PermissionError:
+        pass
+    os.fchdir(cwd_fd)
+    os.close(cwd_fd)
+    os.execve(cmd_real, [cmd_real, *cmd_args], clean_env)
+
+
+def verb_kill(cfg, args):
+    if not args or len(args) > 2:
+        raise HelperError("kill requires <pubkey> [TERM|KILL]")
+    pubkey = validate_pubkey(args[0])
+    sig_name = args[1] if len(args) == 2 else "TERM"
+    if sig_name not in ("TERM", "KILL"):
+        raise HelperError(f"invalid signal: {sig_name!r}")
+    sig = signal.SIGTERM if sig_name == "TERM" else signal.SIGKILL
+    try:
+        user, uid, _ = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    except HelperError:
+        print(json.dumps({"ok": True, "signaled": 0}))
+        return
+    ctrl_uid = pwd.getpwnam(cfg["controlUser"]).pw_uid
+    if uid == ctrl_uid or uid == 0:
+        raise HelperError("refused to signal control user or root")
+    signaled = 0
+    for pid in pids_for_uid(uid):
+        try:
+            os.kill(pid, sig)
+            signaled += 1
+        except ProcessLookupError:
+            pass
+    print(json.dumps({"ok": True, "osUser": user, "signaled": signaled}))
+
+
+TEMP_CLEANUP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def _cleanup_uid_in_dir_fd(dfd, target_uid, depth=0, max_depth=4):
+    """Remove all entries owned by `target_uid` inside `dfd` without following
+    symlinks. Only descends into world-writable non-symlink subdirectories up
+    to `max_depth`."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        if st.st_uid == target_uid:
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                try:
+                    sub_fd = os.open(name, flags, dir_fd=dfd)
+                except OSError:
+                    continue
+                try:
+                    _clear_dir_fd(sub_fd)
+                finally:
+                    os.close(sub_fd)
+                try:
+                    os.rmdir(name, dir_fd=dfd)
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+        elif depth < max_depth and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o002):
+            try:
+                sub_fd = os.open(name, flags, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                _cleanup_uid_in_dir_fd(sub_fd, target_uid, depth=depth + 1, max_depth=max_depth)
+            finally:
+                os.close(sub_fd)
+
+
+def _cleanup_uid_temp_files(target_uid, ctrl_uid, roots=TEMP_CLEANUP_ROOTS):
+    """Delete any files/directories owned by `target_uid` in shared temp
+    directories (`/tmp`, `/var/tmp`, `/dev/shm`) before deleting the OS user so
+    a future agent that Linux assigns the same UID can never read them."""
+    if not isinstance(target_uid, int) or target_uid <= 0 or target_uid == ctrl_uid:
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    for root in roots:
+        try:
+            dfd = os.open(str(root), flags)
+        except OSError:
+            continue
+        try:
+            _cleanup_uid_in_dir_fd(dfd, target_uid)
+        finally:
+            os.close(dfd)
+
+
+def verb_remove(cfg, args):
+    if len(args) != 1:
+        raise HelperError("remove requires <pubkey>")
+    pubkey = validate_pubkey(args[0])
+    user = agent_os_user(pubkey)
+    ctrl_uid = pwd.getpwnam(cfg["controlUser"]).pw_uid
+    try:
+        _, uid, _ = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    except HelperError:
+        uid = None
+    if uid and uid != ctrl_uid and uid != 0:
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for _ in range(20):
+            if not pids_for_uid(uid):
+                break
+            time.sleep(0.1)
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        _cleanup_uid_temp_files(uid, ctrl_uid)
+    agents_dir = Path(cfg["rootDir"]) / "agents"
+    if agents_dir.is_dir():
+        remove_tree_nofollow(agents_dir, pubkey)
+    try:
+        pwd.getpwnam(user)
+        _run_cmd(["/usr/sbin/userdel", user], check=False)
+    except KeyError:
+        pass
+    try:
+        g = grp.getgrnam(user)
+        if cfg["controlUser"] in g.gr_mem:
+            _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
+        _run_cmd(["/usr/sbin/groupdel", user], check=False)
+    except KeyError:
+        pass
+    print(json.dumps({"ok": True, "osUser": user}))
+
+
+def verb_release(cfg, args):
+    """Reverse `setup` for `unisolate`: kill agent processes, chown `home/` back
+    to the control user (symlink-safe, refusing hard links), reset room mode to
+    0700 control:control, and remove the OS user/group without deleting the
+    agent room."""
+    if len(args) != 1:
+        raise HelperError("release requires <pubkey>")
+    pubkey = validate_pubkey(args[0])
+    user = agent_os_user(pubkey)
+    ctrl_pw = pwd.getpwnam(cfg["controlUser"])
+    try:
+        _, uid, _ = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    except HelperError:
+        uid = None
+    if uid and uid != ctrl_pw.pw_uid and uid != 0:
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for _ in range(20):
+            if not pids_for_uid(uid):
+                break
+            time.sleep(0.1)
+        for pid in pids_for_uid(uid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        _cleanup_uid_temp_files(uid, ctrl_pw.pw_uid)
+    root = Path(cfg["rootDir"])
+    agents_dir = root / "agents"
+    room = agents_dir / pubkey
+    home = room / "home"
+    if home.is_dir() and not home.is_symlink():
+        allowed_hl = tuple(u for u in (uid, ctrl_pw.pw_uid) if u is not None)
+        chown_tree_nofollow(home, "", ctrl_pw.pw_uid, ctrl_pw.pw_gid, ctrl_uid=None, allowed_hardlink_uids=allowed_hl)
+    if room.is_dir() and not room.is_symlink():
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        rfd = os.open(str(room), flags)
+        try:
+            os.fchown(rfd, ctrl_pw.pw_uid, ctrl_pw.pw_gid)
+            os.fchmod(rfd, 0o700)
+        finally:
+            os.close(rfd)
+    try:
+        pwd.getpwnam(user)
+        _run_cmd(["/usr/sbin/userdel", user], check=False)
+    except KeyError:
+        pass
+    try:
+        g = grp.getgrnam(user)
+        if cfg["controlUser"] in g.gr_mem:
+            _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
+        _run_cmd(["/usr/sbin/groupdel", user], check=False)
+    except KeyError:
+        pass
+    print(json.dumps({"ok": True, "osUser": user, "released": True}))
+
+
+def verb_chown(cfg, args):
+    if len(args) != 2:
+        raise HelperError("chown requires <pubkey> <relpath>")
+    pubkey = validate_pubkey(args[0])
+    relpath = args[1]
+    ctrl_uid = pwd.getpwnam(cfg["controlUser"]).pw_uid
+    user, uid, gid = _resolve_agent_ids(pubkey, cfg["controlUser"])
+    home_dir = Path(cfg["rootDir"]) / "agents" / pubkey / "home"
+    chown_tree_nofollow(home_dir, relpath, uid, gid, ctrl_uid=ctrl_uid, allowed_hardlink_uids=(uid,))
+    print(json.dumps({"ok": True, "osUser": user, "path": relpath}))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        cfg = load_config()
+        require_control_caller(cfg)
+        if not argv:
+            raise HelperError("missing verb: setup | spawn | kill | remove | release | chown")
+        verb, rest = argv[0], argv[1:]
+        if verb == "setup":
+            if len(rest) != 1:
+                raise HelperError("setup requires <pubkey>")
+            verb_setup(cfg, rest[0])
+        elif verb == "spawn":
+            verb_spawn(cfg, rest)
+        elif verb == "kill":
+            verb_kill(cfg, rest)
+        elif verb == "remove":
+            verb_remove(cfg, rest)
+        elif verb == "release":
+            verb_release(cfg, rest)
+        elif verb == "chown":
+            verb_chown(cfg, rest)
+        else:
+            raise HelperError(f"unknown verb: {verb!r}")
+    except HelperError as exc:
+        print(f"b4-agent-run: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

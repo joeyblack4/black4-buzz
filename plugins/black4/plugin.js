@@ -20055,13 +20055,20 @@ function workHeldUpOn(job) {
 /** How a hold reads in a few words: who it waits on when that was saved. */
 const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.who}` : held.kind === "question" ? "Waiting for a reply" : "Stuck";
 
+// Any server-reported reason the agent can't run this job while it's active (e.g. "Needs an agent", "Needs Black 4's OK").
+function workAgentNeed(job) {
+  if (["paused", "done"].includes(job?.status)) return null;
+  const text = typeof job?.agent?.needs === "string" ? job.agent.needs.trim() : "";
+  return text || null;
+}
+
 // The summary names the current agent. A previous run says nothing about who has it now.
 function workMissingAgent(job) {
-  return job?.status !== "done" && job?.agent?.needs === "Needs an agent";
+  return workAgentNeed(job) === "Needs an agent";
 }
 
 function workNeedsAttention(job) {
-  if (workMissingAgent(job)) return true;
+  if (workAgentNeed(job)) return true;
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
 
@@ -20878,7 +20885,8 @@ const JOB_LOOKS = Object.freeze({
 /** One job's state: { tone, label, busy }. A state Black 4 doesn't know is never drawn as good. */
 export function jobLook(job) {
   const is = (state) => job?.status === state || job?.health === state;
-  if (workMissingAgent(job)) return { tone: "attention", label: "Needs an agent" };
+  const agentNeed = workAgentNeed(job);
+  if (agentNeed) return { tone: "attention", label: agentNeed };
   for (const state of ["blocked", "done", "paused"]) if (is(state)) return JOB_LOOKS[state];
   if (job?.health === "failing") return JOB_LOOKS.failing;
   if (workMissingSkills(job).length) return { tone: "attention", label: "A skill is off" };
@@ -21233,6 +21241,32 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Black 4 staff confirm they read a customer's job words, pinned to the version on screen.
+   * If someone edited the job since, nothing is saved and the fresh text is read so nobody allows unseen words. */
+  async function allowCustomerWords(businessId, jobId, version) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const reread = () => Promise.all([
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+    ]);
+    let answer;
+    try {
+      answer = await invoke("update_standing_work", {
+        standingWorkId: jobId,
+        expectedVersion: version,
+        clearCustomerWords: true,
+      });
+    } catch (err) {
+      await reread();
+      if (/changed elsewhere/i.test(String(err?.message ?? err))) {
+        throw new Error("Someone else just changed this job. Read the latest instructions before allowing it.");
+      }
+      throw err;
+    }
+    await reread();
+    return answer?.job ?? null;
+  }
+
   /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
   async function setJobApprover(businessId, jobId, approver) {
     const value = String(approver ?? "").trim();
@@ -21339,7 +21373,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     setJobStatus,
     setJobAgent,
     graduateJob,
-    setJobSendTo, setJobPrivate, setJobApprover,
+    setJobSendTo, setJobPrivate, setJobApprover, allowCustomerWords,
     recordActivity,
     changeSkills,
     invalidate,
@@ -23891,7 +23925,8 @@ export function jobsWhyAttention(job, nowMs = Date.now()) {
     const said = jobsSanitizeLine(job.latestUpdate?.body, 80);
     return said ? `Marked as stuck. Last update: ${said}` : "Marked as stuck, waiting on something";
   }
-  if (workMissingAgent(job)) return workBriefSummary(job, 110) || "Waiting for someone to choose an agent";
+  const agentNeed = workAgentNeed(job);
+  if (agentNeed) return workBriefSummary(job, 110) || (workMissingAgent(job) ? "Waiting for someone to choose an agent" : agentNeed);
   if (job.health === "late") return `Missed its usual time. ${workResultText(job, nowMs)}`;
   return job.waitingReviews === 1 ? "A review is waiting for a decision" : `${job.waitingReviews} reviews are waiting for a decision`;
 }
@@ -24294,18 +24329,20 @@ function jobsScreens(React, store, helpers = {}) {
   // `live`: the newest message in this job's conversation, when the reader is in it.
   function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const needsAgent = job.status !== "done" && jobNeedsAgent(job, businessId);
-    const look = needsAgent ? { tone: "attention", label: "Needs an agent" } : jobLook(job);
+    const rowAgent = jobAgentState(job, businessId);
+    const rowJob = rowAgent ? { ...job, agent: rowAgent } : job;
+    const look = jobLook(rowJob);
+    const hasNeed = Boolean(workAgentNeed(rowJob));
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
       key: job.id,
-      avatar: jobMark(job),
+      avatar: jobMark(rowJob),
       title: selected && restoreFocus && React.cloneElement
         ? React.cloneElement(ui.Strong(job.name), { ref: restoreFocus }) : job.name,
-      subtitle: jobsListSubtitle(job, now()),
+      subtitle: jobsListSubtitle(rowJob, now()),
       // Work that is fine only says when it last moved. A word here means something to look at.
-      meta: needsAgent || !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
+      meta: hasNeed || !workQuietHealth(rowJob) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
       chips: chips.length ? chips : undefined,
       onOpen: () => onOpen(job),
@@ -24371,6 +24408,7 @@ function jobsScreens(React, store, helpers = {}) {
     const place = React.useMemo(() => ({ top: talked?.top ?? 0 }), [businessId, jobId]);
     const [allThreads, setAllThreads] = React.useState(Boolean(talked?.all));
     const [busy, setBusy] = React.useState(false);
+    const [allowingWords, setAllowingWords] = React.useState(false);
     const [error, setError] = React.useState("");
     const [navFailure, setNavFailure] = React.useState(null); // { target, reason, canOpenChannel }
     const navReqRef = React.useRef(0);
@@ -24402,6 +24440,8 @@ function jobsScreens(React, store, helpers = {}) {
       setGraduating(false);
       setEditing(null);
       setLogging(false);
+      setAllowingWords(false);
+      setError("");
       // Words meant for one job never turn up on another.
       setLogBody("");
       setLogLinkUrl("");
@@ -25108,7 +25148,44 @@ function jobsScreens(React, store, helpers = {}) {
             : null)
       : null;
     const agentChoice = fullState.data?.agentChoice ?? null;
-    const needsAgentNow = job.status !== "done" && assignedAgent?.needs === "Needs an agent";
+    const detailJob = { ...job, agent: assignedAgent };
+    const needsAgentNow = workMissingAgent(detailJob);
+    const hasAgentNeed = Boolean(workAgentNeed(detailJob));
+    const canAllowCustomerWords = helpers.access?.staff === true;
+    const approveCustomerWords = async () => {
+      if (!full || typeof full.version !== "number" || allowingWords || busy) return;
+      setAllowingWords(true);
+      setError("");
+      try {
+        await store.allowCustomerWords(businessId, jobId, full.version);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't allow this job."));
+      } finally {
+        setAllowingWords(false);
+      }
+    };
+    const customerWordsBlock = job.customerWords === true
+      ? h(ui.Stack, { gap: 2 },
+          h(ui.Callout, {
+            tone: "attention",
+            title: "A customer changed this job",
+            detail: "Black 4's agents won't run it until someone at Black 4 has read it.",
+            action: canAllowCustomerWords && typeof store.allowCustomerWords === "function"
+              ? h(ui.Button, {
+                  size: "sm",
+                  variant: "prominent",
+                  loading: allowingWords,
+                  disabled: busy || !full || typeof full.version !== "number",
+                  onClick: () => void approveCustomerWords(),
+                }, "I've read it, allow")
+              : undefined,
+          }),
+          full?.instructions
+            ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
+            : fullState.loading
+              ? h(ui.Skeleton, { layout: "item" })
+              : null)
+      : null;
     const agentScope = `${businessId}|${jobId}`;
     const activeAgentError = agentNotice?.scope === agentScope ? agentNotice.message : "";
     const assignedBuzzAgent = assignedAgent?.id ? agents.findByPubkey?.(assignedAgent.id) ?? null : null;
@@ -25127,7 +25204,7 @@ function jobsScreens(React, store, helpers = {}) {
           disabled: busy,
         })
       : null;
-    const statusLook = jobLook({ ...job, agent: assignedAgent });
+    const statusLook = jobLook(detailJob);
     const briefContent = h(ui.Stack, { gap: 4 },
       canLog && linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -25169,6 +25246,7 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
+      customerWordsBlock,
       needsAgentNow ? jobAgentPanel : null,
       approvalRow,
       !needsAgentNow ? jobAgentPanel : null,
@@ -25181,7 +25259,7 @@ function jobsScreens(React, store, helpers = {}) {
       }) : null,
       recurringStatus ? h(ui.Stack, { gap: 2 },
         h(ui.FactList, { label: "When it runs", items: [recurringStatus.lastFinished, recurringStatus.nextRun].map(fact => ({
-          label: needsAgentNow && fact.title === "Next run" ? "Schedule" : fact.title, value: fact.value, note: fact.description,
+          label: hasAgentNeed && fact.title === "Next run" ? "Schedule" : fact.title, value: fact.value, note: fact.description,
           chip: fact.alert ? { label: "It failed", tone: "amber" } : undefined,
         })) }),
         runBars.length > 1 ? h(ui.RunStrip, { label: jobRunsLine(runBars), items: runBars, value: pickedRun?.id ?? null,
@@ -25307,7 +25385,7 @@ function jobsScreens(React, store, helpers = {}) {
                   title: skill.name,
                   trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
                 })))) : null,
-              full.instructions && !nothingYet ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
+              full.instructions && !nothingYet && !job.customerWords ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
         : null);
 
     return h(ui.Subview, { header }, leaveWarning,

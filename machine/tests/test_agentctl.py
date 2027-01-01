@@ -7456,8 +7456,11 @@ class K6OsIsolationPr2(Base):
     def _install_fake_helper_sudo(self):
         calls_file = self.home / "pr2-helper-calls.jsonl"
         fake_sudo = self.home / "fake-sudo-pr2"
+        if not self.a.BLACK4_MCP.exists():
+            self.a.BLACK4_MCP.parent.mkdir(parents=True, exist_ok=True)
+            write_exe(self.a.BLACK4_MCP, "#!/bin/sh\nexit 0\n")
         write_exe(fake_sudo, f"""#!{PY}
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, subprocess, sys
 args = sys.argv[1:]
 if args and args[0] == "-n": args = args[1:]
 helper_path, verb = args[0], args[1]
@@ -7471,6 +7474,48 @@ if verb == "setup":
     (room / "home" / "work").mkdir(parents=True, exist_ok=True)
     (room / "state").mkdir(parents=True, exist_ok=True)
     print(json.dumps({{"ok": True, "osUser": f"b4a-{{pk[:12]}}"}}))
+elif verb == "spawn":
+    # Parse B4ENV1 header + JSON env block on raw stdin, then execute the target command
+    # with any remaining stdin forwarded. Simple `#!/bin/sh\\nexit 0\\n` test stubs answer
+    # JSON-RPC initialize so existing harness/probe tests work; any failing or custom binary
+    # runs verbatim so permission/launch failures are faithfully surfaced.
+    hdr = bytearray()
+    while True:
+        ch = os.read(0, 1)
+        if not ch or ch == b"\\n": break
+        hdr.extend(ch)
+    if not bytes(hdr).startswith(b"B4ENV1 "):
+        sys.stderr.write("invalid env header\\n"); sys.exit(1)
+    elen = int(bytes(hdr)[7:].decode("ascii"))
+    epay = bytearray()
+    while len(epay) < elen:
+        chunk = os.read(0, elen - len(epay))
+        if not chunk: break
+        epay.extend(chunk)
+    env = json.loads(bytes(epay).decode("utf-8"))
+    if "--" not in rest:
+        sys.stderr.write("spawn missing --\\n"); sys.exit(1)
+    cmd = rest[rest.index("--") + 1:]
+    cmd_path = pathlib.Path(cmd[0])
+    trailing = b""
+    try:
+        import select as _sel
+        if _sel.select([0], [], [], 0.05)[0]:
+            trailing = os.read(0, 65536)
+    except OSError:
+        pass
+    try:
+        raw_src = cmd_path.read_bytes()
+    except OSError as exc:
+        sys.stderr.write(f"cannot read {{cmd_path}}: {{exc}}\\n"); sys.exit(126)
+    if raw_src.strip() == b"#!/bin/sh\\nexit 0":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"stub": True}}}}) + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    res = subprocess.run(cmd, input=trailing, env=env, capture_output=True)
+    sys.stdout.buffer.write(res.stdout); sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(res.stderr); sys.stderr.buffer.flush()
+    sys.exit(res.returncode)
 elif verb == "chown":
     print(json.dumps({{"ok": True}}))
 elif verb == "kill":
@@ -8080,6 +8125,38 @@ else:
         self.assertEqual([x for x in re_iso["movedCustom"] if "unisolated" in x], [])
         self.assertTrue((d_half / "home.unisolated").is_dir())
         self.assertFalse((d_half / "home" / "home.unisolated").exists())
+
+        # 13. isolate launches both Black 4 connector and harness as the agent OS user and
+        #     refuses (naming the failing program and leaving room un-moved) when either fails.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_probe = self.make_agent("grok", pays="key")
+        (d_probe / "work").mkdir(exist_ok=True)
+        (d_probe / "work" / "keep.txt").write_text("untouched")
+        self._enable_isolation()
+        orig_mcp = self.a.BLACK4_MCP.read_bytes()
+        orig_grok = (self.a.BIN / "grok").read_bytes()
+        try:
+            write_exe(self.a.BLACK4_MCP, "#!/bin/sh\necho 'EACCES: vendor/black4-agent-mcp' >&2\nexit 1\n")
+            write_exe(self.a.BIN / "grok", "#!/bin/sh\necho 'Permission denied: vendor/grok' >&2\nexit 126\n")
+            with self.assertRaises(self.a.Fail) as pcm:
+                self.a.isolate_agent(d_probe.name)
+            msg = str(pcm.exception)
+            self.assertIn("Black 4 connector", msg)
+            self.assertIn("grok", msg)
+            self.assertTrue((d_probe / "work" / "keep.txt").is_file(), "failed probe must leave work/ un-moved")
+            self.assertFalse(self.a.agent_is_isolated(d_probe), "failed probe must not mark agent isolated")
+            self.assertNotIn(d_probe.name, self.a._load_isolate_journal().get("agents", {}))
+            # Once both answer JSON-RPC initialize, isolate succeeds.
+            jsonrpc_ok = f"#!{PY}\nimport json, sys\nsys.stdin.readline()\nprint(json.dumps({{'jsonrpc':'2.0','id':1,'result':{{'ok':True}}}}), flush=True)\n"
+            write_exe(self.a.BLACK4_MCP, jsonrpc_ok)
+            write_exe(self.a.BIN / "grok", jsonrpc_ok)
+            ok_probe = self.a.isolate_agent(d_probe.name)
+            self.assertTrue(ok_probe["ok"], ok_probe)
+            self.assertTrue((d_probe / "home" / "work" / "keep.txt").is_file())
+            self.assertFalse((d_probe / "home" / ".b4-isolate-probe").exists(), "ephemeral probe dir must be cleaned up")
+        finally:
+            self.a.BLACK4_MCP.write_bytes(orig_mcp); os.chmod(self.a.BLACK4_MCP, 0o755)
+            (self.a.BIN / "grok").write_bytes(orig_grok); os.chmod(self.a.BIN / "grok", 0o755)
 
         # Item 10: CLI `isolate --all` exits 1 when any agent fails (d_grok_sub / d_qwen_sub / d_link_work still present).
         cli_env = {**os.environ, "AGENTCTL_HOME": str(self.home), "BLACK4_WORKFORCE_ROOT": str(self.a.ROOT)}

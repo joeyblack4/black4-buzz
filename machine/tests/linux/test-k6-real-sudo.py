@@ -126,9 +126,31 @@ def main():
         (old_root / "bin" / "node").symlink_to(real_py)
         shutil.copy2(AGENTCTL_SRC, old_root / "bin" / "agentctl")
         os.chmod(old_root / "bin" / "agentctl", 0o755)
+        mcp_dir = old_root / "vendor" / "black4-agent-mcp"
+        mcp_dir.mkdir(parents=True)
+        mcp_srv = mcp_dir / "black4-agent-mcp.py"
+        mcp_srv.write_text(
+            "import json, sys\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'serverInfo': {'name': 'black4'}}}), flush=True)\n"
+        )
+        os.chmod(mcp_srv, 0o644)
+        os.chmod(mcp_dir, 0o755)
         mcp_wrapper = old_root / "mcp" / "black4"
-        mcp_wrapper.write_text("#!/bin/sh\nexit 0\n")
+        mcp_wrapper.write_text(f"#!/bin/sh\nexec /usr/bin/python3 {mcp_srv}\n")
         os.chmod(mcp_wrapper, 0o755)
+        acp_dir = old_root / "vendor" / "acp"
+        acp_dir.mkdir(parents=True)
+        acp_bin = acp_dir / "claude-agent-acp"
+        acp_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': 1}}), flush=True)\n"
+        )
+        os.chmod(acp_bin, 0o755)
+        os.chmod(acp_dir, 0o755)
+        (old_root / "bin" / "claude-agent-acp").symlink_to(acp_bin)
         (old_root / "pins.json").write_text("{}\n")
         (old_root / "runner.json").write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-ci"}) + "\n")
         (old_root / "machine.json").write_text(json.dumps({"name": "ci-k6"}) + "\n")
@@ -474,6 +496,28 @@ srv.listen(0, "127.0.0.1", () => console.log("PORT:" + srv.address().port));
         (claude_m / "projects" / "-other-sib" / "memory").mkdir(parents=True)
         (claude_m / "projects" / "-other-sib" / "memory" / "MEMORY.md").write_text("SIB_PRIVATE")
         (old_root / "runner.json").write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-ci", "osIsolation": True}) + "\n")
+
+        # 8a. Closed vendor folders (0700) must cause isolate to refuse naming the failing program,
+        #     without moving files or leaving an orphan b4a-* user behind.
+        os.chmod(old_root / "vendor" / "black4-agent-mcp", 0o700)
+        try:
+            a.isolate_agent(KEY_A)
+            raise AssertionError("isolate must fail when vendor/black4-agent-mcp is 0700")
+        except a.Fail as exc:
+            assert "Black 4 connector" in str(exc), str(exc)
+        assert (d_iso / "work" / "note.txt").is_file(), "failed probe must leave work/ untouched"
+        assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "failed probe must release OS user"
+        os.chmod(old_root / "vendor" / "black4-agent-mcp", 0o755)
+
+        os.chmod(old_root / "vendor" / "acp", 0o700)
+        try:
+            a.isolate_agent(KEY_A)
+            raise AssertionError("isolate must fail when vendor/acp is 0700")
+        except a.Fail as exc:
+            assert "claude" in str(exc), str(exc)
+        assert (d_iso / "work" / "note.txt").is_file(), "failed harness probe must leave work/ untouched"
+        assert run(["getent", "passwd", USER_A], check=False).returncode != 0, "failed harness probe must release OS user"
+        os.chmod(old_root / "vendor" / "acp", 0o755)
 
         iso_res = a.isolate_agent(KEY_A)
         assert iso_res["ok"] is True, iso_res

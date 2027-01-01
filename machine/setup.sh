@@ -222,6 +222,7 @@ if [ ! -x "$GROK_DIR/grok" ]; then
   chmod 755 "$tmp/grok"
   "$tmp/grok" --version </dev/null >/dev/null
   rm -f "$tmp/grok.gz"
+  chmod 755 "$tmp"
   rm -rf "$GROK_DIR"
   mv "$tmp" "$GROK_DIR"
   trap - EXIT
@@ -370,6 +371,7 @@ if [ -f "$CONNECTOR/black4-agent-mcp.mjs" ]; then
     cp "$CONNECTOR/package.json" "$CONNECTOR/package-lock.json" "$tmp/"
     (cd "$tmp" && npm ci --omit=dev --no-fund --no-audit --loglevel=error)
     echo "$want_mcp" > "$tmp/.installed"
+    chmod 755 "$tmp"
     rm -rf "$MCP_DIR.old"
     if [ -d "$MCP_DIR" ]; then mv "$MCP_DIR" "$MCP_DIR.old"; fi
     mv "$tmp" "$MCP_DIR"
@@ -377,6 +379,7 @@ if [ -f "$CONNECTOR/black4-agent-mcp.mjs" ]; then
     trap - EXIT
   fi
   cp "$CONNECTOR/private-turn.mjs" "$MCP_DIR/private-turn.mjs.tmp"
+  chmod 644 "$MCP_DIR/private-turn.mjs.tmp"
   mv "$MCP_DIR/private-turn.mjs.tmp" "$MCP_DIR/private-turn.mjs"
   # Keep the adapter basename so buzz-acp uses its Claude transport.
   cat > "$MCP_DIR/claude-agent-acp.tmp" <<'SH'
@@ -387,10 +390,12 @@ SH
   chmod 755 "$MCP_DIR/claude-agent-acp.tmp"
   mv "$MCP_DIR/claude-agent-acp.tmp" "$MCP_DIR/claude-agent-acp"
   cp "$CONNECTOR/black4-agent-mcp.mjs" "$MCP_DIR/black4-agent-mcp.mjs.tmp"
+  chmod 644 "$MCP_DIR/black4-agent-mcp.mjs.tmp"
   mv "$MCP_DIR/black4-agent-mcp.mjs.tmp" "$MCP_DIR/black4-agent-mcp.mjs"
   # The sign-in gate (agentctl, "the sign-in gate"): how an agent the owner
   # enrolled reaches a community that requires federated sign-in.
   cp "$CONNECTOR/fi-gate.mjs" "$MCP_DIR/fi-gate.mjs.tmp"
+  chmod 644 "$MCP_DIR/fi-gate.mjs.tmp"
   mv "$MCP_DIR/fi-gate.mjs.tmp" "$MCP_DIR/fi-gate.mjs"
   mkdir -p "$RUNTIME/mcp"
   cat > "$RUNTIME/mcp/black4.tmp" <<'SH'
@@ -424,6 +429,11 @@ if [ "$OS" = linux ] && [ -f "$SRC/machine/b4-agent-run" ]; then
     /usr/bin/sudo -n chmod 644 "$HELPER_DIR/config.json"
   fi
 fi
+# Program folders agents execute in isolated rooms must be traversable on every
+# setup run (mktemp -d creates 0700), including machines not yet moved.
+for d in "${GROK_DIR:-}" "${MCP_DIR:-}" "${BUZZ_DIR:-}"; do
+  [ -n "$d" ] && [ -d "$d" ] && chmod 755 "$d"
+done
 if [ "$RUNTIME" != "$ROOT" ]; then
   chmod a+rx "$RUNTIME" "$BIN" "$VENDOR" "$RUNTIME/mcp" 2>/dev/null || true
 fi

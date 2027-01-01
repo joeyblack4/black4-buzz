@@ -39,6 +39,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const goals = new Map();
   const skills = new Map();
   const jobs = new Map();
+  let assignment = 0;
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
@@ -85,6 +86,12 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       let changed = !silent;
       try {
         const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
+        // The Jobs API reports the agent ID, without an assignment revision.
+        // Remember changes across detail visits and refreshes, even when the original agent is picked again.
+        if (kind === "job" && (!state.assignment ||
+          jobAgentState(data?.job, args.businessId)?.id !== jobAgentState(state.data?.job, args.businessId)?.id)) {
+          state.assignment = ++assignment;
+        }
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;

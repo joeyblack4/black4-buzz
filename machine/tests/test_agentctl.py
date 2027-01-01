@@ -7406,6 +7406,13 @@ elif verb == "chown":
         self.assertFalse((new_homes / "claude" / "projects" / old_slug).exists())
         self.assertFalse((new_homes / "grok" / "memory-v2" / "workspaces" / old_gws).exists())
 
+        # Also verify memory learned AFTER move-root (for an agent with none before) comes back on --undo.
+        d2 = self.make_agent("claude")
+        d2_new_slug = self.a._project_slug(target_root / "agents" / d2.name / "work")
+        d2_old_slug = self.a._project_slug(old_root / "agents" / d2.name / "work")
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory").mkdir(parents=True, exist_ok=True)
+        (new_homes / "claude" / "projects" / d2_new_slug / "memory" / "later.md").write_text("learned-after")
+
         # 3. Buzz handle() requests keep AGENTS at 0711 when osIsolation is enabled.
         rcfg = json.loads((target_root / "runner.json").read_text())
         rcfg["osIsolation"] = True
@@ -7422,13 +7429,6 @@ elif verb == "chown":
             self.a.unmove_root(manage_services=False)
         self.assertIn(d.name[:12], str(ucm.exception))
         (target_root / "agents" / d.name / ".b4-isolated").unlink()
-
-        # Also verify memory learned AFTER move-root (for an agent with none before) comes back on --undo.
-        d2 = self.make_agent("claude")
-        d2_new_slug = self.a._project_slug(target_root / "agents" / d2.name / "work")
-        d2_old_slug = self.a._project_slug(old_root / "agents" / d2.name / "work")
-        (new_homes / "claude" / "projects" / d2_new_slug / "memory").mkdir(parents=True, exist_ok=True)
-        (new_homes / "claude" / "projects" / d2_new_slug / "memory" / "later.md").write_text("learned-after")
 
         # 5. move-root --undo succeeds despite d's own `home/` folder, renames all 5 memory/session folders back,
         #    and a leftover systemd.log beside the reverted receipt does not block a fresh move-root.
@@ -7709,21 +7709,22 @@ else:
         conn3.close()
 
         # Grok (API key mode; subscription is refused until central refresh exists):
-        # copies memory-v2/ + ONLY this agent's sessions/<url-encoded-cwd>/ under new encoded cwd;
-        # skips sibling sessions/* and session_search.sqlite; unisolate merges back.
+        # copies memory-v2/global + ONLY this agent's memory-v2/workspaces/work-<8hex BLAKE3>
+        # + ONLY this agent's sessions/<url-encoded-cwd>/ under new path names;
+        # skips sibling workspaces/sessions and session_search.sqlite; unisolate merges back.
         grok_master = self.a.slot_home("grok-key")
         self.a.RUNNER_FILE.write_text("{}")
         dg = self.make_agent("grok", pays="key")
-        g_old_slug = self.a._project_slug(dg / "work")
-        g_new_slug = self.a._project_slug(dg / "home" / "work")
+        g_old_ws = self.a._grok_workspace_name(dg / "work")
+        g_new_ws = self.a._grok_workspace_name(dg / "home" / "work")
         g_old_sess = self.a._grok_session_dir_name(dg / "work")
         g_new_sess = self.a._grok_session_dir_name(dg / "home" / "work")
         (grok_master / "memory-v2" / "global").mkdir(parents=True, exist_ok=True)
         (grok_master / "memory-v2" / "global" / "g.md").write_text("grok-global")
-        (grok_master / "memory-v2" / "workspaces" / g_old_slug).mkdir(parents=True, exist_ok=True)
-        (grok_master / "memory-v2" / "workspaces" / g_old_slug / "w.md").write_text("grok-own-ws")
-        (grok_master / "memory-v2" / "workspaces" / "-sibling-grok-ws").mkdir(parents=True, exist_ok=True)
-        (grok_master / "memory-v2" / "workspaces" / "-sibling-grok-ws" / "secret.md").write_text("SIBLING_GROK_WS")
+        (grok_master / "memory-v2" / "workspaces" / g_old_ws).mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / g_old_ws / "w.md").write_text("grok-own-ws")
+        (grok_master / "memory-v2" / "workspaces" / "work-deadbeef").mkdir(parents=True, exist_ok=True)
+        (grok_master / "memory-v2" / "workspaces" / "work-deadbeef" / "secret.md").write_text("SIBLING_GROK_WS")
         (grok_master / "sessions" / g_old_sess).mkdir(parents=True, exist_ok=True)
         (grok_master / "sessions" / g_old_sess / "conv1.jsonl").write_text("grok-own-session")
         (grok_master / "sessions" / "%2Fother%2Fsibling").mkdir(parents=True, exist_ok=True)
@@ -7732,13 +7733,15 @@ else:
         self._enable_isolation()
         self.assertTrue(self.a.isolate_agent(dg.name)["ok"])
         self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "global" / "g.md").read_text(), "grok-global")
-        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_slug / "w.md").read_text(), "grok-own-ws")
-        self.assertFalse((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / "-sibling-grok-ws").exists(), "sibling Grok workspace memory must NEVER be copied")
+        self.assertEqual((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_ws / "w.md").read_text(), "grok-own-ws")
+        self.assertFalse((dg / "home" / "grok-key" / "memory-v2" / "workspaces" / "work-deadbeef").exists(), "sibling Grok workspace memory must NEVER be copied")
         self.assertEqual((dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv1.jsonl").read_text(), "grok-own-session")
         self.assertFalse((dg / "home" / "grok-key" / "sessions" / "%2Fother%2Fsibling").exists())
         self.assertFalse((dg / "home" / "grok-key" / "sessions" / "session_search.sqlite").exists())
+        (dg / "home" / "grok-key" / "memory-v2" / "workspaces" / g_new_ws / "learned.md").write_text("grok-isolated-ws")
         (dg / "home" / "grok-key" / "sessions" / g_new_sess / "conv2.jsonl").write_text("grok-isolated-session")
         self.assertTrue(self.a.unisolate_agent(dg.name)["ok"])
+        self.assertEqual((grok_master / "memory-v2" / "workspaces" / g_old_ws / "learned.md").read_text(), "grok-isolated-ws")
         self.assertEqual((grok_master / "sessions" / g_old_sess / "conv2.jsonl").read_text(), "grok-isolated-session")
 
         # Qwen (API key mode; subscription is refused until central refresh exists)

@@ -9931,28 +9931,38 @@ def _record_tree_baselines(src_dir, prefix, baselines):
 def _grok_find_own_workspace(ws_root, old_work):
     """Find THIS agent's own workspace directory under Grok's
     `memory-v2/workspaces/` without ever copying another agent's workspace.
+    Grok 1.0.70 names workspace folders `<basename>-<8hex BLAKE3(work path)>`;
+    also accepts legacy slug/URL-encoded/metadata matches as a fallback.
     Returns `(entry_path, unmatched_names)`."""
     if not ws_root.is_dir() or ws_root.is_symlink():
         return None, []
     old_str = str(old_work)
+    old_gws = _grok_workspace_name(old_work)
     old_slug = _project_slug(old_work)
     old_sess = _grok_session_dir_name(old_work)
+    entries = [e for e in sorted(ws_root.iterdir()) if e.is_dir() and not e.is_symlink()]
     matched = None
+    for entry in entries:
+        if entry.name == old_gws:
+            matched = entry
+            break
     unmatched = []
-    for entry in sorted(ws_root.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
+    for entry in entries:
+        if matched is not None and entry == matched:
             continue
-        is_own = entry.name in (old_slug, old_sess)
-        if not is_own:
-            for meta_name in ("meta.json", "workspace.json"):
-                mp = entry / meta_name
-                if mp.is_file() and not mp.is_symlink():
-                    meta = read_json(mp, None)
-                    if isinstance(meta, dict) and any(
-                        meta.get(k) == old_str for k in ("path", "cwd", "workspace", "workspacePath", "root")
-                    ):
-                        is_own = True
-                        break
+        is_own = False
+        if matched is None:
+            is_own = entry.name in (old_slug, old_sess)
+            if not is_own:
+                for meta_name in ("meta.json", "workspace.json"):
+                    mp = entry / meta_name
+                    if mp.is_file() and not mp.is_symlink():
+                        meta = read_json(mp, None)
+                        if isinstance(meta, dict) and any(
+                            meta.get(k) == old_str for k in ("path", "cwd", "workspace", "workspacePath", "root")
+                        ):
+                            is_own = True
+                            break
         if is_own and matched is None:
             matched = entry
         else:
@@ -9990,9 +10000,16 @@ def _migrate_harness_memory(d, s, old_work, new_work, overwrite=True):
             ws_root = mem_root / "workspaces"
             own_ws, unmatched_ws = _grok_find_own_workspace(ws_root, old_work)
             if own_ws is not None:
-                dst_name = new_slug if own_ws.name == old_slug else (
-                    _grok_session_dir_name(new_work) if own_ws.name == _grok_session_dir_name(old_work) else own_ws.name
-                )
+                old_gws = _grok_workspace_name(old_work)
+                new_gws = _grok_workspace_name(new_work)
+                if own_ws.name == old_gws:
+                    dst_name = new_gws
+                elif own_ws.name == old_slug:
+                    dst_name = new_slug
+                elif own_ws.name == _grok_session_dir_name(old_work):
+                    dst_name = _grok_session_dir_name(new_work)
+                else:
+                    dst_name = own_ws.name
                 _record_tree_baselines(own_ws, f"memory-v2/workspaces/{own_ws.name}", baselines)
                 total += _safe_copy_tree_nofollow(own_ws, home_dir, [slot, "memory-v2", "workspaces", dst_name], overwrite=overwrite)
                 info["grokOldWs"] = own_ws.name
@@ -10155,14 +10172,25 @@ def _merge_memory_back(d, s, record):
     elif harness == "grok":
         _merge_tree(src_slot / "memory-v2" / "global", dst_master / "memory-v2" / "global", shared_prefix="memory-v2/global")
         ws_src = src_slot / "memory-v2" / "workspaces"
+        old_gws = _grok_workspace_name(d / "work")
+        new_gws = _grok_workspace_name(d / "home" / "work")
+        old_sess = mem.get("grokOldSession") or _grok_session_dir_name(d / "work")
+        new_sess = mem.get("grokNewSession") or _grok_session_dir_name(d / "home" / "work")
         if ws_src.is_dir() and not ws_src.is_symlink():
             for entry in sorted(ws_src.iterdir()):
                 if not entry.is_dir() or entry.is_symlink():
                     continue
-                dst_name = mem["grokOldWs"] if (mem.get("grokNewWs") and entry.name == mem["grokNewWs"]) else entry.name
+                if mem.get("grokNewWs") and entry.name == mem["grokNewWs"]:
+                    dst_name = mem["grokOldWs"]
+                elif entry.name == new_gws:
+                    dst_name = old_gws
+                elif entry.name == new_slug:
+                    dst_name = old_slug
+                elif entry.name == new_sess:
+                    dst_name = old_sess
+                else:
+                    dst_name = entry.name
                 _merge_tree(entry, dst_master / "memory-v2" / "workspaces" / dst_name, shared_prefix=f"memory-v2/workspaces/{dst_name}")
-        old_sess = mem.get("grokOldSession") or _grok_session_dir_name(d / "work")
-        new_sess = mem.get("grokNewSession") or _grok_session_dir_name(d / "home" / "work")
         _merge_tree(src_slot / "sessions" / new_sess, dst_master / "sessions" / old_sess)
     elif harness == "codex":
         for mem_dir_name in ("memories", "memories_v2"):

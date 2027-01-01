@@ -453,3 +453,74 @@ test("the Context tab never again sends sync_context_source, or connect_context_
     }
   }
 });
+
+function linkedScreen(provider, onSave, permissions = admin, teams = [{ id: "ops", name: "Operations" }, { id: "sales", name: "Sales" }]) {
+  const drive = provider === "Drive";
+  const url = drive ? "https://drive.google.com/drive/folders/AbC" : "https://alpine.sharepoint.com/sites/Office/Docs/Shipping";
+  const calls = [];
+  const call = workspaceCall({ valid: () => true }, { current: business, staff: false, account: { name: "Pat" } }, async (name, args) => {
+    const saving = args.action === "share" || args.read === "share";
+    if (saving) calls.push({ name, args });
+    if (drive && name === "connect_context_sharepoint") return { read: { links: [] } };
+    const share = saving ? onSave(args.teams) : { audience: "managers", teams: [] };
+    const folders = share ? [{ name: "Shipping", url, ...share }] : [];
+    return drive
+      ? { businessId: "alpine", available: true, address: "folders@alpine.example", shared: [], folders, teams }
+      : { step: "folder", read: { links: [url], shares: folders, teams } };
+  });
+  const store = contextStore(call);
+  const screen = drawn((react) => contextSourceScreens(react, store).ContextSourceView, { businessId: "alpine", permissions });
+  return { screen, calls, url };
+}
+
+for (const provider of ["SharePoint", "Drive"]) {
+  test(provider + " visibility saves one scoped change and shows the audience returned by the server", async () => {
+    const { screen, calls, url } = linkedScreen(provider, (ids) => ({
+      audience: !ids.length ? "managers" : ids.includes("*") ? "everyone" : "teams",
+      teams: ids.length === 2 ? ["sales"] : [],
+    }));
+    if (provider === "Drive") await screen.click("Pick a Drive folder");
+    assert.match(await screen.text(), /Visible to managers only/);
+    await screen.click("Visibility");
+    assert.match(await screen.text(), /Who can see this folder\?/);
+    await screen.pick("Teams");
+    const save = (await screen.settle()).find(n => n.type === "button" && n.props["aria-label"] === "Save visibility");
+    assert.ok(save?.props.disabled, "empty selection cannot silently become managers only");
+    await screen.click("Operations");
+    await screen.click("Sales");
+    assert.equal(calls.length, 0);
+    await screen.click("Save");
+    assert.match(await screen.text(), /Visible to Sales/);
+    assert.doesNotMatch(await screen.text(), /Operations|team\(s\)|Who can see/);
+    for (const [pick, visible] of [["Everyone", /Visible to everyone/], ["Only managers", /Visible to managers only/]]) {
+      await screen.click("Visibility");
+      await screen.pick(pick);
+      await screen.click("Save");
+      assert.match(await screen.text(), visible);
+    }
+    const attribution = { agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: "Pat" };
+    assert.deepEqual(calls, [["ops", "sales"], ["*"], []].map(teams => provider === "Drive"
+      ? { name: "connect_google_drive", args: { ...attribution, businessId: "alpine", action: "share", url, teams } }
+      : { name: "connect_context_sharepoint", args: { ...attribution, businessId: "alpine", read: "share", siteUrl: url, teams } }));
+  });
+}
+
+test("folder visibility keeps the saved line on refusal or missing confirmation and allows cancellation", async () => {
+  let attempt = 0;
+  const { screen, calls } = linkedScreen("SharePoint", () => {
+    if (!attempt++) throw new Error("No longer a manager");
+    return null;
+  });
+  await screen.click("Visibility");
+  await screen.pick("Everyone");
+  await screen.click("Save");
+  assert.match(await screen.text(), /No longer a manager/);
+  await screen.click("Save");
+  assert.match(await screen.text(), /Could not confirm/);
+  await screen.click("Cancel");
+  assert.match(await screen.text(), /Visible to managers only/);
+  assert.doesNotMatch(await screen.text(), /Visible to everyone|Who can see/);
+  assert.equal(calls.length, 2);
+  const other = linkedScreen("SharePoint", assert.fail, viewer);
+  assert.doesNotMatch(await other.screen.text(), /Visibility|Who can see|Shipping/);
+});

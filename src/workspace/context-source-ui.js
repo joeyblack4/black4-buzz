@@ -55,9 +55,61 @@ function contextSourceScreens(React, store) {
     return small(copied ? "Copied" : label, copy, { variant: "ghost" });
   }
 
+  function LinkedFolder({ name, url, folder, teams = [], busy, onSave, remove }) {
+    const [draft, setDraft] = React.useState(null);
+    const [failure, setFailure] = React.useState("");
+    const selected = teams.filter(team => folder?.teams?.includes(team.id));
+    const visibility = folder?.audience === "everyone" ? "Visible to everyone"
+      : folder?.audience === "managers" ? "Visible to managers only"
+      : folder?.audience === "teams"
+        ? selected.length && selected.length === folder.teams.length
+          ? `Visible to ${selected.map(team => team.name).join(", ")}` : "Team names unavailable"
+      : null;
+    const save = async () => {
+      const ids = draft.mode === "teams" ? draft.ids : draft.mode === "everyone" ? ["*"] : [];
+      if (busy || (draft.mode === "teams" && !ids.length)) return;
+      setFailure("");
+      try {
+        await onSave(ids);
+        setDraft(null);
+      } catch (err) {
+        setFailure(String(err?.message ?? err ?? "Could not save folder visibility."));
+      }
+    };
+    const question = "Who can see this folder?";
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Group, null, h(ui.Row, {
+        title: name, description: visibility ?? url,
+        trailing: !draft ? h(ui.Stack, { gap: 2 },
+          visibility ? small("Visibility", () => setDraft({ mode: folder.audience, ids: selected.map(team => team.id) }),
+            { disabled: busy, "aria-label": `Visibility for ${name}` }) : null,
+          remove) : null,
+      })),
+      draft ? h(ui.Stack, { gap: 2 },
+        ui.Caption(url),
+        h(ui.SectionTitle, { title: question }),
+        h(ui.ChoiceCards, { label: question, variant: "default", value: draft.mode, disabled: busy,
+          onChange: mode => setDraft({ ...draft, mode }),
+          options: [{ id: "managers", title: "Only managers" }, { id: "everyone", title: "Everyone" },
+            { id: "teams", title: "Teams", disabled: !teams.length, description: teams.length ? undefined : "No teams in this business yet." }],
+        }),
+        draft.mode === "teams" ? h(ui.Group, null, ...teams.map(team => h(ui.Row, {
+          key: team.id, title: team.name,
+          trailing: h(ui.Checkbox, { label: team.name, checked: draft.ids.includes(team.id), disabled: busy,
+            onCheckedChange: checked => setDraft({ ...draft, ids: checked ? [...draft.ids, team.id] : draft.ids.filter(id => id !== team.id) }),
+          }),
+        }))) : null,
+        failure ? ui.ErrorLine(failure) : null,
+        h(ui.Actions, null,
+          small("Cancel", () => { setDraft(null); setFailure(""); }, { disabled: busy }),
+          small("Save", save, { variant: "prominent", "aria-label": "Save visibility", disabled: busy || (draft.mode === "teams" && !draft.ids.length) })))
+        : null);
+  }
+
   function LinkFolder({ businessId, openExternal, onCopy }) {
     const [saved, setSaved] = React.useState(null);
-    const [spLinks, setSpLinks] = React.useState([]);
+    const [spRead, setSpRead] = React.useState(null);
+    const spLinks = Array.isArray(spRead?.links) ? spRead.links : [];
     const [spAccess, setSpAccess] = React.useState(null);
     const [picker, setPicker] = React.useState(null); // null | "sharepoint" | "google-drive"
     const [loading, setLoading] = React.useState(false);
@@ -79,7 +131,7 @@ function contextSourceScreens(React, store) {
     const loadSpLinks = async () => {
       const res = await store.connectSharePoint(businessId, { read: "links" });
       setSaved(res?.read?.resumableSetup ?? null);
-      setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+      setSpRead(res?.read ?? null);
       setSpAccess(res?.read?.access ?? null);
       return res;
     };
@@ -87,7 +139,7 @@ function contextSourceScreens(React, store) {
     React.useEffect(() => {
       let alive = true;
       setSaved(null);
-      setSpLinks([]);
+      setSpRead(null);
       setSpAccess(null);
       setPicker(null);
       setSpSites([]);
@@ -103,7 +155,7 @@ function contextSourceScreens(React, store) {
         .then((res) => {
           if (!alive) return;
           setSaved(res?.read?.resumableSetup ?? null);
-          setSpLinks(Array.isArray(res?.read?.links) ? res.read.links : []);
+          setSpRead(res?.read ?? null);
           setSpAccess(res?.read?.access ?? null);
         })
         .catch(() => {});
@@ -165,7 +217,7 @@ function contextSourceScreens(React, store) {
       setNotice("");
       try {
         const res = await store.connectSharePoint(businessId, { read: "link", siteUrl: folderUrl });
-        if (Array.isArray(res?.read?.links)) setSpLinks(res.read.links);
+        if (Array.isArray(res?.read?.links)) setSpRead(res.read);
         if (res?.step === "grant") {
           setSpGrantUrl(res?.consentUrl ?? null);
           setError(res?.next || "Microsoft has not granted access to this site yet. The folder was not linked.");
@@ -298,6 +350,27 @@ function contextSourceScreens(React, store) {
         setNotice(`Removed ${label || contextFolderName(url)}.`);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Could not remove Google Drive folder."));
+      } finally {
+        setBusyUrl(null);
+      }
+    };
+
+    const saveVisibility = async (provider, url, teams) => {
+      const drive = provider === "google-drive";
+      setBusyUrl(url);
+      setNotice("");
+      setError("");
+      try {
+        const result = drive
+          ? await store.connectGoogleDrive(businessId, { action: "share", url, teams })
+          : await store.connectSharePoint(businessId, { read: "share", siteUrl: url, teams });
+        const shares = drive ? result?.folders : result?.read?.shares;
+        // Only display a confirmed audience. Drive folder IDs are case-sensitive.
+        if (!shares?.some(folder => folder.url === url && folder.audience) || (!drive && !result.read.links?.includes(url))) {
+          throw new Error("Could not confirm folder visibility. Refresh and try again.");
+        }
+        if (drive) setDriveStatus(result);
+        else setSpRead(result.read);
       } finally {
         setBusyUrl(null);
       }
@@ -456,12 +529,12 @@ function contextSourceScreens(React, store) {
               linkedFolders.length
                 ? h(ui.Stack, { gap: 1 },
                     ui.Caption("Linked Drive folders"),
-                    h(ui.Group, null, ...linkedFolders.map((f) => h(ui.Row, {
-                      key: f.url,
-                      title: f.name || contextFolderName(f.url),
-                      description: `Visible to ${f.audience === "everyone" ? "everyone" : f.audience === "teams" ? `${(f.teams ?? []).length} team(s)` : "managers only"}`,
-                      trailing: small("Remove", () => void removeDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
-                    }))))
+                    ...linkedFolders.map(f => h(LinkedFolder, {
+                      key: f.url, url: f.url, name: f.name || contextFolderName(f.url),
+                      folder: f, teams: driveStatus.teams, busy: Boolean(busyUrl),
+                      onSave: teams => saveVisibility("google-drive", f.url, teams),
+                      remove: small("Remove", () => void removeDriveFolder(f.url, f.name), { loading: busyUrl === f.url, disabled: Boolean(busyUrl) }),
+                    })))
                 : null)
           : null,
         !loading && drivePlace
@@ -498,7 +571,7 @@ function contextSourceScreens(React, store) {
     const driveRow = h(ui.Row, {
       title: "Pick a Google Drive folder",
       description: "Read only. Choose from folders shared with your business's Black 4 address.",
-      trailing: h(ui.Actions, null,
+      trailing: h(ui.Stack, { gap: 2 },
         hasDrivePicker
           ? small("Pick a Drive folder", () => void openDrivePicker(), { variant: saved ? "outline" : "prominent" })
           : null,
@@ -510,7 +583,7 @@ function contextSourceScreens(React, store) {
     const sharePointRow = h(ui.Row, {
       title: "Pick a SharePoint folder",
       description: "Read only. Browse permitted SharePoint sites and choose a folder right in Buzz.",
-      trailing: h(ui.Actions, null,
+      trailing: h(ui.Stack, { gap: 2 },
         small("Pick a folder", () => void openSharePointPicker(), { variant: "prominent" }),
         openExternal ? small("Open in browser", () => openWeb("sharepoint"), { variant: "ghost" }) : null),
     });
@@ -533,12 +606,12 @@ function contextSourceScreens(React, store) {
       spLinks.length
         ? h(ui.Stack, { gap: 1 },
             ui.Caption("Linked SharePoint folders"),
-            h(ui.Group, null, ...spLinks.map((url) => h(ui.Row, {
-              key: url,
-              title: contextFolderName(url),
-              description: url,
-              trailing: small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
-            }))))
+            ...spLinks.map(url => h(LinkedFolder, {
+              key: url, url, name: contextFolderName(url),
+              folder: spRead.shares?.find(share => share.url === url), teams: spRead.teams, busy: Boolean(busyUrl),
+              onSave: teams => saveVisibility("sharepoint", url, teams),
+              remove: small("Unlink", () => void unlinkSharePointFolder(url), { loading: busyUrl === url, disabled: Boolean(busyUrl) }),
+            })))
         : null);
   }
 
@@ -556,7 +629,7 @@ function contextSourceScreens(React, store) {
       glyph: "link",
     });
     const body = permissions.connect
-      ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink })
+      ? h(LinkFolder, { key: businessId, businessId, openExternal, onCopy: onCopyLink })
       : h(ui.EmptyState, {
           glyph: "link", title: "An administrator links folders", frame: "none",
           description: `Ask an administrator of ${businessName}, or Black 4 staff.`,

@@ -9681,6 +9681,11 @@ function reviewBeforeDeciding(item) {
   ];
 }
 
+/** Black 4 answers twice for one person: who may approve an item, and who may send it back (ask for changes, or reject).
+ * A server that says nothing about one of them means `decidable`. */
+const reviewMayApprove = (item) => (item?.mayApprove ?? item?.decidable) === true;
+const reviewMaySendBack = (item) => (item?.maySendBack ?? item?.decidable) === true;
+
 /** An item's state in words, from its own decision fields: approval is never
  * shown as completion. */
 function reviewState(item, receipt) {
@@ -10048,7 +10053,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
-      if (data.decideIn === "card" && item.decidable && typeof minted?.token === "string" && Number.isInteger(minted.version)) {
+      if (data.decideIn === "card" && (reviewMayApprove(item) || reviewMaySendBack(item)) && typeof minted?.token === "string" && Number.isInteger(minted.version)) {
         tokens.set(id, { token: minted.token, version: minted.version, expiresAt: Date.parse(minted.expiresAt) || now() + 15 * 60 * 1000 });
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
@@ -10146,8 +10151,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const cachedReview = (businessId, assetId) => reviews.get(reviewAssetKey(businessId, assetId))?.data ?? null;
   /** A review already read for this locator, its business found from what is known. */
   const peek = (locator) => { const businessId = locator?.assetId ? businessOf(locator) : null; return businessId ? cachedReview(businessId, locator.assetId) : null; };
-  const canDecide = (review, item) => !!review && !!item && !reviewIsReport(review, item) && review.decideIn === "card" && item.decidable === true
+  const answerable = (review, item) => !!review && !!item && !reviewIsReport(review, item) && review.decideIn === "card"
     && tokens.has(reviewItemId(review.businessId, review.assetId, item.key));
+  /** This person may approve it here. */
+  const canDecide = (review, item) => answerable(review, item) && reviewMayApprove(item);
+  /** This person may ask for changes or reject it here, also when the yes is somebody else's. */
+  const canSendBack = (review, item) => answerable(review, item) && reviewMaySendBack(item);
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
@@ -10542,7 +10551,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const cached = reviews.get(reviewAssetKey(receipt.businessId, receipt.assetId));
     if (cached) {
       cached.data = { ...cached.data, items: (cached.data.items ?? []).map((item) => item.key !== receipt.key ? item
-        : { ...item, decidable: false, status: "decided", decision: { ...(item.decision ?? {}), ...decision } }) };
+        : { ...item, decidable: false, mayApprove: false, maySendBack: false, status: "decided", decision: { ...(item.decision ?? {}), ...decision } }) };
     }
     const without = (value) => {
       if (!value?.reviews?.some((review) => review.assetId === receipt.assetId && review.businessId === receipt.businessId
@@ -10689,7 +10698,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (disposed || !review || !item || !REVIEW_VERDICTS.includes(verdict)) return null;
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     if (["pending", "sending", "saved"].includes(receipts.get(id)?.state)) return receipts.get(id);
-    if (!canDecide(review, item)) return null;
+    if (!(verdict === "approved" ? canDecide : canSendBack)(review, item)) return null;
     const note = String(feedback ?? "").trim().slice(0, 8000);
     if (verdict !== "approved" && !note) return null;
     // Local agents may publish through a person's sign-in. The waker can match their
@@ -10740,7 +10749,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
-    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
+    flush, noteQueue, withdraw, readMissing: () => readMissing(), readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, canSendBack, image,
     /** An image of the work already read (`after`, `before` or `capture`), or null. */
     picture: (businessId, assetId, key, which = "after") => {
       const id = reviewItemId(businessId, assetId, key);
@@ -11369,7 +11378,9 @@ function reviewScreens(React, store, bridge) {
         ? h(Button, { key: "unshelve", variant: "outline", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
         : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve whole review"))
       : null;
-    if (decision || !item.decidable) {
+    // The yes is somebody else's, and this person may still send it back.
+    const onlyBack = !decision && !store.canDecide(review, item) && !!store.canSendBack?.(review, item);
+    if (decision || (!item.decidable && !onlyBack)) {
       if (hideDecidedStatus) {
         const extraStatus = [decision?.feedback ? Caption(decision.feedback) : null, shelfLine, shelfError].filter(Boolean);
         const extraAction = review.shelved ? shelfButton : null;
@@ -11406,7 +11417,7 @@ function reviewScreens(React, store, bridge) {
         onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
-    if (!store.canDecide(review, item)) {
+    if (!onlyBack && !store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
       const elsewhere = review.decideIn === "reviews" && bridge.outside?.(); // An AI app that can't send decisions: Full view opens it in Black 4.
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line(elsewhere ? "This app can't send your decision. Open Full view to decide it." : "Deciding isn't available on this connection yet."), shelfLine, shelfError) },
@@ -11423,6 +11434,14 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "send", variant: compose === "rejected" ? "destructive" : "prominent", disabled: !feedback.trim(), onClick: send }, words.send),
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
+    const sendBack = [h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
+      h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject")];
+    if (onlyBack) {
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, hideDecidedStatus ? null : Strong(reviewState(item, receipt).text), item.approveWhy ? Line(plain(item.approveWhy, 300)) : null, shelfLine, shelfError) },
+        ...sendBack,
+        onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
+        shelfButton);
+    }
     const card = item.card ?? {}, standing = standingOf(review, item);
     // A warning takes their room: both are said in full under Before you decide, open right above the bar.
     const terms = !hideTerms && !notice;
@@ -11435,8 +11454,7 @@ function reviewScreens(React, store, bridge) {
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
-      h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
+      ...sendBack,
       shelfButton);
   }
 
@@ -11584,8 +11602,8 @@ function reviewScreens(React, store, bridge) {
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
         approve: !bulkSelection && !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
-        changes: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
-        reject: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
+        changes: !bulkSelection && !bar && review && item && !receipt && store.canSendBack(review, item) ? () => setCompose("changes_requested") : null,
+        reject: !bulkSelection && !bar && review && item && !receipt && store.canSendBack(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
       });
     }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar, bulkSelection]);

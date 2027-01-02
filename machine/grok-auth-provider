@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Read-only Grok external auth provider helper for K6 isolated agent rooms.
+
+Installed in the shared runtime bin/ (0755, read/execute only for agents).
+Reads the control-maintained token file (`b4-token.json`) inside the agent's
+own GROK_HOME strictly without following symlinks, prints:
+  {"access_token": "...", "expires_in": <remaining_seconds>}
+and exits 1 silently when fewer than 60 seconds remain or on any error.
+Never logs.
+"""
+import datetime
+import json
+import math
+import os
+import stat
+import sys
+import time
+
+TOKEN_FILE = "b4-token.json"
+MIN_REMAINING_SECS = 60
+MAX_TOKEN_FILE_BYTES = 64 * 1024
+
+
+def _parse_expiry(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, str) and val.strip():
+        text = val.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        fval = dt.timestamp()
+        return fval if math.isfinite(fval) else None
+    return None
+
+
+def main():
+    raw_home = os.environ.get("GROK_HOME") or ""
+    # Strip trailing slashes so O_NOFOLLOW rejects a symlinked GROK_HOME on Linux too.
+    grok_home = raw_home.rstrip("/")
+    if not grok_home or not os.path.isabs(grok_home):
+        sys.exit(1)
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+    dfd = None
+    fd = None
+    try:
+        dfd = os.open(grok_home, dir_flags)
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode):
+            sys.exit(1)
+        fd = os.open(TOKEN_FILE, os.O_RDONLY | nofollow | nonblock, dir_fd=dfd)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > MAX_TOKEN_FILE_BYTES:
+            sys.exit(1)
+        chunks = []
+        total = 0
+        while True:
+            part = os.read(fd, 8192)
+            if not part:
+                break
+            total += len(part)
+            if total > MAX_TOKEN_FILE_BYTES:
+                sys.exit(1)
+            chunks.append(part)
+        raw = b"".join(chunks)
+    except OSError:
+        sys.exit(1)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        sys.exit(1)
+    if not isinstance(data, dict):
+        sys.exit(1)
+
+    token = data.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        sys.exit(1)
+    exp = _parse_expiry(data.get("expires_at"))
+    if exp is None:
+        sys.exit(1)
+
+    remaining = int(exp - time.time())
+    if remaining < MIN_REMAINING_SECS:
+        sys.exit(1)
+
+    sys.stdout.write(json.dumps({"access_token": token, "expires_in": remaining}) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.exit(1)

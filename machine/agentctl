@@ -546,11 +546,12 @@ AGENT_STATE_NAMES = frozenset({
     "profile.json",
     "fi-grant.json", "fi-gate.json", "fi-gate.log", "fi-renew.json", "fi-grant-rejected.json",
     "codex-auth.sha256",
+    "grok-auth.sha256",
     "agent.log", "agent.log.1", "agent.raw.log", "agent.raw.log.1",
 })
 ROOM_ROOT_NAMES = frozenset({"instructions.md", "heartbeat.md"})
 ISOLATED_MARKER = ".b4-isolated"
-ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES = frozenset({"grok", "qwen"})
+ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES = frozenset({"qwen"})
 
 
 def _isolation_harness_blocker(harness, pays):
@@ -7214,6 +7215,8 @@ def logout(harness, pays="subscription"):
         return {"ok": True}
     else: fail("Buzz cannot sign that harness out on this machine.")
     stop_harness_agents(harness, pays)
+    if pays == "subscription" and harness in ("codex", "grok"):
+        _clear_isolated_seat_tokens(harness)
     return {"ok": True}
 
 
@@ -9465,7 +9468,11 @@ ISOLATE_SLOT_NAMES = frozenset({
     "antigravity", "antigravity-key",
 })
 CODEX_REFRESH_MARGIN = 900      # refresh master Codex access token 15 min before exp
-CODEX_SYNC_INTERVAL = 300       # supervisor checks isolated Codex seats every 5 min
+GROK_REFRESH_MARGIN = 2 * 3600  # refresh master Grok access token when <2h left
+GROK_MIN_TOKEN_TTL = 60         # grok-auth-provider refuses tokens with <60s left
+GROK_TOKEN_FILE = "b4-token.json"
+GROK_AUTH_PROVIDER_NAME = "grok-auth-provider"
+CODEX_SYNC_INTERVAL = 300       # supervisor checks isolated Codex & Grok seats every 5 min
 CODEX_SYNC_LAST = 0.0
 OLD_PATH_SCAN_MAX_BYTES = 2 * 1024 * 1024
 OLD_PATH_SCAN_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
@@ -9698,6 +9705,211 @@ def refresh_codex_master(force=False, margin_sec=CODEX_REFRESH_MARGIN):
         return identity is not None
 
 
+def grok_auth_provider_bin():
+    """Path to the read-only Grok auth provider helper in shared runtime bin/."""
+    return BIN / GROK_AUTH_PROVIDER_NAME
+
+
+def _parse_expiry_ts(val):
+    """Parse an expiry timestamp (Unix epoch number or ISO-8601 UTC string) to float epoch."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        text = val.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            import datetime as _dt
+            dt = _dt.datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_grok_master_auth(raw_bytes):
+    """Extract `(access_token, expires_at_ts)` from control-only Grok `auth.json`.
+    Never reads, copies, logs, or handles any refresh token."""
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        fail(f"cannot parse grok credential JSON: {exc}")
+    if not isinstance(data, dict):
+        fail(f"grok credential JSON must be an object, got {type(data).__name__}")
+
+    candidates = []
+
+    def _consider(scope, entry):
+        if not isinstance(entry, dict):
+            return
+        if entry.get("auth_mode") == "api_key":
+            return
+        tok = entry.get("key") if isinstance(entry.get("key"), str) else entry.get("access_token")
+        if not isinstance(tok, str) or not tok.strip():
+            return
+        exp = _parse_expiry_ts(entry.get("expires_at"))
+        if exp is None:
+            exp = _jwt_exp(tok)
+        if exp is None:
+            return
+        candidates.append((scope, tok, float(exp)))
+
+    if isinstance(data.get("key"), str) or isinstance(data.get("access_token"), str):
+        _consider("", data)
+    if isinstance(data.get("tokens"), dict):
+        _consider("tokens", data["tokens"])
+    for scope, val in data.items():
+        if isinstance(val, dict) and scope != "tokens":
+            _consider(str(scope), val)
+
+    if not candidates:
+        fail("grok master auth.json has no valid access token with expiry")
+    # Prefer https://auth.x.ai scope entries, then the latest expiry.
+    candidates.sort(key=lambda item: (1 if item[0].startswith("https://auth.x.ai") else 0, item[2]), reverse=True)
+    _, tok, exp = candidates[0]
+    return tok, exp
+
+
+def _build_isolated_grok_token_payload(raw_bytes):
+    """Build the isolated room's `b4-token.json` payload (access token and end
+    time only; never any refresh token or account auth.json metadata)."""
+    tok, exp = _parse_grok_master_auth(raw_bytes)
+    return (json.dumps({"access_token": tok, "expires_at": int(exp)}, indent=2) + "\n").encode("utf-8")
+
+
+def _grok_isolated_config_bytes(master_dir):
+    """Build `config.toml` for an isolated Grok subscription room pointing
+    `[auth] auth_provider_command` at the shared read-only helper."""
+    old = ""
+    if master_dir and (master_dir / "config.toml").is_file():
+        try:
+            old = (master_dir / "config.toml").read_text(encoding="utf-8")
+        except OSError:
+            old = ""
+    text = toml_with(old, "cli", "auto_update", "false")
+    text = toml_with(text, "auth", "auth_provider_command", json.dumps(str(grok_auth_provider_bin())))
+    return text.encode("utf-8")
+
+
+def grok_token_needs_refresh(auth_path, margin_sec=GROK_REFRESH_MARGIN, now=None):
+    """True when Grok's master access token expires within `margin_sec` (<2h)."""
+    try:
+        raw = Path(auth_path).read_bytes()
+        _, exp = _parse_grok_master_auth(raw)
+    except (OSError, Fail):
+        return False
+    now_ts = time.time() if now is None else now
+    return (exp - now_ts) < margin_sec
+
+
+def refresh_grok_master(force=False, margin_sec=GROK_REFRESH_MARGIN, now=None):
+    """Control-only Grok token refresh, serialized per account. Lets Grok renew
+    its own master `auth.json` via `GROK_AUTH_EARLY_INVALIDATION_SECS` set above
+    the time left and a command (`grok models`) that uses no model. Verifies the
+    end time actually moved forward; never handles the renewal token itself."""
+    auth_path = HOMES / "grok" / CRED_FILE
+    if not auth_path.is_file() or auth_path.is_symlink():
+        return False
+    with file_lock(private_dir(CRED_RUN) / "grok-refresh.lock"):
+        try:
+            _, old_exp = _parse_grok_master_auth(auth_path.read_bytes())
+        except (OSError, Fail):
+            return False
+        now_ts = time.time() if now is None else now
+        remaining = old_exp - now_ts
+        if not force and remaining >= margin_sec:
+            return False
+        cli = device_cli("grok")
+        if not cli:
+            return False
+        early_secs = max(300, int(max(0.0, remaining)) + 600)
+        env = device_env("grok")
+        env["GROK_AUTH_EARLY_INVALIDATION_SECS"] = str(early_secs)
+        try:
+            subprocess.run(
+                [cli, "models"],
+                cwd=private_dir(RUN / "check"),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        try:
+            _, new_exp = _parse_grok_master_auth(auth_path.read_bytes())
+        except (OSError, Fail):
+            return False
+        if new_exp > old_exp:
+            return True
+        log_line("supervisor", "grok master refresh did not advance token expiry")
+        return False
+
+
+def _isolated_grok_auth_present(d):
+    """Link-safe check whether `d/home/grok/auth.json` exists as a regular file."""
+    slot_fd = _safe_open_dir_nofollow(agent_home_dir(d), ["grok"], create=False)
+    try:
+        try:
+            st = os.lstat(CRED_FILE, dir_fd=slot_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            fail(f"refused symlink or directory at grok/{CRED_FILE}")
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0
+    finally:
+        os.close(slot_fd)
+
+
+def _seed_isolated_grok_auth(d, timeout=15):
+    """Run `grok login` once as the isolated agent with closed stdin so Grok
+    creates its own external-provider `auth.json` (no refresh token) via
+    `grok-auth-provider` without calling a model."""
+    provider = grok_auth_provider_bin()
+    if not provider.is_file() or not os.access(provider, os.X_OK):
+        fail(f"grok auth provider helper missing or not executable at {provider}")
+    grok_bin = BIN / "grok" if (BIN / "grok").is_file() else (Path(device_cli("grok")) if device_cli("grok") else None)
+    if not grok_bin or not grok_bin.is_file():
+        fail("grok binary is missing; cannot seed isolated grok auth.json")
+    os_user = agent_os_user(d.name)
+    home_dir = agent_home_dir(d)
+    login_env = {
+        "HOME": str(home_dir),
+        "USER": os_user,
+        "LOGNAME": os_user,
+        "PATH": f"{BIN}:{home_dir}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "GROK_HOME": str(home_dir / "grok"),
+        "NO_BROWSER": "1",
+        "BROWSER": "/usr/bin/true",
+    }
+    spawn_cmd = helper_spawn_cmd(d.name, grok_bin, ["login"], cwd_rel="grok")
+    try:
+        done = subprocess.run(
+            spawn_cmd,
+            input=encode_helper_env(login_env),
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        if not running(d):
+            try:
+                helper_kill(d.name, "KILL")
+            except Exception:
+                pass
+        fail("grok login timed out seeding isolated room auth.json")
+    except OSError as exc:
+        fail(f"grok login failed to launch for isolated room: {exc}")
+    if done.returncode != 0:
+        fail(f"grok login failed seeding isolated room auth.json (exit {done.returncode})")
+    if not _isolated_grok_auth_present(d):
+        fail("grok login exited 0 without creating isolated room auth.json")
+
+
 def _apply_isolated_slot_env(env, harness, iso_slot):
     """Point the harness's home environment variable at the agent's isolated
     Phase A home inside its locked room."""
@@ -9709,21 +9921,21 @@ def _apply_isolated_slot_env(env, harness, iso_slot):
         env["QWEN_HOME"] = str(iso_slot)
 
 
-def _record_codex_auth_state(d, want_hash):
-    """Record the last synced Codex auth.json hash + stat metadata in
+def _record_seat_auth_state(d, slot, target_file, state_file, want_hash):
+    """Record the last synced room credential file hash + stat metadata in
     control-only state/ so subsequent 5-minute sync passes do not need to read
-    the agent's 0600 auth.json (which stays 0600 after chown) and still notice
-    if the file was replaced or edited."""
+    the agent's 0600 file (which stays 0600 after chown) and still notice if
+    the file was replaced or edited."""
     try:
-        st = os.lstat(agent_home_dir(d) / "codex" / CRED_FILE)
+        st = os.lstat(agent_home_dir(d) / slot / target_file)
         meta = {"sha256": want_hash, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
     except OSError:
         meta = {"sha256": want_hash}
-    write_private(stf(d, "codex-auth.sha256"), json.dumps(meta) + "\n")
+    write_private(stf(d, state_file), json.dumps(meta) + "\n")
 
 
-def _codex_auth_matches_state(d, want_hash, ast):
-    raw = read_json(stf(d, "codex-auth.sha256"), None)
+def _seat_auth_matches_state(d, state_file, want_hash, ast):
+    raw = read_json(stf(d, state_file), None)
     if not isinstance(raw, dict):
         return False
     return (
@@ -9734,11 +9946,19 @@ def _codex_auth_matches_state(d, want_hash, ast):
     )
 
 
+def _record_codex_auth_state(d, want_hash):
+    _record_seat_auth_state(d, "codex", CRED_FILE, "codex-auth.sha256", want_hash)
+
+
+def _codex_auth_matches_state(d, want_hash, ast):
+    return _seat_auth_matches_state(d, "codex-auth.sha256", want_hash, ast)
+
+
 def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
     """Seed an isolated agent's Phase A harness home (`d/home/<slot>`)
     link-safely (`O_NOFOLLOW`), copying only this agent's seat config/note and
-    credential file (with single-use refresh tokens stripped for Codex, Grok,
-    and Qwen so only the control user ever refreshes)."""
+    credential view (stripped `auth.json` for Codex; `b4-token.json` +
+    `auth_provider_command` for Grok — never copying master Grok `auth.json`)."""
     slot = slot_of(harness, pays)
     home_dir = agent_home_dir(d)
     master = slot_home(slot)
@@ -9748,6 +9968,10 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
     note_name = NOTE_FILE.get(harness)
     if master and note_name and (master / note_name).is_file():
         _safe_write_bytes_nofollow(home_dir, [slot], note_name, (master / note_name).read_bytes(), mode=0o600)
+
+    grok_sub_exp = None
+    grok_sub_hash = None
+    codex_sub_hash = None
 
     if harness == "claude":
         if master and (master / "settings.json").is_file():
@@ -9763,14 +9987,23 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
             payload = _strip_refresh_tokens("codex", raw) if slot == "codex" else raw
             _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, payload, mode=0o600)
             if slot == "codex":
-                _record_codex_auth_state(d, hashlib.sha256(payload).hexdigest())
+                codex_sub_hash = hashlib.sha256(payload).hexdigest()
+                _record_codex_auth_state(d, codex_sub_hash)
     elif harness == "grok":
-        if master and (master / "config.toml").is_file():
-            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
-        if master and (master / CRED_FILE).is_file():
-            raw = (master / CRED_FILE).read_bytes()
-            payload = _strip_refresh_tokens("grok", raw) if slot == "grok" else raw
-            _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, payload, mode=0o600)
+        if slot == "grok":
+            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", _grok_isolated_config_bytes(master), mode=0o600)
+            if master and (master / CRED_FILE).is_file():
+                if grok_token_needs_refresh(master / CRED_FILE):
+                    refresh_grok_master()
+                raw = (master / CRED_FILE).read_bytes()
+                _, grok_sub_exp = _parse_grok_master_auth(raw)
+                payload = _build_isolated_grok_token_payload(raw)
+                _safe_write_bytes_nofollow(home_dir, [slot], GROK_TOKEN_FILE, payload, mode=0o600)
+                grok_sub_hash = hashlib.sha256(payload).hexdigest()
+                _record_seat_auth_state(d, "grok", GROK_TOKEN_FILE, "grok-auth.sha256", grok_sub_hash)
+        else:
+            if master and (master / "config.toml").is_file():
+                _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
     elif harness == "qwen":
         if master and (master / "settings.json").is_file():
             _safe_write_bytes_nofollow(home_dir, [slot], "settings.json", (master / "settings.json").read_bytes(), mode=0o600)
@@ -9795,74 +10028,176 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
 
     if chown_now and agent_is_isolated(d):
         helper_exec("chown", d.name, slot)
+        if codex_sub_hash is not None:
+            _record_codex_auth_state(d, codex_sub_hash)
+        if grok_sub_hash is not None:
+            _record_seat_auth_state(d, "grok", GROK_TOKEN_FILE, "grok-auth.sha256", grok_sub_hash)
+        if harness == "grok" and slot == "grok" and grok_sub_exp is not None and not _isolated_grok_auth_present(d):
+            if grok_sub_exp - time.time() < GROK_MIN_TOKEN_TTL:
+                fail("grok subscription token has less than 60s left; sign in again")
+            _seed_isolated_grok_auth(d)
     return home_dir / slot
 
 
+def _clear_isolated_seat_tokens(harness):
+    """On sign-out of a Codex or Grok subscription, remove the room token files
+    (and `auth.json` for Grok) from every isolated room on the current account."""
+    if harness not in ("codex", "grok"):
+        return
+    slot = harness
+    targets = (GROK_TOKEN_FILE, CRED_FILE, f"{CRED_FILE}.lock") if harness == "grok" else (CRED_FILE,)
+    state_file = f"{harness}-auth.sha256"
+    for d in agent_dirs():
+        if not agent_is_isolated(d):
+            continue
+        s = read_settings(d)
+        if (s.get("harness") or "claude") != harness or pays_of(s) != "subscription":
+            continue
+        if effective_account(s) != ACCOUNT:
+            continue
+        try:
+            (stf(d, state_file)).unlink(missing_ok=True)
+        except OSError:
+            pass
+        home_dir = agent_home_dir(d)
+        for attempt in range(2):
+            dfd = None
+            try:
+                dfd = _safe_open_dir_nofollow(home_dir, [slot], create=False)
+                for fname in targets:
+                    try:
+                        st = os.lstat(fname, dir_fd=dfd)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        continue
+                    os.unlink(fname, dir_fd=dfd)
+                break
+            except Fail:
+                # Slot folder absent or invalid; nothing to clear.
+                break
+            except PermissionError:
+                if attempt == 0:
+                    try:
+                        helper_exec("chown", d.name, slot)
+                    except Exception:
+                        break
+                    continue
+                log_line("supervisor", f"could not clear isolated {harness} token for {d.name[:8]}")
+                break
+            except OSError as exc:
+                log_line("supervisor", f"could not clear isolated {harness} token for {d.name[:8]}: {str(exc)[:120]}")
+                break
+            finally:
+                if dfd is not None:
+                    try:
+                        os.close(dfd)
+                    except OSError:
+                        pass
+
+
 def sync_isolated_codex_seats(now=None, force=False):
-    """For every account with isolated Codex subscription agents: refresh the
-    master token once as control user when due (or forced), then fan out fresh
-    stripped `auth.json` copies (no `refresh_token`) to every agent sharing
-    that seat. Returns `{account: [pubkeys synced]}`."""
+    """For every account with isolated Codex or Grok subscription agents:
+    refresh the master token once as control user when due (or forced), then
+    fan out fresh room token views (stripped `auth.json` for Codex;
+    `b4-token.json` + `config.toml` for Grok) to every agent sharing that seat.
+    Returns `{account: [pubkeys synced]}`."""
     global CODEX_SYNC_LAST
     now = time.time() if now is None else now
     if not force and now - CODEX_SYNC_LAST < CODEX_SYNC_INTERVAL:
         return {}
     CODEX_SYNC_LAST = now
-    by_account = {}
+    specs = {
+        "codex": {
+            "slot": "codex",
+            "target": CRED_FILE,
+            "state": "codex-auth.sha256",
+            "refresh": refresh_codex_master,
+            "build": lambda raw: _strip_refresh_tokens("codex", raw),
+        },
+        "grok": {
+            "slot": "grok",
+            "target": GROK_TOKEN_FILE,
+            "state": "grok-auth.sha256",
+            "refresh": refresh_grok_master,
+            "build": _build_isolated_grok_token_payload,
+        },
+    }
+    by_seat = {}
     for d in agent_dirs():
         if not agent_is_isolated(d):
             continue
         s = read_settings(d)
-        if (s.get("harness") or "claude") != "codex" or pays_of(s) != "subscription":
+        harness = s.get("harness") or "claude"
+        if harness not in specs or pays_of(s) != "subscription":
             continue
         acct = effective_account(s)
         if acct:
-            by_account.setdefault(acct, []).append(d)
+            by_seat.setdefault((acct, harness), []).append(d)
     synced = {}
     prev_account = ACCOUNT
     try:
-        for acct, dirs in by_account.items():
+        for (acct, harness), dirs in by_seat.items():
+            spec = specs[harness]
+            slot = spec["slot"]
+            target_file = spec["target"]
+            state_file = spec["state"]
             try:
                 use_account(acct)
-                master_auth = HOMES / "codex" / CRED_FILE
+                master_dir = HOMES / slot
+                master_auth = master_dir / CRED_FILE
                 if not master_auth.is_file():
                     continue
-                refreshed = refresh_codex_master(force=force)
-                stripped = _strip_refresh_tokens("codex", master_auth.read_bytes())
-                want_hash = hashlib.sha256(stripped).hexdigest()
+                refreshed = spec["refresh"](force=force)
+                raw_master = master_auth.read_bytes()
+                payload = spec["build"](raw_master)
+                want_hash = hashlib.sha256(payload).hexdigest()
+                grok_cfg = _grok_isolated_config_bytes(master_dir) if harness == "grok" else None
+                grok_exp = _parse_grok_master_auth(raw_master)[1] if harness == "grok" else None
             except Exception as exc:
-                log_line("supervisor", f"codex master sync failed for {acct}: {str(exc)[:200]}")
+                log_line("supervisor", f"{harness} master sync failed for {acct}: {str(exc)[:200]}")
                 continue
             updated = []
             for d in dirs:
                 try:
-                    # Verify the target codex dir/file isn't missing or a planted symlink.
-                    slot_fd = _safe_open_dir_nofollow(agent_home_dir(d), ["codex"], create=True, mode=0o700)
+                    # Verify the target slot dir/file isn't missing or a planted symlink.
+                    slot_fd = _safe_open_dir_nofollow(agent_home_dir(d), [slot], create=True, mode=0o700)
                     ast = None
                     try:
                         try:
-                            st = os.lstat(CRED_FILE, dir_fd=slot_fd)
+                            st = os.lstat(target_file, dir_fd=slot_fd)
                             if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
-                                fail(f"refused symlink or directory at codex/{CRED_FILE}")
+                                fail(f"refused symlink or directory at {slot}/{target_file}")
                             if stat.S_ISREG(st.st_mode):
                                 ast = st
                         except FileNotFoundError:
                             ast = None
                     finally:
                         os.close(slot_fd)
-                    up_to_date = ast is not None and _codex_auth_matches_state(d, want_hash, ast)
-                    if refreshed or force or not up_to_date:
-                        _safe_write_bytes_nofollow(agent_home_dir(d), ["codex"], CRED_FILE, stripped, mode=0o600)
-                        helper_exec("chown", d.name, "codex")
-                        _record_codex_auth_state(d, want_hash)
+                    auth_missing = (harness == "grok") and not _isolated_grok_auth_present(d)
+                    up_to_date = ast is not None and _seat_auth_matches_state(d, state_file, want_hash, ast)
+                    if refreshed or force or not up_to_date or auth_missing:
+                        if grok_cfg is not None:
+                            _safe_write_bytes_nofollow(agent_home_dir(d), [slot], "config.toml", grok_cfg, mode=0o600)
+                        _safe_write_bytes_nofollow(agent_home_dir(d), [slot], target_file, payload, mode=0o600)
+                        helper_exec("chown", d.name, slot)
+                        _record_seat_auth_state(d, slot, target_file, state_file, want_hash)
+                        if auth_missing and grok_exp is not None and (grok_exp - time.time()) >= GROK_MIN_TOKEN_TTL:
+                            _seed_isolated_grok_auth(d)
                         updated.append(d.name)
                 except Exception as exc:
-                    log_line("supervisor", f"codex seat sync failed for {d.name[:8]}: {str(exc)[:200]}")
+                    log_line("supervisor", f"{harness} seat sync failed for {d.name[:8]}: {str(exc)[:200]}")
             if updated:
-                synced[acct] = updated
+                acct_list = synced.setdefault(acct, [])
+                for pk in updated:
+                    if pk not in acct_list:
+                        acct_list.append(pk)
     finally:
         use_account(prev_account)
     return synced
+
+
+sync_isolated_seats = sync_isolated_codex_seats
 
 
 def _scan_old_path_refs(base_dir, scan_entries, needles):
@@ -10346,6 +10681,16 @@ def _isolate_blockers(d, s, resuming=False):
                 _strip_refresh_tokens("codex", master_auth.read_bytes())
             except Fail as exc:
                 blockers.append(f"codex master auth.json invalid: {exc}")
+    if harness == "grok" and pays == "subscription":
+        provider = grok_auth_provider_bin()
+        if not provider.is_file() or not os.access(provider, os.X_OK):
+            blockers.append(f"grok auth provider helper missing at {provider}; run setup.sh first")
+        master_auth = HOMES / "grok" / CRED_FILE
+        if master_auth.is_file() and not master_auth.is_symlink():
+            try:
+                _parse_grok_master_auth(master_auth.read_bytes())
+            except Fail as exc:
+                blockers.append(f"grok master auth.json invalid: {exc}")
     return blockers
 
 
@@ -10876,6 +11221,18 @@ def isolate_agent(pubkey):
             if (d / "home" / rel).exists() or (d / "home" / rel).is_symlink():
                 helper_exec("chown", pubkey, rel)
 
+        if harness == "grok" and pays == "subscription":
+            master_auth = HOMES / "grok" / CRED_FILE
+            if master_auth.is_file() and not master_auth.is_symlink():
+                raw_master = master_auth.read_bytes()
+                _, exp = _parse_grok_master_auth(raw_master)
+                _record_seat_auth_state(d, "grok", GROK_TOKEN_FILE, "grok-auth.sha256",
+                                        hashlib.sha256(_build_isolated_grok_token_payload(raw_master)).hexdigest())
+                if not _isolated_grok_auth_present(d):
+                    if exp - time.time() < GROK_MIN_TOKEN_TTL:
+                        fail("grok subscription token has less than 60s left; sign in again")
+                    _seed_isolated_grok_auth(d)
+
         # Re-write room-root prompt files as 0640 control:<agent-group>.
         for rname in ROOM_ROOT_NAMES:
             rp = d / rname
@@ -11020,6 +11377,8 @@ def unisolate_agent(pubkey):
         state_dir = d / "state"
         preserved_state = record.get("preservedState")
         if state_dir.is_dir():
+            for stamp_name in ("codex-auth.sha256", "grok-auth.sha256"):
+                (state_dir / stamp_name).unlink(missing_ok=True)
             state_items = [item for item in sorted(state_dir.iterdir()) if item.name != "lock"]
             state_items.sort(key=lambda p: (1 if p.name == "agent.json" else 0, p.name))
             for item in state_items:

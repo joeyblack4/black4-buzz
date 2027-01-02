@@ -8,6 +8,7 @@ machine/agentctl
 machine/b4-agent-run
 machine/door-exec
 machine/door.mjs
+machine/grok-auth-provider
 machine/qwen-account.mjs
 machine/pins.json
 machine/staff.json

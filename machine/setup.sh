@@ -233,6 +233,12 @@ if [ ! -x "$GROK_DIR/grok" ]; then
   trap - EXIT
 fi
 ln -sfn "$GROK_DIR/grok" "$BIN/grok"
+# Read-only external auth provider helper for K6 isolated Grok subscription rooms.
+if [ -f "$SRC/machine/grok-auth-provider" ]; then
+  cp "$SRC/machine/grok-auth-provider" "$BIN/grok-auth-provider.tmp"
+  chmod 755 "$BIN/grok-auth-provider.tmp"
+  mv "$BIN/grok-auth-provider.tmp" "$BIN/grok-auth-provider"
+fi
 
 # Antigravity, one signed binary per build, checked against the pinned hash.
 AGY_DIR="$VENDOR/antigravity-$ANTIGRAVITY_VERSION"

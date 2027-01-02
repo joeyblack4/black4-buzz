@@ -7470,6 +7470,149 @@ elif verb == "chown":
         self.assertTrue(self.a.unmove_root(manage_services=False)["ok"])
 
 
+class MoveRootHonesty(Base):
+    """move-root reports every agent it could not bring back, and --undo admits
+    when the door it restored does not answer: an agent from runningAgents never
+    disappears from both restartedAgents and failedAgents, and a failed undo
+    never exits 0."""
+
+    def _write_journal(self, new_root, old_root, running_agents, entries=None, active_units=None):
+        (new_root / "run").mkdir(parents=True, exist_ok=True)
+        journal = {
+            "version": 1, "status": "in_progress",
+            "oldRoot": str(old_root), "newRoot": str(new_root),
+            "newRuntime": str(new_root / "runtime"),
+            "unitDir": str(self.home / "units"),
+            "previousRunnerJson": None, "previousHelperConfig": None,
+            "previousUnits": {}, "activeUnits": active_units or [],
+            "runningAgents": running_agents, "entries": entries or [],
+        }
+        jpath = new_root / "run" / "move-root.json"
+        jpath.write_text(json.dumps(journal))
+        return jpath
+
+    def test_missing_agent_dir_after_move_lands_in_failed_agents(self):
+        old_root = self.a.ROOT
+        target_root = self.home / "moved-missing-root"
+        target_runtime = target_root / "runtime"
+        missing = "c" * 64
+        # agents/ already moved, but the recorded agent's directory did not survive.
+        (target_root / "agents").mkdir(parents=True)
+        entries = [{"kind": "root_dir", "src": str(old_root / "agents"),
+                    "dst": str(target_root / "agents"), "moved": True}]
+        self._write_journal(target_root, old_root, [missing], entries=entries)
+        res = self.a.move_root(target_root, target_runtime, verify=False, manage_services=False)
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn(missing, res.get("restartedAgents") or [])
+        failed = {f["pubkey"]: f.get("error", "") for f in (res.get("failedAgents") or [])}
+        self.assertIn(missing, failed, res)
+        self.assertIn("missing", failed[missing])
+        journal = json.loads((target_root / "run" / "move-root.json").read_text())
+        self.assertEqual(journal["status"], "done")
+        self.assertIn(missing, [f["pubkey"] for f in (journal.get("failedAgents") or [])])
+
+    def test_skipped_but_dead_agent_lands_in_failed_agents_not_restarted(self):
+        self.sign_in()
+        d = self.make_agent("claude")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "buzz-acp"],
+                                   start_new_session=True)
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()) if sleeper.poll() is None else None)
+        (d / "pid").write_text(str(sleeper.pid))
+        self.assertEqual(self.a.running(d), sleeper.pid)
+
+        old_root = self.a.ROOT
+        new_root = self.home / "moved-skipped-root"
+        jpath = self._write_journal(new_root, old_root, [d.name])
+
+        # The real start_unless_running sees the live pid and skips (returns None);
+        # the process then dies, exactly like an agent that exits right after the check.
+        orig_suar = self.a.start_unless_running
+        skip_returns = []
+        def skip_then_die(dd):
+            res = orig_suar(dd)
+            skip_returns.append(res)
+            sleeper.kill(); sleeper.wait()
+            return res
+        self.a.start_unless_running = skip_then_die
+        self.addCleanup(setattr, self.a, "start_unless_running", orig_suar)
+
+        undo = self.a.unmove_root(journal_path=str(jpath), manage_services=False)
+        self.assertTrue(undo["ok"], undo)
+        self.assertEqual(skip_returns, [None], "start_unless_running must have skipped, not raised")
+        self.assertNotIn(d.name, undo.get("restartedAgents") or [])
+        failed = {f["pubkey"]: f.get("error", "") for f in (undo.get("failedAgents") or [])}
+        self.assertIn(d.name, failed, undo)
+        self.assertIn("not running", failed[d.name])
+
+    def test_undo_with_dead_door_reports_not_ok_and_cli_exits_nonzero(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        old_root = self.home / "undo-door-old"
+        new_root = self.home / "undo-door-new"
+        new_root.mkdir(parents=True)
+        (new_root / "door.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1}))
+        entries = [{"src": str(old_root / "door.json"), "dst": str(new_root / "door.json")}]
+        jpath = self._write_journal(new_root, old_root, [], entries=entries,
+                                    active_units=["black4-door.service"])
+        orig_health = self.a._wait_door_health
+        self.a._wait_door_health = lambda *a, **k: (False, "connection refused")
+        self.addCleanup(setattr, self.a, "_wait_door_health", orig_health)
+        undo = self.a.unmove_root(journal_path=str(jpath), manage_services=True)
+        self.assertFalse(undo["ok"], undo)
+        self.assertFalse(undo["doorHealthy"], undo)
+        self.assertIn("door", undo.get("error", ""))
+        self.assertEqual(undo["restoredRoot"], str(old_root))
+        self.assertTrue((old_root / "door.json").is_file())
+
+        # CLI: port 1 has no listener, so the real health poll fails and --undo exits 1.
+        cli_old = self.home / "undo-cli-old"
+        cli_new = self.home / "undo-cli-new"
+        cli_new.mkdir(parents=True)
+        (cli_new / "door.json").write_text(json.dumps({"host": "127.0.0.1", "port": 1}))
+        cli_entries = [{"src": str(cli_old / "door.json"), "dst": str(cli_new / "door.json")}]
+        cli_journal = self._write_journal(cli_new, cli_old, [], entries=cli_entries,
+                                          active_units=["black4-door.service"])
+        cli_env = {**os.environ, "HOME": str(self.home), "AGENTCTL_HOME": str(self.home),
+                   "BLACK4_WORKFORCE_ROOT": str(cli_new)}
+        out = subprocess.run([PY, str(AGENTCTL), "move-root", "--undo", "--journal", str(cli_journal)],
+                             env=cli_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 1, f"expected exit 1 on dead door: {out.stdout} {out.stderr}")
+        res = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertFalse(res["ok"], res)
+        self.assertFalse(res["doorHealthy"], res)
+        self.assertIn("door", res.get("error", ""))
+
+        # Control: a door that answers /health exits 0 with ok and doorHealthy true.
+        class _Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        httpd = HTTPServer(("127.0.0.1", 0), _Health)
+        self.addCleanup(httpd.server_close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        ok_old = self.home / "undo-ok-old"
+        ok_new = self.home / "undo-ok-new"
+        ok_new.mkdir(parents=True)
+        (ok_new / "door.json").write_text(json.dumps({"host": "127.0.0.1", "port": httpd.server_address[1]}))
+        ok_entries = [{"src": str(ok_old / "door.json"), "dst": str(ok_new / "door.json")}]
+        ok_journal = self._write_journal(ok_new, ok_old, [], entries=ok_entries,
+                                         active_units=["black4-door.service"])
+        ok_env = {**os.environ, "HOME": str(self.home), "AGENTCTL_HOME": str(self.home),
+                  "BLACK4_WORKFORCE_ROOT": str(ok_new)}
+        ok_out = subprocess.run([PY, str(AGENTCTL), "move-root", "--undo", "--journal", str(ok_journal)],
+                                env=ok_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ok_out.returncode, 0, f"healthy door must exit 0: {ok_out.stdout} {ok_out.stderr}")
+        ok_res = json.loads(ok_out.stdout.strip().splitlines()[-1])
+        self.assertTrue(ok_res["ok"] and ok_res["doorHealthy"], ok_res)
+
+
 class K6OsIsolationPr2(Base):
     """K6 PR 2: per-agent user/room lifecycle (provision, list, remove), Phase A
     link-safe credential copies with control-only Codex refresh & fan-out,

@@ -3917,10 +3917,11 @@ async function schedule(delivery, run) {
  runtime.parallelWork = settings.parallelWork;
  const controller = new AbortController();
  const signal = AbortSignal.any([delivery.signal, controller.signal]);
- return new Promise((resolve, reject) => {
+ const mention = delivery.trigger?.type === 'mention';
+ const done = new Promise((resolve, reject) => {
   const job = {
    key: conversation.key,
-   mention: delivery.trigger?.type === 'mention',
+   mention,
    signal, resolve, reject,
    detach: () => signal.removeEventListener('abort', cancel),
    async start() {
@@ -3952,6 +3953,17 @@ async function schedule(delivery, run) {
   runtime.pending.push(job);
   drain(runtime);
  });
+ // Buzz admits one mention per agent until run returns. Hand off only after
+ // queueing in order, so another thread can use a free slot while Buzz still
+ // tracks the entire turn. Other triggers keep their existing lifetimes.
+ if (!mention || !delivery.workingUntil) return done;
+ delivery.workingUntil(done.then(() => {
+  // The host deadline also covers time in our queue. A timed-out mention
+  // must not look successful merely because cancellation finished cleanly.
+  if (delivery.signal.aborted && delivery.signal.reason?.name === 'TimeoutError') {
+   throw new Error('Buzz timed out the request before it finished.');
+  }
+ }));
 }
 
 // Buzz v1's kit supplies an escaped JSON history section at the start of

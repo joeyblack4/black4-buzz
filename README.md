@@ -730,7 +730,8 @@ Reset sessions) and **Conversations**. Use **Attention** for local schedules
 and watches. Black 4 hardware agents use **Heartbeat** for standing work.
 
 **Parallel work** defaults to two active conversations per agent in the
-community, including Attention. Buzz queues direct mentions in order.
+community, including Attention. Mentions in different conversations can run
+together. Each conversation handles its own mentions in order.
 **Session per** defaults to Thread. DMs and Solo chats always have one
 session. **Fresh session after** counts completed turns and defaults to
 Never. **Reset sessions** starts fresh on the next turn and keeps the Buzz

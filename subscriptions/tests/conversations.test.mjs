@@ -74,6 +74,63 @@ function fixture() {
  return { type, start, launches, scopes, cursors, context, dispose };
 }
 
+test('Buzz delivers mentions one at a time while six different threads can work', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ const held = [];
+ const settings = { parallelWork: 6, scope: 'thread' };
+ // Buzz delivers the next mention only when run returns. It separately tracks
+ // the work passed to workingUntil, including work queued for a busy thread.
+ const deliver = async () => {
+  for (const thread of ['a', 'a', 'b', 'c', 'd', 'e', 'f', 'g']) {
+   await h.start(thread, settings, {
+    trigger: { type: 'mention' }, workingUntil: done => held.push(done),
+   });
+  }
+ };
+ const delivered = deliver();
+ await flush();
+ assert.equal(h.launches.length, 6);
+ await delivered;
+ assert.equal(held.length, 8);
+ assert.equal(h.launches.filter(l => l.args.includes('--resume')).length, 0);
+ h.launches[1].finish();
+ await held[2];
+ await flush();
+ assert.equal(h.launches.length, 7);
+ assert.ok(!h.launches[6].args.includes('--resume'));
+ h.launches[0].finish();
+ await held[0];
+ await flush();
+ assert.equal(h.launches.length, 8);
+ assert.ok(h.launches[7].args.includes('session-0'));
+ for (const launch of h.launches.slice(2)) launch.finish();
+ await Promise.all(held);
+});
+
+test('Buzz tracks failure and Stop after the mention has returned', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ t.mock.timers.enable({ apis: ['setTimeout'] });
+ const held = [];
+ let stop;
+ const mention = { trigger: { type: 'mention' }, workingUntil: done => held.push(done) };
+ await h.start('slow', { maxTurnMinutes: 5 }, mention);
+ await h.start('slow', {}, { ...mention, interruptible: onStop => { stop = onStop; } });
+ await flush();
+ await stop();
+ await held[1];
+ const deadline = new AbortController();
+ await h.start('slow', {}, { ...mention, signal: deadline.signal });
+ const expired = assert.rejects(held[2], /Buzz timed out/);
+ deadline.abort(new DOMException('Deadline', 'TimeoutError'));
+ await expired;
+ const failed = assert.rejects(held[0], /Turn timed out/);
+ t.mock.timers.tick(300_000);
+ await failed;
+ assert.equal(h.launches.length, 1);
+});
+
 test('limits parallel work per agent, skips canceled jobs and admits mentions before queued Attention', async t => {
  const h = fixture();
  t.after(h.dispose);

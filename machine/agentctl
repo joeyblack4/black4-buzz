@@ -10465,9 +10465,13 @@ def isolate_check(pubkey=None):
     }
 
 
+# The handshake half of HARNESS: the same binary, with only the flags the
+# probe needs. One row per harness in HARNESS, checked by test_agentctl.py, so
+# a new harness can never reach isolate without a probe command.
 ISOLATE_PROBE_HARNESS_CMD = {
     "claude": ("claude-agent-acp", ()),
     "codex": ("codex-acp", ()),
+    "goose": ("goose", ("acp",)),
     "grok": ("grok", ("agent", "stdio")),
     "qwen": ("qwen", ("--acp",)),
     "antigravity": ("agy", ("acp",)),
@@ -10688,13 +10692,7 @@ def _probe_isolated_room_programs(d, s):
         if not ok_mcp:
             failures.append(err_mcp)
 
-        if harness in ISOLATE_PROBE_HARNESS_CMD:
-            bin_name, cmd_args = ISOLATE_PROBE_HARNESS_CMD[harness]
-        elif harness in ADAPTERS:
-            bin_name, raw_args = ADAPTERS[harness]
-            cmd_args = tuple(a for a in raw_args.split(",") if a)
-        else:
-            bin_name, cmd_args = None, ()
+        bin_name, cmd_args = ISOLATE_PROBE_HARNESS_CMD.get(harness, (None, ()))
         if bin_name:
             bin_path = BIN / bin_name
             arg_suffix = f" {' '.join(cmd_args)}" if cmd_args else ""

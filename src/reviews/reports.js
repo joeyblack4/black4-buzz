@@ -27,9 +27,10 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
     return data?.data && data.kind === undefined ? data.data : data;
   };
   let businesses = null;
-  const lists = new Map(); // who -> { lists: [{ businessId, businessName, reports }], loading, error, loaded }
+  let totalBusinesses = 0;
+  const lists = new Map(); // who -> { lists: [{ businessId, businessName, reports }], totalBusinesses, loading, error, loaded }
   const flights = new Map();
-  const state = (who) => lists.get(who) ?? { lists: [], loading: false, error: null, loaded: false };
+  const state = (who) => lists.get(who) ?? { lists: [], totalBusinesses, loading: false, error: null, loaded: false };
 
   const load = (who = "me", { force = false } = {}) => {
     const now = state(who);
@@ -41,7 +42,9 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
       try {
         if (!businesses || force) {
           const answer = dataOf(await call("list_businesses", {}));
-          businesses = (answer?.businesses ?? []).filter((row) => typeof row?.businessId === "string").slice(0, maxBusinesses);
+          const allBusinesses = (answer?.businesses ?? []).filter((row) => typeof row?.businessId === "string");
+          totalBusinesses = allBusinesses.length;
+          businesses = allBusinesses.slice(0, maxBusinesses);
         }
         const read = await Promise.all(businesses.map(async (business) => {
           const answer = dataOf(await call("list_reviews", { businessId: business.businessId, kind: "report", limit: 30, ...(who === "me" ? { to: "me" } : {}) }));
@@ -49,7 +52,7 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
           const reports = (answer?.reviews ?? []).filter((report) => report && (!report.kind || report.kind === "report"));
           return { businessId: business.businessId, businessName: business.name ?? "", reports };
         }));
-        lists.set(who, { lists: read, loading: false, error: null, loaded: true });
+        lists.set(who, { lists: read, totalBusinesses, loading: false, error: null, loaded: true });
       } catch (error) {
         lists.set(who, { ...state(who), loading: false, error });
       } finally {
@@ -128,15 +131,19 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     const link = useConnection();
     const [who, setWho] = React.useState("me");
     const [showDone, setShowDone] = React.useState(false);
+    const [search, setSearch] = React.useState("");
     const [openId, setOpenId] = React.useState(null);
     const connected = link.status === "connected";
     React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
     const now = reports.state(who);
     const canMark = (report) => canMarkReport(link.account, report?.businessId);
     const all = coreReportsShown(now.lists, { showDone: true });
-    const shown = all.filter((report) => !canMark(report) || showDone || report.done !== true);
+    const needle = search.trim().toLowerCase();
+    const matchesSearch = (r) => !needle || [r.title, r.takeaway, r.job?.name, r.businessName].filter(Boolean).join(" ").toLowerCase().includes(needle);
+    const shown = all.filter((report) => (!canMark(report) || showDone || report.done !== true) && matchesSearch(report));
     const doneCount = all.filter((report) => canMark(report) && report.done === true).length;
     const several = now.lists.length > 1;
+    const truncatedBusinesses = (now.totalBusinesses ?? 0) > now.lists.length;
     const open = all.find((report) => report.id === openId) ?? null;
     const openReport = (report) => {
       setOpenId(report.id);
@@ -147,27 +154,33 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
     if (!connected) list = h(NotConnected, { link });
     else if (now.error && !now.loaded) list = h(ui.Failure, { message: String(now.error.message ?? now.error).slice(0, 300), retry: () => void reports.load(who, { force: true }), retryLabel: "Try again" });
     else if (!now.loaded) list = h(ui.Skeleton, { layout: "list" });
-    else if (!shown.length) list = h(ui.EmptyState, { glyph: "inbox", title: all.length ? "All done" : "No reports yet",
-      description: all.length ? "Every report here is off your list." : who === "me" ? "Reports your jobs send to you show here." : "Reports from your jobs show here.", frame: "none" });
+    else if (!shown.length) list = h(ui.EmptyState, { glyph: "inbox", title: needle ? "No matching reports" : all.length ? "All done" : "No reports yet",
+      description: needle ? `Nothing matched "${search.trim()}".` : all.length ? "Every report here is off your list." : who === "me" ? "Reports your jobs send to you show here." : "Reports from your jobs show here.", frame: "none" });
     else list = h(ui.ListGroup, null, ...shown.map((report) => h(ui.SelectRow, {
       key: `${report.businessId}/${report.id}`,
       title: report.title || "Report",
-      subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
+      subtitle: [report.takeaway, report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
       meta: age(report.updatedAt),
       selected: report.id === openId,
-      chips: canMark(report) && coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : canMark(report) && report.done ? [{ label: "Done" }] : undefined,
+      chips: [
+        canMark(report) && coreReportIsNew(report) ? { label: "New", tone: "blue" } : canMark(report) && report.done ? { label: "Done" } : null,
+        report.private ? { label: "Private" } : null,
+      ].filter(Boolean),
       onOpen: () => openReport(report),
     })));
 
     const listHeader = connected ? h(ui.Stack, { gap: 2 },
       h(ui.Tabs, { label: "Whose reports", value: who, items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
         onChange: (value) => { setWho(value); setOpenId(null); } }),
+      all.length > 0 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", placeholder: "Search reports", value: search, onChange: setSearch }) : null,
+      truncatedBusinesses ? ui.Caption(`Showing reports from your first ${now.lists.length} of ${now.totalBusinesses} businesses.`) : null,
       doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
 
     const bar = open
       ? (canMark(open)
         ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
-            h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done"))
+            !open.done && open.read ? h(ui.Button, { key: "unread", variant: "ghost", onClick: () => markAs(open, "new") }, "Mark unread") : null,
+            h(ui.Button, { key: "done", variant: open.done ? "outline" : "brand", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done"))
         : h(ui.DecisionBar, { status: ui.Caption("A report: nothing to approve") }))
       : null;
     const detail = open

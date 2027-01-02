@@ -43,9 +43,11 @@ function reportsScreens(React, store, helpers = {}) {
     const [details, setDetails] = React.useState(false);
 
     const positionLabel = total > 1 && position > 0 ? `${position} of ${total}` : null;
-    const metaText = [group.name, reviewsTabFormatAge(report.updatedAt), positionLabel].filter(Boolean).join(" · ");
+    const versionBadge = Number.isFinite(report.latestVersion) && report.latestVersion > 1 ? `v${report.latestVersion}` : null;
+    const metaText = [group.name, reviewsTabFormatAge(report.updatedAt), versionBadge, positionLabel].filter(Boolean).join(" · ");
     const menuItems = [
       { label: details ? "Show report" : "Details", onSelect: () => setDetails(!details) },
+      canMark && !fresh && !done ? { label: "Mark unread", onSelect: () => markReport("new") } : null,
       openExternal ? { label: "Open on web", onSelect: () => openExternal(url) } : null,
       copyText ? { label: "Copy report link", onSelect: () => copyText(url, "Report link copied") } : null,
     ].filter(Boolean);
@@ -84,7 +86,7 @@ function reportsScreens(React, store, helpers = {}) {
       : sharing ? h(ui.Stack, { gap: 2 },
           h(ui.QuietLine, { glyph: "people" }, "Everyone at the company will be able to open it."),
           h(ui.Actions, null,
-            h(ui.Button, { size: "sm", variant: "prominent", loading: sharing === "saving", onClick: shareReport }, "Share"),
+            h(ui.Button, { size: "sm", variant: "brand", loading: sharing === "saving", onClick: shareReport }, "Share"),
             h(ui.Button, { size: "sm", variant: "ghost", disabled: sharing === "saving", onClick: () => setSharing(null) }, "Keep private")))
       : h(ui.Stack, { gap: 1 },
           h(ui.QuietLine, { glyph: "lock" }, keptTo),
@@ -129,7 +131,7 @@ function reportsScreens(React, store, helpers = {}) {
             h(ui.Button, {
               key: "done",
               size: buttonSize,
-              variant: done ? "outline" : "prominent",
+              variant: done ? "outline" : "brand",
               disabled: saving,
               title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
               onClick: () => markReport(done ? "new" : "done"),
@@ -141,6 +143,14 @@ function reportsScreens(React, store, helpers = {}) {
         : undefined);
 
     const showTakeaway = Boolean(takeaway && !reportsBodyStartsWithTakeaway(workState?.text, takeaway));
+    const renderPlainBody = (raw) => {
+      const blocks = String(raw).trim().split(/\r?\n[ \t]*\r?\n+/).map((b) => b.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)).filter((lines) => lines.length);
+      if (!blocks.length) return null;
+      return h(ui.Stack, { gap: 3 },
+        ...blocks.map((lines, i) => (lines.length === 1
+          ? h(React.Fragment, { key: i }, ui.Paragraph(lines[0]))
+          : h(ui.Stack, { key: i, gap: 1 }, ...lines.map((line, j) => h(React.Fragment, { key: j }, ui.Paragraph(line)))))));
+    };
 
     if (!details) {
       return h(ui.Subview, { header, footer },
@@ -151,9 +161,9 @@ function reportsScreens(React, store, helpers = {}) {
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,
-                showTakeaway ? h(ui.ContextBox, { label: "Takeaway" }, ui.Paragraph(takeaway)) : null,
+                showTakeaway ? h(ui.TakeawayBox, { eyebrow: "Takeaway" }, takeaway) : null,
                 workState.error ? h(ui.Failure, { message: workState.error, retry: () => setAttempt((n) => n + 1) })
-                  : workState.text ? ui.Paragraph(workState.text)
+                  : workState.text ? renderPlainBody(workState.text)
                   : h(ui.EmptyState, {
                       title: "Preview unavailable",
                       description: "Open the full report on the web.",
@@ -161,12 +171,26 @@ function reportsScreens(React, store, helpers = {}) {
                       frame: "none",
                     }))));
     }
+    const producer = report.producer ?? null;
+    const checks = report.checks ?? null;
+    const recordFacts = [
+      Number.isFinite(report.latestVersion) ? { label: "Version", value: `v${report.latestVersion}` } : null,
+      report.publishedAt ? { label: "Published", value: reviewsTabFormatAge(report.publishedAt) || report.publishedAt } : null,
+      report.updatedAt ? { label: "Updated", value: reviewsTabFormatAge(report.updatedAt) || report.updatedAt } : null,
+      producer?.agent ? { label: "Agent", value: producer.agent } : null,
+      producer?.model ? { label: "Model", value: producer.model } : null,
+      producer?.effort ? { label: "Thinking", value: producer.effort } : null,
+      producer?.harness ? { label: "App", value: producer.harness } : null,
+      checks?.score != null ? { label: "Quality check", value: `${checks.score}/100${checks.warnings?.length ? ` · ${checks.warnings.length} warnings` : ""}` } : null,
+      report.voided ? { label: "Status", value: "Voided as test" } : null,
+      report.id ? { label: "Report ID", value: report.id } : null,
+    ].filter(Boolean);
     return h(ui.Subview, { header, footer },
       h(ui.PanelBody, null,
         h(ui.Stack, { gap: 4 },
           headingBlock,
           takeaway
-            ? h(ui.ContextBox, { label: "Takeaway" }, ui.Paragraph(takeaway))
+            ? h(ui.TakeawayBox, { eyebrow: "Takeaway" }, takeaway)
             : null,
           changeJob ? h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: changeJob }, "Change this job")) : null,
           group.jobId && openTab
@@ -187,6 +211,13 @@ function reportsScreens(React, store, helpers = {}) {
           report.latestNote
             ? h(ui.Disclosure, { title: "What the agent noted about this version" }, ui.Paragraph(report.latestNote))
             : null,
+          recordFacts.length
+            ? h(ui.Disclosure, { title: "Report record", glyph: "settings" },
+                h(ui.Stack, { gap: 2 },
+                  h(ui.FactList, { items: recordFacts }),
+                  Array.isArray(checks?.warnings) && checks.warnings.length ? ui.Note(`Warnings: ${checks.warnings.join(" · ")}`) : null,
+                  Array.isArray(checks?.notes) && checks.notes.length ? ui.Note(checks.notes.join(" · ")) : null))
+            : null,
           byline ? h(ui.QuietLine, { glyph: "robot" }, byline) : null)));
   }
 
@@ -198,6 +229,9 @@ function reportsScreens(React, store, helpers = {}) {
     // Yours by default: reports whose job sends to you, or names nobody. All you can see, on request.
     const [who, setWho] = React.useState(params.who === "all" ? "all" : "me");
     const [showDone, setShowDone] = React.useState(false);
+    const [goalFilter, setGoalFilter] = React.useState("");
+    const [agentFilter, setAgentFilter] = React.useState("");
+    const [groupByJob, setGroupByJob] = React.useState(false);
     const [undoItem, setUndoItem] = React.useState(null);
     const [markError, setMarkError] = React.useState(null);
     const [pinnedOrder, setPinnedOrder] = React.useState([]);
@@ -208,6 +242,9 @@ function reportsScreens(React, store, helpers = {}) {
       setReportId(params?.reportId ?? null);
       setShowDone(false);
       setSearch("");
+      setGoalFilter("");
+      setAgentFilter("");
+      setGroupByJob(false);
       setUndoItem(null);
       setMarkError(null);
       setPinnedOrder([]);
@@ -230,13 +267,19 @@ function reportsScreens(React, store, helpers = {}) {
 
     const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
     const all = (state?.reports ?? []).filter((r) => !r.voided);
-    const doneCount = canMark ? all.filter(reportsIsDone).length : 0;
-    const filtered = reportsFilter(all, { showDone: !canMark || showDone, query: search });
+    const agentNameOf = (r) => String(r?.producer?.agent || reportsAgentOf(r)?.name || "").trim();
+    const goalOptions = [...new Map(all.flatMap((r) => Array.isArray(r.goals) ? r.goals : []).filter((g) => g?.path).map((g) => [g.path, { id: g.path, label: g.title || g.path }])).values()].sort((a, b) => a.label.localeCompare(b.label));
+    const agentOptions = [...new Set(all.map(agentNameOf).filter(Boolean))].sort().map((name) => ({ id: name, label: name }));
+    const scoped = all.filter((r) => (!goalFilter || (Array.isArray(r.goals) && r.goals.some((g) => g.path === goalFilter))) && (!agentFilter || agentNameOf(r) === agentFilter));
+    const doneCount = canMark ? scoped.filter(reportsIsDone).length : 0;
+    const filtered = reportsFilter(scoped, { showDone: !canMark || showDone, query: search });
     const shown = canMark && pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
     const shownKey = shown.map((r) => r.id).join("\u0000");
-    const sections = canMark
-      ? reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 })
-      : (shown.length ? [{ id: "all", label: null, items: shown }] : []);
+    const sections = groupByJob && typeof reportsByJob === "function"
+      ? reportsByJob(shown).map((g) => ({ id: `job:${g.jobId || g.name}`, label: g.name, items: g.reports }))
+      : canMark
+        ? reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 })
+        : (shown.length ? [{ id: "all", label: null, items: shown }] : []);
     const searching = Boolean(search.trim());
     const picked = all.find((r) => r.id === reportId);
     const visiblePicked = searching ? (shown.find((r) => r.id === reportId) ?? null) : picked;
@@ -607,6 +650,12 @@ function reportsScreens(React, store, helpers = {}) {
             onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); setPinnedOrder([]); },
           }),
       all.length > 0 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", value: search, onChange: (val) => { setSearch(val); setUndoItem(null); setPinnedOrder([]); }, placeholder: "Search reports" }) : null,
+      goalOptions.length > 0 || agentOptions.length > 1 || (all.length > 2 && !jobId)
+        ? h(ui.Actions, null,
+            goalOptions.length > 0 ? h(ui.Pill, { label: "Goal", value: goalFilter, options: [{ id: "", label: "All goals" }, ...goalOptions], onChange: (val) => { setGoalFilter(val); setUndoItem(null); setPinnedOrder([]); } }) : null,
+            agentOptions.length > 1 ? h(ui.Pill, { label: "Agent", value: agentFilter, options: [{ id: "", label: "All agents" }, ...agentOptions], onChange: (val) => { setAgentFilter(val); setUndoItem(null); setPinnedOrder([]); } }) : null,
+            all.length > 2 && !jobId ? h(ui.Button, { variant: groupByJob ? "outline" : "ghost", size: "sm", onClick: () => setGroupByJob((v) => !v) }, groupByJob ? "Sort by date" : "Group by job") : null)
+        : null,
       searching && shown.length > 0 ? ui.Caption(`${shown.length} matching ${shown.length === 1 ? "report" : "reports"}`) : null,
       doneCount
         ? h(ui.Actions, null, h(ui.Button, { variant: "ghost", size: "sm", onClick: () => { setShowDone((on) => !on); setUndoItem(null); setPinnedOrder([]); } }, showDone ? "Hide done" : `Show done (${doneCount})`))

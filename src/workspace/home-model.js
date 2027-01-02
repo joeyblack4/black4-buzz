@@ -12,6 +12,9 @@ const WORK_HEALTH = Object.freeze({
   blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  not_doing: Object.freeze({ word: "Not doing", tone: "stopped", rank: 6 }),
+  joined: Object.freeze({ word: "Joined", tone: "stopped", rank: 6 }),
+  idea: Object.freeze({ word: "Idea", tone: "stopped", rank: 7 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
 });
 
@@ -62,6 +65,9 @@ const WORK_SKIP = Object.freeze({
 });
 
 function workHealth(job) {
+  if (job?.status === "idea") return WORK_HEALTH.idea;
+  if (job?.status === "done" && job?.ending === "not_doing") return WORK_HEALTH.not_doing;
+  if (job?.status === "done" && job?.ending === "joined") return WORK_HEALTH.joined;
   if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
     return WORK_PROJECT_ACTIVE;
   }
@@ -128,7 +134,7 @@ function workMissingSkills(job) {
  * question. Null when the job is paused or done.
  * Black 4 can't read the conversation itself, so a wait nobody saved isn't known here. */
 function workHeldUpOn(job) {
-  if (["paused", "done"].includes(job?.status)) return null;
+  if (["paused", "done", "idea"].includes(job?.status)) return null;
   const latest = job?.latestUpdate, step = job?.nextStep;
   const asked = latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt ? latest : null;
   if (!step?.text || (asked && Date.parse(asked.createdAt) > Date.parse(step.at))) return asked;
@@ -140,7 +146,7 @@ const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.w
 
 // Any server-reported reason the agent can't run this job while it's active (e.g. "Needs an agent", "Needs Black 4's OK").
 function workAgentNeed(job) {
-  if (["paused", "done"].includes(job?.status)) return null;
+  if (["paused", "done", "idea"].includes(job?.status)) return null;
   const text = typeof job?.agent?.needs === "string" ? job.agent.needs.trim() : "";
   return text || null;
 }
@@ -151,6 +157,7 @@ function workMissingAgent(job) {
 }
 
 function workNeedsAttention(job) {
+  if (job?.status === "idea") return false;
   if (workAgentNeed(job)) return true;
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
@@ -214,7 +221,12 @@ function workResultText(job, now = Date.now()) {
       links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
     ].filter(Boolean);
     if (bits.length) return bits.join(" · ");
-    return job?.status === "done" ? "Done" : job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
+    if (job?.status === "done") {
+      if (job?.ending === "not_doing") return "Not doing";
+      if (job?.ending === "joined") return "Joined another job";
+      return "Done";
+    }
+    return job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
   }
   const last = job?.lastResult;
   if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Open it to see past runs";

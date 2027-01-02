@@ -39,6 +39,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const goals = new Map();
   const skills = new Map();
   const jobs = new Map();
+  const ideas = new Map();
   let assignment = 0;
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
@@ -192,6 +193,244 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const loadJob = (businessId, jobId, options) => (businessId && jobId)
     ? read(jobs, "job", `${businessId}|${jobId}`, "get_standing_work", { standingWorkId: jobId, businessId }, options)
     : Promise.resolve(null);
+
+  const loadIdeas = (businessId, options) => businessId
+    ? read(ideas, "ideas", businessId, "list_standing_work", { businessId, status: "idea" }, options)
+    : Promise.resolve(null);
+
+  /** Add a new idea to the bottom of the business's backlog (title + businessId are enough). */
+  async function createIdea(businessId, { name = "", why = null, summary = null, instructions = null, goalPaths = [], kind = "project" } = {}) {
+    const isProject = kind === "project";
+    const answer = await invoke("create_standing_work", {
+      ...(isProject ? { kind: "project" } : {}),
+      status: "idea",
+      name: String(name ?? "").trim(),
+      ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      ...(why && String(why).trim() ? { why: String(why).trim() } : {}),
+      ...(instructions && String(instructions).trim() ? { instructions: String(instructions).trim() } : {}),
+      businessIds: [businessId],
+      ...(goalPaths.length ? { goalPaths } : {}),
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Move an idea ahead of `beforeIdeaId` (`null` moves it to the end of the backlog). */
+  async function reorderIdea(businessId, ideaId, beforeIdeaId, expectedVersion = null) {
+    let version = expectedVersion;
+    if (typeof version !== "number") {
+      const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+      version = fresh?.job?.version;
+    }
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: version,
+      beforeIdeaId: beforeIdeaId ?? null,
+    });
+    await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+    return answer?.job ?? null;
+  }
+
+  /** Start an idea: checks the form's original version so another person's Start can't turn into
+   * an edit of an active job, saves any form edits while still an idea, then starts via
+   * `assign_owner({ start: true })` when an agent is chosen (inspecting `results[0]` and surfacing
+   * its `reason` on refusal) or `update_standing_work({ status: "active" })` when starting alone. */
+  async function startIdea(businessId, ideaId, { expectedVersion = null, kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = undefined, approval = "review" } = {}) {
+    const reread = () => Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => null),
+    ]);
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await reread();
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (typeof expectedVersion === "number" && job.version !== expectedVersion) {
+      await reread();
+      throw new Error("Someone else changed this idea while you had it open. Review the latest version before starting.");
+    }
+    const baseVersion = typeof expectedVersion === "number" ? expectedVersion : job.version;
+    const isRecurring = (kind ?? job.kind) === "recurring";
+    const trimmedInstructions = instructions !== null ? String(instructions).trim() : null;
+    const edits = {
+      ...(kind && kind !== job.kind ? { kind } : {}),
+      ...(trimmedInstructions && trimmedInstructions !== String(job.instructions ?? "").trim() ? { instructions: trimmedInstructions } : {}),
+      ...(isRecurring && schedule ? { schedule } : {}),
+      ...(isRecurring && endsAt ? { endsAt } : {}),
+      ...(Array.isArray(goalPaths) && JSON.stringify(goalPaths) !== JSON.stringify(job.goalPaths ?? []) ? { goalPaths } : {}),
+    };
+    const chosenAgent = typeof agentId === "string" && agentId.trim() ? agentId.trim() : null;
+    const currentAgent = jobAgentState(job, businessId)?.id ?? null;
+    if (!chosenAgent && agentId === null && (currentAgent || expectedAgentId)) {
+      await reread();
+      throw new Error("Remove the agent on the idea before starting it without one.");
+    }
+    let started = job;
+    let agentResult = null;
+
+    if (chosenAgent) {
+      // Save any form edits while the job is still an idea, pinned to the form's original version.
+      let savedVersion = null;
+      if (Object.keys(edits).length > 0) {
+        const saved = await invoke("update_standing_work", {
+          standingWorkId: ideaId,
+          expectedVersion: baseVersion,
+          ...edits,
+        });
+        started = saved?.job ?? started;
+        if (saved?.job?.status === "idea" && typeof saved.job.version === "number") savedVersion = saved.job.version;
+      }
+      const answer = await invoke("assign_owner", {
+        businessId,
+        jobIds: [ideaId],
+        agent: chosenAgent,
+        expectedAgent: expectedAgentId !== undefined ? expectedAgentId : currentAgent,
+        start: true,
+      });
+      const row = Array.isArray(answer?.results)
+        ? (answer.results.find((item) => item?.id === ideaId) ?? answer.results[0])
+        : null;
+      const [, , refreshed] = await reread();
+      if (!row) {
+        throw Object.assign(new Error("Couldn't confirm starting this idea. Refresh and try again."), savedVersion !== null ? { savedVersion } : {});
+      }
+      if (row.status === "refused" || (Number(answer?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
+        const reason = typeof row.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
+        throw Object.assign(new Error(reason), savedVersion !== null ? { savedVersion } : {});
+      }
+      agentResult = row;
+      started = refreshed?.job ?? { ...started, status: "active" };
+    } else {
+      // Start never clears an existing agent — removing an agent stays on the idea's own agent picker.
+      const answer = await invoke("update_standing_work", {
+        standingWorkId: ideaId,
+        expectedVersion: baseVersion,
+        status: "active",
+        ...edits,
+      });
+      started = answer?.job ?? job;
+      await reread();
+    }
+
+    if (approval === "auto" && started?.id && typeof started.version === "number") {
+      try {
+        started = (await invoke("change_job_settings", { standingWorkId: started.id, expectedVersion: started.version, approval: "auto" }))?.job ?? started;
+        await reread();
+      } catch (err) {
+        started = { ...started, stillAsks: String(err?.message ?? err) };
+      }
+    }
+    return { job: started, agentResult };
+  }
+
+  /** Close an idea as "Not doing" without starting it.
+   * Requires the version shown at confirmation and verifies the job is still an
+   * unchanged idea before writing, so a newly started/paused/blocked/edited job
+   * can never be silently marked done. */
+  async function dismissIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before closing it.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before closing it.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "done",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea").
+   * Requires the version shown and verifies status is still "done" with ending "not_doing". */
+  async function restoreIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this job before returning it to Ideas.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (job.status !== "done" || job.ending !== "not_doing") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("This job is no longer closed as Not doing. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadGoals(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This job changed while you had it open. Review the latest version before returning it to Ideas.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "idea",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Close an idea and link it into an existing job (`joinJobId`).
+   * Requires the version shown and verifies the job is still an unchanged idea before writing. */
+  async function joinIdea(businessId, ideaId, joinJobId, expectedVersion) {
+    if (!joinJobId) throw new Error("Choose a job to join this idea into.");
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before joining it to another job.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before joining it.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "done",
+      joinJobId,
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, joinJobId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
 
   async function saveGoal(businessId, { goal, measure, details, path, expectedRevision } = {}) {
     const saved = await invoke("save_goal", {
@@ -425,12 +664,13 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
 
   function invalidate(businessId) {
     if (businessId) {
-      for (const map of [goals, skills]) map.delete(businessId);
+      for (const map of [goals, skills, ideas]) map.delete(businessId);
       for (const key of [...jobs.keys()]) if (key.startsWith(`${businessId}|`)) jobs.delete(key);
     } else {
       goals.clear();
       skills.clear();
       jobs.clear();
+      ideas.clear();
     }
     emit();
   }
@@ -439,11 +679,19 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     goals: (businessId) => goals.get(businessId) ?? blank(),
     skills: (businessId) => skills.get(businessId) ?? blank(),
     job: (businessId, jobId) => jobs.get(`${businessId}|${jobId}`) ?? blank(),
+    ideas: (businessId) => ideas.get(businessId) ?? blank(),
     loadGoals,
     loadSkills,
     loadJob,
+    loadIdeas,
     saveGoal,
     createJob,
+    createIdea,
+    reorderIdea,
+    startIdea,
+    dismissIdea,
+    restoreIdea,
+    joinIdea,
     saveJob,
     setJobStatus,
     setJobAgent,

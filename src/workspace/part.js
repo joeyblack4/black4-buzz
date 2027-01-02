@@ -130,6 +130,7 @@ export function workspaceChatTarget(value) {
     try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
     return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
   }
+  if (path === "/profile" && !url.search) return { tab: "you" };
   const work = workMatchUrl(url.href);
   if (!work || !validBiz(work.businessId)) return null;
   if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
@@ -470,6 +471,8 @@ const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profi
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const ideaIds = new Set();
+  const knownJob = (id) => jobs.has(id) || ideaIds.has(id);
   const knownTeams = new Set();
   const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
@@ -542,14 +545,17 @@ export function workspaceCall(scope, current, invoke) {
       return catalog;
     }
     if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
-      if (!jobs.has(args.standingWorkId)) throw stale();
+      if (!knownJob(args.standingWorkId)) throw stale();
+      if (args.joinJobId !== undefined && !jobs.has(args.joinJobId)) throw stale();
+      if (args.beforeIdeaId !== undefined && args.beforeIdeaId !== null && !ideaIds.has(args.beforeIdeaId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
       const hasAgent = args.agent !== undefined;
       const hasApprover = args.approver !== undefined;
-      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
+      const badStart = args.start !== undefined && (args.start !== true || !hasAgent);
+      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover || badStart) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
@@ -594,7 +600,18 @@ export function workspaceCall(scope, current, invoke) {
       };
     }
     if (name === "get_goals_and_jobs") recordGoals(data);
-    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "list_standing_work" && args.status === "idea") {
+      ideaIds.clear();
+      for (const job of ideasList(data)) ideaIds.add(job.id);
+    }
+    if (name === "create_standing_work" && data?.job?.id) {
+      if (args.status === "idea" || data.job.status === "idea") ideaIds.add(data.job.id);
+      else jobs.add(data.job.id);
+    }
+    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) {
+      if (data.job.status === "idea") ideaIds.add(args.standingWorkId);
+      else jobs.add(args.standingWorkId);
+    }
     if (name === "get_business_skills" || name === "set_business_skills") recordSkills(data);
     if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
@@ -1374,6 +1391,33 @@ export function installWorkspace(ctx, options) {
       action: pickerAction,
     });
   }
+  function PersonalYou({ s, params, compact }) {
+    const you = personOf(s);
+    const YouView = React.useMemo(() => you
+      ? youTabScreens(React, you, {
+          nameOf,
+          viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }),
+        }).YouView
+      : null, [s, you]);
+    if (!YouView) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
+    const movePersonal = () => {
+      if (!scope.valid(s)) return;
+      const next = target("you");
+      return compact ? navigate(next) : beside(null, next.route.params);
+    };
+    const trailing = compact
+      ? h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: movePersonal })
+      : (last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: movePersonal }, "Open beside chat") : null);
+    const header = h(ui.PanelHeader, { title: "My Account", glyph: "user", actions: trailing });
+    const screen = h(YouView, { params, copyText: copy, openExternal: external, compact, panel: compact, embedded: true });
+    const content = h(ui.PanelFrame, { header, trailing }, screen, compact ? h(PanelMark, { tab: "you" }) : null);
+    return options.outdated?.()
+      ? h(React.Fragment, null,
+          h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+          content)
+      : content;
+  }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = (asked.tab === "company" || asked.tab === "admin") && asked.section === "brand"
@@ -1385,6 +1429,7 @@ export function installWorkspace(ctx, options) {
           : asked.tab === "roadmap"
             ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) }
             : asked;
+    const isPersonalProfile = params.tab === "you" && !params.business;
     const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
@@ -1410,7 +1455,7 @@ export function installWorkspace(ctx, options) {
     }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && !isPersonalProfile && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       const choiceAllowed = choice && (params.tab === "admin"
         ? workspaceAdminVisible(s.account, choice.businessId)
@@ -1441,6 +1486,13 @@ export function installWorkspace(ctx, options) {
             h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
             content)
         : content;
+    }
+    if (isPersonalProfile && s.account && !s.loading && !s.error && !s.missingScreens) {
+      const hasScreenEntries = Object.keys(s.account.screens ?? {}).length > 0;
+      if (hasScreenEntries && !screenUnionViews(s.account)?.has("you")) {
+        return h(ui.EmptyState, { title: "This view is unavailable.", frame: "none" });
+      }
+      return h(PersonalYou, { key: s.id, s, params, compact });
     }
     const bridgeStatus = options.bridgeStatus?.();
     if (!s.loading && !s.error && !s.choices.length) {
@@ -1649,13 +1701,16 @@ export function installWorkspace(ctx, options) {
       if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
+      const isProfile = ref.tab === "you" && !ref.business;
       const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
-      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
+      const sole = !ref.business && !isProfile && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
       const hereName = ref.business && s.current?.businessId === ref.business && workspaceCanSee(s.account, ref.business, ref.tab) ? businessName(s.current) : null;
-      const subtitle = hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = isProfile
+        ? (s.account ? (s.account.email || "Your Black 4 account") : "Connect to Black 4 to open")
+        : (hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open"));
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

@@ -20045,6 +20045,9 @@ const WORK_HEALTH = Object.freeze({
   blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  not_doing: Object.freeze({ word: "Not doing", tone: "stopped", rank: 6 }),
+  joined: Object.freeze({ word: "Joined", tone: "stopped", rank: 6 }),
+  idea: Object.freeze({ word: "Idea", tone: "stopped", rank: 7 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
 });
 
@@ -20095,6 +20098,9 @@ const WORK_SKIP = Object.freeze({
 });
 
 function workHealth(job) {
+  if (job?.status === "idea") return WORK_HEALTH.idea;
+  if (job?.status === "done" && job?.ending === "not_doing") return WORK_HEALTH.not_doing;
+  if (job?.status === "done" && job?.ending === "joined") return WORK_HEALTH.joined;
   if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
     return WORK_PROJECT_ACTIVE;
   }
@@ -20161,7 +20167,7 @@ function workMissingSkills(job) {
  * question. Null when the job is paused or done.
  * Black 4 can't read the conversation itself, so a wait nobody saved isn't known here. */
 function workHeldUpOn(job) {
-  if (["paused", "done"].includes(job?.status)) return null;
+  if (["paused", "done", "idea"].includes(job?.status)) return null;
   const latest = job?.latestUpdate, step = job?.nextStep;
   const asked = latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt ? latest : null;
   if (!step?.text || (asked && Date.parse(asked.createdAt) > Date.parse(step.at))) return asked;
@@ -20173,7 +20179,7 @@ const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.w
 
 // Any server-reported reason the agent can't run this job while it's active (e.g. "Needs an agent", "Needs Black 4's OK").
 function workAgentNeed(job) {
-  if (["paused", "done"].includes(job?.status)) return null;
+  if (["paused", "done", "idea"].includes(job?.status)) return null;
   const text = typeof job?.agent?.needs === "string" ? job.agent.needs.trim() : "";
   return text || null;
 }
@@ -20184,6 +20190,7 @@ function workMissingAgent(job) {
 }
 
 function workNeedsAttention(job) {
+  if (job?.status === "idea") return false;
   if (workAgentNeed(job)) return true;
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
@@ -20247,7 +20254,12 @@ function workResultText(job, now = Date.now()) {
       links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
     ].filter(Boolean);
     if (bits.length) return bits.join(" · ");
-    return job?.status === "done" ? "Done" : job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
+    if (job?.status === "done") {
+      if (job?.ending === "not_doing") return "Not doing";
+      if (job?.ending === "joined") return "Joined another job";
+      return "Done";
+    }
+    return job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
   }
   const last = job?.lastResult;
   if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Open it to see past runs";
@@ -20996,14 +21008,22 @@ const JOB_LOOKS = Object.freeze({
   failing: { tone: "bad", label: "Not working" }, late: { tone: "attention", label: "Running late" }, blocked: { tone: "attention", label: "Stuck" },
   running: { tone: "moving", label: "Running now", busy: true }, never_run: { tone: "off", label: "Not run yet" },
   paused: { tone: "off", label: "Paused" }, done: { tone: "good", label: "Done" },
+  not_doing: { tone: "off", label: "Not doing" }, joined: { tone: "off", label: "Joined" }, idea: { tone: "off", label: "Idea" },
 });
 
 /** One job's state: { tone, label, busy }. A state Black 4 doesn't know is never drawn as good. */
 export function jobLook(job) {
+  if (job?.status === "idea") return JOB_LOOKS.idea;
   const is = (state) => job?.status === state || job?.health === state;
   const agentNeed = workAgentNeed(job);
   if (agentNeed) return { tone: "attention", label: agentNeed };
-  for (const state of ["blocked", "done", "paused"]) if (is(state)) return JOB_LOOKS[state];
+  if (is("blocked")) return JOB_LOOKS.blocked;
+  if (is("done")) {
+    if (job?.ending === "not_doing") return JOB_LOOKS.not_doing;
+    if (job?.ending === "joined") return JOB_LOOKS.joined;
+    return JOB_LOOKS.done;
+  }
+  if (is("paused")) return JOB_LOOKS.paused;
   if (job?.health === "failing") return JOB_LOOKS.failing;
   if (workMissingSkills(job).length) return { tone: "attention", label: "A skill is off" };
   if (job?.health === "late") return JOB_LOOKS.late;
@@ -21016,7 +21036,8 @@ export function jobsStanding(jobs) {
   const count = { attention: 0, moving: 0, good: 0, waiting: 0, rest: 0 };
   for (const job of jobs) {
     const look = jobLook(job);
-    count[workNeedsAttention(job) ? "attention" : look === JOB_LOOKS.paused || look === JOB_LOOKS.done ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
+    const atRest = look === JOB_LOOKS.paused || look === JOB_LOOKS.done || look === JOB_LOOKS.not_doing || look === JOB_LOOKS.joined || look === JOB_LOOKS.idea;
+    count[workNeedsAttention(job) ? "attention" : atRest ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
   }
   return [{ tone: "attention", label: count.attention === 1 ? "needs attention" : "need attention", count: count.attention }, { tone: "moving", label: "active", count: count.moving },
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];
@@ -21044,6 +21065,190 @@ export function jobRunsLine(bars) {
   const n = (...tones) => bars.filter((bar) => tones.includes(bar.tone)).length;
   const parts = [[n("good"), "went well"], [n("bad"), "failed"], [n("attention"), "partly done"], [n("moving"), "running"], [n("off"), "skipped or not known"]].filter(([count]) => count).map(([count, word]) => `${count} ${word}`);
   return `Last ${bars.length} runs: ${parts.join(", ")}`;
+}
+
+// ---- Black 4 Ideas: pure backlog model (34_IDEAS.md, 696 contract) ----------
+// Zero React, zero network. An idea is a job with status "idea" and a backlog
+// position. Ideas never show "Needs an agent", "Late", or "Ran out of time".
+
+/** True when a job is in the ideas backlog. */
+export function workIsIdea(job) {
+  return job?.status === "idea";
+}
+
+/** Ordered ideas from `list_standing_work({ businessId, status: "idea" })`. */
+export function ideasList(data) {
+  if (!Array.isArray(data?.jobs)) return [];
+  return data.jobs.filter((job) => job && typeof job.id === "string" && job.id);
+}
+
+/** Count for the Ideas tab badge: loaded list wins, then server `ideaCount`. */
+export function ideasCount(goalsData, ideasData) {
+  if (Array.isArray(ideasData?.jobs)) return ideasData.jobs.filter((job) => job?.id).length;
+  if (typeof ideasData?.ideaCount === "number" && Number.isFinite(ideasData.ideaCount)) {
+    return Math.max(0, Math.floor(ideasData.ideaCount));
+  }
+  if (typeof goalsData?.ideaCount === "number" && Number.isFinite(goalsData.ideaCount)) {
+    return Math.max(0, Math.floor(goalsData.ideaCount));
+  }
+  return 0;
+}
+
+/** Assigned agent name on an idea for `businessId`, or null when none is set. */
+export function ideasAgentName(idea, businessId) {
+  const fromMap = businessId && idea?.businessAgents && typeof idea.businessAgents === "object"
+    ? idea.businessAgents[businessId]
+    : null;
+  const raw = fromMap ?? idea?.agent ?? null;
+  const name = typeof raw?.name === "string" ? raw.name.trim() : "";
+  return name || null;
+}
+
+/** Goal titles linked to an idea, resolved against `goalsData.goals`. */
+export function ideasGoalLabels(idea, goalsData) {
+  const paths = Array.isArray(idea?.goalPaths) ? idea.goalPaths : [];
+  if (!paths.length) return [];
+  const goals = Array.isArray(goalsData?.goals) ? goalsData.goals : [];
+  const byPath = new Map(goals.filter((g) => g?.path).map((g) => [g.path, g.title || g.path]));
+  return paths.map((p) => byPath.get(p) || p).filter(Boolean);
+}
+
+/** Plain-language one-line subtitle for an idea row (never attention/late copy). */
+export function ideasSubtitle(idea, goalsData, businessId) {
+  const bits = [];
+  const why = typeof idea?.why === "string" ? idea.why.trim() : "";
+  const summary = typeof idea?.summary === "string" ? idea.summary.trim() : "";
+  if (why) bits.push(why);
+  else if (summary) bits.push(summary);
+  const agent = ideasAgentName(idea, businessId);
+  if (agent) bits.push(`Planned for ${agent}`);
+  const goals = ideasGoalLabels(idea, goalsData);
+  if (!bits.length && goals.length) bits.push(goals[0]);
+  return bits.join(" · ");
+}
+
+/**
+ * Target `beforeIdeaId` for dragging `draggedId` onto `targetId`.
+ * Moving down places `draggedId` immediately after `targetId`; moving up places
+ * it immediately before `targetId`. Returns `{ changed: false }` for no-ops.
+ */
+export function ideasReorderTarget(ideas, draggedId, targetId) {
+  const list = Array.isArray(ideas) ? ideas : [];
+  if (!draggedId || !targetId || draggedId === targetId) return { changed: false, beforeIdeaId: null };
+  const from = list.findIndex((item) => item?.id === draggedId);
+  const to = list.findIndex((item) => item?.id === targetId);
+  if (from < 0 || to < 0 || from === to) return { changed: false, beforeIdeaId: null };
+  const beforeIdeaId = from < to ? (list[to + 1]?.id ?? null) : targetId;
+  if (beforeIdeaId === draggedId) return { changed: false, beforeIdeaId: null };
+  return { changed: true, beforeIdeaId };
+}
+
+/**
+ * Target `beforeIdeaId` for moving `ideaId` by `delta` (`-1`, `+1`, `"top"`, `"bottom"`).
+ */
+export function ideasMoveStep(ideas, ideaId, delta) {
+  const list = Array.isArray(ideas) ? ideas : [];
+  const index = list.findIndex((item) => item?.id === ideaId);
+  if (index < 0 || list.length < 2) return { changed: false, beforeIdeaId: null };
+  if (delta === "top") {
+    if (index === 0) return { changed: false, beforeIdeaId: null };
+    return { changed: true, beforeIdeaId: list[0].id };
+  }
+  if (delta === "bottom") {
+    if (index === list.length - 1) return { changed: false, beforeIdeaId: null };
+    return { changed: true, beforeIdeaId: null };
+  }
+  if (delta === -1) {
+    if (index === 0) return { changed: false, beforeIdeaId: null };
+    return { changed: true, beforeIdeaId: list[index - 1].id };
+  }
+  if (delta === 1) {
+    if (index >= list.length - 1) return { changed: false, beforeIdeaId: null };
+    return { changed: true, beforeIdeaId: list[index + 2]?.id ?? null };
+  }
+  return { changed: false, beforeIdeaId: null };
+}
+
+/** Optimistically apply a reorder (`beforeIdeaId === null` moves to the end). */
+export function ideasApplyOrder(ideas, movedId, beforeIdeaId) {
+  const list = Array.isArray(ideas) ? [...ideas] : [];
+  const from = list.findIndex((item) => item?.id === movedId);
+  if (from < 0) return list;
+  const [item] = list.splice(from, 1);
+  if (beforeIdeaId == null) {
+    list.push(item);
+    return list;
+  }
+  const at = list.findIndex((other) => other?.id === beforeIdeaId);
+  if (at < 0) list.push(item);
+  else list.splice(at, 0, item);
+  return list;
+}
+
+/** Filter backlog ideas by search words and optional goal path, keeping order. */
+export function ideasFilter(ideas, { search = "", goalPath = null, goalsData = null, businessId = null } = {}) {
+  const list = Array.isArray(ideas) ? ideas : [];
+  const query = String(search ?? "").trim().toLowerCase();
+  const words = query ? query.split(/\s+/).filter(Boolean) : [];
+  const lowerGoal = goalPath ? String(goalPath).toLowerCase() : "";
+  return list.filter((idea) => {
+    if (!idea?.id) return false;
+    if (lowerGoal) {
+      const paths = Array.isArray(idea.goalPaths) ? idea.goalPaths : [];
+      if (!paths.some((p) => String(p).toLowerCase() === lowerGoal)) return false;
+    }
+    if (!words.length) return true;
+    const haystack = [
+      idea.name,
+      idea.summary,
+      idea.why,
+      ideasAgentName(idea, businessId),
+      ...ideasGoalLabels(idea, goalsData),
+    ].filter(Boolean).join(" ").toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  });
+}
+
+/** Open non-idea jobs a user can join an idea into, ranked by search / name overlap. */
+export function ideasJoinCandidates(goalsData, idea, search = "") {
+  const excludeId = idea?.id ?? null;
+  const all = workAllJobs(goalsData).filter((job) => job?.id && job.id !== excludeId && job.status !== "done" && job.status !== "idea");
+  const q = String(search ?? "").trim().toLowerCase();
+  const queryWords = q ? q.split(/\s+/).filter(Boolean) : [];
+  const ideaWords = new Set(String(`${idea?.name ?? ""} ${idea?.why ?? ""} ${idea?.summary ?? ""}`).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3));
+  const filtered = queryWords.length
+    ? all.filter((job) => {
+        const hay = [job.name, job.summary, job.why, job.agent?.name].filter(Boolean).join(" ").toLowerCase();
+        return queryWords.every((w) => hay.includes(w));
+      })
+    : all;
+  return filtered
+    .map((job) => {
+      let score = 0;
+      const hay = new Set(String(`${job.name ?? ""} ${job.summary ?? ""}`).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3));
+      for (const w of ideaWords) if (hay.has(w)) score += 1;
+      if (job.status === "active") score += 0.25;
+      return { job, score };
+    })
+    .sort((a, b) => b.score - a.score || String(a.job.name ?? "").localeCompare(String(b.job.name ?? "")))
+    .map((entry) => entry.job);
+}
+
+/** Who may add, order, or start ideas: same rights as changing jobs today. */
+export function ideasMayManage(access) {
+  return Boolean(!access || access.staff || access.manage || access.create);
+}
+
+/** Who may act on a specific idea (start, join, not doing). */
+export function ideasMayAct(idea, businessId, access) {
+  if (!idea) return false;
+  if (!access) return true;
+  if (access.staff || access.manage) return true;
+  if (idea.personal) {
+    if (idea.owner && access.email) return String(idea.owner).trim().toLowerCase() === access.email;
+    return Boolean(idea.mine);
+  }
+  return Boolean(access.create && jobAtOneBusiness(idea, businessId));
 }
 
 // ---- Black 4 Home & Jobs: shared reactive store ------------------------------
@@ -21087,6 +21292,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const goals = new Map();
   const skills = new Map();
   const jobs = new Map();
+  const ideas = new Map();
   let assignment = 0;
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
@@ -21240,6 +21446,244 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const loadJob = (businessId, jobId, options) => (businessId && jobId)
     ? read(jobs, "job", `${businessId}|${jobId}`, "get_standing_work", { standingWorkId: jobId, businessId }, options)
     : Promise.resolve(null);
+
+  const loadIdeas = (businessId, options) => businessId
+    ? read(ideas, "ideas", businessId, "list_standing_work", { businessId, status: "idea" }, options)
+    : Promise.resolve(null);
+
+  /** Add a new idea to the bottom of the business's backlog (title + businessId are enough). */
+  async function createIdea(businessId, { name = "", why = null, summary = null, instructions = null, goalPaths = [], kind = "project" } = {}) {
+    const isProject = kind === "project";
+    const answer = await invoke("create_standing_work", {
+      ...(isProject ? { kind: "project" } : {}),
+      status: "idea",
+      name: String(name ?? "").trim(),
+      ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      ...(why && String(why).trim() ? { why: String(why).trim() } : {}),
+      ...(instructions && String(instructions).trim() ? { instructions: String(instructions).trim() } : {}),
+      businessIds: [businessId],
+      ...(goalPaths.length ? { goalPaths } : {}),
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Move an idea ahead of `beforeIdeaId` (`null` moves it to the end of the backlog). */
+  async function reorderIdea(businessId, ideaId, beforeIdeaId, expectedVersion = null) {
+    let version = expectedVersion;
+    if (typeof version !== "number") {
+      const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+      version = fresh?.job?.version;
+    }
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion: version,
+      beforeIdeaId: beforeIdeaId ?? null,
+    });
+    await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+    return answer?.job ?? null;
+  }
+
+  /** Start an idea: checks the form's original version so another person's Start can't turn into
+   * an edit of an active job, saves any form edits while still an idea, then starts via
+   * `assign_owner({ start: true })` when an agent is chosen (inspecting `results[0]` and surfacing
+   * its `reason` on refusal) or `update_standing_work({ status: "active" })` when starting alone. */
+  async function startIdea(businessId, ideaId, { expectedVersion = null, kind = null, instructions = null, schedule = null, endsAt = null, goalPaths = null, agentId = undefined, expectedAgentId = undefined, approval = "review" } = {}) {
+    const reread = () => Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => null),
+    ]);
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await reread();
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (typeof expectedVersion === "number" && job.version !== expectedVersion) {
+      await reread();
+      throw new Error("Someone else changed this idea while you had it open. Review the latest version before starting.");
+    }
+    const baseVersion = typeof expectedVersion === "number" ? expectedVersion : job.version;
+    const isRecurring = (kind ?? job.kind) === "recurring";
+    const trimmedInstructions = instructions !== null ? String(instructions).trim() : null;
+    const edits = {
+      ...(kind && kind !== job.kind ? { kind } : {}),
+      ...(trimmedInstructions && trimmedInstructions !== String(job.instructions ?? "").trim() ? { instructions: trimmedInstructions } : {}),
+      ...(isRecurring && schedule ? { schedule } : {}),
+      ...(isRecurring && endsAt ? { endsAt } : {}),
+      ...(Array.isArray(goalPaths) && JSON.stringify(goalPaths) !== JSON.stringify(job.goalPaths ?? []) ? { goalPaths } : {}),
+    };
+    const chosenAgent = typeof agentId === "string" && agentId.trim() ? agentId.trim() : null;
+    const currentAgent = jobAgentState(job, businessId)?.id ?? null;
+    if (!chosenAgent && agentId === null && (currentAgent || expectedAgentId)) {
+      await reread();
+      throw new Error("Remove the agent on the idea before starting it without one.");
+    }
+    let started = job;
+    let agentResult = null;
+
+    if (chosenAgent) {
+      // Save any form edits while the job is still an idea, pinned to the form's original version.
+      let savedVersion = null;
+      if (Object.keys(edits).length > 0) {
+        const saved = await invoke("update_standing_work", {
+          standingWorkId: ideaId,
+          expectedVersion: baseVersion,
+          ...edits,
+        });
+        started = saved?.job ?? started;
+        if (saved?.job?.status === "idea" && typeof saved.job.version === "number") savedVersion = saved.job.version;
+      }
+      const answer = await invoke("assign_owner", {
+        businessId,
+        jobIds: [ideaId],
+        agent: chosenAgent,
+        expectedAgent: expectedAgentId !== undefined ? expectedAgentId : currentAgent,
+        start: true,
+      });
+      const row = Array.isArray(answer?.results)
+        ? (answer.results.find((item) => item?.id === ideaId) ?? answer.results[0])
+        : null;
+      const [, , refreshed] = await reread();
+      if (!row) {
+        throw Object.assign(new Error("Couldn't confirm starting this idea. Refresh and try again."), savedVersion !== null ? { savedVersion } : {});
+      }
+      if (row.status === "refused" || (Number(answer?.refused) > 0 && row.status !== "changed" && row.status !== "unchanged")) {
+        const reason = typeof row.reason === "string" && row.reason.trim() ? row.reason.trim() : jobAgentAssignError(row);
+        throw Object.assign(new Error(reason), savedVersion !== null ? { savedVersion } : {});
+      }
+      agentResult = row;
+      started = refreshed?.job ?? { ...started, status: "active" };
+    } else {
+      // Start never clears an existing agent — removing an agent stays on the idea's own agent picker.
+      const answer = await invoke("update_standing_work", {
+        standingWorkId: ideaId,
+        expectedVersion: baseVersion,
+        status: "active",
+        ...edits,
+      });
+      started = answer?.job ?? job;
+      await reread();
+    }
+
+    if (approval === "auto" && started?.id && typeof started.version === "number") {
+      try {
+        started = (await invoke("change_job_settings", { standingWorkId: started.id, expectedVersion: started.version, approval: "auto" }))?.job ?? started;
+        await reread();
+      } catch (err) {
+        started = { ...started, stillAsks: String(err?.message ?? err) };
+      }
+    }
+    return { job: started, agentResult };
+  }
+
+  /** Close an idea as "Not doing" without starting it.
+   * Requires the version shown at confirmation and verifies the job is still an
+   * unchanged idea before writing, so a newly started/paused/blocked/edited job
+   * can never be silently marked done. */
+  async function dismissIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before closing it.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before closing it.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "done",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea").
+   * Requires the version shown and verifies status is still "done" with ending "not_doing". */
+  async function restoreIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this job before returning it to Ideas.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (job.status !== "done" || job.ending !== "not_doing") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("This job is no longer closed as Not doing. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadGoals(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This job changed while you had it open. Review the latest version before returning it to Ideas.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "idea",
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, ideaId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Close an idea and link it into an existing job (`joinJobId`).
+   * Requires the version shown and verifies the job is still an unchanged idea before writing. */
+  async function joinIdea(businessId, ideaId, joinJobId, expectedVersion) {
+    if (!joinJobId) throw new Error("Choose a job to join this idea into.");
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before joining it to another job.");
+    }
+    const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before joining it.");
+    }
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: ideaId,
+      expectedVersion,
+      status: "done",
+      joinJobId,
+    });
+    await Promise.all([
+      loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, joinJobId, { force: true, after: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
 
   async function saveGoal(businessId, { goal, measure, details, path, expectedRevision } = {}) {
     const saved = await invoke("save_goal", {
@@ -21473,12 +21917,13 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
 
   function invalidate(businessId) {
     if (businessId) {
-      for (const map of [goals, skills]) map.delete(businessId);
+      for (const map of [goals, skills, ideas]) map.delete(businessId);
       for (const key of [...jobs.keys()]) if (key.startsWith(`${businessId}|`)) jobs.delete(key);
     } else {
       goals.clear();
       skills.clear();
       jobs.clear();
+      ideas.clear();
     }
     emit();
   }
@@ -21487,11 +21932,19 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     goals: (businessId) => goals.get(businessId) ?? blank(),
     skills: (businessId) => skills.get(businessId) ?? blank(),
     job: (businessId, jobId) => jobs.get(`${businessId}|${jobId}`) ?? blank(),
+    ideas: (businessId) => ideas.get(businessId) ?? blank(),
     loadGoals,
     loadSkills,
     loadJob,
+    loadIdeas,
     saveGoal,
     createJob,
+    createIdea,
+    reorderIdea,
+    startIdea,
+    dismissIdea,
+    restoreIdea,
+    joinIdea,
     saveJob,
     setJobStatus,
     setJobAgent,
@@ -22817,7 +23270,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },
-        h(ui.SearchField, { label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
+        h(ui.SearchField, { width: "100%", label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
         h(ui.Tabs, {
           variant: "segmented",
           label: "Filter skills",
@@ -22879,7 +23332,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 const ACTIVITY_FILTER_GROUPS = Object.freeze([
   { value: "all", label: "All" },
   { value: "reviews", label: "Reviews" },
-  { value: "published", label: "Went live" },
+  { value: "published", label: "Live" },
   { value: "context", label: "Context" },
   { value: "writes", label: "Writes" },
 ]);
@@ -24053,6 +24506,756 @@ function jobAgentControls(React) {
   return { JobAgentControl };
 }
 
+// ---- Black 4 Ideas tab: Buzz UI kit screens (34_IDEAS.md, 696 contract) ----
+// Ideas live beside Jobs. Supports add, drag-to-order (plus keyboard & menu
+// reorder), Start, Join another job, and Not doing. Drawn strictly with kit/buzz-ui.js.
+
+/** @param {any} React @param {any} store @param {any} helpers */
+export function ideasScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const ScheduleFields = helpers.ScheduleFields ?? null;
+  const JobAgentControl = helpers.JobAgentControl ?? null;
+  const back = (onClick, label = "Back") => h(ui.BackButton, { label, onClick });
+
+  function IdeaCreateForm({ businessId, goalsData, onCancel, onDone, onUnsaved }) {
+    const [name, setName] = React.useState("");
+    const [why, setWhy] = React.useState("");
+    const [instructions, setInstructions] = React.useState("");
+    const [kind, setKind] = React.useState("project");
+    const [goal, setGoal] = React.useState("");
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const goals = Array.isArray(goalsData?.goals) ? goalsData.goals : [];
+    useUnsavedText(React, onUnsaved, Boolean(name.trim() || why.trim() || instructions.trim()));
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      const trimmed = name.trim();
+      if (!trimmed) {
+        setError("Give this idea a short name.");
+        return;
+      }
+      if (trimmed.length > JOB_LIMITS.name) {
+        setError(`Keep the name under ${JOB_LIMITS.name} characters.`);
+        return;
+      }
+      setSaving(true);
+      setError("");
+      try {
+        const created = await store.createIdea(businessId, {
+          name: trimmed,
+          why: why.trim() || null,
+          instructions: instructions.trim() || null,
+          goalPaths: goal ? [goal] : [],
+          kind,
+        });
+        onDone?.(created);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't save that idea."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, { navigation: back(onCancel), hideTrailing: true });
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption("Lands at the bottom of Ideas. Nothing starts until a person says so.") },
+      h(ui.Button, { key: "save", variant: "prominent", loading: saving, onClick: save }, "Add idea"),
+      h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
+
+    return h(ui.Subview, { header, footer },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+          h(ui.TitleBlock, { title: "New idea" }),
+          h(ui.TextField, {
+            label: "Idea name",
+            rows: 1,
+            maxLength: JOB_LIMITS.name,
+            value: name,
+            onChange: setName,
+            autoFocus: true,
+            disabled: saving,
+            placeholder: "Test a win-back email for lapsed buyers",
+          }),
+          h(ui.TextField, {
+            label: "Why it's worth exploring",
+            optional: true,
+            rows: 2,
+            maxLength: JOB_LIMITS.why,
+            value: why,
+            onChange: setWhy,
+            disabled: saving,
+            placeholder: "Repeat orders dipped last month.",
+          }),
+          h(ui.TextField, {
+            label: "Notes or rough instructions",
+            optional: true,
+            rows: 3,
+            maxLength: JOB_LIMITS.instructions,
+            value: instructions,
+            onChange: setInstructions,
+            disabled: saving,
+            placeholder: "Optional. You can write or refine steps when you start it.",
+          }),
+          h(ui.ChoiceCards, {
+            label: "If started, what kind of job is it?",
+            value: kind,
+            disabled: saving,
+            onChange: setKind,
+            options: [
+              { id: "project", title: "On-demand", description: "Work on it until it's done." },
+              { id: "recurring", title: "Recurring", description: "An agent repeats it on a schedule." },
+            ],
+          }),
+          goals.length ? h(ui.Group, null,
+            h(ui.Row, {
+              title: "Goal",
+              trailing: h(ui.Pill, {
+                label: "Goal",
+                value: goal,
+                placeholder: "No goal",
+                disabled: saving,
+                onChange: setGoal,
+                options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
+              }),
+            })) : null)));
+  }
+
+  function IdeaStartForm({ businessId, idea, fullData, goalsData, onCancel, onStarted, onUnsaved }) {
+    const full = fullData?.job ?? idea;
+    const assigned = jobAgentState(full, businessId);
+    const choice = fullData?.agentChoice ?? null;
+    const pickable = Array.isArray(choice?.agents) ? choice.agents.filter((a) => a?.can === true && a.id) : [];
+    const goals = Array.isArray(goalsData?.goals) ? goalsData.goals : [];
+
+    // Lock the idea's original version & assigned agent when full detail is available so a
+    // concurrent Start by someone else can't silently turn this submit into an edit of an active job.
+    const openedVersionRef = React.useRef(typeof full?.version === "number" && full?.status === "idea" ? full.version : null);
+    if (openedVersionRef.current === null && typeof full?.version === "number" && full?.status === "idea") {
+      openedVersionRef.current = full.version;
+    }
+    const openedAgentRef = React.useRef(fullData?.job ? (assigned?.id ?? null) : undefined);
+    const agentTouchedRef = React.useRef(false);
+    const [kind, setKind] = React.useState(full?.kind === "recurring" ? "recurring" : "project");
+    const [instructions, setInstructions] = React.useState(String(full?.instructions ?? ""));
+    const [schedule, setSchedule] = React.useState(() => jobScheduleDraft(full?.schedule ?? null, full?.endsAt ?? null));
+    const [goal, setGoal] = React.useState(Array.isArray(full?.goalPaths) && full.goalPaths[0] ? full.goalPaths[0] : "");
+    const [agentId, setAgentId] = React.useState(assigned?.id ?? "");
+    React.useEffect(() => {
+      if (openedAgentRef.current === undefined && fullData?.job) {
+        const nextAssigned = jobAgentState(fullData.job, businessId)?.id ?? null;
+        openedAgentRef.current = nextAssigned;
+        if ((!agentTouchedRef.current || !agentId) && nextAssigned) setAgentId(nextAssigned);
+      }
+    }, [fullData?.job, businessId, agentId]);
+    const [asks, setAsks] = React.useState(full?.approval !== "auto");
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const recurring = kind === "recurring";
+    const movedAway = Boolean(full?.status && full.status !== "idea");
+    useUnsavedText(React, onUnsaved, true);
+
+    const start = async (event) => {
+      event?.preventDefault?.();
+      if (movedAway) {
+        setError("Someone else already started or closed this idea.");
+        return;
+      }
+      let builtSchedule = null;
+      if (recurring) {
+        const read = jobScheduleFrom(schedule);
+        if (read.problem) {
+          setError(read.problem);
+          return;
+        }
+        builtSchedule = read.schedule;
+      }
+      setSaving(true);
+      setError("");
+      try {
+        const trimmedInstructions = instructions.trim();
+        const result = await store.startIdea(businessId, idea.id, {
+          expectedVersion: openedVersionRef.current,
+          kind,
+          instructions: trimmedInstructions || null,
+          schedule: recurring ? builtSchedule : null,
+          endsAt: recurring && schedule.ends ? jobEndsAt(schedule.ends) : null,
+          goalPaths: goal ? [goal] : [],
+          agentId: choice?.mayAssign ? (agentId || null) : undefined,
+          expectedAgentId: openedAgentRef.current !== undefined ? openedAgentRef.current : (assigned?.id ?? null),
+          approval: recurring && helpers.access?.manage && !asks ? "auto" : "review",
+        });
+        onStarted?.(result?.job ?? { id: idea.id });
+      } catch (err) {
+        if (typeof err?.savedVersion === "number") openedVersionRef.current = err.savedVersion;
+        setError(String(err?.message ?? err ?? "Black 4 couldn't start this idea."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, { navigation: back(onCancel, "Back to idea"), hideTrailing: true });
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : movedAway ? ui.ErrorLine("Someone else already started or closed this idea.") : ui.Caption("Moves this idea into active Jobs.") },
+      h(ui.Button, { key: "start", variant: "prominent", loading: saving, disabled: movedAway, onClick: start }, "Start job"),
+      h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
+
+    const existingAgentId = openedAgentRef.current ?? (assigned?.id ?? null);
+    const hasExistingAgent = Boolean(existingAgentId);
+    const existingAgentInPickable = hasExistingAgent && pickable.some((a) => a.id === existingAgentId);
+    const agentOptions = [
+      ...(!hasExistingAgent ? [{ id: "", label: "Choose later" }] : []),
+      ...(hasExistingAgent && !existingAgentInPickable ? [{
+        id: existingAgentId,
+        label: assigned?.name || existingAgentId,
+        detail: "Current agent",
+      }] : []),
+      ...pickable.map((a) => ({ id: a.id, label: a.name || a.id, detail: jobAgentRoleLabel(a.worksFor) })),
+    ];
+
+    return h(ui.Subview, { header, footer },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: start },
+          h(ui.TitleBlock, { title: `Start: ${idea.name}` }),
+          h(ui.ChoiceCards, {
+            label: "Job type",
+            value: kind,
+            disabled: saving,
+            onChange: setKind,
+            options: [
+              { id: "project", title: "On-demand", description: "You and your agents work on it until it's done." },
+              { id: "recurring", title: "Recurring", description: "An agent repeats it on a schedule." },
+            ],
+          }),
+          h(ui.TextField, {
+            label: recurring ? "What should the agent do each time?" : "What needs to get done?",
+            optional: true,
+            rows: 4,
+            maxLength: JOB_LIMITS.instructions,
+            value: instructions,
+            onChange: setInstructions,
+            disabled: saving,
+            placeholder: "Leave blank to use the idea name as the starting instruction.",
+          }),
+          recurring && ScheduleFields ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule }) : null,
+          h(ui.Group, null,
+            choice?.mayAssign && (pickable.length || hasExistingAgent) ? h(ui.Row, {
+              title: "Agent",
+              description: hasExistingAgent
+                ? "Keep this agent or pick another. To remove it, use the idea's agent picker."
+                : "Who runs this job once it starts.",
+              trailing: h(ui.Pill, {
+                label: "Agent",
+                value: agentId,
+                disabled: saving,
+                onChange: (next) => { agentTouchedRef.current = true; setAgentId(next); },
+                options: agentOptions,
+              }),
+            }) : null,
+            goals.length ? h(ui.Row, {
+              title: "Goal",
+              trailing: h(ui.Pill, {
+                label: "Goal",
+                value: goal,
+                placeholder: "No goal",
+                disabled: saving,
+                onChange: setGoal,
+                options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
+              }),
+            }) : null,
+            recurring && helpers.access?.manage ? h(ui.SwitchRow, {
+              label: "Ask before acting",
+              description: asks ? "Nothing goes out until someone approves it in Reviews." : "It acts without asking first. You can review changes in Reviews.",
+              checked: asks,
+              disabled: saving,
+              onCheckedChange: setAsks,
+            }) : null))));
+  }
+
+  function IdeaJoinPicker({ businessId, idea, goalsData, onCancel, onJoined }) {
+    const openedVersionRef = React.useRef(typeof idea?.version === "number" && idea?.status === "idea" ? idea.version : null);
+    if (openedVersionRef.current === null && typeof idea?.version === "number" && idea?.status === "idea") {
+      openedVersionRef.current = idea.version;
+    }
+    const [search, setSearch] = React.useState("");
+    const [busyId, setBusyId] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const candidates = ideasJoinCandidates(goalsData, idea, search);
+
+    const pick = async (targetJob) => {
+      if (busyId) return;
+      setBusyId(targetJob.id);
+      setError("");
+      try {
+        await store.joinIdea(businessId, idea.id, targetJob.id, openedVersionRef.current);
+        onJoined?.(targetJob);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't join this idea into that job."));
+      } finally {
+        setBusyId(null);
+      }
+    };
+
+    const header = h(ui.PanelHeader, { title: "Join another job", navigation: back(onCancel, "Back to idea"), hideTrailing: true });
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 3 },
+          h(ui.ContextBox, { label: "Idea" },
+            ui.Strong(idea.name),
+            ui.Note("Closes this idea and links it to the job you choose.")),
+          error ? ui.ErrorLine(error) : null,
+          h(ui.SearchField, { width: "100%", label: "Find a job", placeholder: "Search active jobs", value: search, onChange: setSearch }),
+          candidates.length
+            ? h(ui.ListGroup, { label: search.trim() ? "Matching jobs" : "Active jobs" },
+                ...candidates.map((target) => h(ui.SelectRow, {
+                  key: target.id,
+                  title: target.name,
+                  subtitle: target.summary || workResultText(target) || undefined,
+                  meta: busyId === target.id ? "Joining…" : undefined,
+                  avatar: h(ui.GlyphTile, { glyph: workIsProject(target) ? "sparkles" : "clock", tone: workIsProject(target) ? "blue" : undefined }),
+                  onOpen: busyId ? undefined : () => void pick(target),
+                })))
+            : h(ui.EmptyState, {
+                glyph: "search",
+                title: search.trim() ? "No matching jobs" : "No open jobs to join",
+                description: search.trim() ? "Try another search, or start this idea as its own job." : "Start this idea as a new job instead.",
+                frame: "none",
+              }))));
+  }
+
+  function IdeaDetail({
+    businessId,
+    idea,
+    rank,
+    goalsData,
+    compact = false,
+    initialMode = null,
+    onBack,
+    onOpenJob,
+    onRemoved,
+    onUnsaved,
+  }) {
+    useWorkStore(React, store);
+    React.useEffect(() => {
+      if (businessId && idea?.id) void store.loadJob(businessId, idea.id).catch(() => {});
+    }, [businessId, idea?.id]);
+
+    const [mode, setMode] = React.useState(initialMode); // null | "start" | "join" | "dismiss"
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const fullState = store.job(businessId, idea.id);
+    const full = fullState.data?.job ?? idea;
+    // Lock the version shown when dismissal confirmation is opened so a concurrent
+    // Start, pause, block, or edit can never be silently overwritten with "done".
+    const dismissVersionRef = React.useRef(
+      initialMode === "dismiss" && typeof full?.version === "number" && full?.status === "idea" ? full.version : null,
+    );
+    if (mode === "dismiss" && dismissVersionRef.current === null && typeof full?.version === "number" && full?.status === "idea") {
+      dismissVersionRef.current = full.version;
+    }
+    const openMode = (next) => {
+      if (next === "dismiss") {
+        dismissVersionRef.current = typeof full?.version === "number" && full?.status === "idea" ? full.version : null;
+      } else {
+        dismissVersionRef.current = null;
+      }
+      setError("");
+      setMode(next);
+    };
+    React.useEffect(() => {
+      dismissVersionRef.current = initialMode === "dismiss" && typeof idea?.version === "number" && idea?.status === "idea" ? idea.version : null;
+      setMode(initialMode ?? null);
+      setError("");
+    }, [idea?.id, initialMode]);
+
+    const canAct = ideasMayAct(full, businessId, helpers.access);
+    const goalLabels = ideasGoalLabels(full, goalsData);
+    const assigned = jobAgentState(full, businessId);
+    // Ideas never show "Needs an agent": clear any `needs` cue before handing to JobAgentControl.
+    const quietAgent = assigned ? { ...assigned, needs: null } : { id: null, name: null, needs: null };
+
+    if (mode === "start") {
+      return h(IdeaStartForm, {
+        businessId,
+        idea: full,
+        fullData: fullState.data,
+        goalsData,
+        onUnsaved,
+        onCancel: () => setMode(null),
+        onStarted: (started) => {
+          setMode(null);
+          onOpenJob?.(started?.id ?? idea.id);
+        },
+      });
+    }
+    if (mode === "join") {
+      return h(IdeaJoinPicker, {
+        businessId,
+        idea: full,
+        goalsData,
+        onCancel: () => setMode(null),
+        onJoined: (targetJob) => {
+          setMode(null);
+          onRemoved?.({ kind: "joined", ideaName: full.name, targetJob });
+        },
+      });
+    }
+
+    const confirmDismiss = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        await store.dismissIdea(businessId, idea.id, dismissVersionRef.current);
+        dismissVersionRef.current = null;
+        setMode(null);
+        onRemoved?.({ kind: "dismissed", ideaName: full.name });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't close this idea."));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const moreMenu = canAct ? [
+      { label: "Join another job…", onSelect: () => openMode("join") },
+      { label: "Not doing", tone: "danger", onSelect: () => openMode("dismiss") },
+    ] : [];
+
+    const actions = canAct ? h(ui.Actions, null,
+      h(ui.Button, { size: "sm", variant: "prominent", disabled: busy, onClick: () => openMode("start") }, "Start"),
+      !compact ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => openMode("join") }, "Join another job") : null,
+      moreMenu.length ? h(ui.Menu, { label: "More idea actions", items: moreMenu, variant: "ghost" }) : null) : undefined;
+
+    const header = h(ui.PanelHeader, {
+      navigation: onBack ? back(onBack) : undefined,
+      actions,
+    });
+
+    const instructionsText = jobsWithoutIds(full?.instructions ?? "").trim();
+    const whyText = jobsWithoutIds(full?.why ?? "").trim();
+    const summaryText = jobsWithoutIds(full?.summary ?? "").trim();
+
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.TitleBlock, {
+            title: full.name,
+            subtitle: rank ? `#${rank} in Ideas backlog` : "Ideas backlog",
+            trailing: h(ui.SignalPill, { tone: "off", label: "Idea" }),
+          }),
+          error ? ui.ErrorLine(error) : null,
+          mode === "dismiss" ? h(ui.Notice, { title: `Not doing "${full.name}"?` },
+            ui.Line("This takes the idea out of the backlog without starting it."),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => void confirmDismiss() }, "Confirm not doing"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => openMode(null) }, "Cancel"))) : null,
+          whyText ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Why" }), ui.Paragraph(whyText)) : null,
+          summaryText ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Summary" }), ui.Paragraph(summaryText)) : null,
+          instructionsText && instructionsText !== full.name
+            ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Notes" }), ui.Paragraph(instructionsText))
+            : null,
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: "Type if started",
+              trailing: ui.Strong(full.kind === "recurring" ? "Recurring" : "On-demand"),
+            }),
+            goalLabels.length ? h(ui.Row, {
+              title: goalLabels.length === 1 ? "Goal" : "Goals",
+              trailing: ui.Strong(goalLabels.join(", ")),
+            }) : null),
+          JobAgentControl && fullState.data?.agentChoice ? h(ui.Stack, { gap: 1 },
+            h(ui.SectionTitle, { title: "Planned agent" }),
+            ui.Caption("Choosing an agent here never starts the idea."),
+            h(JobAgentControl, {
+              agent: quietAgent,
+              choice: fullState.data.agentChoice,
+              onAssign: (agentId, expectedAgentId) => store.setJobAgent(businessId, idea.id, agentId, expectedAgentId),
+              onRefresh: () => void store.loadJob(businessId, idea.id, { force: true }).catch(() => {}),
+            })) : assigned?.name ? h(ui.Group, null,
+              h(ui.Row, { title: "Planned agent", trailing: ui.Strong(assigned.name) })) : null)));
+  }
+
+  function IdeasView({
+    businessId,
+    goalsData = null,
+    goalFilter = null,
+    compact = true,
+    headerActions = null,
+    sectionTabs = null,
+    leaveWarning = null,
+    onOpenJob,
+    onUnsaved,
+    onClearGoalFilter,
+  }) {
+    useWorkStore(React, store);
+    React.useEffect(() => {
+      if (businessId) void store.loadIdeas(businessId).catch(() => {});
+    }, [businessId]);
+    useWorkRefresh(React, () => store.loadIdeas(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
+
+    const ideasState = store.ideas(businessId);
+    const serverIdeas = React.useMemo(() => ideasList(ideasState.data), [ideasState.data]);
+    const [optimistic, setOptimistic] = React.useState(null);
+    React.useEffect(() => { setOptimistic(null); }, [businessId, ideasState.data]);
+    const orderedIdeas = optimistic ?? serverIdeas;
+
+    const [search, setSearch] = React.useState("");
+    const [selectedId, setSelectedId] = React.useState(null);
+    const [selectedMode, setSelectedMode] = React.useState(null); // null | "start" | "join" | "dismiss"
+    const [creating, setCreating] = React.useState(false);
+    const [drag, setDrag] = React.useState(null); // { id, over }
+    const [reordering, setReordering] = React.useState(false);
+    const [actionError, setActionError] = React.useState("");
+    const [banner, setBanner] = React.useState(null); // { kind, ideaName, targetJob? }
+
+    const canCreate = ideasMayManage(helpers.access);
+    const canOrder = ideasMayManage(helpers.access);
+    const filtered = ideasFilter(orderedIdeas, { search, goalPath: goalFilter, goalsData, businessId });
+    const isFiltered = Boolean(search.trim() || goalFilter);
+    const dragEnabled = canOrder && !isFiltered && !reordering && orderedIdeas.length > 1;
+
+    const selectedIdea = selectedId ? orderedIdeas.find((item) => item.id === selectedId) ?? null : null;
+    const selectedRank = selectedIdea ? orderedIdeas.findIndex((item) => item.id === selectedIdea.id) + 1 : 0;
+
+    const commitReorder = async (movedId, beforeIdeaId) => {
+      const moved = orderedIdeas.find((item) => item.id === movedId);
+      if (!moved || reordering) return;
+      const previous = orderedIdeas;
+      setOptimistic(ideasApplyOrder(previous, movedId, beforeIdeaId));
+      setReordering(true);
+      setActionError("");
+      try {
+        await store.reorderIdea(businessId, movedId, beforeIdeaId, typeof moved.version === "number" ? moved.version : null);
+      } catch (err) {
+        setOptimistic(null);
+        setActionError(String(err?.message ?? err ?? "Couldn't save the new order."));
+      } finally {
+        setReordering(false);
+      }
+    };
+
+    const moveStep = (ideaId, delta) => {
+      const step = ideasMoveStep(orderedIdeas, ideaId, delta);
+      if (step.changed) void commitReorder(ideaId, step.beforeIdeaId);
+    };
+
+    const newIdeaButton = creating || !canCreate ? null : h(ui.Button, {
+      size: "sm",
+      variant: "outline",
+      onClick: () => { setCreating(true); setSelectedMode(null); setBanner(null); },
+    }, "New idea");
+
+    const openIdea = (idea, mode = null) => {
+      setCreating(false);
+      setBanner(null);
+      setSelectedId(idea.id);
+      setSelectedMode(mode);
+    };
+
+    const onRemoved = (info) => {
+      setSelectedId(null);
+      setSelectedMode(null);
+      setBanner(info);
+    };
+
+    const ideaCard = (idea, index) => {
+      const rank = orderedIdeas.findIndex((item) => item.id === idea.id) + 1;
+      const subtitle = ideasSubtitle(idea, goalsData, businessId);
+      const goalLabels = ideasGoalLabels(idea, goalsData);
+      const canAct = ideasMayAct(idea, businessId, helpers.access);
+      const menuItems = [
+        ...(canAct ? [{ label: "Start…", onSelect: () => openIdea(idea, "start") }] : []),
+        ...(canAct ? [{ label: "Join another job…", onSelect: () => openIdea(idea, "join") }] : []),
+        ...(dragEnabled && index > 0 ? [{ label: "Move up", onSelect: () => moveStep(idea.id, -1) }] : []),
+        ...(dragEnabled && index < orderedIdeas.length - 1 ? [{ label: "Move down", onSelect: () => moveStep(idea.id, 1) }] : []),
+        ...(dragEnabled && index > 1 ? [{ label: "Move to top", onSelect: () => moveStep(idea.id, "top") }] : []),
+        ...(dragEnabled && index < orderedIdeas.length - 2 ? [{ label: "Move to bottom", onSelect: () => moveStep(idea.id, "bottom") }] : []),
+        ...(canAct ? [{ label: "Not doing", tone: "danger", onSelect: () => openIdea(idea, "dismiss") }] : []),
+      ];
+
+      return h(ui.BoardCard, {
+        key: idea.id,
+        title: idea.name,
+        eyebrow: ui.Caption(goalLabels.length ? `#${rank} · ${goalLabels[0]}` : `#${rank}`),
+        summary: subtitle || undefined,
+        whole: true,
+        compact,
+        selected: !creating && selectedId === idea.id,
+        onOpen: () => openIdea(idea, null),
+        trailing: [
+          ...(canAct && !compact ? [h(ui.Button, { key: "start", size: "sm", variant: "outline", onClick: (e) => { e?.stopPropagation?.(); openIdea(idea, "start"); } }, "Start")] : []),
+          ...(menuItems.length ? [h(ui.Menu, { key: "menu", label: `Actions for ${idea.name}`, items: menuItems, variant: "ghost" })] : []),
+        ],
+        ...(dragEnabled ? {
+          onKeyDown: (event) => {
+            if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+            event.preventDefault();
+            moveStep(idea.id, event.key === "ArrowUp" ? -1 : 1);
+          },
+          draggable: true,
+          dropBefore: drag?.over === idea.id && drag.id !== idea.id,
+          onDragStart: (event) => {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("application/x-black4-idea", idea.id);
+            setDrag({ id: idea.id, over: null });
+          },
+          onDragOver: (event) => {
+            if (!drag) return;
+            event.preventDefault();
+            if (drag.over !== idea.id) setDrag({ ...drag, over: idea.id });
+          },
+          onDrop: (event) => {
+            if (!drag) return;
+            event.preventDefault();
+            const target = ideasReorderTarget(orderedIdeas, drag.id, idea.id);
+            setDrag(null);
+            if (target.changed) void commitReorder(drag.id, target.beforeIdeaId);
+          },
+          onDragEnd: () => setDrag(null),
+        } : {}),
+      });
+    };
+
+    const bannerNode = banner ? h(ui.ContextBox, { label: banner.kind === "joined" ? "Joined" : "Closed" },
+      ui.Note(banner.kind === "joined"
+        ? `“${banner.ideaName}” joined ${banner.targetJob?.name ?? "that job"}.`
+        : `“${banner.ideaName}” was marked Not doing.`),
+      h(ui.Actions, null,
+        banner.kind === "joined" && banner.targetJob?.id && onOpenJob
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => onOpenJob(banner.targetJob.id) }, `Open ${banner.targetJob.name}`)
+          : null,
+        h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setBanner(null) }, "Dismiss"))) : null;
+
+    const listControls = h(ui.Stack, { gap: 2 },
+      goalFilter ? h(ui.Notice, { title: `Goal filter active` },
+        h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onClearGoalFilter }, "Show all ideas"))) : null,
+      orderedIdeas.length > 4 || search
+        ? h(ui.SearchField, { width: "100%", label: "Search ideas", placeholder: "Search ideas", value: search, onChange: setSearch })
+        : null,
+      isFiltered && orderedIdeas.length > 1
+        ? ui.Caption("Clear filters to drag ideas into order.")
+        : dragEnabled ? ui.Caption("Drag ideas to set priority, or use Alt+Up/Down.") : null,
+      actionError ? ui.ErrorLine(actionError) : null,
+      bannerNode);
+
+    let listBody;
+    if (!ideasState.data && ideasState.loading) {
+      listBody = h(ui.Skeleton, { layout: "list" });
+    } else if (!ideasState.data && ideasState.error) {
+      listBody = h(ui.Failure, {
+        message: ideasState.error,
+        retry: () => void store.loadIdeas(businessId, { force: true }).catch(() => {}),
+      });
+    } else if (!orderedIdeas.length) {
+      listBody = h(ui.EmptyState, {
+        glyph: "bulb",
+        title: "No ideas yet",
+        description: "Put things you might want to explore later here. Nothing starts until a person says so.",
+        frame: "none",
+        action: canCreate ? h(ui.Button, { variant: "prominent", onClick: () => setCreating(true) }, "New idea") : undefined,
+      });
+    } else if (!filtered.length) {
+      listBody = h(ui.EmptyState, {
+        glyph: "search",
+        title: "No matching ideas",
+        description: "Try a different search or clear filters.",
+        frame: "none",
+        action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setSearch(""); onClearGoalFilter?.(); } }, "Clear filters"),
+      });
+    } else {
+      listBody = h(ui.ListGroup, { label: "Backlog", count: filtered.length, spaced: true }, ...filtered.map(ideaCard));
+    }
+
+    if (compact) {
+      if (creating) {
+        return h(IdeaCreateForm, {
+          businessId,
+          goalsData,
+          onUnsaved,
+          onCancel: () => setCreating(false),
+          onDone: (created) => {
+            setCreating(false);
+            if (created?.id) setSelectedId(created.id);
+          },
+        });
+      }
+      if (selectedIdea) {
+        return h(IdeaDetail, {
+          businessId,
+          idea: selectedIdea,
+          rank: selectedRank,
+          goalsData,
+          compact: true,
+          initialMode: selectedMode,
+          onBack: () => { setSelectedId(null); setSelectedMode(null); },
+          onOpenJob,
+          onRemoved,
+          onUnsaved,
+        });
+      }
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: newIdeaButton ?? headerActions }) },
+        sectionTabs,
+        leaveWarning,
+        h(ui.PanelBody, { snug: true },
+          h(ui.Stack, { gap: 3 }, listControls, listBody)));
+    }
+
+    const detailNode = (narrow) => {
+      if (creating) {
+        return h(IdeaCreateForm, {
+          businessId,
+          goalsData,
+          onUnsaved,
+          onCancel: () => setCreating(false),
+          onDone: (created) => {
+            setCreating(false);
+            if (created?.id) setSelectedId(created.id);
+          },
+        });
+      }
+      if (selectedIdea) {
+        return h(IdeaDetail, {
+          businessId,
+          idea: selectedIdea,
+          rank: selectedRank,
+          goalsData,
+          compact: false,
+          initialMode: selectedMode,
+          onBack: narrow ? () => { setSelectedId(null); setSelectedMode(null); } : undefined,
+          onOpenJob,
+          onRemoved,
+          onUnsaved,
+        });
+      }
+      return h(ui.PanelBody, { narrow: true },
+        h(ui.EmptyState, {
+          glyph: "bulb",
+          title: "Choose an idea",
+          description: orderedIdeas.length
+            ? "Start it as a job, join it into another job, drag it into priority order, or mark it Not doing."
+            : "Add ideas you might want to explore later. Nothing starts until a person says so.",
+          frame: "none",
+          action: orderedIdeas.length || !canCreate ? undefined : h(ui.Button, { variant: "prominent", onClick: () => setCreating(true) }, "New idea"),
+        }));
+    };
+
+    const split = h(ui.Split, {
+      label: "Black 4 ideas",
+      listHeader: orderedIdeas.length > 0 || goalFilter || actionError || banner ? listControls : undefined,
+      list: listBody,
+      detail: detailNode,
+      showing: Boolean(creating || selectedIdea),
+    });
+
+    return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: orderedIdeas.length ? newIdeaButton : headerActions }) },
+      sectionTabs,
+      leaveWarning,
+      h(ui.PanelFrame, null, split));
+  }
+
+  return { IdeasView, IdeaDetail };
+}
+
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
 // On-demand and recurring jobs for the business (living brief, embedded live Buzz
 // threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
@@ -24529,6 +25732,9 @@ function jobsScreens(React, store, helpers = {}) {
   const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
+  const ideasBundle = typeof ideasScreens === "function" ? ideasScreens(React, store, { ...helpers, ScheduleFields, JobAgentControl }) : null;
+  const IdeasView = ideasBundle?.IdeasView ?? null;
+  const IdeaDetail = ideasBundle?.IdeaDetail ?? null;
   const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
@@ -24591,12 +25797,17 @@ function jobsScreens(React, store, helpers = {}) {
     ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
 
   // `live`: the newest message in this job's conversation, when the reader is in it.
-  function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null) {
+  function jobRow(job, onOpen, selected = false, live = null, businessId = null, restoreFocus = null, goalsData = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
     const rowAgent = jobAgentState(job, businessId);
     const rowJob = rowAgent ? { ...job, agent: rowAgent } : job;
     const look = jobLook(rowJob);
     const hasNeed = Boolean(workAgentNeed(rowJob));
+    const joinedTarget = job.status === "done" && job.ending === "joined" && job.joinedJobId && goalsData
+      ? workFindJob(goalsData, job.joinedJobId) : null;
+    const subtitle = job.status === "done" && job.ending === "joined"
+      ? (joinedTarget ? `Joined ${joinedTarget.name}` : "Joined another job")
+      : jobsListSubtitle(rowJob, now());
     const chips = [];
     if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
@@ -24604,7 +25815,7 @@ function jobsScreens(React, store, helpers = {}) {
       avatar: jobMark(rowJob),
       title: selected && restoreFocus && React.cloneElement
         ? React.cloneElement(ui.Strong(job.name), { ref: restoreFocus }) : job.name,
-      subtitle: jobsListSubtitle(rowJob, now()),
+      subtitle,
       // Work that is fine only says when it last moved. A word here means something to look at.
       meta: hasNeed || !workQuietHealth(rowJob) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
@@ -24628,6 +25839,8 @@ function jobsScreens(React, store, helpers = {}) {
     leaveWarning = null,
     onBack,
     onCopied,
+    onSelectJob = null,
+    onRestoredIdea = null,
     fromGoal = null,
     onSkills,
     openTab,
@@ -24831,6 +26044,41 @@ function jobsScreens(React, store, helpers = {}) {
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
     }
 
+    // An idea opened through any Jobs link renders the same idea screen as the Ideas tab:
+    // Start, Join another job, and Not doing — never Mark done or Mark as stuck.
+    if (job.status === "idea" && IdeaDetail) {
+      const fromGoalNode = fromGoal ? workFindGoal(goalsData, fromGoal) : null;
+      const ideasListData = typeof ideasList === "function" ? ideasList(store.ideas?.(businessId)?.data) : [];
+      const rankIdx = ideasListData.findIndex((item) => item.id === job.id);
+      return h(IdeaDetail, {
+        businessId,
+        idea: full ?? job,
+        rank: rankIdx >= 0 ? rankIdx + 1 : 0,
+        goalsData,
+        compact,
+        onBack: fromGoalNode && openTab
+          ? () => openTab("home", { businessId, params: { goal: fromGoal } })
+          : (onBack ?? (listHidden && onShowList ? onShowList : undefined)),
+        onOpenJob: (id) => {
+          if (onSelectJob) onSelectJob(id);
+          else openTab?.("jobs", { businessId, params: { job: id } });
+        },
+        onRemoved: (info) => {
+          if (info?.kind === "joined" && info.targetJob?.id) {
+            if (onSelectJob) onSelectJob(info.targetJob.id);
+            else openTab?.("jobs", { businessId, params: { job: info.targetJob.id } });
+          } else if (onRestoredIdea) {
+            onRestoredIdea(jobId);
+          } else if (onBack) {
+            onBack();
+          } else if (onShowList) {
+            onShowList();
+          }
+        },
+        onUnsaved,
+      });
+    }
+
     // The editor takes the screen while it's open, and starts from the job as it was then.
     if (editing && full) {
       return h(JobEditor, { key: `${editing}:${jobId}`, businessId, job: full, copy: editing === "copy", onUnsaved, onCancel: () => setEditing(null),
@@ -24859,6 +26107,19 @@ function jobsScreens(React, store, helpers = {}) {
         setConfirming(false);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't change the job."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const restoreToIdeas = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        const version = typeof full?.version === "number" ? full.version : (typeof job?.version === "number" ? job.version : null);
+        await store.restoreIdea(businessId, jobId, version);
+        onRestoredIdea?.(jobId);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't return this to Ideas."));
       } finally {
         setBusy(false);
       }
@@ -25020,17 +26281,28 @@ function jobsScreens(React, store, helpers = {}) {
     const canLog = !helpers.access || jobMayRecord(full, businessId, helpers.access);
     const canChangeStatus = !helpers.access || ((helpers.access.staff || jobAtOneBusiness(full, businessId)) &&
       (mayEdit || helpers.access.manage));
+    const isIdea = job.status === "idea";
+    const ending = full?.ending ?? job?.ending ?? null;
+    const joinedJobId = full?.joinedJobId ?? job?.joinedJobId ?? null;
+    const joinedTarget = joinedJobId ? workFindJob(goalsData, joinedJobId) : null;
+    const isJoined = done && ending === "joined";
+    const canRestoreIdea = Boolean(canChangeStatus && done && ending === "not_doing" && typeof store.restoreIdea === "function");
     const resting = isProject ? done : paused;
-    const mainAction = resting
-      ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
-      : (canLog ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update") : null);
+    const mainAction = canRestoreIdea
+      ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => void restoreToIdeas() }, "Back to ideas")
+      : resting && !isJoined
+        ? (canChangeStatus ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, isProject ? "Reopen" : "Resume") : null)
+        : !resting && !isIdea && canLog
+          ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(true) }, "Add an update")
+          : null;
     const moreActions = [
       ...(compact && mayEdit ? [{ label: "Edit", disabled: busy, onSelect: () => setEditing("edit") }] : []),
-      ...(resting && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
-      ...(canChangeStatus && isProject && !done ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
-      ...(canChangeStatus && isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
-      ...(canRepeat && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
-      ...(canChangeStatus && !isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(canRestoreIdea && canChangeStatus ? [{ label: "Start as job", onSelect: () => change("active") }] : []),
+      ...(resting && !isIdea && canLog ? [{ label: "Add an update", onSelect: () => setLogging(true) }] : []),
+      ...(canChangeStatus && isProject && !done && !isIdea ? [{ label: "Mark done", onSelect: () => change("done") }] : []),
+      ...(canChangeStatus && isProject && !done && !isIdea ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
+      ...(canRepeat && !graduating && !isIdea ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
+      ...(canChangeStatus && !isProject && !paused && !isIdea ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
       ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];
@@ -25502,7 +26774,22 @@ function jobsScreens(React, store, helpers = {}) {
         })
       : null;
     const statusLook = jobLook(detailJob);
+    const joinedNotice = done && ending === "joined"
+      ? h(ui.ContextBox, { label: "Joined another job" },
+          ui.Note(joinedTarget ? `This idea joined ${joinedTarget.name}.` : "This idea joined another job."),
+          joinedJobId && (onSelectJob || openTab)
+            ? h(ui.Actions, null, h(ui.Button, {
+                size: "sm",
+                variant: "outline",
+                onClick: () => {
+                  if (onSelectJob) onSelectJob(joinedJobId);
+                  else openTab?.("jobs", { businessId, params: { job: joinedJobId } });
+                },
+              }, joinedTarget ? `Open ${joinedTarget.name}` : "Open job"))
+            : null)
+      : null;
     const briefContent = h(ui.Stack, { gap: 4 },
+      joinedNotice,
       canLog && linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
             ui.Line(linkDraft.title || linkDraft.url),
@@ -25935,7 +27222,7 @@ function jobsScreens(React, store, helpers = {}) {
         canCreate ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation")) : null));
   }
 
-  function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
+  function JobsView({ businessId, jobState = null, params = /** @type {any} */ ({}), session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();
@@ -25951,7 +27238,7 @@ function jobsScreens(React, store, helpers = {}) {
     const isListVisit = !returnTo && params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
     const hasParamFilter = Boolean(params?.type || params?.whose);
-    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
+    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "ideas" && IdeasView ? "ideas" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
     const [jobId, setJobId] = React.useState(returnTo ?? (isListVisit ? null : (params?.job ?? (compact ? null : remembered?.jobId) ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
@@ -26074,6 +27361,7 @@ function jobsScreens(React, store, helpers = {}) {
     }, [params?.job, params?.from, params?.view, params?.goal, hasParamFilter, selectJob]);
     React.useEffect(() => {
       if (params?.view === "skills") { setView("skills"); setCreating(null); }
+      else if (params?.view === "ideas" && IdeasView) { setView("ideas"); setCreating(null); }
       else if (params?.view === "activity" && helpers.ActivityView) { setView("activity"); setCreating(null); }
     }, [params?.view]);
     React.useEffect(() => {
@@ -26084,7 +27372,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
         editing,
-        getParams: () => (view === "skills" || view === "activity") ? { view } : routeParamsFor(visibleJob.current),
+        getParams: () => (view === "skills" || view === "activity" || view === "ideas") ? { view } : routeParamsFor(visibleJob.current),
         create: startJob,
         openSkills: showSkills,
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
@@ -26249,12 +27537,14 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "outline", onClick: () => setGoalFilter(null) }, "Show all jobs")))
       : null;
 
+    const ideaTotal = typeof ideasCount === "function" ? ideasCount(state.data, store.ideas?.(businessId)?.data) : 0;
     const sectionTabs = h(ui.Toolbar, { flush: true },
       h(ui.Tabs, {
         label: "Work views",
         value: view,
         items: [
           { value: "jobs", label: "Jobs" },
+          ...(IdeasView ? [{ value: "ideas", label: ideaTotal ? `Ideas · ${ideaTotal}` : "Ideas" }] : []),
           ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
         ],
         onChange: (next) => { if (!mayLeave()) return; setCreating(null); setView(next); },
@@ -26297,12 +27587,25 @@ function jobsScreens(React, store, helpers = {}) {
             setBackTo(jobId);
             selectJob(null);
             keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }), listPlace);
-          }, onCopied: (made) => selectJob(made.id), onSkills: showSkills,
+          }, onCopied: (made) => selectJob(made.id), onSelectJob: (id) => selectJob(id), onRestoredIdea: () => { selectJob(null); setView("ideas"); }, onSkills: showSkills,
         });
       }
       if (view === "skills") {
         return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
           h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+      }
+      if (view === "ideas" && IdeasView) {
+        return h(IdeasView, {
+          businessId,
+          goalsData: state.data,
+          goalFilter,
+          compact: true,
+          sectionTabs,
+          leaveWarning,
+          onUnsaved: setEditing,
+          onClearGoalFilter: () => setGoalFilter(null),
+          onOpenJob: (id) => { setView("jobs"); selectJob(id); },
+        });
       }
       if (view === "activity" && helpers.ActivityView) {
         return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
@@ -26350,7 +27653,7 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }), listPlace);
                 }, backTo === job.id,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId, focusRow)),
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null, businessId, focusRow, data)),
         counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
@@ -26404,6 +27707,8 @@ function jobsScreens(React, store, helpers = {}) {
         view === "jobs" && !creating && job.id === effectiveJobId,
         null,
         businessId,
+        null,
+        data,
       ));
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
@@ -26439,7 +27744,7 @@ function jobsScreens(React, store, helpers = {}) {
           openTab,
           openExternal,
           onBack: narrow ? () => { if (mayLeave()) selectJob(null); } : undefined,
-          onCopied: (made) => selectJob(made.id), onSkills: showSkills,
+          onCopied: (made) => selectJob(made.id), onSelectJob: (id) => selectJob(id), onRestoredIdea: () => { selectJob(null); setView("ideas"); }, onSkills: showSkills,
         });
       }
       return h(ui.PanelBody, { narrow: true },
@@ -26458,6 +27763,19 @@ function jobsScreens(React, store, helpers = {}) {
     if (view === "skills") {
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
         h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+    }
+    if (view === "ideas" && IdeasView) {
+      return h(IdeasView, {
+        businessId,
+        goalsData: state.data,
+        goalFilter,
+        compact: false,
+        sectionTabs,
+        leaveWarning,
+        onUnsaved: setEditing,
+        onClearGoalFilter: () => setGoalFilter(null),
+        onOpenJob: (id) => { setView("jobs"); selectJob(id); },
+      });
     }
     if (view === "activity" && helpers.ActivityView) {
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
@@ -26514,6 +27832,9 @@ function jobsScreens(React, store, helpers = {}) {
     } else if (matched.params?.view === "skills") {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
+    } else if (matched.params?.view === "ideas") {
+      title = "Ideas";
+      subtitle = "Backlog of ideas for this business";
     } else if (matched.params?.view === "activity") {
       title = "Activity";
       subtitle = "Recent agent work for this business";
@@ -29269,6 +30590,7 @@ function contextPhotosScreens(React, store) {
         h(ui.Stack, { gap: 4 },
           h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
             h(ui.SearchField, {
+              width: "100%",
               label: "Search photos",
               placeholder: "Search by caption, product, or scene…",
               value: query,
@@ -34691,7 +36013,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
     return h(ui.Stack, { gap: 4 },
-      h(ui.SearchField, { label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
+      h(ui.SearchField, { width: "100%", label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
@@ -42775,6 +44097,7 @@ export function workspaceChatTarget(value) {
     try { job = decodeURIComponent(bareStandingJob[1]); } catch { return null; }
     return valid(job) && !job.includes("/") ? { tab: "jobs", job } : null;
   }
+  if (path === "/profile" && !url.search) return { tab: "you" };
   const work = workMatchUrl(url.href);
   if (!work || !validBiz(work.businessId)) return null;
   if (/^\/standing-work(?:\/[^/]+)?$/.test(path) || path === "/agent-activity") {
@@ -43115,6 +44438,8 @@ const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profi
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const ideaIds = new Set();
+  const knownJob = (id) => jobs.has(id) || ideaIds.has(id);
   const knownTeams = new Set();
   const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
@@ -43187,14 +44512,17 @@ export function workspaceCall(scope, current, invoke) {
       return catalog;
     }
     if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
-      if (!jobs.has(args.standingWorkId)) throw stale();
+      if (!knownJob(args.standingWorkId)) throw stale();
+      if (args.joinJobId !== undefined && !jobs.has(args.joinJobId)) throw stale();
+      if (args.beforeIdeaId !== undefined && args.beforeIdeaId !== null && !ideaIds.has(args.beforeIdeaId)) throw stale();
       // What is written for one business is written for the one on screen.
       for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "assign_owner") {
       const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
       const hasAgent = args.agent !== undefined;
       const hasApprover = args.approver !== undefined;
-      if (args.businessId !== businessId || ids.length !== 1 || !jobs.has(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover) throw stale();
+      const badStart = args.start !== undefined && (args.start !== true || !hasAgent);
+      if (args.businessId !== businessId || ids.length !== 1 || !knownJob(ids[0]) || args.reviewIds !== undefined || args.person !== undefined || hasAgent === hasApprover || badStart) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
@@ -43239,7 +44567,18 @@ export function workspaceCall(scope, current, invoke) {
       };
     }
     if (name === "get_goals_and_jobs") recordGoals(data);
-    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "list_standing_work" && args.status === "idea") {
+      ideaIds.clear();
+      for (const job of ideasList(data)) ideaIds.add(job.id);
+    }
+    if (name === "create_standing_work" && data?.job?.id) {
+      if (args.status === "idea" || data.job.status === "idea") ideaIds.add(data.job.id);
+      else jobs.add(data.job.id);
+    }
+    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) {
+      if (data.job.status === "idea") ideaIds.add(args.standingWorkId);
+      else jobs.add(args.standingWorkId);
+    }
     if (name === "get_business_skills" || name === "set_business_skills") recordSkills(data);
     if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
@@ -44019,6 +45358,33 @@ export function installWorkspace(ctx, options) {
       action: pickerAction,
     });
   }
+  function PersonalYou({ s, params, compact }) {
+    const you = personOf(s);
+    const YouView = React.useMemo(() => you
+      ? youTabScreens(React, you, {
+          nameOf,
+          viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }),
+        }).YouView
+      : null, [s, you]);
+    if (!YouView) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
+    const movePersonal = () => {
+      if (!scope.valid(s)) return;
+      const next = target("you");
+      return compact ? navigate(next) : beside(null, next.route.params);
+    };
+    const trailing = compact
+      ? h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: movePersonal })
+      : (last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: movePersonal }, "Open beside chat") : null);
+    const header = h(ui.PanelHeader, { title: "My Account", glyph: "user", actions: trailing });
+    const screen = h(YouView, { params, copyText: copy, openExternal: external, compact, panel: compact, embedded: true });
+    const content = h(ui.PanelFrame, { header, trailing }, screen, compact ? h(PanelMark, { tab: "you" }) : null);
+    return options.outdated?.()
+      ? h(React.Fragment, null,
+          h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
+          content)
+      : content;
+  }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
     const params = (asked.tab === "company" || asked.tab === "admin") && asked.section === "brand"
@@ -44030,6 +45396,7 @@ export function installWorkspace(ctx, options) {
           : asked.tab === "roadmap"
             ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) }
             : asked;
+    const isPersonalProfile = params.tab === "you" && !params.business;
     const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
@@ -44055,7 +45422,7 @@ export function installWorkspace(ctx, options) {
     }
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
-    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
+    if (linked && s.account && !s.loading && !s.error && !s.missingScreens && !isPersonalProfile && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
       const choiceAllowed = choice && (params.tab === "admin"
         ? workspaceAdminVisible(s.account, choice.businessId)
@@ -44086,6 +45453,13 @@ export function installWorkspace(ctx, options) {
             h(ui.Notice, { title: "Update Black 4" }, ui.Line("This version of Black 4 is out of date. Update it in Buzz under Settings, Plugins.")),
             content)
         : content;
+    }
+    if (isPersonalProfile && s.account && !s.loading && !s.error && !s.missingScreens) {
+      const hasScreenEntries = Object.keys(s.account.screens ?? {}).length > 0;
+      if (hasScreenEntries && !screenUnionViews(s.account)?.has("you")) {
+        return h(ui.EmptyState, { title: "This view is unavailable.", frame: "none" });
+      }
+      return h(PersonalYou, { key: s.id, s, params, compact });
     }
     const bridgeStatus = options.bridgeStatus?.();
     if (!s.loading && !s.error && !s.choices.length) {
@@ -44294,13 +45668,16 @@ export function installWorkspace(ctx, options) {
       if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
+      const isProfile = ref.tab === "you" && !ref.business;
       const choice = ref.business ? s.choices.find(b => b.businessId === ref.business) : null;
-      const sole = !ref.business && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
+      const sole = !ref.business && !isProfile && Array.isArray(s.all) && s.all.length === 1 && workspaceCanSee(s.account, s.all[0].businessId, ref.tab) ? s.all[0] : null;
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : linkLabel(ref);
       const hereName = ref.business && s.current?.businessId === ref.business && workspaceCanSee(s.account, ref.business, ref.tab) ? businessName(s.current) : null;
-      const subtitle = hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      const subtitle = isProfile
+        ? (s.account ? (s.account.email || "Your Black 4 account") : "Connect to Black 4 to open")
+        : (hereName || choice?.name || sole?.name || (s.missingScreens ? "Screens unavailable" : !ref.business && s.account ? "Choose a business to open" : s.account ? "Open in the matching community" : "Connect to Black 4 to open"));
       if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,

@@ -412,6 +412,7 @@ function contextPhotosScreens(React, store) {
         h(ui.Stack, { gap: 4 },
           h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
             h(ui.SearchField, {
+              width: "100%",
               label: "Search photos",
               placeholder: "Search by caption, product, or scene…",
               value: query,

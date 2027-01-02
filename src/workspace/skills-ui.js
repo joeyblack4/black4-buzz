@@ -576,7 +576,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },
-        h(ui.SearchField, { label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
+        h(ui.SearchField, { width: "100%", label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
         h(ui.Tabs, {
           variant: "segmented",
           label: "Filter skills",

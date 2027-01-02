@@ -109,6 +109,8 @@ test("6d.3: search and open a photo in Buzz with preview, metadata, tags, cleare
 
   // Open the photo detail view.
   const nodes = await view.settle();
+  const searchGroup = nodes.find((n) => n.props?.className === "buzz-input-group");
+  assert.equal(searchGroup?.props?.style?.width, "100%");
   const rowBtn = nodes.find((n) => n.type === "button" && n.props?.["data-variant"] === "row");
   assert.ok(rowBtn, "photo row button renders");
   rowBtn.props.onClick();

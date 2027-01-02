@@ -5,14 +5,22 @@ const JOB_LOOKS = Object.freeze({
   failing: { tone: "bad", label: "Not working" }, late: { tone: "attention", label: "Running late" }, blocked: { tone: "attention", label: "Stuck" },
   running: { tone: "moving", label: "Running now", busy: true }, never_run: { tone: "off", label: "Not run yet" },
   paused: { tone: "off", label: "Paused" }, done: { tone: "good", label: "Done" },
+  not_doing: { tone: "off", label: "Not doing" }, joined: { tone: "off", label: "Joined" }, idea: { tone: "off", label: "Idea" },
 });
 
 /** One job's state: { tone, label, busy }. A state Black 4 doesn't know is never drawn as good. */
 export function jobLook(job) {
+  if (job?.status === "idea") return JOB_LOOKS.idea;
   const is = (state) => job?.status === state || job?.health === state;
   const agentNeed = workAgentNeed(job);
   if (agentNeed) return { tone: "attention", label: agentNeed };
-  for (const state of ["blocked", "done", "paused"]) if (is(state)) return JOB_LOOKS[state];
+  if (is("blocked")) return JOB_LOOKS.blocked;
+  if (is("done")) {
+    if (job?.ending === "not_doing") return JOB_LOOKS.not_doing;
+    if (job?.ending === "joined") return JOB_LOOKS.joined;
+    return JOB_LOOKS.done;
+  }
+  if (is("paused")) return JOB_LOOKS.paused;
   if (job?.health === "failing") return JOB_LOOKS.failing;
   if (workMissingSkills(job).length) return { tone: "attention", label: "A skill is off" };
   if (job?.health === "late") return JOB_LOOKS.late;
@@ -25,7 +33,8 @@ export function jobsStanding(jobs) {
   const count = { attention: 0, moving: 0, good: 0, waiting: 0, rest: 0 };
   for (const job of jobs) {
     const look = jobLook(job);
-    count[workNeedsAttention(job) ? "attention" : look === JOB_LOOKS.paused || look === JOB_LOOKS.done ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
+    const atRest = look === JOB_LOOKS.paused || look === JOB_LOOKS.done || look === JOB_LOOKS.not_doing || look === JOB_LOOKS.joined || look === JOB_LOOKS.idea;
+    count[workNeedsAttention(job) ? "attention" : atRest ? "rest" : look.tone === "off" ? "waiting" : look.tone] += 1;
   }
   return [{ tone: "attention", label: count.attention === 1 ? "needs attention" : "need attention", count: count.attention }, { tone: "moving", label: "active", count: count.moving },
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];

@@ -330,14 +330,31 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return { job: started, agentResult };
   }
 
-  /** Close an idea as "Not doing" without starting it. */
-  async function dismissIdea(businessId, ideaId) {
+  /** Close an idea as "Not doing" without starting it.
+   * Requires the version shown at confirmation and verifies the job is still an
+   * unchanged idea before writing, so a newly started/paused/blocked/edited job
+   * can never be silently marked done. */
+  async function dismissIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before closing it.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before closing it.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "done",
     });
     await Promise.all([
@@ -347,14 +364,29 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
-  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea"). */
-  async function restoreIdea(businessId, ideaId) {
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea").
+   * Requires the version shown and verifies status is still "done" with ending "not_doing". */
+  async function restoreIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this job before returning it to Ideas.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (job.status !== "done" || job.ending !== "not_doing") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("This job is no longer closed as Not doing. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadGoals(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This job changed while you had it open. Review the latest version before returning it to Ideas.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "idea",
     });
     await Promise.all([
@@ -365,15 +397,30 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
-  /** Close an idea and link it into an existing job (`joinJobId`). */
-  async function joinIdea(businessId, ideaId, joinJobId) {
+  /** Close an idea and link it into an existing job (`joinJobId`).
+   * Requires the version shown and verifies the job is still an unchanged idea before writing. */
+  async function joinIdea(businessId, ideaId, joinJobId, expectedVersion) {
     if (!joinJobId) throw new Error("Choose a job to join this idea into.");
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before joining it to another job.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before joining it.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "done",
       joinJobId,
     });

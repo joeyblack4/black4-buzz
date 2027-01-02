@@ -8958,3 +8958,22 @@ elif cmd == "cat":
         self.assertFalse((state_dir / "door-jti.json").exists())
         self.assertTrue((old_root / "run" / "door-jti.json").is_file())
         self.assertEqual(os.stat(old_root / "machine.json").st_mode & 0o777, 0o600)
+
+
+class IsolateProbeCoversEveryHarness(unittest.TestCase):
+    """The isolate probe must know every harness isolate can be asked about, and
+    must run the same program the agent itself will, with no extra flags. Before
+    this test, a Goose agent fell through the table into an undefined name and
+    `isolate` raised NameError instead of reporting its room."""
+
+    def test_every_harness_has_a_probe_command_for_the_same_program(self):
+        a = load()
+        self.assertEqual(set(a.ISOLATE_PROBE_HARNESS_CMD), set(a.HARNESS))
+        for harness, probe in a.ISOLATE_PROBE_HARNESS_CMD.items():
+            probe_bin, probe_args = probe
+            self.assertEqual(probe_bin, a.HARNESS[harness][0], harness)
+            self.assertIsInstance(probe_args, tuple, harness)
+            # The probe may drop flags (approve-everything, telemetry), never add
+            # one, so it can ask for nothing the agent itself would not.
+            launch_args = [x for x in a.HARNESS[harness][1].split(",") if x]
+            self.assertEqual([x for x in probe_args if x not in launch_args], [], harness)

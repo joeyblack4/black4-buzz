@@ -74,7 +74,10 @@ once. Within an account: the subscription sign-ins in
 secrets/claude (the Claude token), homes/codex/auth.json and
 homes/grok/auth.json (each CLI's own file, in a private home passed as
 CODEX_HOME / GROK_HOME) and homes/qwen/subscription_credentials.json (Qwen
-Code's own membership file, in QWEN_HOME); and each harness's API key in
+Code's own membership file, in QWEN_HOME). An isolated Grok subscription room
+keeps only access.json (the access token and the time it ends) plus a command
+that prints that token. It never holds a copy of the account auth.json, so the
+renewal token stays in the account home. Each harness's API key is in
 secrets/<harness>-key (secrets/<harness>-key.json says which plan and base URL
 it is for, never the key); Codex also keeps its own copy of its key in
 homes/codex-key/auth.json, written by `codex login --with-api-key`, and the
@@ -545,12 +548,12 @@ AGENT_STATE_NAMES = frozenset({
     "alerts.json", "alerts.lock",
     "profile.json",
     "fi-grant.json", "fi-gate.json", "fi-gate.log", "fi-renew.json", "fi-grant-rejected.json",
-    "codex-auth.sha256",
+    "codex-auth.sha256", "grok-access.sha256",
     "agent.log", "agent.log.1", "agent.raw.log", "agent.raw.log.1",
 })
 ROOM_ROOT_NAMES = frozenset({"instructions.md", "heartbeat.md"})
 ISOLATED_MARKER = ".b4-isolated"
-ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES = frozenset({"grok", "qwen"})
+ISOLATION_REFUSED_SUBSCRIPTION_HARNESSES = frozenset({"qwen"})
 
 
 def _isolation_harness_blocker(harness, pays):
@@ -2643,6 +2646,8 @@ def checked_pays(harness, pays):
 def forget_device(harness):
     (HOMES / harness / CRED_FILE).unlink(missing_ok=True)
     (CRED_RUN / f"{harness}-check.json").unlink(missing_ok=True)
+    if harness == "grok":
+        _forget_grok_room_tokens()
 
 
 def machine_status():
@@ -3283,6 +3288,8 @@ def build_harness_env(d, s, picked):
     iso_slot = None
     if agent_is_isolated(d) and harness in ("claude", "codex", "grok", "qwen", "antigravity"):
         iso_slot = prepare_isolated_slot_home(d, harness, pays)
+        if harness == "grok" and pays == "subscription":
+            _grok_room_login(d)
         _apply_isolated_slot_env(env, harness, iso_slot)
     model_env, args = launch(harness, picked, pays, compact_at, home_override=iso_slot)
     work_dir = agent_work_dir(d)
@@ -5442,6 +5449,8 @@ def _start(d):
     iso_slot = None
     if agent_is_isolated(d) and harness in ("claude", "codex", "grok", "qwen", "antigravity"):
         iso_slot = prepare_isolated_slot_home(d, harness, pays)
+        if harness == "grok" and pays == "subscription":
+            _grok_room_login(d)
         _apply_isolated_slot_env(env, harness, iso_slot)
     model_env, args = launch(harness, picked, pays, compact_at, home_override=iso_slot)
     replay = replay_floor(d)  # before stop: whether the last run is up, and its log as it ended
@@ -9465,8 +9474,11 @@ ISOLATE_SLOT_NAMES = frozenset({
     "antigravity", "antigravity-key",
 })
 CODEX_REFRESH_MARGIN = 900      # refresh master Codex access token 15 min before exp
-CODEX_SYNC_INTERVAL = 300       # supervisor checks isolated Codex seats every 5 min
+CODEX_SYNC_INTERVAL = 300       # supervisor checks isolated Codex and Grok seats every 5 min
 CODEX_SYNC_LAST = 0.0
+GROK_ACCESS_FILE = "access.json"
+GROK_RENEW_WITHIN = 7200        # renew a Grok subscription when under 2 hours remain
+GROK_HELPER_NAME = "grok-room-token"
 OLD_PATH_SCAN_MAX_BYTES = 2 * 1024 * 1024
 OLD_PATH_SCAN_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
 
@@ -9734,11 +9746,270 @@ def _codex_auth_matches_state(d, want_hash, ast):
     )
 
 
+def grok_room_helper():
+    """The helper installed beside agentctl. The room's Grok config runs it."""
+    return SELF.parent / GROK_HELPER_NAME
+
+
+def _parse_expiry_epoch(value):
+    """UTC epoch from an ISO timestamp or a numeric epoch. Naive times are UTC."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _grok_auth_access(raw):
+    """Return (access token, expiry epoch) from a Grok account auth.json.
+
+    The account file is an object whose values include one with a non-empty
+    string `key` and a parseable `expires_at`. The latest expiry wins. The
+    renewal token is never returned."""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        fail("cannot parse grok credential JSON")
+    if not isinstance(data, dict):
+        fail("grok credential JSON must be an object")
+    best_exp = None
+    best_token = None
+
+    def consider(obj):
+        nonlocal best_exp, best_token
+        if isinstance(obj, dict):
+            key = obj.get("key")
+            exp = _parse_expiry_epoch(obj.get("expires_at"))
+            if isinstance(key, str) and key.strip() and exp is not None:
+                if best_exp is None or exp > best_exp:
+                    best_exp = exp
+                    best_token = key
+            for value in obj.values():
+                consider(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                consider(item)
+
+    consider(data)
+    if best_token is None:
+        fail("grok subscription sign-in has no access token")
+    return best_token, best_exp
+
+
+def _grok_access_document(token, epoch):
+    """Room access.json: the access token and its end time, nothing else."""
+    stamp = datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (json.dumps({"access_token": token, "expires_at": stamp}, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _grok_subscription_config(master):
+    """Room config.toml. Keeps ordinary settings, drops anything that points
+    at the account file, and sets the command that prints this room's token."""
+    text = ""
+    cfg = (master / "config.toml") if master else None
+    if cfg and cfg.is_file() and not cfg.is_symlink():
+        try:
+            text = cfg.read_text()
+        except OSError:
+            text = ""
+    home_s = str(master) if master else ""
+    kept = []
+    for line in text.splitlines():
+        if home_s and home_s in line:
+            continue
+        if "auth.json" in line or "refresh_token" in line:
+            continue
+        kept.append(line)
+    text = toml_with("\n".join(kept), "auth", "auth_provider_command", json.dumps(str(grok_room_helper())))
+    section, key, value = DEVICE["grok"]["setting"]
+    return toml_with(text, section, key, value).encode("utf-8")
+
+
+def _record_grok_access_state(d, want_hash):
+    """Remember the room access.json hash and stat so a later pass can skip a
+    rewrite without reading the agent's 0600 file."""
+    try:
+        st = os.lstat(agent_home_dir(d) / "grok" / GROK_ACCESS_FILE)
+        meta = {"sha256": want_hash, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+    except OSError:
+        meta = {"sha256": want_hash}
+    write_private(stf(d, "grok-access.sha256"), json.dumps(meta) + "\n")
+
+
+def _grok_access_matches_state(d, want_hash):
+    path = agent_home_dir(d) / "grok" / GROK_ACCESS_FILE
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    raw = read_json(stf(d, "grok-access.sha256"), None)
+    if not isinstance(raw, dict):
+        return False
+    return (
+        raw.get("sha256") == want_hash
+        and raw.get("size") == st.st_size
+        and raw.get("mtime_ns") == st.st_mtime_ns
+        and raw.get("ino") == st.st_ino
+    )
+
+
+def _grok_room_login(d):
+    """Run `grok login` once as the agent so the room has its own auth.json.
+
+    Stdin is closed. Skips when that file is already a regular file. Refuses
+    a symlink so the login cannot write through it onto the account sign-in.
+    """
+    slot_dir = agent_home_dir(d) / "grok"
+    auth_path = slot_dir / CRED_FILE
+    try:
+        info = os.lstat(auth_path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            fail("grok room auth.json is a symlink")
+        if stat.S_ISREG(info.st_mode):
+            return
+    if not agent_is_isolated(d):
+        fail("grok subscription room login runs only inside an isolated room")
+    cli = device_cli("grok")
+    if not cli:
+        fail("grok is not installed")
+    home_dir = agent_home_dir(d)
+    user = agent_os_user(d.name)
+    env = {
+        "HOME": str(home_dir),
+        "PATH": agent_path(),
+        "LANG": "C.UTF-8",
+        "GROK_HOME": str(slot_dir),
+        "USER": user,
+        "LOGNAME": user,
+    }
+    cmd = helper_spawn_cmd(d.name, cli, ("login",), cwd_rel="work")
+    try:
+        done = subprocess.run(cmd, input=encode_helper_env(env), capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        fail("grok login in the room failed")
+    if done.returncode != 0:
+        fail("grok login in the room failed")
+
+
+def _grok_ask_renewal(early_secs):
+    """Ask Grok to renew its own account file. `early_secs` is how far ahead of
+    the end time that CLI should treat the token as due. This process never
+    reads or copies the renewal token. Returns whether the command exited 0."""
+    cli = device_cli("grok")
+    if not cli:
+        fail("grok is not installed")
+    env = base_env()
+    env["GROK_HOME"] = str(HOMES / "grok")
+    env["NO_BROWSER"] = "1"
+    env["BROWSER"] = "/usr/bin/true"
+    env["GROK_AUTH_EARLY_INVALIDATION_SECS"] = str(int(early_secs))
+    done = subprocess.run([cli, "models"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    return done.returncode == 0
+
+
+def _sync_grok_subscription_rooms(acct, dirs, synced, force, now):
+    """Fan the current access token out to this account's Grok rooms.
+
+    When under two hours remain, Grok renews its own account file first. The
+    rooms are updated only when that end time moves. An unchanged room file
+    is left alone, including its owner."""
+    master_auth = HOMES / "grok" / CRED_FILE
+    if not master_auth.is_file() or master_auth.is_symlink():
+        return
+    token, exp = _grok_auth_access(master_auth.read_bytes())
+    renewed = False
+    if exp - now < GROK_RENEW_WITHIN:
+        with file_lock(private_dir(CRED_RUN) / "grok-refresh.lock"):
+            token, exp = _grok_auth_access(master_auth.read_bytes())
+            left = exp - now
+            if left < GROK_RENEW_WITHIN:
+                before = exp
+                _grok_ask_renewal(max(0, int(left)) + 60)
+                token, exp = _grok_auth_access(master_auth.read_bytes())
+                if exp <= before:
+                    log_line("supervisor", "grok renewal did not move the end time")
+                    return
+                renewed = True
+    payload = _grok_access_document(token, exp)
+    want_hash = hashlib.sha256(payload).hexdigest()
+    updated = []
+    for d in dirs:
+        try:
+            if _grok_access_matches_state(d, want_hash) and not force and not renewed:
+                continue
+            _safe_write_bytes_nofollow(agent_home_dir(d), ["grok"], GROK_ACCESS_FILE, payload, mode=0o600)
+            helper_exec("chown", d.name, "grok")
+            _record_grok_access_state(d, want_hash)
+            updated.append(d.name)
+        except Exception as exc:
+            log_line("supervisor", f"grok seat sync failed for {d.name[:8]}: {type(exc).__name__}")
+    if updated:
+        synced.setdefault(acct, []).extend(updated)
+
+
+def _safe_unlink_nofollow(base_dir, rel_parts, filename):
+    """Remove a file or symlink. A symlink is unlinked, never followed."""
+    if not filename or filename in (".", "..") or "/" in filename or "\\" in filename or "\x00" in filename:
+        return
+    try:
+        dir_fd = _safe_open_dir_nofollow(base_dir, rel_parts, create=False)
+    except Fail:
+        return
+    try:
+        try:
+            os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        os.unlink(filename, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _forget_grok_room_tokens():
+    """Remove access.json and the login file from each isolated Grok subscription room."""
+    for d in agent_dirs():
+        if not agent_is_isolated(d):
+            continue
+        try:
+            s = read_settings(d)
+        except Exception:
+            continue
+        if (s.get("harness") or "") != "grok" or pays_of(s) != "subscription":
+            continue
+        home = agent_home_dir(d)
+        for name in (GROK_ACCESS_FILE, CRED_FILE):
+            try:
+                _safe_unlink_nofollow(home, ["grok"], name)
+            except Fail:
+                log_line("supervisor", f"could not clear grok room file for {d.name[:8]}")
+
+
 def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
     """Seed an isolated agent's Phase A harness home (`d/home/<slot>`)
-    link-safely (`O_NOFOLLOW`), copying only this agent's seat config/note and
-    credential file (with single-use refresh tokens stripped for Codex, Grok,
-    and Qwen so only the control user ever refreshes)."""
+    link-safely (`O_NOFOLLOW`). Codex and Qwen subscription copies drop the
+    renewal token. A Grok subscription room gets access.json and a command
+    that prints that token, never a copy of the account auth.json. A Grok
+    API-key room still gets its own auth.json."""
     slot = slot_of(harness, pays)
     home_dir = agent_home_dir(d)
     master = slot_home(slot)
@@ -9765,12 +10036,19 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
             if slot == "codex":
                 _record_codex_auth_state(d, hashlib.sha256(payload).hexdigest())
     elif harness == "grok":
-        if master and (master / "config.toml").is_file():
-            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
-        if master and (master / CRED_FILE).is_file():
-            raw = (master / CRED_FILE).read_bytes()
-            payload = _strip_refresh_tokens("grok", raw) if slot == "grok" else raw
-            _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, payload, mode=0o600)
+        if slot == "grok":
+            if not master or not (master / CRED_FILE).is_file() or (master / CRED_FILE).is_symlink():
+                fail("grok subscription is not signed in")
+            token, exp = _grok_auth_access((master / CRED_FILE).read_bytes())
+            payload = _grok_access_document(token, exp)
+            _safe_write_bytes_nofollow(home_dir, [slot], GROK_ACCESS_FILE, payload, mode=0o600)
+            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", _grok_subscription_config(master), mode=0o600)
+            _record_grok_access_state(d, hashlib.sha256(payload).hexdigest())
+        else:
+            if master and (master / "config.toml").is_file():
+                _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", (master / "config.toml").read_bytes(), mode=0o600)
+            if master and (master / CRED_FILE).is_file():
+                _safe_write_bytes_nofollow(home_dir, [slot], CRED_FILE, (master / CRED_FILE).read_bytes(), mode=0o600)
     elif harness == "qwen":
         if master and (master / "settings.json").is_file():
             _safe_write_bytes_nofollow(home_dir, [slot], "settings.json", (master / "settings.json").read_bytes(), mode=0o600)
@@ -9799,25 +10077,31 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
 
 
 def sync_isolated_codex_seats(now=None, force=False):
-    """For every account with isolated Codex subscription agents: refresh the
-    master token once as control user when due (or forced), then fan out fresh
-    stripped `auth.json` copies (no `refresh_token`) to every agent sharing
-    that seat. Returns `{account: [pubkeys synced]}`."""
+    """Refresh and fan out isolated Codex seats, and Grok subscription rooms
+    on the same pass. Codex copies are stripped of `refresh_token`. Grok rooms
+    receive access.json only, and only after Grok itself has moved the end
+    time when that time is under two hours away. Returns `{account: [pubkeys]}`."""
     global CODEX_SYNC_LAST
     now = time.time() if now is None else now
     if not force and now - CODEX_SYNC_LAST < CODEX_SYNC_INTERVAL:
         return {}
     CODEX_SYNC_LAST = now
     by_account = {}
+    grok_by_account = {}
     for d in agent_dirs():
         if not agent_is_isolated(d):
             continue
         s = read_settings(d)
-        if (s.get("harness") or "claude") != "codex" or pays_of(s) != "subscription":
+        if pays_of(s) != "subscription":
             continue
+        harness = s.get("harness") or "claude"
         acct = effective_account(s)
-        if acct:
+        if not acct:
+            continue
+        if harness == "codex":
             by_account.setdefault(acct, []).append(d)
+        elif harness == "grok":
+            grok_by_account.setdefault(acct, []).append(d)
     synced = {}
     prev_account = ACCOUNT
     try:
@@ -9860,6 +10144,12 @@ def sync_isolated_codex_seats(now=None, force=False):
                     log_line("supervisor", f"codex seat sync failed for {d.name[:8]}: {str(exc)[:200]}")
             if updated:
                 synced[acct] = updated
+        for acct, dirs in grok_by_account.items():
+            try:
+                use_account(acct)
+                _sync_grok_subscription_rooms(acct, dirs, synced, force, now)
+            except Exception as exc:
+                log_line("supervisor", f"grok master sync failed for {acct}: {type(exc).__name__}")
     finally:
         use_account(prev_account)
     return synced
@@ -10230,6 +10520,8 @@ def _merge_memory_back(d, s, record):
         if old_slug and new_slug:
             _merge_tree(src_slot / "projects" / new_slug, dst_master / "projects" / old_slug)
     elif harness == "grok":
+        # Memory and sessions only. access.json, auth.json and config.toml stay
+        # in the room and are never written over the account sign-in.
         _merge_tree(src_slot / "memory-v2" / "global", dst_master / "memory-v2" / "global", shared_prefix="memory-v2/global")
         ws_src = src_slot / "memory-v2" / "workspaces"
         old_gws = _grok_workspace_name(d / "work")
@@ -10346,6 +10638,13 @@ def _isolate_blockers(d, s, resuming=False):
                 _strip_refresh_tokens("codex", master_auth.read_bytes())
             except Fail as exc:
                 blockers.append(f"codex master auth.json invalid: {exc}")
+    if harness == "grok" and pays == "subscription":
+        master_auth = HOMES / "grok" / CRED_FILE
+        if master_auth.is_file() and not master_auth.is_symlink():
+            try:
+                _grok_auth_access(master_auth.read_bytes())
+            except Fail as exc:
+                blockers.append(f"grok master auth.json invalid: {exc}")
     return blockers
 
 
@@ -10737,6 +11036,10 @@ def isolate_agent(pubkey):
         blockers = _isolate_blockers(d, s, resuming=resuming)
         if blockers:
             fail(f"cannot isolate {pubkey[:12]}: " + "; ".join(blockers))
+        if (s.get("harness") or "claude") == "grok" and pays_of(s) == "subscription":
+            master_auth = HOMES / "grok" / CRED_FILE
+            if not (master_auth.is_file() and not master_auth.is_symlink()):
+                fail("grok subscription is not signed in")
 
         # Identify everything in d: state files, room-root prompts, work/, and custom sibling entries
         # (never moving prior home.unisolated / state.unisolated archives into the new room).
@@ -10875,6 +11178,9 @@ def isolate_agent(pubkey):
         for rel in chown_targets:
             if (d / "home" / rel).exists() or (d / "home" / rel).is_symlink():
                 helper_exec("chown", pubkey, rel)
+
+        if harness == "grok" and pays == "subscription":
+            _grok_room_login(d)
 
         # Re-write room-root prompt files as 0640 control:<agent-group>.
         for rname in ROOM_ROOT_NAMES:

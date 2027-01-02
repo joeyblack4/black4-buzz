@@ -238,7 +238,19 @@ FAKE_GROK = f"""#!{PY}
 args = sys.argv[1:]
 if args[:2] == ["login", "--device-auth"]:
     device_login("GROK_HOME", "\\r\\nTo sign in, open this URL in your browser:\\r\\n\\r\\n  https://accounts.x.ai/oauth2/device?user_code=QRST-UVWX\\r\\n\\r\\nConfirm this code in your browser:\\r\\n\\r\\n  QRST-UVWX\\r\\n\\r\\nWaiting for authorization...\\r\\n")
+if args == ["login"]:
+    home = os.environ.get("GROK_HOME") or ""
+    access = os.path.join(home, "access.json")
+    if os.path.isfile(access) and not os.path.islink(access):
+        with open(os.path.join(home, "auth.json"), "w") as f:
+            f.write('{{"provider":"command"}}\\n')
+        sys.exit(0)
+    sys.exit(1)
 if args[:1] == ["models"]:  # what 1.0.70 prints; it calls no model
+    early = os.environ.get("GROK_AUTH_EARLY_INVALIDATION_SECS")
+    if early:
+        with open(os.path.join(os.environ.get("HOME") or ".", "grok-renew.txt"), "a") as f:
+            f.write(early + "\\n")
     cred = stored("GROK_HOME")
     if not ({FAKE_CRED!r} in cred and "revoked" not in cred): print("You are not authenticated.\\n")
     print("Default model: grok-4.6\\n\\nAvailable models:\\n  * grok-4.6 (default)\\n  - grok-4.5"); sys.exit(0)
@@ -7885,7 +7897,9 @@ else:
         (d_own / "home").rmdir()
 
         # 2. isolate --check works with osIsolation OFF, changes nothing, and flags
-        #    grok/qwen subscription, work/ symlink, custom folders, and old-path refs.
+        #    qwen subscription, work/ symlink, custom folders, and old-path refs.
+        #    A Grok subscription with no sign-in file is ready: the missing
+        #    sign-in is not a check blocker.
         self.a.RUNNER_FILE.write_text("{}")
         d_grok_sub = self.make_agent("grok", pays="subscription")
         d_qwen_sub = self.make_agent("qwen", pays="subscription")
@@ -7904,8 +7918,8 @@ else:
         self.assertTrue(chk["ok"])
         self.assertFalse(chk["osIsolationEnabled"])
         by_pk = {r["pubkey"]: r for r in chk["agents"]}
-        self.assertFalse(by_pk[d_grok_sub.name]["ready"])
-        self.assertTrue(any("grok subscription" in b for b in by_pk[d_grok_sub.name]["blockers"]))
+        self.assertTrue(by_pk[d_grok_sub.name]["ready"], by_pk[d_grok_sub.name])
+        self.assertFalse(any("grok subscription" in b for b in by_pk[d_grok_sub.name]["blockers"]))
         self.assertFalse(by_pk[d_qwen_sub.name]["ready"])
         self.assertTrue(any("qwen subscription" in b for b in by_pk[d_qwen_sub.name]["blockers"]))
         self.assertTrue(by_pk[d_link_work.name]["workIsSymlink"])
@@ -7914,9 +7928,10 @@ else:
         self.assertEqual(by_pk[d_own.name]["customEntries"], ["scripts"])
         self.assertIn("work/cfg.txt", by_pk[d_own.name]["oldPathRefs"])
 
-        # Grok/Qwen subscription and symlink work/ are refused by isolate_agent.
+        # Qwen subscription and symlink work/ are refused by isolate_agent.
+        # d_grok_sub stays unisolated here so this check does not seed a room.
         self._enable_isolation()
-        for bad_d in (d_grok_sub, d_qwen_sub, d_link_work):
+        for bad_d in (d_qwen_sub, d_link_work):
             with self.assertRaises(self.a.Fail):
                 self.a.isolate_agent(bad_d.name)
 
@@ -7979,7 +7994,7 @@ else:
         self._enable_isolation()
         d_ok_all = self.make_agent("claude")
         all_res = self.a.isolate_all()
-        self.assertFalse(all_res["ok"], "expected failed list for grok/qwen/symlink agents")
+        self.assertFalse(all_res["ok"], "expected failed list for unsigned grok, qwen, and symlink agents")
         self.assertTrue(len(all_res["failed"]) >= 3)
         self.assertTrue(self.a.agent_is_isolated(d_ok_all), "healthy agent must still be isolated despite earlier failures")
 
@@ -8076,24 +8091,27 @@ else:
         self.assertTrue(any("memory-v2/workspaces" in w for w in (chk_gk.get("warnings") or [])), chk_gk)
 
         # 12. Round-2 PR 2 invariants:
-        #     - provision refuses grok/qwen subscription under osIsolation (q04)
-        #     - settings.set refuses switching isolated grok/qwen from key -> subscription (q05)
+        #     - provision refuses qwen subscription under osIsolation, and allows grok
+        #     - settings.set of an isolated grok agent from key to subscription succeeds (q05)
         #     - _start / start_unless_running refuses while isolate journal is in_progress (q03)
         #     - unisolate resumes cleanly after mid-flight interrupt without claiming alreadyUnisolated (q02)
         #     - second isolate does NOT move home.unisolated into the new home/ (q07)
         #     - isolate --check reports .venv / venv / dist / build (q08)
         #     - CLI `isolate --all` exits 1 when any agent fails (item 10)
         self._enable_isolation()
-        for h_refuse in ("grok", "qwen"):
-            with self.assertRaises(self.a.Fail):
-                self.a.handle({"op": "provision", "name": "BadSub", "community": "https://acme.example",
-                               "config": {"harness": h_refuse, "pays": "subscription"}})
+        with self.assertRaises(self.a.Fail):
+            self.a.handle({"op": "provision", "name": "BadSub", "community": "https://acme.example",
+                           "config": {"harness": "qwen", "pays": "subscription"}})
+        r_grok_sub = self.a.handle({"op": "provision", "name": "GrokSubOk", "community": "https://acme.example",
+                                    "config": {"harness": "grok", "pays": "subscription"}})
+        self.assertTrue(r_grok_sub["ok"], r_grok_sub)
         r_gk_iso = self.a.handle({"op": "provision", "name": "GrokKeyIso", "community": "https://acme.example",
                                   "config": {"harness": "grok", "pays": "key"}})
         d_gk_iso = self.a.AGENTS / r_gk_iso["pubkey"]
-        with self.assertRaises(self.a.Fail):
-            self.a.handle({"op": "settings.set", "pubkey": d_gk_iso.name, "pays": "subscription"})
-        self.assertEqual(self.a.read_settings(d_gk_iso).get("pays"), "key")
+        switched = self.a.handle({"op": "settings.set", "pubkey": d_gk_iso.name, "pays": "subscription"})
+        self.assertTrue(switched["ok"], switched)
+        self.assertEqual(switched["pays"], "subscription")
+        self.assertEqual(self.a.read_settings(d_gk_iso).get("pays"), "subscription")
 
         # q03: refuse start while isolate journal says in_progress.
         self.a.RUNNER_FILE.write_text("{}")
@@ -8180,6 +8198,184 @@ else:
         cli_all = subprocess.run([PY, str(AGENTCTL), "isolate", "--all"], env=cli_env, capture_output=True, text=True)
         self.assertEqual(cli_all.returncode, 1, f"expected exit 1 on failed isolate --all: {cli_all.stdout} {cli_all.stderr}")
         self.assertFalse(json.loads(cli_all.stdout.strip().splitlines()[-1])["ok"])
+
+
+    def test_grok_subscription_room_keeps_access_token_only(self):
+        """A Grok subscription room gets access.json and a provider command.
+
+        Copying the account auth.json into the room fails this test. Renewal
+        fans the new end time out only after that end time moves. Logout
+        clears the room token. Unisolate does not write the room over the
+        account sign-in.
+        """
+        self.sign_in()
+        calls = self._install_fake_helper_sudo()
+        self._enable_isolation()
+        write_exe(self.a.BIN / "grok", f"""#!{PY}
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["agent", "stdio"]:
+    raw = sys.stdin.read()
+    if '"id": 1' in raw or '"id":1' in raw:
+        print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush=True)
+        sys.exit(0)
+    sys.exit(1)
+if args == ["login"]:
+    home = os.environ.get("GROK_HOME") or ""
+    access = os.path.join(home, "access.json")
+    if os.path.isfile(access) and not os.path.islink(access):
+        with open(os.path.join(home, "auth.json"), "w") as fh:
+            fh.write('{{"provider":"command"}}\\n')
+        sys.exit(0)
+    sys.exit(1)
+if args == ["models"]:
+    early = os.environ.get("GROK_AUTH_EARLY_INVALIDATION_SECS") or ""
+    with open(os.path.join(os.environ["HOME"], "grok-renew.txt"), "a") as fh:
+        fh.write(early + "\\n")
+    sys.exit(0)
+sys.exit(0)
+""")
+        access_token = "room-access-token"
+        refresh_token = "room-refresh-must-not-copy"
+        master = self.a.cli_home("grok")
+        (master / "config.toml").write_text(
+            '[cli]\nauto_update = false\nkeep = "keep-me"\n\n[auth]\nauth_provider_command = "/tmp/account/auth.json"\n'
+        )
+        def stamp(seconds):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+        def write_account(when):
+            (master / "auth.json").write_text(json.dumps({
+                "session": {"key": access_token, "expires_at": stamp(when), "refresh_token": refresh_token},
+            }))
+
+        far = time.time() + 3 * 3600
+        write_account(far)
+        account_bytes = (master / "auth.json").read_bytes()
+
+        r1 = self.a.handle({"op": "provision", "name": "GrokRoomA", "community": "https://acme.example",
+                            "config": {"harness": "grok", "pays": "subscription"}})
+        r2 = self.a.handle({"op": "provision", "name": "GrokRoomB", "community": "https://acme.example",
+                            "config": {"harness": "grok", "pays": "subscription"}})
+        d1, d2 = self.a.AGENTS / r1["pubkey"], self.a.AGENTS / r2["pubkey"]
+        slot1 = self.a.prepare_isolated_slot_home(d1, "grok", "subscription", chown_now=False)
+        slot2 = self.a.prepare_isolated_slot_home(d2, "grok", "subscription", chown_now=False)
+        for slot in (slot1, slot2):
+            self.assertFalse((slot / "auth.json").exists(), "subscription prepare must not copy auth.json")
+            body = json.loads((slot / "access.json").read_text())
+            self.assertEqual(body["access_token"], access_token)
+            self.assertNotIn(refresh_token, (slot / "access.json").read_text())
+            self.assertEqual(set(body), {"access_token", "expires_at"})
+            cfg = (slot / "config.toml").read_text()
+            self.assertIn(str(self.a.grok_room_helper()), cfg)
+            self.assertNotIn("auth.json", cfg)
+            self.assertNotIn(refresh_token, cfg)
+            self.assertIn("keep-me", cfg)
+            self.assertEqual(stat.S_IMODE((slot / "access.json").stat().st_mode), 0o600)
+
+        self.a.CODEX_SYNC_LAST = 0.0
+        renew_log = self.home / "grok-renew.txt"
+        self.a.sync_isolated_codex_seats(force=False)
+        self.assertFalse(renew_log.exists(), "more than two hours left must not renew")
+
+        os.chmod(slot2 / "access.json", 0o000)
+        try:
+            before = len(calls.read_text().splitlines())
+            self.a.CODEX_SYNC_LAST = 0.0
+            synced = self.a.sync_isolated_codex_seats(force=False)
+            self.assertNotIn(d2.name, synced.get(OWNER, []))
+            fresh = [json.loads(line) for line in calls.read_text().splitlines()[before:] if line.strip()]
+            self.assertFalse(any(row["verb"] == "chown" and row["args"][:1] == [d2.name] for row in fresh), fresh)
+        finally:
+            os.chmod(slot2 / "access.json", 0o600)
+
+        write_account(time.time() + 1800)
+        kept = json.loads((slot1 / "access.json").read_text())["expires_at"]
+        self.a.CODEX_SYNC_LAST = 0.0
+        self.a.sync_isolated_codex_seats(force=False)
+        self.assertTrue(renew_log.is_file())
+        early = int(renew_log.read_text().strip().splitlines()[-1])
+        self.assertGreater(early, 1200)
+        self.assertLess(early, 2000)
+        self.assertEqual(json.loads((slot1 / "access.json").read_text())["expires_at"], kept)
+        self.assertEqual(json.loads((slot2 / "access.json").read_text())["expires_at"], kept)
+
+        moved_to = time.time() + 6 * 3600
+
+        def move_expiry(_early):
+            write_account(moved_to)
+            return True
+
+        original_renew = self.a._grok_ask_renewal
+        self.a._grok_ask_renewal = move_expiry
+        self.addCleanup(setattr, self.a, "_grok_ask_renewal", original_renew)
+        self.a.CODEX_SYNC_LAST = 0.0
+        synced = self.a.sync_isolated_codex_seats(force=False)
+        self.assertEqual(set(synced[OWNER]), {d1.name, d2.name})
+        want = stamp(int(moved_to))
+        for slot in (slot1, slot2):
+            body = json.loads((slot / "access.json").read_text())
+            self.assertEqual(body["access_token"], access_token)
+            self.assertEqual(body["expires_at"], want)
+            self.assertNotIn(refresh_token, (slot / "access.json").read_text())
+            self.assertFalse((slot / "auth.json").exists())
+
+        self.a._grok_room_login(d1)
+        self.assertEqual((slot1 / "auth.json").read_text(), '{"provider":"command"}\n')
+        self.assertNotIn(refresh_token, (slot1 / "auth.json").read_text())
+        (slot1 / "auth.json").write_text('{"provider":"already"}\n')
+        self.a._grok_room_login(d1)
+        self.assertEqual((slot1 / "auth.json").read_text(), '{"provider":"already"}\n')
+
+        victim = self.home / "grok-symlink-victim"
+        victim.write_text("UNTOUCHED")
+        (slot1 / "access.json").unlink()
+        (slot1 / "access.json").symlink_to(victim)
+        with self.assertRaises(self.a.Fail):
+            self.a.prepare_isolated_slot_home(d1, "grok", "subscription", chown_now=False)
+        self.assertEqual(victim.read_text(), "UNTOUCHED")
+        (slot1 / "access.json").unlink()
+        self.a.prepare_isolated_slot_home(d1, "grok", "subscription", chown_now=False)
+        self.assertTrue((slot1 / "access.json").is_file())
+        self.assertFalse((slot1 / "access.json").is_symlink())
+
+        (slot1 / "memory-v2" / "global").mkdir(parents=True)
+        (slot1 / "memory-v2" / "global" / "note.md").write_text("keep-memory")
+        self.a.forget_device("grok")
+        self.assertFalse((slot1 / "access.json").exists())
+        self.assertFalse((slot1 / "auth.json").exists())
+        self.assertFalse((master / "auth.json").exists())
+        self.assertEqual((slot1 / "memory-v2" / "global" / "note.md").read_text(), "keep-memory")
+
+        (master / "auth.json").write_bytes(account_bytes)
+        (slot1 / "auth.json").write_text('{"key":"room-replaced"}\n')
+        (slot1 / "auth.json").chmod(0o600)
+        self.assertTrue(self.a.unisolate_agent(d1.name)["ok"])
+        self.assertEqual((master / "auth.json").read_bytes(), account_bytes)
+
+        key_master = self.a.slot_home("grok-key")
+        (key_master / "auth.json").write_text(json.dumps({"refresh_token": "key-refresh-stays"}))
+        key_agent = self.a.handle({"op": "provision", "name": "GrokKeyRoom", "community": "https://acme.example",
+                                   "config": {"harness": "grok", "pays": "key"}})
+        key_slot = self.a.prepare_isolated_slot_home(self.a.AGENTS / key_agent["pubkey"], "grok", "key", chown_now=False)
+        self.assertIn("key-refresh-stays", (key_slot / "auth.json").read_text())
+
+        self.a.RUNNER_FILE.write_text("{}")
+        plain = self.make_agent("grok", pays="subscription")
+        (master / "auth.json").write_text("{")
+        blocked = self.a.isolate_check(plain.name)["agents"][0]
+        self.assertFalse(blocked["ready"])
+        self.assertTrue(any("grok master auth.json invalid" in item for item in blocked["blockers"]), blocked)
+        write_account(time.time() + 3 * 3600)
+        ready = self.a.isolate_check(plain.name)["agents"][0]
+        self.assertTrue(ready["ready"], ready)
+        self._enable_isolation()
+        isolated = self.a.isolate_agent(plain.name)
+        self.assertTrue(isolated["ok"], isolated)
+        room = plain / "home" / "grok"
+        self.assertEqual((room / "auth.json").read_text(), '{"provider":"command"}\n')
+        self.assertNotIn(refresh_token, (room / "access.json").read_text())
+        self.assertNotIn(refresh_token, (room / "auth.json").read_text())
 
 
 class K6OsIsolationPr3(Base):

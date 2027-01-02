@@ -420,6 +420,12 @@ if [ -f "$SRC/machine/agentctl" ]; then
   mv "$BIN/agentctl.tmp" "$BIN/agentctl"
   echo "agentctl installed"
 fi
+if [ -f "$SRC/machine/grok-room-token" ]; then
+  cp "$SRC/machine/grok-room-token" "$BIN/grok-room-token.tmp"
+  chmod 755 "$BIN/grok-room-token.tmp"
+  mv "$BIN/grok-room-token.tmp" "$BIN/grok-room-token"
+  echo "grok room token helper installed"
+fi
 # Root helper + door-exec wrapper for K6 per-agent OS isolation and b4door split
 # (root-owned, not setuid; b4-agent-run callable only by control user, door-exec
 # callable only by b4door as control user via sudoers).

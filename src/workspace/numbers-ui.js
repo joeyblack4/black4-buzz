@@ -69,11 +69,13 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
       !query && confirmLabel ? (askingAll === state.model
         ? h(ui.Notice, { title: `Confirm ${confirmLabel} as right for this business?` },
-            ui.Line("If a definition changes later, you’ll be asked to confirm it again. Disputed definitions stay as they are."),
+            unconfirmed.things.length ? ui.Line(`Things: ${numbersList(unconfirmed.things.map((item) => item.plural || item.key), Infinity)}.`) : null,
+            unconfirmed.numbers.length ? ui.Line(`Numbers: ${numbersList(unconfirmed.numbers.map(numbersName), Infinity)}.`) : null,
+            ui.Line("Only numbers with a current match to your report are included. Review other numbers individually. Disputed definitions stay as they are."),
             h(ui.Actions, null,
               small(`Confirm ${confirmLabel}`, () => { setAskingAll(null); return store.confirmAll(businessId, askingAll); }, { variant: "prominent", disabled: !!state.busy, loading: confirmingAll }),
               small("Cancel", () => setAskingAll(null), { variant: "ghost", disabled: confirmingAll })))
-        : h(ui.Actions, null, small(`Confirm all ${confirmLabel} still unconfirmed`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
+        : h(ui.Actions, null, small(`Confirm all eligible · ${confirmLabel}`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,

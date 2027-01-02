@@ -36534,13 +36534,17 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
-/** Unconfirmed bound objects and answerable numbers that Confirm all covers.
- * Disputed definitions and numbers waiting for data stay untouched. */
+/** A person can vouch for a single number without a report. In a batch, each
+ * number needs its own current match. Bindings do not accept comparison IDs. */
 export function numbersUnconfirmed(model) {
   const things = (Array.isArray(model?.objects) ? model.objects : [])
     .filter((object) => object?.key && object.binding && numbersStanding(object.binding).tone === "unknown");
   const numbers = numbersSplit(model?.metrics).ready
-    .filter((metric) => numbersStanding(metric).tone === "unknown");
+    .filter((metric) => numbersStanding(metric).tone === "unknown")
+    .flatMap((metric) => {
+      const checkId = numbersCheckId(metric);
+      return checkId ? [{ ...metric, checkId }] : [];
+    });
   return { things, numbers };
 }
 
@@ -36550,13 +36554,20 @@ export function numbersUnconfirmedLabel({ things = [], numbers = [] } = {}) {
   return [count(things.length, "thing", "things"), count(numbers.length, "number", "numbers")].filter(Boolean).join(" and ");
 }
 
+function numbersCheckId(metric) {
+  const check = metric?.certification?.latestCheck;
+  if (check?.current !== true || check.matched !== true) return null;
+  if (check.metricKey != null && check.metricKey !== metric.key) return null;
+  return typeof check.id === "string" && check.id.trim() ? check.id : null;
+}
+
 /** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
 export function numbersProof(metric) {
   const check = metric?.certification?.latestCheck;
   if (!check) return null;
   const when = numbersPeriod(check.period), both = `${check.report || "Your report"} says ${numbersText(check.theirs, metric)}. Black 4 counts ${numbersText(check.ours, metric)}${when ? ` for ${when}` : ""}.`;
   if (!check.current) return { tone: "unknown", title: "Compared before this changed", text: `${both} How it's counted has changed since, so compare it again.`, checkId: null };
-  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: check.id ?? null } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
+  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: numbersCheckId(metric) } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
 }
 /** "2026-10-01..2026-10-31" as "October 2026", other spans as their days. */
 export function numbersPeriod(period) {
@@ -36831,25 +36842,25 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
       s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
     }),
-    /** Confirms every bound object and answerable number still at Black 4's standard.
-     * Disputed definitions and numbers waiting for data stay untouched. */
+    /** Send only the reviewed bindings and matched numbers. Never retry without proof. */
     confirmAll: (businessId, displayed) => change(businessId, "confirm-all", async (s) => {
-      // A refresh must never add definitions to the batch someone just approved.
-      const pending = numbersUnconfirmed(displayed);
-      const changed = () => new Error("The definitions changed. Review them before confirming again.");
+      // load replaces the model. A refresh since the prompt opened invalidates that prompt.
+      const changed = () => new Error("The definitions or comparisons changed. Review them before confirming again.");
       if (!displayed || displayed !== s.model) throw changed();
+      const pending = numbersUnconfirmed(displayed);
+      const reviewed = JSON.stringify(pending);
       await load(businessId, { force: true });
       if (s.error || s.empty || s.loading) throw new Error("Couldn't check the latest definitions. Try again.");
-      if (JSON.stringify(numbersUnconfirmed(s.model)) !== JSON.stringify(pending)) throw changed();
+      if (JSON.stringify(numbersUnconfirmed(s.model)) !== reviewed) throw changed();
       const items = [
         ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
-        ...pending.numbers.map((metric) => ({ kind: "metric", key: metric.key })),
+        ...pending.numbers.map(({ key, checkId }) => ({ kind: "metric", key, checkId })),
       ];
       if (!items.length) return;
       let done = 0;
       try {
         for (const item of items) {
-          await ask("confirm_warehouse_definition", { businessId, kind: item.kind, key: item.key });
+          await ask("confirm_warehouse_definition", { businessId, ...item });
           done += 1;
         }
       } catch (error) {
@@ -37045,11 +37056,13 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
       !query && confirmLabel ? (askingAll === state.model
         ? h(ui.Notice, { title: `Confirm ${confirmLabel} as right for this business?` },
-            ui.Line("If a definition changes later, you’ll be asked to confirm it again. Disputed definitions stay as they are."),
+            unconfirmed.things.length ? ui.Line(`Things: ${numbersList(unconfirmed.things.map((item) => item.plural || item.key), Infinity)}.`) : null,
+            unconfirmed.numbers.length ? ui.Line(`Numbers: ${numbersList(unconfirmed.numbers.map(numbersName), Infinity)}.`) : null,
+            ui.Line("Only numbers with a current match to your report are included. Review other numbers individually. Disputed definitions stay as they are."),
             h(ui.Actions, null,
               small(`Confirm ${confirmLabel}`, () => { setAskingAll(null); return store.confirmAll(businessId, askingAll); }, { variant: "prominent", disabled: !!state.busy, loading: confirmingAll }),
               small("Cancel", () => setAskingAll(null), { variant: "ghost", disabled: confirmingAll })))
-        : h(ui.Actions, null, small(`Confirm all ${confirmLabel} still unconfirmed`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
+        : h(ui.Actions, null, small(`Confirm all eligible · ${confirmLabel}`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,

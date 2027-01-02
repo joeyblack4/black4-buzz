@@ -16,6 +16,8 @@ function skillsDetailStore(call, workStore, { now } = {}) {
 
   const skillsCache = new Map();
   const filesCache = new Map();
+  const historyCache = new Map();
+  const reachCache = new Map();
   const inflight = new Map();
 
   const skillKey = (businessId, name) => `${businessId}|${String(name ?? "").toLowerCase()}`;
@@ -97,13 +99,60 @@ function skillsDetailStore(call, workStore, { now } = {}) {
     if (input.description != null) args.description = String(input.description).trim();
     if (input.body != null) args.body = String(input.body);
     if (Array.isArray(input.needs)) args.needs = input.needs;
+    if (Array.isArray(input.files) && input.files.length) args.files = input.files;
+    if (Array.isArray(input.removeFiles) && input.removeFiles.length) args.removeFiles = input.removeFiles;
     if (Number.isInteger(input.expectedVersion)) args.expectedVersion = input.expectedVersion;
     if (input.note) args.note = String(input.note).trim();
     const result = await invoke("save_skill", args);
     skillsCache.delete(skillKey(businessId, input.name));
+    historyCache.delete(String(input.name).toLowerCase());
     await workStore.loadSkills(businessId, { force: true }).catch(() => null);
     emit();
     return result;
+  }
+
+  async function loadHistory(name, { version, force = false } = {}) {
+    if (!name) return null;
+    const key = String(name).toLowerCase();
+    const cached = historyCache.get(key);
+    if (!force && !version && cached?.data && !cached.error && age.current(`history:${key}`)) return cached.data;
+    return dedup(`history:${key}:${version ?? ""}`, async () => {
+      historyCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill_history", { name, ...(Number.isInteger(version) ? { version } : {}) });
+        age.seen(`history:${key}`);
+        historyCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        historyCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function loadReach(name, { force = false } = {}) {
+    if (!name) return null;
+    const key = String(name).toLowerCase();
+    const cached = reachCache.get(key);
+    if (!force && cached?.data && !cached.error && age.current(`reach:${key}`)) return cached.data;
+    return dedup(`reach:${key}`, async () => {
+      reachCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill_reach", { name });
+        age.seen(`reach:${key}`);
+        reachCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        reachCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
   }
 
   async function archiveSkill(businessId, { name, archived = true }) {
@@ -120,8 +169,12 @@ function skillsDetailStore(call, workStore, { now } = {}) {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     skillState(businessId, name) { return skillsCache.get(skillKey(businessId, name)) ?? { data: null, loading: false, error: null }; },
     fileState(businessId, name, path) { return filesCache.get(fileKey(businessId, name, path)) ?? { data: null, loading: false, error: null }; },
+    historyState(name) { return historyCache.get(String(name ?? "").toLowerCase()) ?? { data: null, loading: false, error: null }; },
+    reachState(name) { return reachCache.get(String(name ?? "").toLowerCase()) ?? { data: null, loading: false, error: null }; },
     loadSkill,
     loadSkillFile,
+    loadHistory,
+    loadReach,
     saveNote,
     saveSkill,
     archiveSkill,

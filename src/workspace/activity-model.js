@@ -1,5 +1,27 @@
 // ---- Agent Activity: pure model (zero React, zero network) ------------------
 
+const ACTIVITY_RANGES = Object.freeze([
+  { value: "7d", label: "7 days", days: 7 },
+  { value: "28d", label: "28 days", days: 28 },
+  { value: "90d", label: "90 days", days: 90 },
+]);
+
+function activityRangeFrom(range, nowMs = Date.now()) {
+  const days = ACTIVITY_RANGES.find((r) => r.value === range)?.days;
+  if (!days) return null;
+  const from = new Date(nowMs - days * 86_400_000);
+  return Number.isFinite(from.getTime()) ? from.toISOString().slice(0, 10) : null;
+}
+
+function activityChangeStateLabel(state) {
+  if (state === "waiting") return { label: "Waiting", tone: "moving" };
+  if (state === "doing") return { label: "Running", tone: "moving" };
+  if (state === "done") return { label: "Done", tone: "good" };
+  if (state === "failed") return { label: "Failed", tone: "bad" };
+  if (state === "unsure") return { label: "Unsure", tone: "attention" };
+  return null;
+}
+
 const ACTIVITY_FILTER_GROUPS = Object.freeze([
   { value: "all", label: "All" },
   { value: "reviews", label: "Reviews" },

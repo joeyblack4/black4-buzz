@@ -300,6 +300,9 @@ export function companyNamelessTeams(access, people = []) {
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+const companyPastRequests = (requests) => (Array.isArray(requests) ? requests : [])
+  .filter((r) => r?.id && r.status && r.status !== "pending")
+  .sort((a, b) => String(b.decidedAt || b.askedAt || "").localeCompare(String(a.decidedAt || a.askedAt || "")));
 /** Where a link into Admin opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
   const { section, view, person, invitation, request, agent, brand, item, group, team, tool, google, key } = params;
@@ -366,8 +369,8 @@ export function companySidebarAccessScreens(screens) {
 
 /** Label and chip tone for a tool access level returned by `get_person_access`. */
 export function companyToolLevelChip(level) {
-  if (level === "work") return { label: "Read and edit", tone: "green" };
-  if (level === "look") return { label: "Read only", tone: "blue" };
+  if (level === "work") return { label: "Read and edit", tone: "blue" };
+  if (level === "look") return { label: "Read only", tone: undefined };
   if (level === "numbers") return { label: "Reports only", tone: undefined };
   return { label: "No access", tone: undefined };
 }

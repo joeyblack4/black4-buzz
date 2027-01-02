@@ -558,6 +558,8 @@ export function workspaceCall(scope, current, invoke) {
       if (args.folder || (!ownBiz && !ownTeam)) throw stale();
     } else if (name === "archive_skill") {
       if (!knownOwnedSkills.has(args.name)) throw stale();
+    } else if (name === "get_skill_history" || name === "get_skill_reach") {
+      if (!current.staff || typeof args.name !== "string" || !args.name.trim()) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     if (name === "set_money_map_access" && (!current.staff || !email || args.email !== email || args.workosUserId !== undefined)) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
@@ -1180,7 +1182,7 @@ export function installWorkspace(ctx, options) {
             if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });
             threads.keepPanel(url);
           },
-          skillsStore: skills, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+          skillsStore: skills, staff: s.staff, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

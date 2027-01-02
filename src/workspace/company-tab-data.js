@@ -7,7 +7,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, lastOffboarding: null, reading: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -77,7 +77,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
     if (s.busy) return { ok: false };
-    s.busy = key; s.notice = null; s.lastCancelledInvite = null; emit();
+    s.busy = key; s.notice = null; s.lastCancelledInvite = null; s.lastOffboarding = null; emit();
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
@@ -91,7 +91,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     stateOf, load, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
+    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; s.lastOffboarding = null; emit(); },
     /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
      * and an address that then shows as invited did go: the answer was lost, not the invitation. */
     async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
@@ -250,20 +250,31 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
           ? person.memberIds.map((id) => ({ id, email: person.email }))
           : [{ id: person.id, email: person.email }];
       const targets = rawTargets.length ? rawTargets : [{ id: person.id, email: person.email }];
-      const revoked = [], failed = [], jobs = new Set();
+      const revoked = [], failed = [], jobs = new Set(), jobItems = new Map();
+      let agentLinksRevoked = 0, agentSeatEnded = false, accountDeleted = false;
+      const recordOffboarding = (off) => {
+        if (!off || typeof off !== "object") return;
+        if (Number.isFinite(off.agentLinksRevoked)) agentLinksRevoked += off.agentLinksRevoked;
+        if (off.agentSeatEnded) agentSeatEnded = true;
+        if (off.accountDeleted) accountDeleted = true;
+        for (const job of off.jobsTheyOwn ?? []) {
+          if (job?.name) jobs.add(job.name);
+          if (job?.jobId && !jobItems.has(job.jobId)) jobItems.set(job.jobId, { jobId: job.jobId, name: job.name || job.jobId, shared: Boolean(job.shared) });
+        }
+      };
       const s = stateOf(businessId);
       const result = await change(businessId, `remove:${person.id}`, async () => {
         if (targets.length === 1) {
           const done = await ask("revoke_customer_access", { businessId, membershipId: targets[0].id });
           revoked.push(targets[0]);
-          for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          recordOffboarding(done?.offboarding);
           return;
         }
         for (const [at, target] of targets.entries()) {
           try {
             const done = await ask("revoke_customer_access", { businessId, membershipId: target.id });
             revoked.push(target);
-            for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+            recordOffboarding(done?.offboarding);
           } catch (error) {
             failed.push({ ...target, text: companyProblem(error) });
             if ((error?.serverCode ?? error?.code) === "offline") {
@@ -326,6 +337,15 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
         return { ok: false, retained: activeRetainedLabels, ...(unconfirmedLabels.length ? { unconfirmed: true } : {}), failed };
       }
       const owned = [...jobs];
+      if (jobItems.size || agentLinksRevoked || agentSeatEnded || accountDeleted) {
+        s.lastOffboarding = {
+          personName: person.name,
+          jobs: [...jobItems.values()],
+          agentLinksRevoked,
+          agentSeatEnded,
+          accountDeleted,
+        };
+      }
       s.notice = { tone: "done", text: `${person.name} no longer has access.${owned.length ? ` ${owned.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${owned.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
       emit();
       return { ok: true };

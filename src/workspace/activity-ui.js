@@ -25,11 +25,13 @@ function activityScreens(React, store, { openCoreReview } = {}) {
       if (openExternal) openExternal(link);
     };
 
+    const changeChip = activityChangeStateLabel(event.changeState);
+
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
         title: event.kindLabel || "Activity",
         navigation: onBack ? h(ui.BackButton, { label: "Activity", onClick: onBack }) : undefined,
-        actions: link ? small("Open", openLink, { variant: "prominent" }) : undefined,
+        actions: link ? small("Open", openLink, { variant: "brand" }) : undefined,
       }),
     },
       h(ui.PanelBody, { narrow: true },
@@ -40,8 +42,21 @@ function activityScreens(React, store, { openCoreReview } = {}) {
             detail: event.outcome || undefined,
             status: h(ui.SignalPill, { tone: kindSignal(event.kind) }, event.kindLabel || event.kind),
           }),
+          event.hasNewerVersion
+            ? h(ui.Callout, {
+                tone: "attention",
+                eyebrow: "Newer version",
+                title: "A newer version exists",
+                detail: "Open the latest version to see what changed since this event.",
+                onOpen: link ? openLink : undefined,
+              })
+            : null,
+          event.resultText
+            ? h(ui.TakeawayBox, { eyebrow: "Result" }, event.resultText)
+            : null,
           h(ui.Group, null,
             h(ui.Row, { title: "When", trailing: ui.Value(activityWhen(event.at) || event.at || "—") }),
+            changeChip ? h(ui.Row, { title: "Change state", trailing: h(ui.SignalPill, { tone: changeChip.tone }, changeChip.label) }) : null,
             event.agent ? h(ui.Row, { title: "Agent", trailing: ui.Value(event.agent) }) : null,
             event.model ? h(ui.Row, { title: "Model", trailing: ui.Value(event.model) }) : null,
             event.harness ? h(ui.Row, { title: "Harness", trailing: ui.Value(event.harness) }) : null,
@@ -49,7 +64,13 @@ function activityScreens(React, store, { openCoreReview } = {}) {
             event.requestedBy ? h(ui.Row, { title: "Requested by", trailing: ui.Value(event.requestedBy) }) : null,
             event.verifiedPublisher?.person
               ? h(ui.Row, { title: "Verified publisher", trailing: ui.Value(event.verifiedPublisher.person) })
-              : null))));
+              : null),
+          h(ui.Disclosure, { title: "Event record" },
+            h(ui.Group, null,
+              event.id ? h(ui.Row, { title: "Event ID", trailing: ui.Value(event.id) }) : null,
+              event.at ? h(ui.Row, { title: "Timestamp", trailing: ui.Value(event.at) }) : null,
+              event.businessName ? h(ui.Row, { title: "Business", trailing: ui.Value(event.businessName) }) : null,
+              event.verifiedPublisher?.agentKey ? h(ui.Row, { title: "Publisher agent key", trailing: ui.Value(event.verifiedPublisher.agentKey) }) : null)))));
   }
 
   function ActivityView({ businessId, compact = false, openTab, openExternal }) {
@@ -85,33 +106,63 @@ function activityScreens(React, store, { openCoreReview } = {}) {
       }));
 
     const directEdits = totals.contextEdits + totals.agentWrites;
+    const rangeLabel = ACTIVITY_RANGES.find((r) => r.value === state.range)?.label || "28 days";
+    const decisionDetail = (row) => {
+      const parts = [
+        `${row.published ?? 0} reviews`,
+        row.decided ? `${row.approved ?? 0} ok / ${row.changesRequested ?? 0} chg / ${row.rejected ?? 0} rej` : null,
+        row.executed ? `${row.executed} ran` : null,
+        `${row.wentLive ?? 0} live`,
+        `${row.contextEdits ?? 0} context`,
+        `${row.agentWrites ?? 0} writes`,
+      ].filter(Boolean);
+      return parts.join(" · ");
+    };
+    const decidedNote = totals.decided > 0
+      ? [
+          totals.approvalRate !== null ? `${totals.approvalRate}% approved` : null,
+          totals.changesRequested ? `${totals.changesRequested} changes` : null,
+          totals.rejected ? `${totals.rejected} rejected` : null,
+        ].filter(Boolean).join(" · ")
+      : undefined;
     const summary = state.data
       ? h(ui.Stack, { gap: 3 },
           h(ui.Section, {
-            title: "Last 28 days",
+            title: `Last ${rangeLabel}`,
             glyph: "clock",
             action: small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
           },
-          h(ui.CardGrid, { label: "Last 28 days activity", fit: true, min: "7.5rem" },
-            h(ui.StatTile, { key: "published", label: "Published", value: totals.published.toLocaleString("en-US") }),
-            h(ui.StatTile, {
-              key: "decided",
-              label: "Decided",
-              value: totals.decided.toLocaleString("en-US"),
-              note: totals.approvalRate !== null ? `${totals.approvalRate}% approved` : undefined,
+          h(ui.Stack, { gap: 2 },
+            h(ui.SegmentedField, {
+              label: "Time range",
+              value: state.range || "28d",
+              items: ACTIVITY_RANGES.map((r) => ({ value: r.value, label: r.label })),
+              onChange: (next) => void store.load(businessId, { range: next, force: true }),
             }),
-            h(ui.StatTile, {
-              key: "live",
-              label: "Went live",
-              value: totals.wentLive.toLocaleString("en-US"),
-              status: totals.wentLive > 0 ? { tone: "good", label: "Shipped" } : undefined,
-            }),
-            directEdits > 0 ? h(ui.StatTile, {
-              key: "direct",
-              label: "Direct edits",
-              value: directEdits.toLocaleString("en-US"),
-              note: `${totals.contextEdits} context · ${totals.agentWrites} writes`,
-            }) : null)),
+            state.data.from && state.data.to
+              ? ui.Caption(`${String(state.data.from).slice(0, 10)} to ${String(state.data.to).slice(0, 10)}${state.data.note ? ` · ${state.data.note}` : ""}`)
+              : null,
+            h(ui.CardGrid, { label: `Last ${rangeLabel} activity`, fit: true, min: "7.5rem" },
+              h(ui.StatTile, { key: "published", label: "Published", value: totals.published.toLocaleString("en-US") }),
+              h(ui.StatTile, {
+                key: "decided",
+                label: "Decided",
+                value: totals.decided.toLocaleString("en-US"),
+                note: decidedNote,
+              }),
+              h(ui.StatTile, {
+                key: "live",
+                label: "Went live",
+                value: totals.wentLive.toLocaleString("en-US"),
+                note: totals.executed ? `${totals.executed} executed` : undefined,
+                status: totals.wentLive > 0 ? { tone: "good", label: "Shipped" } : undefined,
+              }),
+              directEdits > 0 ? h(ui.StatTile, {
+                key: "direct",
+                label: "Direct edits",
+                value: directEdits.toLocaleString("en-US"),
+                note: `${totals.contextEdits} context · ${totals.agentWrites} writes`,
+              }) : null))),
           byAgent.length
             ? h(ui.Disclosure, { title: `By agent (${byAgent.length})`, glyph: "sparkles" },
                 h(ui.Stack, { gap: 3 },
@@ -119,7 +170,7 @@ function activityScreens(React, store, { openCoreReview } = {}) {
                   h(ui.Group, null, ...byAgent.map((row, idx) => h(ui.Row, {
                     key: row.agent || idx,
                     title: row.agent || "Unknown agent",
-                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    description: decisionDetail(row),
                     trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
                   })))))
             : null,
@@ -130,7 +181,7 @@ function activityScreens(React, store, { openCoreReview } = {}) {
                   h(ui.Group, null, ...byModel.map((row, idx) => h(ui.Row, {
                     key: row.model || idx,
                     title: row.model || "Unspecified",
-                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    description: decisionDetail(row),
                     trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
                   })))))
             : null)
@@ -152,15 +203,21 @@ function activityScreens(React, store, { openCoreReview } = {}) {
               frame: "none",
             })
           : h(ui.Stack, { gap: 3 },
-              h(ui.ListGroup, null, ...filtered.map((item) => h(ui.SelectRow, {
-                key: item.id,
-                title: item.subject || item.kindLabel || "Activity",
-                subtitle: activityActorLine(item) || undefined,
-                meta: activityWhen(item.at),
-                chips: [{ label: item.kindLabel || item.kind, tone: activityKindTone(item.kind) }],
-                selected: selectedId === item.id,
-                onOpen: () => setSelectedId(item.id),
-              }))),
+              h(ui.ListGroup, null, ...filtered.map((item) => {
+                const cChip = activityChangeStateLabel(item.changeState);
+                const chips = [{ label: item.kindLabel || item.kind, tone: activityKindTone(item.kind) }];
+                if (cChip) chips.push({ label: cChip.label, tone: cChip.tone });
+                if (item.hasNewerVersion) chips.push({ label: "Superseded", tone: "amber" });
+                return h(ui.SelectRow, {
+                  key: item.id,
+                  title: item.subject || item.kindLabel || "Activity",
+                  subtitle: activityActorLine(item) || undefined,
+                  meta: activityWhen(item.at),
+                  chips,
+                  selected: selectedId === item.id,
+                  onOpen: () => setSelectedId(item.id),
+                });
+              })),
               state.nextBefore
                 ? h(ui.Actions, null, small("Load older", () => void store.loadMore(businessId), { loading: state.loadingMore }))
                 : null);

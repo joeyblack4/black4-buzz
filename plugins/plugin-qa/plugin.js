@@ -149,19 +149,22 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         typeof trailing === "function" ? trailing({ "aria-labelledby": titleId, "aria-describedby": descriptionId }) : trailing));
   };
 
-  /** Button.tsx: variant prominent | subtle | outline | destructive; size sm | md;
-   * shape capsule | control. `loading` hides the label under Buzz's spinner.
+  /** Button.tsx: variant prominent | subtle | outline | destructive | brand; size sm | md;
+   * shape capsule | control. `brand` uses Buzz's prominent geometry with Black 4 brand blue (`#2E6FD0`)
+   * for approvals and primary Black 4 moments. `loading` hides the label under Buzz's spinner.
    * With `href` it is a link that looks the same (Buzz renders links through Button too). */
   const Button = ({ variant, size, shape, type = "button", loading = false, disabled, onClick, href, children, ...props }) => {
-    if (buzzControls.Button && !href && variant !== "link" && size !== "text" && !onClick?.length &&
+    const isBrand = variant === "brand";
+    if (!isBrand && buzzControls.Button && !href && variant !== "link" && size !== "text" && !onClick?.length &&
         accepts(props, ["title", "aria-label", "form"])) {
       const kind = variant === "outline" ? (buzzControls.toast ? "outline-subtle" : "subtle") : one(VARIANTS.Button.variant, variant);
       return h(buzzControls.Button, { ...props, type, variant: kind, size: one(VARIANTS.Button.size, size),
         shape: one(VARIANTS.Button.shape, shape), loading, disabled: !!disabled || loading,
         onClick: disabled || loading ? undefined : onClick }, children);
     }
-    const shared = { ...props, "aria-busy": loading || props["aria-busy"],
-      "data-buzz-ui": "", className: "buzz-button", "data-variant": one(VARIANTS.Button.variant, variant),
+    const brandStyle = isBrand ? { background: BRAND_BLUE, color: "#ffffff", borderColor: "transparent" } : undefined;
+    const shared = { ...props, ...(brandStyle ? { style: brandStyle } : {}), "aria-busy": loading || props["aria-busy"],
+      "data-buzz-ui": "", className: "buzz-button", "data-variant": isBrand ? "prominent" : one(VARIANTS.Button.variant, variant),
       "data-size": one(VARIANTS.Button.size, size), "data-button-shape": one(VARIANTS.Button.shape, shape),
       "data-disabled": disabled || loading ? "" : undefined, "data-loading": loading || undefined };
     const body = [
@@ -414,15 +417,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         onClick: (event) => { if (!disabled) onClick?.(event); } },
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
-  // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
-  // Our drawings use Black 4 blue and Buzz's theme-aware ink. Host controls keep their own styles.
-  const BRICK_BLUE = "#2f6fd0";
+  // ---- 2027 Black 4 Studio tokens (Direction B, light + dark adaptive via color-mix) ----
+  // Brand authority: black4.ai (53f518a) / black4-brand-kit-2027-01-02.
+  // Buzz owns controls & base surface tokens; Black 4 adds subtle blue edge-light & brand accents.
+  const BRAND_BLUE = "#2e6fd0";
+  const BRICK_BLUE = BRAND_BLUE;
+  const CARD_LIGHT = `0 0 0 1px color-mix(in srgb, ${BRAND_BLUE} 14%, var(--border-standard)), 0 2px 10px color-mix(in srgb, ${BRAND_BLUE} 7%, transparent), 0 8px 20px -10px color-mix(in srgb, ${BRAND_BLUE} 16%, transparent)`;
+  const ACTIVE_LIGHT = `0 0 0 1.5px color-mix(in srgb, ${BRAND_BLUE} 58%, transparent), 0 0 14px color-mix(in srgb, ${BRAND_BLUE} 22%, transparent), 0 8px 22px -8px color-mix(in srgb, ${BRAND_BLUE} 24%, transparent)`;
   const TINT = {
     cyan: "var(--text-secondary)",
     amber: "var(--text-standard)",
     violet: "var(--text-secondary)",
-    teal: BRICK_BLUE,
-    good: BRICK_BLUE,
+    teal: BRAND_BLUE,
+    good: BRAND_BLUE,
     magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
@@ -1225,8 +1232,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const SelectRow = ({ title, subtitle, meta, avatar, media, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
-          style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
-            background: selected ? "var(--surface-panel)" : undefined, boxShadow: selected ? "var(--shadow-xs)" : undefined } },
+          style: { borderRadius: "var(--radius-container)", border: selected ? "1px solid transparent" : "1px solid transparent",
+            background: selected ? "var(--surface-panel)" : undefined, boxShadow: selected ? ACTIVE_LIGHT : undefined } },
         h("div", { className: "navigation-card-row" },
           h(OpenRow, { selected, onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
@@ -2876,48 +2883,46 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
       h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
   };
 
-  // The website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
-  // so a bad week reads as a note and not an alarm. Ink needs a person, an outline is still going, and a low gray brick hasn't happened.
+  // 2027 Brand Kit (black4-brand-kit-2027-01-02) retires boxy bricks.
+  // Run health & state dots keep the exact same semantic tones in clean rounded 2027 geometry.
   const BRICK = {
-    good: { background: BRICK_BLUE },
+    good: { background: BRAND_BLUE },
     bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
-    moving: { background: `color-mix(in srgb, ${BRICK_BLUE} 16%, var(--surface-panel))`, boxShadow: `inset 0 0 0 1.5px ${BRICK_BLUE}` },
-    attention: { background: "var(--text-standard)" },
-    off: { background: "color-mix(in srgb, var(--text-secondary) 45%, var(--surface-panel))" },
+    moving: { background: `color-mix(in srgb, ${BRAND_BLUE} 14%, var(--surface-panel))`, boxShadow: `inset 0 0 0 1.75px ${BRAND_BLUE}` },
+    attention: { background: "var(--text-warning)" },
+    off: { background: "color-mix(in srgb, var(--text-secondary) 42%, var(--surface-panel))" },
   };
   const brick = (tone) => BRICK[tone] ?? BRICK.off;
-  const brickHeight = (tone) => (BRICK[tone] && tone !== "off" ? "100%" : "35%");
 
-  /** One brick for each thing counted (a goal's jobs), grouped by state: never a bar, which reads as progress. Say the numbers in words beside it. */
-  const Bricks = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "3px" } },
-    ...items.flatMap((item) => Array.from({ length: Math.max(0, item.count) }, (_, i) => h("span", { key: `${item.label}:${i}`, style: { display: "flex", alignItems: "flex-end", width: "1.25rem", height: "1.25rem" } },
-      h("span", { style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone) } })))));
+  /** Legacy `Bricks` export updated to 2027 rounded health dots (retiring boxy bricks). */
+  const Bricks = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px" } },
+    ...items.flatMap((item) => Array.from({ length: Math.max(0, item.count) }, (_, i) => h("span", { key: `${item.label}:${i}`, style: { display: "block", width: "8px", height: "8px", borderRadius: "var(--radius-pill)", ...brick(item.tone) } }))));
 
-  /** How a whole list stands: a big count per state. A state at zero is left out. `bricks` draws one for each thing counted, so the colours match. */
+  /** How a whole list stands: a big count per state. A state at zero is left out. */
   const SignalSummary = ({ label, items = [], bricks = false }) => {
     const shown = items.filter((item) => item.count > 0);
     if (!shown.length) return null;
     return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
       h("div", { style: { display: "flex", flexWrap: "wrap", gap: "var(--space-2) var(--space-6)" } }, ...shown.map((item) =>
         h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
-          h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
+          h("span", { className: "text-title text-standard tabular-nums", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
-            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: bricks ? "2px" : "var(--radius-pill)", ...(bricks ? brick(item.tone) : { background: signal(item.tone).mark }) } }), item.label)))),
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", ...(bricks ? brick(item.tone) : { background: signal(item.tone).mark }) } }), item.label)))),
       bricks ? h(Bricks, { items: shown }) : null);
   };
 
-  /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
+  /** Something that needs this person, tinted with Direction B edge border so it's seen first. */
   const Callout = ({ tone = "attention", mark, eyebrow, title, detail, action, onOpen }) => {
     const look = signal(tone);
     const body = [
-      h("span", { key: "mark", "aria-hidden": mark ? undefined : true, style: { flex: "none", display: "grid", marginTop: mark ? 0 : "2px", color: look.mark } }, mark ?? icon(ICON[look.glyph], 18)),
+      h("span", { key: "mark", "aria-hidden": mark ? undefined : true, style: { flex: "none", display: "grid", placeItems: "center", width: mark ? undefined : "28px", height: mark ? undefined : "28px", borderRadius: mark ? undefined : "9px", background: mark ? undefined : `color-mix(in srgb, ${look.mark} 14%, transparent)`, color: look.mark } }, mark ?? icon(ICON[look.glyph], 16)),
       h("span", { key: "words", style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
-        eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 500, color: look.color } }, eyebrow) : null,
+        eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 600, color: look.color } }, eyebrow) : null,
         h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
-        detail ? h("span", { className: "text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, detail) : null,
+        detail ? h("span", { className: "text-body-sm text-secondary", style: { overflowWrap: "anywhere" } }, detail) : null,
         !onOpen && action ? h("span", { style: { paddingTop: "var(--space-1)" } }, action) : null),
       onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: look.mark } }, icon(ICON.right, 16)) : null];
-    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-3)", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-4)", border: 0, borderRadius: "var(--radius-container)", background: look.background, color: "inherit", textAlign: "start", font: "inherit" };
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-3)", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-4)", border: `1px solid color-mix(in srgb, ${look.mark} 24%, var(--border-standard))`, borderRadius: "var(--radius-container)", background: look.background, color: "inherit", textAlign: "start", font: "inherit" };
     return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
   };
 
@@ -2939,17 +2944,19 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(${fit ? "auto-fit" : "auto-fill"}, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
 
-  const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
-  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `bricks`: how the things inside it stand (Bricks' items), with `foot`, one line about them; `action` is the one thing to do from here. */
-  const StatusCard = ({ mark, title, detail, status, bricks, foot, action, onOpen }) =>
-    h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
+  const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "none", boxShadow: CARD_LIGHT, background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
+  /** One thing with its own mark and state (a goal, a tool's data, a warehouse).
+   * Direction B elevated card with optional `selected` blue edge-light and `progress` (`{ percent, value, label, tone }`). */
+  const StatusCard = ({ mark, title, detail, status, bricks, progress, foot, action, selected = false, onOpen }) =>
+    h("div", { "data-buzz-ui": "", style: { ...cardFrame, ...(selected ? { boxShadow: ACTIVE_LIGHT } : {}), display: "flex", flexDirection: "column" } },
       h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
-        h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
+        mark || status ? h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark ?? null, status ?? null) : null,
         h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
           h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
           detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null),
+        progress ? h(ProgressBar, progress) : null,
         bricks || foot ? h("span", { style: { display: "grid", gap: "var(--space-2)", marginTop: "auto", minWidth: 0 } }, bricks ? h(Bricks, { items: bricks }) : null,
-          foot ? h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, foot, h("span", { "aria-hidden": true, style: { display: "grid", flex: "none" } }, icon(ICON.right, 16))) : null) : null),
+          foot ? h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", paddingTop: "var(--space-2)", borderTop: "1px solid var(--border-standard)" } }, foot, h("span", { "aria-hidden": true, style: { display: "grid", flex: "none" } }, icon(ICON.right, 16))) : null) : null),
       action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
 
   /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
@@ -2993,15 +3000,15 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
         busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
   };
 
-  /** A repeating thing's history as bricks, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a low one. */
+  /** A repeating job's history as clean 2027 rounded run dots, oldest first: `items` { id, tone, label }. Pick one to read it. */
   const RunStrip = ({ label, items = [], value, onChange }) => {
     if (items.length < 2) return null;
     return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
-      h("div", { role: "group", "aria-label": label, style: { display: "flex", alignItems: "flex-end", gap: "3px", height: "1.5rem" } }, ...items.map((item) => {
+      h("div", { role: "group", "aria-label": label, style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px" } }, ...items.map((item) => {
         const on = item.id === value;
         return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
-            style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
-          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone), opacity: value && !on ? 0.45 : 1 } }));
+            style: { width: "1.25rem", height: "1.25rem", padding: 0, border: 0, borderRadius: "var(--radius-pill)", background: on ? `color-mix(in srgb, ${BRAND_BLUE} 14%, transparent)` : "transparent", display: "grid", placeItems: "center", cursor: "pointer" } },
+          h("span", { "aria-hidden": true, style: { display: "block", width: on ? "10px" : "8px", height: on ? "10px" : "8px", borderRadius: "var(--radius-pill)", ...brick(item.tone), opacity: value && !on ? 0.45 : 1 } }));
       })),
       h("p", { className: "m-0 text-caption text-subtle" }, label));
   };
@@ -3083,7 +3090,96 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  // ---- Direction B: Black 4 Studio side-panel-first (~400px) primitives ------
+
+  /** Elevated Direction B card surface with subtle blue edge-light (light + dark adaptive). */
+  const StudioCard = ({ selected = false, padded = false, onClick, children }) => {
+    const style = { ...cardFrame, ...(selected ? { boxShadow: ACTIVE_LIGHT } : {}), ...(padded ? { padding: "var(--space-3) var(--space-4)" } : {}), display: "flex", flexDirection: "column", ...(onClick ? { width: "100%", font: "inherit", textAlign: "start", cursor: "pointer" } : {}) };
+    return onClick
+      ? h("button", { type: "button", "data-buzz-ui": "", onClick, style }, ...each(children))
+      : h("div", { "data-buzz-ui": "", style }, ...each(children));
+  };
+
+  /** Clean 6px rounded progress track for KPI goals and meters (retiring blocky bricks). */
+  const ProgressBar = ({ percent = 0, value, label, tone = "brand" }) => {
+    const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+    const fill = tone === "warn" ? "var(--text-warning)" : tone === "bad" ? "var(--text-danger)" : BRAND_BLUE;
+    return h("span", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1h)", minWidth: 0 } },
+      value != null || label ? h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-2)", minWidth: 0 } },
+        value != null ? h("span", { className: "text-heading text-standard tabular-nums", style: { fontWeight: 600, lineHeight: 1.15 } }, value) : h("span", null),
+        label ? h("span", { className: "text-caption text-subtle tabular-nums", style: { whiteSpace: "nowrap" } }, label) : null) : null,
+      h("span", { role: "progressbar", "aria-valuenow": Math.round(clamped), "aria-valuemin": 0, "aria-valuemax": 100, "aria-label": label ?? "Progress",
+          style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
+        h("span", { style: { display: "block", height: "100%", width: `${clamped}%`, borderRadius: "var(--radius-pill)", background: fill } })));
+  };
+
+  /** Compact non-interactive run health dot strip for side-panel job rows. */
+  const RunDots = ({ label, items = [] }) => {
+    if (!items.length) return null;
+    return h("span", { "data-buzz-ui": "", role: "img", "aria-label": label || `${items.length} recent runs`, style: { display: "inline-flex", alignItems: "center", gap: "4px", flex: "none" } },
+      ...items.map((item, i) => h("span", { key: item.id ?? i, title: item.label, style: { display: "block", width: "7px", height: "7px", borderRadius: "var(--radius-pill)", ...brick(item.tone) } })));
+  };
+
+  /** Non-wrapping micro capability pills (Look / Draft / Publish) sized for ~400px side panels. */
+  const CapPills = ({ items = [] }) => {
+    if (!items.length) return null;
+    const look = (tone) => tone === "on"
+      ? { background: `color-mix(in srgb, ${BRAND_BLUE} 12%, var(--surface-panel))`, border: `1px solid color-mix(in srgb, ${BRAND_BLUE} 26%, transparent)`, color: BRAND_BLUE }
+      : tone === "gate"
+        ? { background: "var(--affordance-warning)", border: "1px solid color-mix(in srgb, var(--text-warning) 28%, transparent)", color: "var(--text-warning)" }
+        : { background: "var(--surface-inset)", border: "1px solid var(--border-standard)", color: "var(--text-secondary)" };
+    return h("span", { "data-buzz-ui": "", style: { display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px", minWidth: 0 } },
+      ...items.map((item, i) => h("span", { key: item.label ?? i, title: item.title, className: "text-caption whitespace-nowrap",
+        style: { padding: "2px 7px", borderRadius: "6px", fontWeight: 600, lineHeight: 1.3, ...look(item.tone) } }, item.label)));
+  };
+
+  /** Side-panel-native 2-line structured row (replaces cramped 4-column tables & Settings rows inside ~400px).
+   * Line 1: optional mark + title/subtitle + trailing status/action. Line 2: chips/meta + optional chevron. */
+  const StackedRow = ({ mark, title, subtitle, status, chips, meta, action, selected = false, onOpen, divider = true }) => {
+    const inner = h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0, width: "100%" } },
+      h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", minWidth: 0 } },
+        h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, flex: 1 } },
+          mark ? h("span", { style: { flex: "none", display: "grid" } }, mark) : null,
+          h("span", { style: { display: "grid", gap: "2px", minWidth: 0, flex: 1 } },
+            h("strong", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflowWrap: "anywhere" } }, subtitle) : null)),
+        status ? h("span", { style: { flex: "none" } }, status) : null,
+        !onOpen && action ? h("span", { style: { flex: "none" } }, action) : null),
+      chips || meta || (onOpen && !action) ? h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", minWidth: 0 } },
+        chips ? h("span", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-1)", minWidth: 0 } }, chips) : h("span", null),
+        h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)", flex: "none", color: "var(--text-secondary)" } },
+          meta ? h("span", { className: "text-caption text-subtle tabular-nums" }, meta) : null,
+          onOpen ? h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON.right, 14)) : null)) : null);
+    const base = { display: "block", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-3)", border: 0, borderBottom: divider ? "1px solid var(--border-standard)" : "none", background: selected ? `color-mix(in srgb, ${BRAND_BLUE} 6%, var(--surface-panel))` : "transparent", color: "inherit", font: "inherit", textAlign: "start" };
+    return onOpen
+      ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...base, cursor: "pointer" } }, inner)
+      : h("div", { "data-buzz-ui": "", style: base }, inner);
+  };
+
+  /** Vertical stacked form container (replaces cramped right-aligned Settings Row inputs inside ~400px side panels). */
+  const FormSheet = ({ title, subtitle, error, actions, onSubmit, children }) =>
+    h("form", { "data-buzz-ui": "", onSubmit: (event) => { event.preventDefault(); onSubmit?.(event); }, style: { display: "grid", gap: "var(--space-4)", minWidth: 0 } },
+      title || subtitle ? h("div", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+        title ? h("h2", { className: "m-0 text-heading text-standard" }, title) : null,
+        subtitle ? h("p", { className: "m-0 text-body-sm text-subtle" }, subtitle) : null) : null,
+      error ? ErrorLine(error) : null,
+      h(StudioCard, { padded: true }, h("div", { style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } }, ...each(children))),
+      actions ? h("div", { style: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "var(--space-2)" } }, ...each(actions)) : null);
+
+  /** black4.ai soft-blue editorial takeaway highlight for Reports and Reviews. */
+  const TakeawayBox = ({ eyebrow = "Key takeaway", children }) =>
+    h("section", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-3) var(--space-4)", borderRadius: "var(--radius-container)", background: `color-mix(in srgb, ${BRAND_BLUE} 10%, var(--surface-panel))`, border: `1px solid color-mix(in srgb, ${BRAND_BLUE} 24%, transparent)` } },
+      eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 600, letterSpacing: "0.05em", textTransform: "uppercase", color: BRAND_BLUE } }, eyebrow) : null,
+      h("div", { className: "text-body-sm text-standard", style: { fontWeight: 500, overflowWrap: "anywhere" } }, ...each(children)));
+
+  /** Official 2027 Black 4 script wordmark (`black4-site` `public/brand/black4-logo.svg`).
+   * Reserve strictly for discovery, sign-in, and welcome surfaces. Adapts to light & dark via currentColor. */
+  const BrandWordmark = ({ height = 24, label = "Black 4" }) =>
+    h("svg", { "data-buzz-ui": "", role: "img", "aria-label": label, viewBox: "0 0 335 88", fill: "currentColor", fillRule: "evenodd", style: { display: "block", height: `${height}px`, width: "auto", color: "var(--text-standard)" } },
+      h("path", { d: "M30.8675 1.40016H47.5675C64.1675 1.40016 71.3675 8.66015 71.3675 20.2602C71.3675 30.4602 66.1675 37.2602 54.3675 41.8602C60.5675 45.3602 63.5675 50.5602 63.5675 57.4602C63.5675 76.6602 48.5675 85.8602 24.5675 85.8602H5.36753C1.06753 85.8602 -0.832472 83.1602 0.667528 78.3602L24.5675 5.96016C25.5009 2.92016 27.6009 1.40016 30.8675 1.40016ZM35.7175 14.8602L29.2675 34.8102H34.0675C48.6675 34.8102 56.8675 29.8602 56.8675 20.9602C56.8675 16.8602 53.4675 14.8602 47.2675 14.8602H35.7175ZM25.0175 48.1602L17.0675 72.4602H24.6675C41.0675 72.4602 49.0675 67.3602 49.0675 57.1602C49.0675 51.4602 44.4675 48.1602 35.0675 48.1602H25.0175ZM87.1175 4.66016C88.0509 1.66016 90.1175 0.160156 93.3175 0.160156H95.5675C99.8342 0.160156 101.368 2.34349 100.168 6.71016L78.7675 72.1102C78.2342 73.9435 78.8009 74.2935 80.4675 73.1602C86.3675 69.1602 91.5675 61.3602 96.9675 51.4602C103.268 39.9602 112.468 33.2102 123.868 33.2102C129.401 33.2102 135.118 34.7435 141.018 37.8102C144.318 39.4435 145.318 42.2435 144.018 46.2102L134.918 72.3602C134.418 74.0935 135.034 74.4268 136.768 73.3602C142.618 69.6102 147.368 62.5602 151.468 54.1102C155.818 42.1602 165.518 33.2102 178.668 33.2102C188.568 33.2102 194.068 37.2102 197.368 42.3102C198.834 44.9435 198.234 47.4435 195.568 49.8102L194.518 50.7102C192.118 52.6768 189.418 52.2435 186.418 49.4102C184.518 47.5768 181.934 46.6602 178.668 46.6602C169.668 46.6602 163.518 58.3102 163.518 66.9602C163.518 71.7268 165.784 74.1102 170.318 74.1102C182.968 74.1102 195.868 59.8102 203.668 50.1102L218.318 4.71016C219.251 1.67683 221.234 0.160156 224.268 0.160156H226.918C231.251 0.160156 232.701 2.47682 231.268 7.11016L219.568 44.7602L231.218 35.3602C234.184 32.7602 236.934 32.6768 239.468 35.1102L241.418 37.6102C243.751 40.5102 243.701 43.1435 241.268 45.5102L220.518 65.3602C222.718 73.0602 225.101 75.8435 227.668 73.7102L232.768 69.3102C235.134 67.2102 237.484 67.3602 239.818 69.7602C242.384 72.3935 242.418 75.0768 239.918 77.8102C234.518 84.4602 229.668 87.3602 224.418 87.3602C218.384 87.3602 213.718 83.0768 210.418 74.5102L207.718 82.6102C206.718 85.6435 204.584 87.1602 201.318 87.1602H198.418C194.551 87.1602 193.134 85.0935 194.168 80.9602L195.468 75.7602C187.568 83.3935 179.118 87.2102 170.118 87.2102C161.018 87.2102 154.734 83.2768 151.268 75.4102C144.801 83.2768 138.251 87.2102 131.618 87.2102C125.684 87.2102 122.001 84.4935 120.568 79.0602C115.334 84.4935 110.018 87.2102 104.618 87.2102C98.7842 87.2102 94.7842 84.0768 92.6175 77.8102C86.8175 84.0768 81.1675 87.2102 75.6675 87.2102C65.3175 87.2102 62.1675 79.6102 65.9175 67.8602L87.1175 4.66016ZM129.018 47.4102C127.151 46.9102 125.301 46.6602 123.468 46.6602C113.118 46.6602 105.668 60.4102 105.668 70.8102C105.668 73.9102 107.084 74.7268 109.918 73.2602C115.368 70.3602 124.318 56.6602 129.018 47.4102Z" }),
+      h("path", { d: "M280.962 3.56035C282.873 0.810352 285.012 0.110352 288.412 0.110352H292.141C296.891 0.110352 297.524 3.56035 295.091 7.06035L269.376 44.0604H283.263C285.408 44.0604 286.643 33.0604 300.993 33.0604H326.493C335.493 33.0604 334.835 38.1604 332.918 44.0604L330.318 52.0604C328.124 58.8104 320.942 63.0604 313.243 63.0604H309.643L303.289 82.6104C302.292 85.677 299.811 87.2103 295.844 87.2103H293.694C289.56 87.2103 288.187 85.077 289.574 80.8103L295.342 63.0604H287.243C279.443 63.0604 280.393 57.6604 277.308 57.6604H256.518C249.168 57.6604 247.671 51.4604 251.668 45.7104L280.962 3.56035ZM302.886 49.4883C301.649 53.2963 298.678 55.744 296.252 54.9553C293.825 54.1667 292.861 50.4404 294.099 46.6324C295.336 42.8244 298.307 40.3767 300.733 41.1654C303.16 41.954 304.124 45.6803 302.886 49.4883ZM320.636 49.4883C319.399 53.2963 316.428 55.744 314.002 54.9553C311.575 54.1667 310.611 50.4404 311.849 46.6324C313.086 42.8244 316.057 40.3767 318.483 41.1654C320.91 41.954 321.874 45.6803 320.636 49.4883Z" }));
+
+  return { brandBlue: BRAND_BLUE, StudioCard, ProgressBar, RunDots, CapPills, StackedRow, FormSheet, TakeawayBox, BrandWordmark, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Divider, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

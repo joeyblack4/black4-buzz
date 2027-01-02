@@ -2,13 +2,15 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-18
+Updated: 2027-01-01
 
-Buzz owns interaction and geometry. Black 4 identifies the work. Start with
+**Direction B ("Black 4 Studio", side-panel-first, approved 2027-01-01):** Buzz owns the interactive controls and chrome (`ctx.reflect.get("ui")`, light/dark base tokens, overlays, keyboard/focus). Black 4 owns the 2027 brand craft ([black4.ai](https://black4.ai/) / [`black4-brand-kit-2027-01-02`](https://github.com/joeyblack4/black4-skills/releases/tag/black4-brand-kit-2027-01-02)), side-panel-first (~400px) layout grammar, and domain workflows.
+
+Start with
 [Buzz’s published plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui)
 and [PluginUi](https://github.com/block/buzz-app/blob/main/src/features/plugin-ui/contract.ts).
 Use the [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md)
-and its viewer (`bin/just design` in Buzz) for component choice, keyboard behavior,
+and its viewer (`bin/just design` in Buzz) for control choice, keyboard behavior,
 states and themes. The external plugin API defines what we can depend on.
 
 ## Start a screen
@@ -49,34 +51,19 @@ function Notifications({ enabled, change }) {
    Existing compatibility code covers missing services and unsupported behavior
    such as DOM refs, links, shortcuts and rich chips. Keep a fallback inside the
    kit, explain its need in the PR and test both paths. Retire it when supported.
-3. **Lay settings out the way Buzz's Settings screens are laid out.** Use a
-   `SectionTitle` above a `Group` (the rounded card). Each `Row` has a title
-   and an optional one-line description on the left, and its control on the
-   right. Within a card, use `SwitchRow` for on and off, `Pill` for a choice
-   and `Input` for short text. Use `TextField` below the cards for long text.
-   Use `Stack` between sections and `Actions` for a row of buttons, with
-   `prominent` for the one primary action.
-4. **Use Buzz's words.** Say "Thinking", not "effort", and "Instructions", not
-   "system prompt". Labels are short nouns. Descriptions are one plain line.
-   Don't put explanatory paragraphs on a screen.
-5. **Put the brand on the work.** Use the [official mark](https://black4.ai/brand/black4-mark-white.svg)
-   only at discovery and sign-in. Keep individual pages, tabs, agent cards and
-   review destinations free of the Black 4 logo. Use functional glyphs for page
-   icons and text to identify Black 4 targets. A named tool may carry a quiet
-   “by Black 4”. Keep routine actions short. Use `ui.brandBlue` (`#2F6FD0`) for
-   our selected outlines, map connections, meters, charts and website-style
-   bricks. Use theme-aware ink and gray for words, structure and inactive states.
-   A filled brick is complete, an outline is running, ink needs attention and a
-   short gray brick has yet to run. Keep failure and danger cues. Include words
-   or numbers alongside colour. Preserve actual provider marks and customer work.
-   Keep Buzz’s buttons, focus rings, type, spacing, corner radii and motion intact.
+3. **Design side-panel-first (~400px), not Settings-row soup.** Most people use Black 4 docked in a ~400px Buzz side panel beside chat, expanding via full-page when needed.
+   - Reserve Buzz Settings layout (`SectionTitle` + `Group` + `Row` + `SwitchRow`) strictly for actual settings/preferences screens.
+   - For operational screens (Reviews, Tools, Goals, Work, Jobs, Data, Context, Reports, Company, Skills), use the side-panel-first primitives: `StudioCard` (elevated surface with subtle blue edge-light on hover/selection), `StackedRow` (2-line scannable row: logo/avatar + title + status on line 1, capabilities/metadata/actions on line 2 — never squished 4-column tables inside 400px), `ProgressBar` and `RunDots` (replacing retired `Bricks`), `TakeawayBox`, sticky `DecisionBar`, and stacked vertical `FormSheet`/`FormField` (replacing cramped right-aligned `Row` inputs on forms).
+   - **Expose 100% of every object's data model with UX priority.** Every field returned by an object's server contract must be visible or editable on its object screen. Put commonly actioned fields at the top of the side panel and place secondary/audit/technical fields cleanly in drill-in sections or `Disclosure`.
+4. **Use plain operator language (`docs/voice.md`) and Buzz's control words.** Say "Thinking", not "effort", and "Instructions", not "system prompt". Labels are short nouns. Descriptions are one plain line. Avoid AI clichés, staged contrasts, and explanatory header walls.
+5. **Apply the 2027 Black 4 brand kit (`black4-brand-kit-2027-01-02`).**
+   - **Retire bricks, ring logos (`black4-mark-white.svg`), and decorative green accents.** Never use green tiles/chips as decoration; reserve semantic success strictly for verified/connected/passed operational health.
+   - Use the official 2027 script wordmark (`BrandWordmark`, from `black4-logo.svg` / `black4-logo-white.svg`) and Dot 4 only at discovery, sign-in, and welcome. Keep individual workspace pages, tabs, and review destinations free of the Black 4 logo.
+   - Use `ui.brandBlue` (`#2E6FD0` light, `#78A6EE` dark) for Black 4 brand moments: `Button variant="brand"` (Approve and primary brand actions), active card/row edge-light, progress tracks, run dots, and primary chart series. Use theme-aware ink, slate, and steel for words, structure, and inactive states. Preserve actual provider marks and customer work.
+   - Keep Buzz’s buttons, focus rings, type, spacing, corner radii, and light/dark theme tokens intact.
 6. **Show every setting.** Put no setting behind an "Advanced" section. If a
    choice matters, it gets a row.
-7. **Check it on screen.** A test can't see the result. Before shipping a new
-   or changed screen, put a screenshot of it next to Buzz's own Settings in
-   light and dark. Check narrow and full widths, keyboard order, Escape and
-   focus return. Exercise pending, empty, error and disabled states. Distinguish
-   sample data from staging evidence.
+7. **Check it on screen (side-panel + full-page, light + dark).** A test can't see the result. Before shipping a new or changed screen, walk through real user use cases at ~400px side-panel width AND full-page width in light and dark mode. Check keyboard order, Escape, focus return, and pending, empty, error, and disabled states. Distinguish sample data from staging evidence.
 
 ## The parts
 
@@ -128,6 +115,7 @@ function Notifications({ enabled, change }) {
 | `Marked`, `RunStrip` | Buzz's avatar status; Buzz has no charts | A picture with its state in the corner; a repeating job's runs as bars to pick from, what didn't happen drawn short. |
 | `BarList` | None: Buzz has no charts | One figure split by what it's made of, biggest first, one colour, each with its value in words. |
 | `StatTile`, `Figure`, `TrendChart` | None: Buzz has no charts | A number as a card; the one number a page is about; that number by day, with a pointer, arrow keys and a table. A missing day is a gap, never a zero. |
+| `StudioCard`, `StackedRow`, `CapPills`, `ProgressBar`, `RunDots`, `FormSheet`, `TakeawayBox`, `BrandWordmark` | Buzz tokens + 2027 Black 4 Studio craft | Side-panel-first (~400px) Direction B primitives: elevated card with blue edge-light, 2-line stacked entity row, non-wrapping capability pills, 6px progress track, compact run-dot strip, stacked form container, soft-blue editorial takeaway box, and the official 2027 script wordmark (discovery/sign-in/welcome only). |
 
 A part takes only variants Buzz styles (`VARIANTS` in the kit). Anything else
 draws the default, never an unstyled control.

@@ -68,7 +68,16 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
-      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(answeredRow))) : null);
+      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(answeredRow))) : null,
+      Array.isArray(state.model?.binding_checks) && state.model.binding_checks.length && !query
+        ? h(ui.Disclosure, { title: `Model health checks (${state.model.binding_checks.length})` },
+            h(ui.Group, null, ...state.model.binding_checks.map((chk, idx) => h(ui.Row, {
+              key: chk.object || chk.key || idx,
+              title: chk.label || chk.object || chk.name || "Check",
+              description: chk.message || chk.detail || chk.status || undefined,
+              trailing: chk.status ? h(ui.SignalPill, { tone: chk.status === "ok" || chk.status === "passed" ? "good" : chk.status === "failed" || chk.status === "error" ? "bad" : "attention" }, chk.status) : undefined,
+            }))))
+        : null);
   }
 
   /** One figure from the business's own report, for a month that's over, against Black 4's count of the same month. */
@@ -103,6 +112,9 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+        held?.freshnessWarnings?.length
+          ? h(ui.Callout, { tone: "attention", title: "Freshness warning", detail: held.freshnessWarnings.map((w) => typeof w === "string" ? w : w?.message || w?.reason || JSON.stringify(w)).join(" · ") })
+          : null,
         held?.problem ? h(Unread, { held, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
         known && !held.own ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
@@ -112,30 +124,141 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
       proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
-        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
+        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "brand", disabled: !!state.busy, loading: busy }) : null,
         permissions.answer && ready && !held?.own ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
         permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
       comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
-        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
+        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "brand", disabled: !note.trim() || !!state.busy, loading: busy }),
           small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
-      facts.length ? h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))) : null);
+      facts.length ? h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))) : null,
+      h(ui.Disclosure, { title: "Definition & audit", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            { label: "Metric key", value: metric.key },
+            metric.type ? { label: "Type", value: metric.type } : null,
+            metric.format || metric.unit ? { label: "Format", value: [metric.format, metric.unit].filter(Boolean).join(" · ") } : null,
+            metric.direction ? { label: "Good direction", value: metric.direction } : null,
+            metric.owner ? { label: "Owner", value: metric.owner } : null,
+            metric.origin ? { label: "Origin", value: metric.origin } : null,
+            metric.version != null ? { label: "Version", value: `v${metric.version}` } : null,
+            metric.confirmed_by ? { label: "Confirmed by", value: [numbersWho(metric.confirmed_by), metric.confirmed_at ? reviewsTabFormatAge(metric.confirmed_at) : null].filter(Boolean).join(" · ") } : null,
+            metric.change_note ? { label: "Change note", value: metric.change_note } : null,
+            metric.certification?.latestCheck?.checkedAt ? { label: "Last report check", value: [reviewsTabFormatAge(metric.certification.latestCheck.checkedAt), metric.certification.latestCheck.delta != null ? `delta ${metric.certification.latestCheck.delta}` : null, metric.certification.latestCheck.note].filter(Boolean).join(" · ") } : null,
+            held?.engines?.length ? { label: "Engines", value: held.engines.join(", ") } : null,
+          ].filter(Boolean) }),
+          metric.expr ? h(ui.Stack, { gap: 1 }, ui.Caption("Expression"), ui.Pre(metric.expr)) : null,
+          metric.filter ? h(ui.Stack, { gap: 1 }, ui.Caption("Filter"), ui.Pre(metric.filter)) : null,
+          metric.business_filter ? h(ui.Stack, { gap: 1 }, ui.Caption("Business filter"), ui.Pre(metric.business_filter)) : null)));
   }
 
   function QuestionDetail({ businessId, state, question, open, onDraft }) {
-    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}`;
+    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}` || state.busy === `apply:${numbersQuestionId(question)}`;
+    const [choicesState, setChoicesState] = React.useState({ loading: false, data: null, error: "", picked: new Set(question.chosen ?? []), means: question.chosenMeans ?? "counted", preview: null, previewLoading: false });
     React.useEffect(() => { onDraft(!!text.trim()); return () => onDraft(false); }, [!!text.trim()]);
     const isOpen = question.state === "open", by = numbersWho(question.answeredBy);
-    const facts = [[isOpen ? "Until you answer" : "Before your answer", question.assumed], ["Numbers this changes", numbersList(question.affects ?? [], 6)],
-      ["Your answer", question.answer], ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
-      ["What Black 4 did", question.state === "followed" ? question.followedNote || "Changed how it counts to match." : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""]].filter(([, value]) => value);
-    const save = async () => { if ((await store.answer(businessId, question, text)).ok) { onDraft(false); open({ section: "numbers" }, { keep: true }); } };
+    const facts = [
+      [isOpen ? "Until you answer" : "Before your answer", question.assumed],
+      ["Numbers this changes", numbersList(question.affects ?? [], 6)],
+      ["Source", question.source === "standard_template" ? "Black 4 standard template" : ""],
+      ["Your answer", question.answer],
+      ["Selected records", Array.isArray(question.chosen) && question.chosen.length ? `${question.chosen.length} ${question.chosenMeans === "not_counted" ? "excluded" : "counted"} (${question.chosen.slice(0, 4).join(", ")}${question.chosen.length > 4 ? "…" : ""})` : ""],
+      ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
+      ["What Black 4 did", question.state === "followed" ? [question.followedNote || "Changed how it counts to match.", question.followedInVersion != null ? `v${question.followedInVersion}` : "", question.followedAt ? reviewsTabFormatAge(question.followedAt) : ""].filter(Boolean).join(" · ") : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""],
+    ].filter(([, value]) => value);
+    const loadChoices = async () => {
+      if (typeof store.choices !== "function" || choicesState.loading) return;
+      setChoicesState((s) => ({ ...s, loading: true, error: "" }));
+      try {
+        const data = await store.choices(businessId, question);
+        const kept = new Set(Array.isArray(data?.today?.kept) ? data.today.kept : (question.chosen ?? []));
+        setChoicesState((s) => ({ ...s, loading: false, data, picked: kept, preview: null }));
+      } catch (err) {
+        setChoicesState((s) => ({ ...s, loading: false, error: dataProblem(err) }));
+      }
+    };
+    const previewChoices = async () => {
+      if (typeof store.choices !== "function" || choicesState.previewLoading) return;
+      setChoicesState((s) => ({ ...s, previewLoading: true, error: "" }));
+      try {
+        const preview = await store.choices(businessId, question, { chosen: [...choicesState.picked], chosenMeans: choicesState.means, window: state.window });
+        setChoicesState((s) => ({ ...s, previewLoading: false, preview }));
+      } catch (err) {
+        setChoicesState((s) => ({ ...s, previewLoading: false, error: dataProblem(err) }));
+      }
+    };
+    const toggleChoice = (key) => {
+      setChoicesState((s) => {
+        const next = new Set(s.picked);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return { ...s, picked: next, preview: null };
+      });
+    };
+    const save = async () => {
+      const picked = choicesState.data ? [...choicesState.picked] : null;
+      if ((await store.answer(businessId, question, text, picked ? { chosen: picked, chosenMeans: choicesState.means } : {})).ok) {
+        onDraft(false); open({ section: "numbers" }, { keep: true });
+      }
+    };
+    const applyNow = async () => {
+      if (typeof store.applyChoice !== "function") return;
+      if ((await store.applyChoice(businessId, question, {
+        chosen: [...choicesState.picked],
+        chosenMeans: choicesState.means,
+        answer: text,
+        basedOnVersion: choicesState.preview?.binding_version ?? null,
+      })).ok) {
+        onDraft(false); open({ section: "numbers" }, { keep: true });
+      }
+    };
+    const candidateRows = Array.isArray(choicesState.data?.choices) ? choicesState.data.choices : [];
+    const previewMetrics = Array.isArray(choicesState.preview?.metrics) ? choicesState.preview.metrics : [];
     return h(ui.Stack, { gap: 4 }, ui.Question(question.question),
       h(ui.Group, null, ...facts.map(([title, value]) => h(ui.Row, { key: title, title, description: value }))),
+      isOpen && permissions.answer && typeof store.choices === "function"
+        ? h(ui.StudioCard, { padded: true },
+            h(ui.Stack, { gap: 3 },
+              h(ui.Actions, null,
+                small(choicesState.data ? "Reload record choices" : "Pick from records", loadChoices, { loading: choicesState.loading, disabled: busy })),
+              choicesState.error ? ui.ErrorLine(choicesState.error) : null,
+              choicesState.data ? h(ui.Stack, { gap: 2 },
+                h(ui.SegmentedField, {
+                  label: "Selected records are",
+                  value: choicesState.means,
+                  onChange: (means) => setChoicesState((s) => ({ ...s, means, preview: null })),
+                  items: [{ value: "counted", label: "Counted" }, { value: "not_counted", label: "Excluded" }],
+                }),
+                candidateRows.length
+                  ? h(ui.ListGroup, { label: `Choices (${choicesState.picked.size} selected)` },
+                      ...candidateRows.slice(0, 40).map((choice) => {
+                        const key = String(choice.key ?? choice.id ?? choice.value ?? "");
+                        const picked = choicesState.picked.has(key);
+                        return h(ui.SelectRow, {
+                          key,
+                          title: choice.label || key,
+                          subtitle: choice.count != null ? `${choice.count} records` : choice.detail || undefined,
+                          picked,
+                          pickLabel: `Select ${choice.label || key}`,
+                          onPick: () => toggleChoice(key),
+                          onOpen: () => toggleChoice(key),
+                        });
+                      }))
+                  : ui.Caption("No selectable record values returned for this question."),
+                candidateRows.length ? h(ui.Actions, null,
+                  small("Preview impact", previewChoices, { loading: choicesState.previewLoading, disabled: busy || !choicesState.picked.size })) : null,
+                previewMetrics.length ? h(ui.Stack, { gap: 2 },
+                  ui.Strong("Impact preview"),
+                  h(ui.Group, null, ...previewMetrics.map((m, idx) => h(ui.Row, {
+                    key: m.key || idx,
+                    title: m.label || m.key,
+                    description: `Before: ${m.before ?? "—"} → After: ${m.after ?? "—"}`,
+                  }))),
+                  permissions.dispute ? h(ui.Actions, null, h(ui.Button, { variant: "brand", size: "sm", loading: busy, onClick: applyNow }, "Apply choice now")) : null) : null) : null))
+        : null,
       !isOpen ? null : permissions.answer ? h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "Your answer", rows: 4, maxLength: 4000, value: text, onChange: setText, disabled: busy, placeholder: "In your own words" }),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
+        h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
         : ui.Line("Your role can't answer this. Ask an admin at your company."));
   }
 

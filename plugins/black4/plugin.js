@@ -36272,8 +36272,9 @@ export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
 export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
+  const warnings = Array.isArray(result.freshness_warnings) ? result.freshness_warnings : [];
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer), ...(numbersOwnDays(answer) ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], datasets: sets, freshnessWarnings: warnings, again: numbersAgain(answer), ...(numbersOwnDays(answer) ? { own: numbersOwnPeriod(result.metric.window) } : {}) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.
@@ -36630,9 +36631,41 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     setWindow(businessId, window) { stateOf(businessId).window = window; emit(); return loadValues(businessId); },
-    answer: (businessId, question, text) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
-      await ask("answer_glossary_question", { businessId, object: question.object, questionId: question.questionId, answer: text.trim() });
+    answer: (businessId, question, text, { chosen = null, chosenMeans = null } = {}) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
+      await ask("answer_glossary_question", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        answer: text.trim(),
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+      });
       s.notice = { tone: "done", text: "Answer saved. Black 4 will change how it counts to match, or say why nothing needs to change." };
+    }),
+    /** Reads candidate record choices or previews before/after metric impact for a glossary question. */
+    choices: async (businessId, question, { chosen = null, chosenMeans = null, window = null } = {}) => {
+      const answer = await ask("get_glossary_choices", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+        ...(window ? { window } : {}),
+      });
+      return answer?.result ?? answer;
+    },
+    /** Applies a previewed glossary choice directly as a binding version (connections:manage). */
+    applyChoice: (businessId, question, { chosen = null, chosenMeans = null, answer = "", basedOnVersion = null } = {}) => change(businessId, `apply:${numbersQuestionId(question)}`, async (s) => {
+      await ask("apply_glossary_answer", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+        ...(answer.trim() ? { answer: answer.trim() } : {}),
+        ...(Number.isInteger(basedOnVersion) ? { basedOnVersion } : {}),
+      });
+      s.notice = { tone: "done", text: "Applied to how Black 4 counts this object." };
     }),
     dispute: (businessId, metric, note) => change(businessId, `status:${metric.key}`, async (s) => {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
@@ -36826,7 +36859,16 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
-      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(answeredRow))) : null);
+      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(answeredRow))) : null,
+      Array.isArray(state.model?.binding_checks) && state.model.binding_checks.length && !query
+        ? h(ui.Disclosure, { title: `Model health checks (${state.model.binding_checks.length})` },
+            h(ui.Group, null, ...state.model.binding_checks.map((chk, idx) => h(ui.Row, {
+              key: chk.object || chk.key || idx,
+              title: chk.label || chk.object || chk.name || "Check",
+              description: chk.message || chk.detail || chk.status || undefined,
+              trailing: chk.status ? h(ui.SignalPill, { tone: chk.status === "ok" || chk.status === "passed" ? "good" : chk.status === "failed" || chk.status === "error" ? "bad" : "attention" }, chk.status) : undefined,
+            }))))
+        : null);
   }
 
   /** One figure from the business's own report, for a month that's over, against Black 4's count of the same month. */
@@ -36861,6 +36903,9 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+        held?.freshnessWarnings?.length
+          ? h(ui.Callout, { tone: "attention", title: "Freshness warning", detail: held.freshnessWarnings.map((w) => typeof w === "string" ? w : w?.message || w?.reason || JSON.stringify(w)).join(" · ") })
+          : null,
         held?.problem ? h(Unread, { held, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
         known && !held.own ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
@@ -36870,30 +36915,141 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
       proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
-        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
+        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "brand", disabled: !!state.busy, loading: busy }) : null,
         permissions.answer && ready && !held?.own ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
         permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
       comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
-        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
+        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "brand", disabled: !note.trim() || !!state.busy, loading: busy }),
           small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
-      facts.length ? h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))) : null);
+      facts.length ? h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))) : null,
+      h(ui.Disclosure, { title: "Definition & audit", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            { label: "Metric key", value: metric.key },
+            metric.type ? { label: "Type", value: metric.type } : null,
+            metric.format || metric.unit ? { label: "Format", value: [metric.format, metric.unit].filter(Boolean).join(" · ") } : null,
+            metric.direction ? { label: "Good direction", value: metric.direction } : null,
+            metric.owner ? { label: "Owner", value: metric.owner } : null,
+            metric.origin ? { label: "Origin", value: metric.origin } : null,
+            metric.version != null ? { label: "Version", value: `v${metric.version}` } : null,
+            metric.confirmed_by ? { label: "Confirmed by", value: [numbersWho(metric.confirmed_by), metric.confirmed_at ? reviewsTabFormatAge(metric.confirmed_at) : null].filter(Boolean).join(" · ") } : null,
+            metric.change_note ? { label: "Change note", value: metric.change_note } : null,
+            metric.certification?.latestCheck?.checkedAt ? { label: "Last report check", value: [reviewsTabFormatAge(metric.certification.latestCheck.checkedAt), metric.certification.latestCheck.delta != null ? `delta ${metric.certification.latestCheck.delta}` : null, metric.certification.latestCheck.note].filter(Boolean).join(" · ") } : null,
+            held?.engines?.length ? { label: "Engines", value: held.engines.join(", ") } : null,
+          ].filter(Boolean) }),
+          metric.expr ? h(ui.Stack, { gap: 1 }, ui.Caption("Expression"), ui.Pre(metric.expr)) : null,
+          metric.filter ? h(ui.Stack, { gap: 1 }, ui.Caption("Filter"), ui.Pre(metric.filter)) : null,
+          metric.business_filter ? h(ui.Stack, { gap: 1 }, ui.Caption("Business filter"), ui.Pre(metric.business_filter)) : null)));
   }
 
   function QuestionDetail({ businessId, state, question, open, onDraft }) {
-    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}`;
+    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}` || state.busy === `apply:${numbersQuestionId(question)}`;
+    const [choicesState, setChoicesState] = React.useState({ loading: false, data: null, error: "", picked: new Set(question.chosen ?? []), means: question.chosenMeans ?? "counted", preview: null, previewLoading: false });
     React.useEffect(() => { onDraft(!!text.trim()); return () => onDraft(false); }, [!!text.trim()]);
     const isOpen = question.state === "open", by = numbersWho(question.answeredBy);
-    const facts = [[isOpen ? "Until you answer" : "Before your answer", question.assumed], ["Numbers this changes", numbersList(question.affects ?? [], 6)],
-      ["Your answer", question.answer], ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
-      ["What Black 4 did", question.state === "followed" ? question.followedNote || "Changed how it counts to match." : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""]].filter(([, value]) => value);
-    const save = async () => { if ((await store.answer(businessId, question, text)).ok) { onDraft(false); open({ section: "numbers" }, { keep: true }); } };
+    const facts = [
+      [isOpen ? "Until you answer" : "Before your answer", question.assumed],
+      ["Numbers this changes", numbersList(question.affects ?? [], 6)],
+      ["Source", question.source === "standard_template" ? "Black 4 standard template" : ""],
+      ["Your answer", question.answer],
+      ["Selected records", Array.isArray(question.chosen) && question.chosen.length ? `${question.chosen.length} ${question.chosenMeans === "not_counted" ? "excluded" : "counted"} (${question.chosen.slice(0, 4).join(", ")}${question.chosen.length > 4 ? "…" : ""})` : ""],
+      ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
+      ["What Black 4 did", question.state === "followed" ? [question.followedNote || "Changed how it counts to match.", question.followedInVersion != null ? `v${question.followedInVersion}` : "", question.followedAt ? reviewsTabFormatAge(question.followedAt) : ""].filter(Boolean).join(" · ") : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""],
+    ].filter(([, value]) => value);
+    const loadChoices = async () => {
+      if (typeof store.choices !== "function" || choicesState.loading) return;
+      setChoicesState((s) => ({ ...s, loading: true, error: "" }));
+      try {
+        const data = await store.choices(businessId, question);
+        const kept = new Set(Array.isArray(data?.today?.kept) ? data.today.kept : (question.chosen ?? []));
+        setChoicesState((s) => ({ ...s, loading: false, data, picked: kept, preview: null }));
+      } catch (err) {
+        setChoicesState((s) => ({ ...s, loading: false, error: dataProblem(err) }));
+      }
+    };
+    const previewChoices = async () => {
+      if (typeof store.choices !== "function" || choicesState.previewLoading) return;
+      setChoicesState((s) => ({ ...s, previewLoading: true, error: "" }));
+      try {
+        const preview = await store.choices(businessId, question, { chosen: [...choicesState.picked], chosenMeans: choicesState.means, window: state.window });
+        setChoicesState((s) => ({ ...s, previewLoading: false, preview }));
+      } catch (err) {
+        setChoicesState((s) => ({ ...s, previewLoading: false, error: dataProblem(err) }));
+      }
+    };
+    const toggleChoice = (key) => {
+      setChoicesState((s) => {
+        const next = new Set(s.picked);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return { ...s, picked: next, preview: null };
+      });
+    };
+    const save = async () => {
+      const picked = choicesState.data ? [...choicesState.picked] : null;
+      if ((await store.answer(businessId, question, text, picked ? { chosen: picked, chosenMeans: choicesState.means } : {})).ok) {
+        onDraft(false); open({ section: "numbers" }, { keep: true });
+      }
+    };
+    const applyNow = async () => {
+      if (typeof store.applyChoice !== "function") return;
+      if ((await store.applyChoice(businessId, question, {
+        chosen: [...choicesState.picked],
+        chosenMeans: choicesState.means,
+        answer: text,
+        basedOnVersion: choicesState.preview?.binding_version ?? null,
+      })).ok) {
+        onDraft(false); open({ section: "numbers" }, { keep: true });
+      }
+    };
+    const candidateRows = Array.isArray(choicesState.data?.choices) ? choicesState.data.choices : [];
+    const previewMetrics = Array.isArray(choicesState.preview?.metrics) ? choicesState.preview.metrics : [];
     return h(ui.Stack, { gap: 4 }, ui.Question(question.question),
       h(ui.Group, null, ...facts.map(([title, value]) => h(ui.Row, { key: title, title, description: value }))),
+      isOpen && permissions.answer && typeof store.choices === "function"
+        ? h(ui.StudioCard, { padded: true },
+            h(ui.Stack, { gap: 3 },
+              h(ui.Actions, null,
+                small(choicesState.data ? "Reload record choices" : "Pick from records", loadChoices, { loading: choicesState.loading, disabled: busy })),
+              choicesState.error ? ui.ErrorLine(choicesState.error) : null,
+              choicesState.data ? h(ui.Stack, { gap: 2 },
+                h(ui.SegmentedField, {
+                  label: "Selected records are",
+                  value: choicesState.means,
+                  onChange: (means) => setChoicesState((s) => ({ ...s, means, preview: null })),
+                  items: [{ value: "counted", label: "Counted" }, { value: "not_counted", label: "Excluded" }],
+                }),
+                candidateRows.length
+                  ? h(ui.ListGroup, { label: `Choices (${choicesState.picked.size} selected)` },
+                      ...candidateRows.slice(0, 40).map((choice) => {
+                        const key = String(choice.key ?? choice.id ?? choice.value ?? "");
+                        const picked = choicesState.picked.has(key);
+                        return h(ui.SelectRow, {
+                          key,
+                          title: choice.label || key,
+                          subtitle: choice.count != null ? `${choice.count} records` : choice.detail || undefined,
+                          picked,
+                          pickLabel: `Select ${choice.label || key}`,
+                          onPick: () => toggleChoice(key),
+                          onOpen: () => toggleChoice(key),
+                        });
+                      }))
+                  : ui.Caption("No selectable record values returned for this question."),
+                candidateRows.length ? h(ui.Actions, null,
+                  small("Preview impact", previewChoices, { loading: choicesState.previewLoading, disabled: busy || !choicesState.picked.size })) : null,
+                previewMetrics.length ? h(ui.Stack, { gap: 2 },
+                  ui.Strong("Impact preview"),
+                  h(ui.Group, null, ...previewMetrics.map((m, idx) => h(ui.Row, {
+                    key: m.key || idx,
+                    title: m.label || m.key,
+                    description: `Before: ${m.before ?? "—"} → After: ${m.after ?? "—"}`,
+                  }))),
+                  permissions.dispute ? h(ui.Actions, null, h(ui.Button, { variant: "brand", size: "sm", loading: busy, onClick: applyNow }, "Apply choice now")) : null) : null) : null))
+        : null,
       !isOpen ? null : permissions.answer ? h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "Your answer", rows: 4, maxLength: 4000, value: text, onChange: setText, disabled: busy, placeholder: "In your own words" }),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
+        h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
         : ui.Line("Your role can't answer this. Ask an admin at your company."));
   }
 
@@ -37037,12 +37193,19 @@ function explorerRowCount(n) {
 }
 
 function explorerColumnsList(columns) {
-  if (Array.isArray(columns)) return columns.filter((c) => c?.name).map((c) => ({ name: String(c.name), type: String(c.type ?? ""), description: String(c.description ?? "") }));
+  const statsOf = (c) => ({
+    null_pct: typeof c?.null_pct === "number" ? c.null_pct : null,
+    approx_unique: typeof c?.approx_unique === "number" ? c.approx_unique : null,
+    min: c?.min !== undefined && c?.min !== null ? String(c.min) : null,
+    max: c?.max !== undefined && c?.max !== null ? String(c.max) : null,
+  });
+  if (Array.isArray(columns)) return columns.filter((c) => c?.name).map((c) => ({ name: String(c.name), type: String(c.type ?? ""), description: String(c.description ?? ""), ...statsOf(c) }));
   if (!columns || typeof columns !== "object") return [];
   return Object.entries(columns).map(([name, info]) => ({
     name,
     type: typeof info === "string" ? info : String(info?.type ?? info?.data_type ?? ""),
     description: typeof info === "object" && info?.description ? String(info.description) : "",
+    ...(typeof info === "object" && info ? statsOf(info) : { null_pct: null, approx_unique: null, min: null, max: null }),
   }));
 }
 
@@ -37219,7 +37382,7 @@ function explorerStore(call, { now } = {}) {
       try {
         const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "describe", table, ...(/^[a-z_]{1,32}$/.test(summary.layer ?? "") ? { layer: summary.layer } : {}) }));
         const found = res?.result ?? res?.answer ?? res;
-        if (Array.isArray(found?.schema)) return { ...summary, description: found.description || summary.description, row_count: found.row_count ?? summary.row_count, last_refresh_at: found.last_refresh_at ?? summary.last_refresh_at, columns: found.schema, sample: found.sample ?? null };
+        if (Array.isArray(found?.schema)) return { ...summary, description: found.description || summary.description, row_count: found.row_count ?? summary.row_count, last_refresh_at: found.last_refresh_at ?? summary.last_refresh_at, columns: found.schema, sample: found.sample ?? null, transform_sql: found.transform_sql ?? null, lineage: found.lineage ?? null, activity: Array.isArray(found.activity) ? found.activity : null };
       } catch {}
     }
     const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", keys: [summary.name || table] }));
@@ -37250,6 +37413,12 @@ function explorerStore(call, { now } = {}) {
     }
   }
 
+  async function csvLink(businessId, table, limit = 500) {
+    const res = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
+    if (!res?.url) throw new Error("Black 4 couldn't build a CSV download link for this table.");
+    return res;
+  }
+
   return {
     query: explorerQueryStore(call, emit),
     get revision() { return revision; },
@@ -37257,6 +37426,7 @@ function explorerStore(call, { now } = {}) {
     stateOf,
     load,
     loadDetail,
+    csvLink,
   };
 }
 
@@ -37275,15 +37445,39 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery }) {
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, onSelectTable, openExternal }) {
     const name = explorerTableName(summary), [open, setOpen] = React.useState(null);
+    const [csvBusy, setCsvBusy] = React.useState(false), [csvError, setCsvError] = React.useState("");
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCsvError(""); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
-    const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
+    const colStats = (col) => {
+      const parts = [
+        col.description || null,
+        col.null_pct != null ? `${Math.round(col.null_pct)}% null` : null,
+        col.approx_unique != null ? `~${col.approx_unique.toLocaleString("en-US")} unique` : null,
+        col.min != null && col.max != null ? `${col.min} → ${col.max}` : null,
+      ].filter(Boolean);
+      return parts.join(" · ") || undefined;
+    };
+    const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: colStats(col), trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
+    const downloadCsv = async () => {
+      if (csvBusy || typeof store.csvLink !== "function" || !openExternal) return;
+      setCsvBusy(true); setCsvError("");
+      try {
+        const res = await store.csvLink(businessId, name);
+        openExternal(res.url);
+      } catch (err) {
+        setCsvError(String(err?.message ?? err ?? "Couldn't download CSV."));
+      } finally { setCsvBusy(false); }
+    };
+    const lineage = detail?.dataset?.lineage;
+    const dependsOn = Array.isArray(lineage?.depends_on) ? lineage.depends_on : [];
+    const referencedBy = Array.isArray(lineage?.referenced_by) ? lineage.referenced_by : [];
+    const activity = Array.isArray(detail?.dataset?.activity) ? detail.dataset.activity : [];
 
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
@@ -37296,12 +37490,17 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
           h(ui.StatusHeader, {
-            mark: ready ? h(ui.GlyphTile, { glyph: "database", label: "Ready to use" }) : mark(source),
+            mark: ready ? h(ui.GlyphTile, { glyph: "database", label: "Ready to use", tone: "blue" }) : mark(source),
             title: onBack ? undefined : explorerTitle(summary),
             status: ready ? h(ui.SignalPill, { tone: "good" }, "Ready to use") : h(ui.SignalPill, { tone: "off" }, `As ${source.id ? source.label : "its tool"} sent it`),
             detail: [rows, activityWhen(dataset.last_refresh_at) ? `Updated ${activityWhen(dataset.last_refresh_at)}` : "Never updated"].filter(Boolean).join(" · "),
-            action: onQuery ? small("Query this table", () => onQuery(name)) : undefined,
+            action: (onQuery || (openExternal && typeof store.csvLink === "function"))
+              ? h(ui.Actions, null,
+                  onQuery ? small("Query this table", () => onQuery(name), { variant: "brand" }) : null,
+                  openExternal && typeof store.csvLink === "function" ? small("Download CSV", downloadCsv, { loading: csvBusy, disabled: csvBusy }) : null)
+              : undefined,
           }),
+          csvError ? ui.ErrorLine(csvError) : null,
           dataset.description ? ui.Paragraph(dataset.description) : null,
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => read(true) }) : null,
           detail?.loading && !columns.length ? h(ui.Skeleton, { layout: "list" })
@@ -37310,10 +37509,27 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
               sample ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Some of its rows" }), rowsTable("Some of its rows", sample.columns, sample.rows, setOpen)) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
+          dependsOn.length || referencedBy.length
+            ? h(ui.Disclosure, { title: `Lineage (${dependsOn.length + referencedBy.length})` },
+                h(ui.Stack, { gap: 2 },
+                  dependsOn.length ? h(ui.ListGroup, { label: "Depends on" }, ...dependsOn.map((dep) => h(ui.SelectRow, { key: dep, title: dep, onOpen: onSelectTable ? () => onSelectTable(dep) : undefined }))) : null,
+                  referencedBy.length ? h(ui.ListGroup, { label: "Referenced by" }, ...referencedBy.map((ref) => h(ui.SelectRow, { key: ref, title: ref, onOpen: onSelectTable ? () => onSelectTable(ref) : undefined }))) : null))
+            : null,
+          detail?.dataset?.transform_sql
+            ? h(ui.Disclosure, { title: "Transform SQL", glyph: "settings" }, ui.Pre(detail.dataset.transform_sql))
+            : null,
+          activity.length
+            ? h(ui.Disclosure, { title: `Recent activity (${activity.length})` },
+                h(ui.Group, null, ...activity.slice(0, 15).map((evt, idx) => h(ui.Row, {
+                  key: evt.id || idx,
+                  title: evt.event || evt.action || evt.status || "Update",
+                  description: [evt.detail || evt.message, evt.at ? activityWhen(evt.at) : null].filter(Boolean).join(" · ") || undefined,
+                }))))
+            : null,
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, openExternal = null, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
     const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
@@ -37369,12 +37585,22 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, openExternal, onSelectTable: (t) => { const hit = explorerFindDataset(datasets, { table: t }); if (hit) selectTable(explorerTableName(hit)); } });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));
 
+    const da = state.dataAccess;
+    const accessParts = da ? [
+      Array.isArray(da.hiddenAreas) && da.hiddenAreas.length ? `Hidden areas: ${da.hiddenAreas.join(", ")}` : null,
+      da.rowScope ? `Row scope: ${da.rowScope}` : null,
+      da.columnScope ? `Column scope: ${da.columnScope}` : null,
+      da.note || null,
+    ].filter(Boolean) : [];
+    const accessBanner = accessParts.length ? h(ui.Notice, { title: "Scoped data access" }, ui.Line(accessParts.join(" · "))) : null;
+
     const controls = h(ui.Stack, { gap: 3 },
+      accessBanner,
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search your data, like orders or visits", value: query, onChange: setQuery }),
         mayQuery ? small("Write a query", () => selectTable(QUERY)) : null,
@@ -37663,6 +37889,13 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
         if (Array.isArray(data?.sources)) { const { receiptId, started, ...loading } = data; s.loading = loading; s.loadingError = null; }
         s.notice = { tone: "done", text: data?.started?.length ? `${label} is ${sync ? "updating" : "loading"}. This can take a few minutes.` : `${label} is already up to date or loading.` };
       }),
+    /** Pauses nightly ingestion for one source (manage_warehouse_ingestion operation: pause). */
+    pause: (businessId, source) =>
+      change(businessId, `pause:${source.sourceKey}`, async (s) => {
+        await ask("manage_warehouse_ingestion", { businessId, sourceKey: source.sourceKey, operation: "pause", idempotencyKey: key() });
+        await loadSources(businessId, { force: true });
+        s.notice = { tone: "done", text: `${source.tool} nightly refreshes are paused.` };
+      }),
     /** Saves a Snowflake connection. A new one gets a key pair; the person installs its public half. */
     savePlace: (businessId, { name, settings, newKey }) => change(businessId, `save:${name}`, async (s) => {
       const saved = (await ask("save_warehouse_connection", { businessId, name, engine: "snowflake", settings, ...(newKey ? { newKey: true } : {}) }))?.result;
@@ -37731,7 +37964,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const pill = ({ tone, label }) => h(ui.SignalPill, { tone, busy: tone === "moving" }, label);
     const card = (source) => h(ui.StatusCard, { key: source.sourceKey, mark: sourceMark(source), title: source.tool, detail: dataSourceNote(source), status: pill(dataSignal(dataSourceGroup(source), source)),
       // An up-to-date source keeps its button inside, so the page stays calm.
-      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
+      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "brand" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
     const exportCard = (link, group) => h(ui.StatusCard, { key: link.linkId, mark: mark(link.provider, link.tool), title: link.tool, detail: link.message, status: pill(dataSignal(group)), onOpen: () => open({ link: link.linkId }) });
     const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone);
     // What needs a person comes first, then what's moving: one grid, in the order it matters.
@@ -37741,7 +37974,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     if (!sources.length && !(exportLinks ?? []).length) {
       return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
         description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
-        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
+        action: openTab ? h(ui.Button, { variant: "brand", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
       state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
@@ -37785,30 +38018,64 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const said = dataSourceStep(source), step = act?.id === "sync_now" && said === "Update it now." ? "" : said;
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
+    const loadResources = Array.isArray(source.load?.resources) ? source.load.resources : [];
+    const canPause = Boolean(permissions.manage && source.state === "loaded" && typeof store.pause === "function");
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
-        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
+        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "brand" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
       step ? ui.Paragraph(step) : null,
-      source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
+      source.state === "loading" && (source.load?.estimatedFinishAt || loadResources.length)
+        ? h(ui.StudioCard, { padded: true },
+            h(ui.Stack, { gap: 3 },
+              ui.Strong("First load progress"),
+              source.load?.estimatedFinishAt ? ui.Caption(`Estimated finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${Number.isFinite(source.load?.requestsPerMinute) ? ` · ${source.load.requestsPerMinute} req/min` : ""}`) : null,
+              ...loadResources.map((res) => {
+                const landed = Number.isFinite(res.rowsLanded) ? res.rowsLanded : 0;
+                const total = Number.isFinite(res.providerTotal) && res.providerTotal > 0 ? res.providerTotal : null;
+                const pct = Number.isFinite(res.percent) ? res.percent : total ? Math.round((landed / total) * 100) : 0;
+                const countLabel = total ? `${landed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} rows` : `${landed.toLocaleString("en-US")} rows`;
+                return h(ui.ProgressBar, { key: res.name, percent: pct, value: ui.Strong(dataSetName(res.name, source.sourceKey)), label: `${countLabel}${Number.isFinite(res.percent) ? ` (${Math.round(res.percent)}%)` : ""}`, tone: res.status === "failed" ? "bad" : "brand" });
+              })))
+        : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
       source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
         h(ui.Group, null, ...source.landed.map((set) => h(ui.Row, { key: set.name, title: dataSetName(set.name, source.sourceKey),
           description: !set.lastLandedAt ? "Nothing has arrived yet" : `Updated ${reviewsTabFormatAge(set.lastLandedAt)}${set.status === "stale" ? ". Running late." : ""}`,
           trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
       more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
-      source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
-      source.connectionId && openTab && act?.id !== "tools" ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+      h(ui.Disclosure, { title: "Technical details", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            { label: "Source key", value: source.sourceKey },
+            source.state ? { label: "State", value: source.state } : null,
+            source.lastLandedAt ? { label: "Last landed", value: source.lastLandedAt } : null,
+            source.connectionId ? { label: "Connection ID", value: source.connectionId } : null,
+          ].filter(Boolean) }),
+          source.detail ? ui.Pre(source.detail) : null)),
+      (source.connectionId && openTab && act?.id !== "tools") || canPause
+        ? h(ui.Actions, null,
+            source.connectionId && openTab && act?.id !== "tools" ? small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" }) : null,
+            canPause ? small("Pause nightly refresh", () => store.pause(businessId, source), { variant: "ghost", disabled: !!state.busy, loading: state.busy === `pause:${source.sourceKey}` }) : null)
+        : null);
   }
 
   function LinkDetail({ link, openExternal }) {
     const setup = link.setup, fact = (title, value) => h(ui.Row, { key: title, title, trailing: ui.Value(value) });
+    const metaItems = [
+      link.state ? { label: "Status", value: link.state } : null,
+      link.datasetId ? { label: "Dataset ID", value: link.datasetId } : null,
+      link.since ? { label: "Active since", value: link.since } : null,
+      link.waitingOn ? { label: "Waiting on", value: link.waitingOn } : null,
+      link.lastLandedAt ? { label: "Last landed", value: reviewsTabFormatAge(link.lastLandedAt) || link.lastLandedAt } : null,
+    ].filter(Boolean);
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: rowMark(link.provider, link.tool), title: link.tool, description: link.message })),
       link.nextStep ? ui.Paragraph(link.nextStep) : null,
+      metaItems.length ? h(ui.FactList, { label: "Export details", items: metaItems }) : null,
       setup ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Enter these in Search Console", subtitle: "A verified owner of the site has to do this." }),
         h(ui.Group, null, fact("Cloud project ID", setup.project), fact("Dataset name", setup.dataset), fact("Dataset location", setup.location)),
-        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "prominent" }),
+        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "brand" }),
           setup.connectedLogin === "not_owner" ? small("See who owns the site", () => openExternal(setup.ownersUrl)) : null)) : null,
       link.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(link.detail)) : null);
   }
@@ -37822,11 +38089,14 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       const result = await store.savePlace(businessId, { name, settings, newKey: !holdsKey });
       if (result.ok) onSaved(result.value);
     };
-    return h(ui.Stack, { gap: 3 },
-      ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
-        value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
-        h(ui.Button, { variant: "ghost", onClick: onCancel }, "Cancel")));
+    return h(ui.FormSheet, {
+      onSubmit: save,
+      actions: [
+        h(ui.Button, { key: "cancel", variant: "ghost", onClick: onCancel }, "Cancel"),
+        h(ui.Button, { key: "save", variant: "brand", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
+      ],
+    }, ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
+      value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })));
   }
 
   function SnowflakeKey({ setup, copyText }) {
@@ -37943,7 +38213,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
         ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
-            businessId, copyText, sources: state.loading?.sources, compact,
+            businessId, copyText, openExternal, sources: state.loading?.sources, compact,
             initialTable: place.table ?? null,
             initialLayer: place.layer ?? null,
             onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),

@@ -59,7 +59,7 @@ function explorerStore(call, { now } = {}) {
       try {
         const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "describe", table, ...(/^[a-z_]{1,32}$/.test(summary.layer ?? "") ? { layer: summary.layer } : {}) }));
         const found = res?.result ?? res?.answer ?? res;
-        if (Array.isArray(found?.schema)) return { ...summary, description: found.description || summary.description, row_count: found.row_count ?? summary.row_count, last_refresh_at: found.last_refresh_at ?? summary.last_refresh_at, columns: found.schema, sample: found.sample ?? null };
+        if (Array.isArray(found?.schema)) return { ...summary, description: found.description || summary.description, row_count: found.row_count ?? summary.row_count, last_refresh_at: found.last_refresh_at ?? summary.last_refresh_at, columns: found.schema, sample: found.sample ?? null, transform_sql: found.transform_sql ?? null, lineage: found.lineage ?? null, activity: Array.isArray(found.activity) ? found.activity : null };
       } catch {}
     }
     const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", keys: [summary.name || table] }));
@@ -90,6 +90,12 @@ function explorerStore(call, { now } = {}) {
     }
   }
 
+  async function csvLink(businessId, table, limit = 500) {
+    const res = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
+    if (!res?.url) throw new Error("Black 4 couldn't build a CSV download link for this table.");
+    return res;
+  }
+
   return {
     query: explorerQueryStore(call, emit),
     get revision() { return revision; },
@@ -97,5 +103,6 @@ function explorerStore(call, { now } = {}) {
     stateOf,
     load,
     loadDetail,
+    csvLink,
   };
 }

@@ -1,4 +1,6 @@
-"""Tests for machine/agentctl. Run from the repo root:  /usr/bin/python3 -m unittest discover -s machine/tests
+"""Tests for machine/agentctl. Run from the repo root with a python3 of 3.10+
+(not macOS's /usr/bin/python3, which is 3.9 and fails most of these tests):
+python3 scripts/run-machine-tests.py, or python3 -m unittest discover -s machine/tests
 
 Each test gets a temporary home with fake `claude`, `claude-agent-acp`,
 `buzz-acp` and `buzz` programs (and, where a test needs them, fake `codex`,
@@ -6185,9 +6187,14 @@ class ReleaseFiles(unittest.TestCase):
     def test_setup_uses_only_listed_files_and_they_exist(self):
         listed = self.listed()
         setup = (REPO / "machine" / "setup.sh").read_text()
-        used = {m for m in re.findall(r'\$SRC/((?:machine|bridge)/[A-Za-z0-9._/-]+\.[A-Za-z]+)', setup)}
-        used |= {f"bridge/black4-agent-mcp/{m}" for m in re.findall(r'\$CONNECTOR/([A-Za-z0-9._-]+\.[A-Za-z]+)', setup)}
+        used = {m for m in re.findall(r'\$SRC/((?:machine|bridge)/[A-Za-z0-9._/-]+)', setup)}
+        used |= {f"bridge/black4-agent-mcp/{m}" for m in re.findall(r'\$CONNECTOR/([A-Za-z0-9._-]+)', setup)}
+        # CONNECTOR="$SRC/bridge/black4-agent-mcp" names a directory, not a
+        # shipped file. A missing file is never a directory, so dropping
+        # directories here cannot hide one the release forgets.
+        used = {m for m in used if not (REPO / m).is_dir()}
         self.assertIn("bridge/black4-agent-mcp/fi-gate.mjs", used)
+        self.assertIn("machine/b4-agent-run", used, "extensionless helpers must be captured")
         self.assertEqual(sorted(used - set(listed)), [], "setup.sh uses files the release does not ship")
         for path in listed: self.assertTrue((REPO / path).is_file(), path)
 

@@ -9781,18 +9781,14 @@ def _build_isolated_grok_token_payload(raw_bytes):
     return (json.dumps({"access_token": tok, "expires_at": int(exp)}, indent=2) + "\n").encode("utf-8")
 
 
-def _grok_isolated_config_bytes(master_dir):
-    """Build `config.toml` for an isolated Grok subscription room pointing
-    `[auth] auth_provider_command` at the shared read-only helper."""
-    old = ""
-    if master_dir and (master_dir / "config.toml").is_file():
-        try:
-            old = (master_dir / "config.toml").read_text(encoding="utf-8")
-        except OSError:
-            old = ""
-    text = toml_with(old, "cli", "auto_update", "false")
-    text = toml_with(text, "auth", "auth_provider_command", json.dumps(str(grok_auth_provider_bin())))
-    return text.encode("utf-8")
+def _grok_isolated_config_bytes():
+    """`config.toml` for an isolated Grok subscription room: exactly the two
+    forced settings, never reading the master config (which can hold API keys).
+    The room authenticates via `b4-token.json` plus the shared read-only auth
+    provider helper, so no master setting needs to cross — a populated,
+    symlinked, unreadable or missing master config changes nothing here."""
+    provider = json.dumps(str(grok_auth_provider_bin()))
+    return (f'[cli]\nauto_update = false\n\n[auth]\nauth_provider_command = {provider}\n').encode("utf-8")
 
 
 def grok_token_needs_refresh(auth_path, margin_sec=GROK_REFRESH_MARGIN, now=None):
@@ -9991,7 +9987,7 @@ def prepare_isolated_slot_home(d, harness, pays, chown_now=True):
                 _record_codex_auth_state(d, codex_sub_hash)
     elif harness == "grok":
         if slot == "grok":
-            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", _grok_isolated_config_bytes(master), mode=0o600)
+            _safe_write_bytes_nofollow(home_dir, [slot], "config.toml", _grok_isolated_config_bytes(), mode=0o600)
             if master and (master / CRED_FILE).is_file():
                 if grok_token_needs_refresh(master / CRED_FILE):
                     refresh_grok_master()
@@ -10152,7 +10148,7 @@ def sync_isolated_codex_seats(now=None, force=False):
                 raw_master = master_auth.read_bytes()
                 payload = spec["build"](raw_master)
                 want_hash = hashlib.sha256(payload).hexdigest()
-                grok_cfg = _grok_isolated_config_bytes(master_dir) if harness == "grok" else None
+                grok_cfg = _grok_isolated_config_bytes() if harness == "grok" else None
                 grok_exp = _parse_grok_master_auth(raw_master)[1] if harness == "grok" else None
             except Exception as exc:
                 log_line("supervisor", f"{harness} master sync failed for {acct}: {str(exc)[:200]}")

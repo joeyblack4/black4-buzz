@@ -112,7 +112,7 @@ test("Reports tab walkthrough: exposes TakeawayBox, Goal/Agent filters, Group by
     subscribe: () => () => {},
     load: async () => {},
     stateOf: () => ({ reports, loaded: true, loading: false, version: 1 }),
-    readReport: async () => ({ text: "Full report analysis body." }),
+    readReport: async () => ({ text: "Net revenue finished at $48,920.\n\n• Google Search: +18% ROAS\n• Klaviyo flows: 44 repeat orders" }),
     mark: async (_biz, id, as) => { marked.push([id, as]); },
     saving: () => false,
   };
@@ -132,6 +132,8 @@ test("Reports tab walkthrough: exposes TakeawayBox, Goal/Agent filters, Group by
   assert.match(rendered, /Takeaway/, "Direction B TakeawayBox rendered");
   assert.match(rendered, /v3/, "latestVersion badge rendered");
   assert.match(rendered, /Mark unread/, "Mark unread option exposed for read report");
+  const bodyParagraphs = all(tree, "p").map(words).filter((p) => /Net revenue|Google Search|Klaviyo flows/.test(p));
+  assert.equal(bodyParagraphs.length, 3, "Plain-text report preserves paragraph and bullet line breaks instead of collapsing \\n");
 
   // Open Details from the overflow menu and expand Report record
   const detailsItem = all(tree, "button").find((b) => /Details/.test(words(b)))

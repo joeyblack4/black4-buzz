@@ -143,6 +143,14 @@ function reportsScreens(React, store, helpers = {}) {
         : undefined);
 
     const showTakeaway = Boolean(takeaway && !reportsBodyStartsWithTakeaway(workState?.text, takeaway));
+    const renderPlainBody = (raw) => {
+      const blocks = String(raw).trim().split(/\r?\n[ \t]*\r?\n+/).map((b) => b.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)).filter((lines) => lines.length);
+      if (!blocks.length) return null;
+      return h(ui.Stack, { gap: 3 },
+        ...blocks.map((lines, i) => (lines.length === 1
+          ? h(React.Fragment, { key: i }, ui.Paragraph(lines[0]))
+          : h(ui.Stack, { key: i, gap: 1 }, ...lines.map((line, j) => h(React.Fragment, { key: j }, ui.Paragraph(line)))))));
+    };
 
     if (!details) {
       return h(ui.Subview, { header, footer },
@@ -155,7 +163,7 @@ function reportsScreens(React, store, helpers = {}) {
                 headingBlock,
                 showTakeaway ? h(ui.TakeawayBox, { eyebrow: "Takeaway" }, takeaway) : null,
                 workState.error ? h(ui.Failure, { message: workState.error, retry: () => setAttempt((n) => n + 1) })
-                  : workState.text ? ui.Paragraph(workState.text)
+                  : workState.text ? renderPlainBody(workState.text)
                   : h(ui.EmptyState, {
                       title: "Preview unavailable",
                       description: "Open the full report on the web.",

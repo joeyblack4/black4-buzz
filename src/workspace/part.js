@@ -460,7 +460,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "connect_context_sharepoint", "connect_google_drive",
   "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection",
-  "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
+  "start_warehouse_loading", "manage_warehouse_ingestion", "save_warehouse_connection", "answer_glossary_question", "apply_glossary_answer", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
   "set_agent_binding", "unseat_agent",
   "set_access_group", "set_reporting_timezone",

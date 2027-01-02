@@ -234,10 +234,13 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
                       ...candidateRows.slice(0, 40).map((choice) => {
                         const key = String(choice.key ?? choice.id ?? choice.value ?? "");
                         const picked = choicesState.picked.has(key);
+                        const count = choice.value ?? choice.count;
+                        const countedLabel = choice.counted === "yes" ? "Counted today" : choice.counted === "some" ? "Partially counted" : null;
+                        const subtitle = [count != null ? `${count} records` : choice.detail || null, countedLabel].filter(Boolean).join(" · ") || undefined;
                         return h(ui.SelectRow, {
                           key,
                           title: choice.label || key,
-                          subtitle: choice.count != null ? `${choice.count} records` : choice.detail || undefined,
+                          subtitle,
                           picked,
                           pickLabel: `Select ${choice.label || key}`,
                           onPick: () => toggleChoice(key),

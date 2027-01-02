@@ -150,7 +150,7 @@ test("Data Sources walkthrough: renders per-resource firstLoadProgress bars, Pau
   await settle();
   // `action` is the field Platform Control takes. `operation` is only what it sends back, and a call
   // carrying that instead is refused for a missing action. The stub answers anything, so name the field.
-  assert.ok(calls.some(([n, a]) => n === "manage_warehouse_ingestion" && a.sourceKey === "shopify" && a.action === "pause"));
+  assert.ok(calls.some(([n, a]) => n === "manage_warehouse_ingestion" && a.sourceKey === "shopify" && a.action === "pause" && a.operation === undefined));
   shopView.close();
 
   const linkView = stage((React) => dataTabScreens(React, store, { permissions: { loading: true, places: true, manage: true, staff: false } }).DataView, {
@@ -232,7 +232,7 @@ test("Numbers & Explorer walkthrough: exposes freshness_warnings, Definition & a
       return {
         result: {
           today: { kept: ["contact_form"] },
-          choices: [{ key: "contact_form", label: "Contact Us Form", count: 62 }, { key: "quote_form", label: "Request Quote", count: 26 }],
+          choices: [{ key: "contact_form", label: "Contact Us Form", value: 62, counted: "yes" }, { key: "quote_form", label: "Request Quote", value: 26, counted: "no" }],
         },
       };
     }
@@ -272,6 +272,8 @@ test("Numbers & Explorer walkthrough: exposes freshness_warnings, Definition & a
   await settle();
   const loadedTree = qView.draw();
   assert.match(words(loadedTree), /Contact Us Form/);
+  assert.match(words(loadedTree), /62 records/);
+  assert.match(words(loadedTree), /Counted today/);
   await all(loadedTree, "button").find((b) => words(b) === "Preview impact").props.onClick();
   await settle();
   const previewTree = qView.draw();

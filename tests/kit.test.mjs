@@ -54,8 +54,8 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   const React = { Fragment: "f", createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
-  assert.deepEqual(Object.keys(ui).sort(), ["ShortcutMenu", "Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Divider", "Dot", "EmptyState",
-    "ErrorLine", "BarList", "brandBlue", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
+  assert.deepEqual(Object.keys(ui).sort(), ["ShortcutMenu", "Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "BrandWordmark", "Button", "CapPills", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Divider", "Dot", "EmptyState",
+    "ErrorLine", "BarList", "brandBlue", "Callout", "CardGrid", "Figure", "FormSheet", "Marked", "ProgressBar", "RunDots", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StackedRow", "StatTile", "StatusCard", "StatusHeader", "StudioCard", "TakeawayBox", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
@@ -79,6 +79,17 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   assert.deepEqual(ui.Input({ width: "11rem" }).props.style, { width: "11rem" });
   assert.equal(ui.Stack({ as: "form", gap: 2, children: ["a"] }).type, "form");
   assert.equal(ui.Columns({ label: "Roadmap columns", children: ["a"] }).props["aria-label"], "Roadmap columns");
+  // Direction B (Black 4 Studio, 2027 brand kit): brand blue #2e6fd0, brand button, side-panel-first primitives.
+  assert.equal(ui.brandBlue, "#2e6fd0");
+  const brandBtn = ui.Button({ variant: "brand", size: "sm", children: "Approve" });
+  assert.equal(brandBtn.props["data-variant"], "prominent");
+  assert.equal(brandBtn.props.style.background, "#2e6fd0");
+  const bar = ui.ProgressBar({ percent: 120, value: "$48.2K", label: "100%", tone: "brand" });
+  assert.equal(bar.props.children[1].props["aria-valuenow"], 100);
+  const wordmark = ui.BrandWordmark({ height: 28 });
+  assert.equal(wordmark.type, "svg");
+  assert.equal(wordmark.props.viewBox, "0 0 335 88");
+  assert.equal(wordmark.props.fill, "currentColor");
 });
 
 test("kit: no plugin draws UI of its own; every screen uses the kit", () => {
@@ -216,12 +227,13 @@ test("kit: a panel's body opens where its place says, waits for work that draws 
   assert.equal(plain.scrollTop, 70, "without a place the box is left alone");
 });
 
-test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the alarm red, and one still going doesn't look finished", () => {
+test("kit: a run that went well is a Black 4 blue dot, a failed one isn't the alarm red, and one still going doesn't look finished", () => {
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   const strip = ui.RunStrip({ label: "Last 5 runs", items: ["good", "bad", "moving", "attention", "off"].map((tone) => ({ id: tone, tone, label: tone })) });
-  const [good, bad, moving, attention, off] = strip.props.children[0].props.children.map((brick) => brick.props.children[0].props.style);
-  assert.equal(good.background, "#2f6fd0");
+  const [good, bad, moving, attention, off] = strip.props.children[0].props.children.map((dot) => dot.props.children[0].props.style);
+  assert.equal(good.background, "#2e6fd0");
+  assert.equal(good.borderRadius, "var(--radius-pill)");
   assert.match(bad.background, /^color-mix\(.*--border-danger.*--surface-panel/);
   assert.ok(moving.background !== good.background && moving.boxShadow, "running is an outline");
   assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
@@ -279,31 +291,31 @@ test("kit: a frame says there is more below when the work's page is taller, that
   assert.ok(watched > 0, "it is measured again as the panel changes size");
 });
 
-test("kit: a list is counted in bricks, one each, and never as a bar of shares", () => {
+test("kit: a list is counted in rounded 2027 dots, one each, and never as a bar of shares", () => {
   const h = (type, props, ...children) => (typeof type === "function" ? type({ ...props, children }) : { type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   const items = [{ tone: "attention", label: "need a look", count: 2 }, { tone: "good", label: "on time", count: 3 }, { tone: "moving", label: "active", count: 0 }];
   const row = ui.Bricks({ items });
   assert.equal(row.props.children.length, 5);
-  assert.deepEqual(row.props.children.map((brick) => brick.props.children[0].props.style.background), ["var(--text-standard)", "var(--text-standard)", "#2f6fd0", "#2f6fd0", "#2f6fd0"]);
-  assert.equal(ui.SignalSummary({ label: "Jobs", items }).props.children[1], null, "counts alone unless bricks are asked for");
+  assert.deepEqual(row.props.children.map((dot) => dot.props.style.background), ["var(--text-warning)", "var(--text-warning)", "#2e6fd0", "#2e6fd0", "#2e6fd0"]);
+  assert.equal(ui.SignalSummary({ label: "Jobs", items }).props.children[1], null, "counts alone unless dots are asked for");
   assert.equal(ui.SignalSummary({ label: "Jobs", items, bricks: true }).props.children[1].props.children.length, 5);
 });
 
 test("kit: Black 4 marks use blue and theme-aware ink", () => {
   const kit = readFileSync(new URL("../kit/buzz-ui.js", import.meta.url), "utf8");
   assert.doesNotMatch(kit, /--(?:text|icon|surface)-categorical-|#2d7a58|radial-gradient\(/i);
-  assert.deepEqual([...new Set(kit.match(/#[0-9a-f]{6}\b/gi)?.map(hex => hex.toLowerCase()))].sort(), ["#2f6fd0", "#ffffff"]);
+  assert.deepEqual([...new Set(kit.match(/#[0-9a-f]{6}\b/gi)?.map(hex => hex.toLowerCase()))].sort(), ["#2e6fd0", "#ffffff"]);
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   for (const tone of ["good", "attention", "moving", "ready", "bad", "off"]) {
     const { background, color } = ui.SignalPill({ tone, children: "word" }).props.style;
     const hues = `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? [];
-    assert.deepEqual([...new Set(hues)], tone === "good" ? ["#2f6fd0"] : [], tone);
+    assert.deepEqual([...new Set(hues)], tone === "good" ? ["#2e6fd0"] : [], tone);
   }
   const badge = ui.Marked({ tone: "good", label: "On time", children: "x" }).props.children[1];
-  assert.match(badge.props.style.background, /#2f6fd0/, "the check in a picture's corner is blue");
-  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2f6fd0/, "legacy accent tiles use brand blue");
+  assert.match(badge.props.style.background, /#2e6fd0/, "the check in a picture's corner is blue");
+  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2e6fd0/, "legacy accent tiles use brand blue");
   for (const tone of ["cyan", "amber", "violet", "teal", "magenta", "good"]) {
     const { background, color, border } = ui.TonePill({ tone, children: "word" }).props.style;
     for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, ui.brandBlue, tone);

@@ -127,7 +127,20 @@ export function collect() {
       h(ui.TileGrid, { label: "Communities" }, h(ui.CommunityTile, { title: "Alpha", subtitle: "Connected", tone: "down", selected: true, onSelect() {},
         status: h(ui.StatusBadge, { tone: "down" }, "1 needs a look"), stats: "4 agents · 1 working", actions: "a",
         avatars: h(ui.AvatarStack, { max: 1, items: [{ name: "Scout", tone: "working" }, { name: "Courier", tone: "down" }] }) }),
-        h(ui.CommunityTile, { title: "Bravo", onSelect() {} })));
+        h(ui.CommunityTile, { title: "Bravo", onSelect() {} })),
+      // Direction B: Black 4 Studio side-panel-first (~400px) primitives
+      h(ui.Button, { variant: "brand", size: "sm" }, "Approve"),
+      h(ui.StudioCard, { selected: true, padded: true }, "x"),
+      h(ui.StudioCard, { onClick() {} }, "x"),
+      h(ui.ProgressBar, { percent: 88, value: "$48,200", label: "88% of target", tone: "brand" }),
+      h(ui.RunDots, { label: "Recent runs", items: [{ id: "1", tone: "good", label: "Done" }, { id: "2", tone: "moving", label: "Running" }, { id: "3", tone: "bad", label: "Failed" }, { id: "4", tone: "off", label: "Skipped" }] }),
+      h(ui.CapPills, { items: [{ label: "Look", tone: "on" }, { label: "Review", tone: "gate" }, { label: "Off", tone: "off" }] }),
+      h(ui.StackedRow, { title: "Shopify", subtitle: "Synced 4m ago", mark: "m", status: "s", chips: "c", meta: "14m", selected: true, onOpen() {} }),
+      h(ui.StackedRow, { title: "HubSpot", action: "a", divider: false }),
+      h(ui.FormSheet, { title: "New skill", subtitle: "Teach agents", error: "Required", actions: ["a"], onSubmit() {} }, "x"),
+      h(ui.TakeawayBox, { eyebrow: "Key takeaway" }, "Sales grew 18%."),
+      h(ui.BrandWordmark, { height: 24 }),
+      h(ui.StatusCard, { title: "Goal", status: "On track", selected: true, progress: { percent: 88, value: "$48.2K", label: "88%" }, foot: "4 jobs", onOpen() {} }));
   }
   const classes = new Set(), utilities = new Set(), attributes = new Set();
   for (const part of parts) walk(part, (node) => {

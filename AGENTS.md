@@ -30,15 +30,11 @@ repository keeps.
   stays in sync.
 - **Rebuild Black 4 plugin parts when changing `src/` or `kit/`.** Run
   `npm run build` so `plugins/black4/plugin.js` matches its sources.
-- **Plugin screens:** read the [Buzz plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui)
-  and the [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md).
-  Use public Buzz controls through the kit. Keep their size, shape and behavior.
-  Black 4 blue and theme-aware ink belong to our outlines, lines, progress and
-  bricks. Reserve the Black 4 logo for discovery and sign-in. Keep it off
-  individual pages, tabs, cards and review destinations. Follow the kit rules
-  ([kit/README.md](kit/README.md)). Write no `className`, `style` or raw control
-  in plugin code. `npm test` refuses homemade UI. Check a changed screen on
-  screen next to Buzz's own Settings.
+- **Plugin screens:** read the [Buzz plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui),
+  the [Buzz design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md),
+  and [kit/README.md](kit/README.md) (Direction B — Black 4 Studio, side-panel-first ~400px, 2027 brand kit `black4-brand-kit-2027-01-02`).
+  Use public Buzz controls through the kit; keep their size, shape and behavior.
+  Use Black 4 brand blue (`#2E6FD0` light / `#78A6EE` dark) with quiet edge-light for brand moments, active selection, progress tracks, run dots and primary charts. Bricks, ring logos and decorative green accents are retired. Reserve the 2027 script wordmark and Dot 4 for discovery, sign-in and welcome only. Expose 100% of each object's data model with clear side-panel UX priority. Write no `className`, `style` or raw control in plugin code (`npm test` refuses homemade UI). Check every changed screen at ~400px side-panel width and full-page width in light and dark.
 
 ## Security & compatibility rules
 

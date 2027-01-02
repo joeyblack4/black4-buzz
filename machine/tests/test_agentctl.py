@@ -6831,6 +6831,24 @@ print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
             self.assertIn("biz-meadowlark", prompt)
             self.assertIn("biz-willow", prompt, "the second pass's business must survive the merge")
 
+    def test_custom_prompt_names_the_due_business_and_keeps_the_operator_text(self):
+        """A custom heartbeat prompt never named the business: the operator's text is copied
+        verbatim and nothing was added to it, so the only id that ever survived was one the
+        operator happened to type. The machine knew it the whole time -- `ONLY_BIZ_RE` scrapes
+        one back out of this prompt for the host's own check arguments."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        d = self.make_agent()
+        operator_text = "Check the orders, then post a two-line summary in the usual thread."
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {}, "heartbeatPrompt": operator_text})
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-meadowlark", prompt, "the custom path must name the due business")
+            self.assertIn(operator_text, prompt, "the operator's own prompt stays verbatim")
+
     def test_vm_claim_only_blocks_another_agent_for_the_same_business(self):
         one, two = self.home / "one", self.home / "two"
         now = time.time()

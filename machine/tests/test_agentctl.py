@@ -6770,6 +6770,220 @@ for line in sys.stdin:
         self.assertTrue(st1_again.get("cooldown"))
         self.assertFalse((self.home / "acp-trace.json").exists(), "same-signature cooldown must not spin every 60s")
 
+    def test_remaining_business_wakes_again_for_the_same_job_and_slot(self):
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        first, second = "biz-meadowlark", "biz-willow"
+        t0 = time.time()
+
+        def check(offset, businesses):
+            reply = json.loads(json.dumps(self.DUE))
+            reply["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"] = businesses
+            self.install_fake_mcp(reply)
+            with mock.patch.object(self.a.time, "time", return_value=t0 + offset):
+                return self.a.run_schedule_pass(d, now=t0 + offset)
+
+        # The turn succeeds but completes only the first business. The server still offers the second.
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(check(0, [first, second])["lastOutcome"], "ok")
+            wake.assert_called_once()
+            with self.subTest("both businesses reach the first prompt"):
+                prompt = wake.call_args.args[3]
+                self.assertIn(first, prompt)
+                self.assertIn(second, prompt)
+            wake.reset_mock()
+            state = check(65, [second])
+            self.assertFalse(state.get("cooldown"), "a smaller due set is a new wake")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(second, prompt)
+            self.assertNotIn(first, prompt)
+            wake.reset_mock()
+            self.assertTrue(check(130, [second]).get("cooldown"))
+            wake.assert_not_called()
+
+    def test_two_filter_passes_keep_every_business_for_the_same_job_and_slot(self):
+        """Two label passes report the same job and slot for different businesses. Keeping only
+        the first row dropped the second business before the prompt, the signature and the
+        claim keys were built from it."""
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {"labelIds": ["lbl-a", "lbl-b"], "checkReviews": False}})
+        # One reply per label, each naming the business that label's pass is allowed to see.
+        self.a.BLACK4_MCP.parent.mkdir(parents=True, exist_ok=True)
+        write_exe(self.a.BLACK4_MCP, f"""#!{PY}
+import json, sys
+body = json.loads(sys.stdin.read() or "{{}}")
+label = json.dumps(body).count("lbl-b")
+biz = "biz-willow" if label else "biz-meadowlark"
+print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
+    "due": True,
+    "dueJobs": [{{"id": "sw_demo", "name": "Morning orders", "slotAt": "2026-12-15T14:40:00.000Z",
+                 "businessIds": [biz], "private": False}}],
+    "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None}}}}}}}}))
+""")
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-meadowlark", prompt)
+            self.assertIn("biz-willow", prompt, "the second pass's business must survive the merge")
+
+    def test_custom_prompt_names_the_due_business_and_keeps_the_operator_text(self):
+        """A custom heartbeat prompt never named the business: the operator's text is copied
+        verbatim and nothing was added to it, so the only id that ever survived was one the
+        operator happened to type. The machine knew it the whole time -- `ONLY_BIZ_RE` scrapes
+        one back out of this prompt for the host's own check arguments."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        d = self.make_agent()
+        operator_text = "Check the orders, then post a two-line summary in the usual thread."
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {}, "heartbeatPrompt": operator_text})
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-meadowlark", prompt, "the custom path must name the due business")
+            self.assertIn(operator_text, prompt, "the operator's own prompt stays verbatim")
+
+    def test_custom_prompt_that_only_reports_is_not_told_to_claim(self):
+        """Empty `scheduleFilters` say what the host checked, not that work may be started. An
+        operator prompt that forbids claiming must come back still forbidding it: the business is
+        named as fact, and the argument is offered only if the operator's own text calls for a run."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        d = self.make_agent()
+        operator_text = "Report the overnight order counts in the thread. Do not claim or start any run."
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {}, "heartbeatPrompt": operator_text})
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(operator_text, prompt, "the operator's refusal to claim survives verbatim")
+            self.assertIn("biz-meadowlark", prompt, "the due business is still stated as fact")
+            self.assertIn("If your instructions call for claiming a run", prompt, "the argument is conditional")
+            self.assertNotIn("call start_next_standing_run", prompt,
+                             "the custom path must never add an unconditional claim instruction")
+
+    def test_vm_partial_claim_wakes_only_for_the_business_acquired(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        first, second = "biz-meadowlark", "biz-willow"
+        t0 = time.time()
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            # Agent one has A. The next server check still offers A, plus B, for the same slot.
+            self.install_fake_mcp(self.DUE)
+            self.a.run_schedule_pass(one, now=t0)
+            wake.assert_called_once()
+            self.assertIn(first, wake.call_args.args[3])
+            wake.reset_mock()
+            both = json.loads(json.dumps(self.DUE))
+            both["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"].append(second)
+            self.install_fake_mcp(both)
+            self.a.run_schedule_pass(two, now=t0 + 5)
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(second, prompt)
+            self.assertNotIn(first, prompt, "another agent on this machine holds that business")
+
+    def test_competing_runs_job_is_never_narrowed_away(self):
+        """`schedule_claim_keys` exempts `competingRuns` jobs, so no claim key exists for one.
+        Narrowing the due list to claimed keys must leave them alone rather than drop them for
+        having nothing to match — several agents are meant to run these at once."""
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        shared = json.loads(json.dumps(self.DUE))
+        shared["result"]["structuredContent"]["data"]["dueJobs"][0]["competingRuns"] = True
+        self.install_fake_mcp(shared)
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            self.assertIn("sw_demo", wake.call_args.args[3], "an exempt job still reaches its agent")
+
+    def test_partial_job_claim_respects_shared_review_ownership(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on", "scheduleScope": "shared"})
+        reply = json.loads(json.dumps(self.DUE))
+        data = reply["result"]["structuredContent"]["data"]
+        data.update(actionableReviews=1, reviewBusinessIds=["biz-meadowlark"])
+        now = time.time()
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.install_fake_mcp(reply)
+            self.a.run_schedule_pass(one, now=now)
+            wake.assert_called_once()
+            self.assertIn("review_inbox", wake.call_args.args[3])
+            wake.reset_mock()
+            data["dueJobs"][0]["businessIds"].append("biz-willow")
+            self.install_fake_mcp(reply)
+            self.a.run_schedule_pass(two, now=now + 5)
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-willow", prompt)
+            self.assertNotIn("review_inbox", prompt, "the first agent still holds the shared Review")
+            self.assertNotIn("biz-meadowlark", prompt)
+
+    def test_released_business_is_new_work_even_if_the_server_offer_is_unchanged(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        # Hold A while the second agent is offered A+B. Its turn can only cover B.
+        job = self.DUE["result"]["structuredContent"]["data"]["dueJobs"][0]
+        now = time.time()
+        keys = self.a.schedule_claim_keys(one, {}, [job], 0, [], "shared", False)
+        held, blocked = self.a.claim_schedule_items(one, keys, now)
+        self.assertTrue(held)
+        self.assertFalse(blocked)
+        both = json.loads(json.dumps(self.DUE))
+        both["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"].append("biz-willow")
+        self.install_fake_mcp(both)
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.a.run_schedule_pass(two, now=now + 5)
+            wake.assert_called_once()
+            self.assertIn("biz-willow", wake.call_args.args[3])
+            self.assertNotIn("biz-meadowlark", wake.call_args.args[3])
+            wake.reset_mock()
+            # A failed and released its claim. B is still due. The server still offers A+B.
+            self.a.release_schedule_claims(one, held)
+            state = self.a.run_schedule_pass(two, now=now + 70)
+            self.assertFalse(state.get("cooldown"), "A has never reached this agent's prompt")
+            wake.assert_called_once()
+            self.assertIn("biz-meadowlark", wake.call_args.args[3])
+            wake.reset_mock()
+            self.assertTrue(self.a.run_schedule_pass(two, now=now + 135).get("cooldown"))
+            wake.assert_not_called()
+            # A skipped wake must not keep the work. The decision is taken while holding the claims,
+            # so it has to give them back: otherwise the turn this agent declined to run is reserved
+            # on this machine and the next agent is locked out of it.
+            offered = both["result"]["structuredContent"]["data"]["dueJobs"]
+            regained, blocked_again = self.a.claim_schedule_items(
+                one, self.a.schedule_claim_keys(two, {}, offered, 0, [], "shared", False), now + 140)
+            self.assertTrue(regained, "the cooldown skip reserved work it did not do")
+            self.assertFalse(blocked_again)
+
+    def test_vm_claim_only_blocks_another_agent_for_the_same_business(self):
+        one, two = self.home / "one", self.home / "two"
+        now = time.time()
+
+        def blocked(agent, business):
+            job = {"id": "sw_demo", "slotAt": "2026-12-15T14:40:00Z", "businessIds": [business]}
+            keys = self.a.schedule_claim_keys(agent, {}, [job], 0, [], "shared", False)
+            return self.a.claim_schedule_items(agent, keys, now)[1]
+
+        self.assertFalse(blocked(one, "biz-meadowlark"))
+        self.assertFalse(blocked(one, "biz-meadowlark"), "the owner may reclaim its slot")
+        self.assertTrue(blocked(two, "biz-meadowlark"), "another agent must skip that business")
+        self.assertFalse(blocked(two, "biz-willow"), "a different business remains available")
+
     def test_failed_wake_releases_claim_and_backs_off(self):
         self.sign_in()
         self.install_fake_mcp({

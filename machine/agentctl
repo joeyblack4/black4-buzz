@@ -3291,22 +3291,28 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
         parts.append(f"Your standing agent instructions:\n{standing_instructions}")
 
     if isinstance(spec, dict) and spec.get("useCustomPrompt") and (s.get("heartbeatPrompt") or "").strip():
-        summary_bits = []
+        summary_bits, named = [], []
         if due_jobs:
             summary_bits.append("due jobs: " + ", ".join(f'{j.get("name") or j.get("id")} ({j.get("id")})' for j in due_jobs[:5]))
-            # The machine knows which businesses are due -- `ONLY_BIZ_RE` scrapes one back out
-            # of this prompt for its own check arguments -- and used to tell the agent none of
-            # them, because the operator's text is copied verbatim and nothing was added to it.
-            # This line is ours, not theirs, so saying it here changes no operator instruction.
+            # The machine knows which businesses are due and used to tell the agent none of them,
+            # because the operator's text is copied verbatim and nothing was added to it.
             named = [business_id] if business_id else due_businesses(due_jobs)
             if named:
-                # Name the argument the claim actually takes. `review_inbox` takes `businessId`, but
-                # this list is what `start_next_standing_run` wants, and that one is `onlyBusinessId`
-                # (Astra Black 4 Dev Studio).
-                summary_bits.append("onlyBusinessId " + ", ".join(str(b) for b in named))
+                summary_bits.append("due at " + ", ".join(str(b) for b in named))
         if actionable_reviews > 0:
             summary_bits.append(f"{actionable_reviews} open review decision(s)")
-        parts.append(f"Scheduled wake trigger (zero-token host check): {'; '.join(summary_bits) or 'work due now'}.")
+        trigger = f"Scheduled wake trigger (zero-token host check): {'; '.join(summary_bits) or 'work due now'}."
+        if named:
+            # The filters say what the host checked, never that work may be started: an operator
+            # prompt that only reports has to stay one. So the businesses are stated as fact and the
+            # argument is made conditional on the operator's own instructions, rather than this line
+            # reading as a licence to claim (Astra Black 4 Dev Studio).
+            #
+            # The wording here is free: `ONLY_BIZ_RE` reads the operator's `heartbeatPrompt` in
+            # `parse_heartbeat_standing_spec`, not the trigger we write, and it requires the id to be
+            # quoted. An earlier comment in this block said it scraped "this prompt" and was wrong.
+            trigger += " If your instructions call for claiming a run, pass its business as onlyBusinessId."
+        parts.append(trigger)
         parts.append(s["heartbeatPrompt"].strip())
         return "\n\n---\n\n".join(parts) + "\n"
 

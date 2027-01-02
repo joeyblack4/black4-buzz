@@ -6849,6 +6849,26 @@ print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
             self.assertIn("biz-meadowlark", prompt, "the custom path must name the due business")
             self.assertIn(operator_text, prompt, "the operator's own prompt stays verbatim")
 
+    def test_custom_prompt_that_only_reports_is_not_told_to_claim(self):
+        """Empty `scheduleFilters` say what the host checked, not that work may be started. An
+        operator prompt that forbids claiming must come back still forbidding it: the business is
+        named as fact, and the argument is offered only if the operator's own text calls for a run."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        d = self.make_agent()
+        operator_text = "Report the overnight order counts in the thread. Do not claim or start any run."
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {}, "heartbeatPrompt": operator_text})
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(operator_text, prompt, "the operator's refusal to claim survives verbatim")
+            self.assertIn("biz-meadowlark", prompt, "the due business is still stated as fact")
+            self.assertIn("If your instructions call for claiming a run", prompt, "the argument is conditional")
+            self.assertNotIn("call start_next_standing_run", prompt,
+                             "the custom path must never add an unconditional claim instruction")
+
     def test_vm_partial_claim_wakes_only_for_the_business_acquired(self):
         self.sign_in()
         one, two = self.make_agent(), self.make_agent()

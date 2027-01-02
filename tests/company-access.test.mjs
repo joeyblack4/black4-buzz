@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { drawn } from "./drawn.mjs";
+import { settle } from "./fakes.mjs";
 import { workspaceCall } from "../plugins/black4/plugin.js";
 
 const mod = new Function(
@@ -199,6 +200,7 @@ test("companyAccessStore loads access, log and attributes writes via workspaceCa
       if (name === "set_access_group") return { businessId: "alpine", group: { groupId: "g2", name: args.name } };
       if (name === "set_reporting_timezone") return { businessId: "alpine", timezone: args.timezone, previous: null };
       if (name === "export_business_record") return { business: { id: "alpine", name: "Alpine Bakery" }, generatedAt: "2026-12-16T00:00:00Z", period: { from: args.from ?? null, to: args.to ?? null }, reviewScope: "shared", goals: { items: [] }, jobs: { items: [], runs: [] }, skills: { own: [], shared: [] }, reviews: { items: [] } };
+      if (name === "get_business_record_link") return { name: "alpine-bakery-record-2026-12-16.json", url: "https://api.black4.ai/api/v1/client/downloads/tok_abc.sig_123", expiresAt: "2026-12-16T00:05:00Z" };
       return {};
     },
   );
@@ -226,6 +228,39 @@ test("companyAccessStore loads access, log and attributes writes via workspaceCa
   assert.equal(exp.ok, true);
   assert.equal(store.stateOf("alpine").exportRecord.business.name, "Alpine Bakery");
   assert.deepEqual(calls.find((c) => c.name === "export_business_record").args, { businessId: "alpine", from: "2026-01-01" });
+
+  const link = await store.downloadLink("alpine", { format: "markdown", from: "2026-01-01", to: "2026-12-31" });
+  assert.equal(link, "https://api.black4.ai/api/v1/client/downloads/tok_abc.sig_123");
+  assert.deepEqual(calls.find((c) => c.name === "get_business_record_link").args, { businessId: "alpine", format: "markdown", from: "2026-01-01", to: "2026-12-31" });
+
+  const badStore = companyAccessStore(async () => ({ url: "https://evil.example/file" }));
+  await assert.rejects(() => badStore.downloadLink("alpine", { format: "json" }), /didn't send a link/);
+});
+
+test("ExportView downloads directly via a signed link without punting to the web", async () => {
+  const opened = [], asked = [];
+  const store = companyAccessStore(async (name, args) => {
+    asked.push({ name, args });
+    if (name === "list_customer_access") return { businessId: "alpine", memberships: [], invitations: [], toolAccess: { tools: [], groups: [] } };
+    if (name === "get_business_record_link") return { name: "alpine-record.json", url: "https://api.black4.ai/api/v1/client/downloads/tok.sig", expiresAt: "2027-01-01T12:05:00Z" };
+    return {};
+  });
+  await store.load("alpine");
+  const view = drawn((react) => companyAccessScreens(react, store, { manage: true }).View, {
+    businessId: "alpine",
+    place: { section: "audit", view: "export" },
+    open() {},
+    onDraft() {},
+    copyText() {},
+    openExternal: (url) => opened.push(url),
+  });
+  const text = await view.text();
+  assert.match(text, /Download JSON/);
+  assert.doesNotMatch(text, /Save as a file on the web/);
+  await view.click("Download JSON");
+  await settle();
+  assert.deepEqual(asked.filter((c) => c.name === "get_business_record_link"), [{ name: "get_business_record_link", args: { businessId: "alpine", format: "json" } }]);
+  assert.deepEqual(opened, ["https://api.black4.ai/api/v1/client/downloads/tok.sig"]);
 });
 
 test("companyAccessScreens renders overview, teams link and log views without data-area controls", async () => {

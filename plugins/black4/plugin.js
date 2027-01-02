@@ -37402,6 +37402,15 @@ function explorerStore(call, { now } = {}) {
     }
   }
 
+  /** A short-lived signed link that downloads a table as CSV in the person's browser. */
+  async function tableCsvLink(businessId, table, { limit = 500 } = {}) {
+    const link = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
+    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
+      throw new Error("Black 4 didn't send a link for this file. Try again.");
+    }
+    return link.url;
+  }
+
   return {
     query: explorerQueryStore(call, emit),
     get revision() { return revision; },
@@ -37409,6 +37418,7 @@ function explorerStore(call, { now } = {}) {
     stateOf,
     load,
     loadDetail,
+    tableCsvLink,
   };
 }
 
@@ -37427,14 +37437,23 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText }) {
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText, openExternal }) {
     const name = explorerTableName(summary), [open, setOpen] = React.useState(null), [copiedCsv, setCopiedCsv] = React.useState(false);
+    const [downloadingCsv, setDownloadingCsv] = React.useState(false), [downloadError, setDownloadError] = React.useState(null);
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); setCopiedCsv(false); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCopiedCsv(false); setDownloadingCsv(false); setDownloadError(null); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
     React.useEffect(() => { setCopiedCsv(false); }, [detail?.dataset?.sample]);
+    const canDownloadCsv = Boolean(mayQuery && openExternal && store.tableCsvLink && /^[A-Za-z0-9_]{1,200}$/.test(name));
+    const downloadCsv = async () => {
+      if (!canDownloadCsv || downloadingCsv) return;
+      setDownloadingCsv(true); setDownloadError(null);
+      try { openExternal(await store.tableCsvLink(businessId, name)); }
+      catch (err) { setDownloadError(String(err?.message ?? err ?? "Could not start CSV download.")); }
+      finally { setDownloadingCsv(false); }
+    };
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
     const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
 
@@ -37463,13 +37482,19 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
               sample ? h(ui.Stack, { gap: 2 },
                 h(ui.SectionTitle, { title: "Some of its rows" }),
                 rowsTable("Some of its rows", sample.columns, sample.rows, setOpen),
-                sample.rows.length && copyText ? h(ui.Actions, null, small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); })) : null) : null,
+                downloadError ? ui.ErrorLine(downloadError) : null,
+                (sample.rows.length && copyText) || canDownloadCsv ? h(ui.Actions, null,
+                  sample.rows.length && copyText ? small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); }) : null,
+                  canDownloadCsv ? small(downloadingCsv ? "Preparing CSV…" : "Download CSV", () => { void downloadCsv(); }, { loading: downloadingCsv, disabled: downloadingCsv }) : null) : null)
+                : canDownloadCsv && columns.length ? h(ui.Stack, { gap: 2 },
+                    downloadError ? ui.ErrorLine(downloadError) : null,
+                    h(ui.Actions, null, small(downloadingCsv ? "Preparing CSV…" : "Download CSV", () => { void downloadCsv(); }, { loading: downloadingCsv, disabled: downloadingCsv }))) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, openExternal, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
     const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
@@ -37525,7 +37550,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText, openExternal });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));
@@ -38099,7 +38124,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
         ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
-            businessId, copyText, sources: state.loading?.sources, compact,
+            businessId, copyText, openExternal, sources: state.loading?.sources, compact,
             initialTable: place.table ?? null,
             initialLayer: place.layer ?? null,
             onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),
@@ -41195,6 +41220,18 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     }
   }
 
+  async function downloadLink(businessId, { format = "json", from = "", to = "" } = {}) {
+    if (!businessId) throw new Error("Choose a business first.");
+    const args = { businessId, format };
+    if (String(from ?? "").trim()) args.from = String(from).trim();
+    if (String(to ?? "").trim()) args.to = String(to).trim();
+    const link = await ask("get_business_record_link", args);
+    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
+      throw new Error("Black 4 didn't send a link for this file. Try again.");
+    }
+    return link.url;
+  }
+
   function dismiss(businessId) {
     const s = businesses.get(businessId);
     if (!s?.notice) return;
@@ -41211,6 +41248,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     saveGroup,
     saveTimezone,
     runExport,
+    downloadLink,
     dismiss,
   };
 }
@@ -41308,11 +41346,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
     const [copied, setCopied] = React.useState(false);
+    const [downloading, setDownloading] = React.useState(false);
+    const [downloadError, setDownloadError] = React.useState(null);
     const busy = state.busy === "export";
     const problem = accessExportDateProblem({ from, to });
     const record = state.exportRecord;
     const summary = accessExportSummary(record);
     const formatted = record ? accessFormatExport(record, format) : null;
+    const formatLabel = format === "markdown" ? "Markdown" : format.toUpperCase();
 
     const doCopy = () => {
       if (!formatted?.text || !copyText) return;
@@ -41320,10 +41361,23 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       setCopied(true);
     };
 
+    const doDownload = async () => {
+      if (!openExternal || downloading || problem) return;
+      setDownloading(true);
+      setDownloadError(null);
+      try {
+        openExternal(await store.downloadLink(businessId, { format, from, to }));
+      } catch (err) {
+        setDownloadError(String(err?.message ?? err ?? "Could not start download."));
+      } finally {
+        setDownloading(false);
+      }
+    };
+
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Copy goals, jobs, runs, skills and Reviews for this business.",
+        subtitle: "Download or copy goals, jobs, runs, skills and Reviews for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -41350,12 +41404,12 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         onChange: (next) => { setCopied(false); setFormat(next); },
       }),
       problem ? ui.ErrorLine(problem) : null,
+      downloadError ? ui.ErrorLine(downloadError) : null,
       state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
       h(ui.Actions, null,
-        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
-        formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
-        // A plugin can't save a file in Buzz, so the file itself comes from the web app.
-        openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
+        openExternal ? small(downloading ? "Preparing download…" : `Download ${formatLabel}`, () => { void doDownload(); }, { variant: "prominent", loading: downloading, disabled: downloading || busy || Boolean(problem) }) : null,
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); setDownloadError(null); void store.runExport(businessId, { from, to }); }, { variant: openExternal ? "outline" : "prominent", loading: busy, disabled: busy || downloading || Boolean(problem) }),
+        formatted && copyText ? small(copied ? "Copied" : `Copy ${formatLabel}`, doCopy, { disabled: busy || downloading }) : null),
       summary ? h(ui.Group, null,
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),

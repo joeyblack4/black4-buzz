@@ -183,6 +183,18 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     }
   }
 
+  async function downloadLink(businessId, { format = "json", from = "", to = "" } = {}) {
+    if (!businessId) throw new Error("Choose a business first.");
+    const args = { businessId, format };
+    if (String(from ?? "").trim()) args.from = String(from).trim();
+    if (String(to ?? "").trim()) args.to = String(to).trim();
+    const link = await ask("get_business_record_link", args);
+    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
+      throw new Error("Black 4 didn't send a link for this file. Try again.");
+    }
+    return link.url;
+  }
+
   function dismiss(businessId) {
     const s = businesses.get(businessId);
     if (!s?.notice) return;
@@ -199,6 +211,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     saveGroup,
     saveTimezone,
     runExport,
+    downloadLink,
     dismiss,
   };
 }

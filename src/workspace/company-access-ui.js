@@ -91,11 +91,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
     const [copied, setCopied] = React.useState(false);
+    const [downloading, setDownloading] = React.useState(false);
+    const [downloadError, setDownloadError] = React.useState(null);
     const busy = state.busy === "export";
     const problem = accessExportDateProblem({ from, to });
     const record = state.exportRecord;
     const summary = accessExportSummary(record);
     const formatted = record ? accessFormatExport(record, format) : null;
+    const formatLabel = format === "markdown" ? "Markdown" : format.toUpperCase();
 
     const doCopy = () => {
       if (!formatted?.text || !copyText) return;
@@ -103,10 +106,23 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       setCopied(true);
     };
 
+    const doDownload = async () => {
+      if (!openExternal || downloading || problem) return;
+      setDownloading(true);
+      setDownloadError(null);
+      try {
+        openExternal(await store.downloadLink(businessId, { format, from, to }));
+      } catch (err) {
+        setDownloadError(String(err?.message ?? err ?? "Could not start download."));
+      } finally {
+        setDownloading(false);
+      }
+    };
+
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Copy goals, jobs, runs, skills and Reviews for this business.",
+        subtitle: "Download or copy goals, jobs, runs, skills and Reviews for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -133,12 +149,12 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         onChange: (next) => { setCopied(false); setFormat(next); },
       }),
       problem ? ui.ErrorLine(problem) : null,
+      downloadError ? ui.ErrorLine(downloadError) : null,
       state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
       h(ui.Actions, null,
-        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
-        formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
-        // A plugin can't save a file in Buzz, so the file itself comes from the web app.
-        openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
+        openExternal ? small(downloading ? "Preparing download…" : `Download ${formatLabel}`, () => { void doDownload(); }, { variant: "prominent", loading: downloading, disabled: downloading || busy || Boolean(problem) }) : null,
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); setDownloadError(null); void store.runExport(businessId, { from, to }); }, { variant: openExternal ? "outline" : "prominent", loading: busy, disabled: busy || downloading || Boolean(problem) }),
+        formatted && copyText ? small(copied ? "Copied" : `Copy ${formatLabel}`, doCopy, { disabled: busy || downloading }) : null),
       summary ? h(ui.Group, null,
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),

@@ -248,7 +248,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
         ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
-            businessId, copyText, sources: state.loading?.sources, compact,
+            businessId, copyText, openExternal, sources: state.loading?.sources, compact,
             initialTable: place.table ?? null,
             initialLayer: place.layer ?? null,
             onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),

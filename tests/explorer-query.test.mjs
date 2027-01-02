@@ -98,16 +98,17 @@ const VISITS = { name: "semantic_web_traffic_daily", table: "semantic_web_traffi
 const TABLES = [TRAFFIC, { ...TRAFFIC, name: "ga4_transactions", table: "raw_ga4_transactions", row_count: 0 }, { name: "raw_ga4_events", table: "raw_ga4_events", layer: "raw", connector: "ga4", row_count: 1364 }, { name: "shopify_orders", table: "raw_shopify_orders", layer: "raw", connector: "shopify", row_count: 48210 }, VISITS];
 const SAID = "One row per day per channel: sessions, users and revenue.";
 function warehouse(options = { query: true }, describe = null) {
-  const asked = [], copied = [];
+  const asked = [], copied = [], opened = [];
   const store = explorerStore(async (name, args) => {
     asked.push({ name, ...args });
     if (name === "query_warehouse") return answer();
+    if (name === "get_warehouse_table_csv_link") return { name: "larkfield-raw-ga4-daily-traffic-2027-01-01.csv", url: "https://api.black4.ai/api/v1/client/downloads/csv_tok.sig", expiresAt: "2027-01-01T12:05:00Z" };
     if (args.operation === "describe") return describe ? describe(args) : { result: { table: args.table, description: "", row_count: 63, schema: [{ name: "day", type: "DATE" }, { name: "new_users", type: "INT64" }, { name: "_loaded_at", type: "TIMESTAMP" }], sample: { columns: ["day", "new_users", "_loaded_at"], rows: [["2026-12-15", 41, "2026-12-16T00:00:00Z"], ["2026-12-14", null, "2026-12-16T00:00:00Z"]] } } };
     if (args.layer) return { result: { datasets: [{ ...VISITS, description: SAID }] } };
     if (args.keys) return { result: { datasets: [{ ...TRAFFIC, columns: { newUsers: "int64" } }] } };
     return { result: { datasets: TABLES } };
   });
-  return { asked, copied, store, page: drawn((react) => explorerScreens(react, store, options).ExplorerSection, { businessId: "larkfield", compact: true, copyText: (text) => copied.push(text) }) };
+  return { asked, copied, opened, store, page: drawn((react) => explorerScreens(react, store, options).ExplorerSection, { businessId: "larkfield", compact: true, copyText: (text) => copied.push(text), openExternal: (url) => opened.push(url) }) };
 }
 const openRow = async (page, title) => { const row = (await page.settle()).find((node) => node.type === "button" && node.props["data-variant"] === "row" && JSON.stringify(node.props).includes(`"${title}"`)); assert.ok(row, `a ${title} row`); row.props.onClick(); await settle(); };
 
@@ -141,7 +142,7 @@ test("the list opens on what's ready to use, says what each holds, and a search 
 });
 
 test("a table opens on some of its rows, and its query uses the names the warehouse knows", async () => {
-  const { page, asked, copied, store } = warehouse();
+  const { page, asked, copied, opened, store } = warehouse();
   await page.click("Straight from your tools (4)"); await openRow(page, "Traffic by day");
   const seen = await page.text();
   assert.deepEqual(asked.filter((call) => call.operation === "describe").map(({ table, layer }) => [table, layer]), [["raw_ga4_daily_traffic", "raw"]]);
@@ -150,6 +151,9 @@ test("a table opens on some of its rows, and its query uses the names the wareho
   await page.click("Copy CSV");
   assert.deepEqual(copied, ["day,new_users\n2026-12-15,41\n2026-12-14,"]);
   assert.match(await page.text(), /Copied CSV/);
+  await page.click("Download CSV"); await settle();
+  assert.deepEqual(asked.filter((call) => call.name === "get_warehouse_table_csv_link"), [{ name: "get_warehouse_table_csv_link", businessId: "larkfield", table: "raw_ga4_daily_traffic", limit: 500 }]);
+  assert.deepEqual(opened, ["https://api.black4.ai/api/v1/client/downloads/csv_tok.sig"]);
   await page.click("Query this table");
   assert.equal(store.query.stateOf("larkfield").sql, "SELECT * FROM raw_ga4_daily_traffic LIMIT 50", "its other name isn't a table the warehouse has");
 });
@@ -158,7 +162,7 @@ test("someone who can't read rows sees columns only, and a table that can't be d
   const closed = warehouse({});
   await closed.page.click("Straight from your tools (4)"); await openRow(closed.page, "Traffic by day");
   let seen = await closed.page.text();
-  assert.ok(!closed.asked.some((call) => call.operation === "describe"), "rows are never asked for"); assert.match(seen, /newUsers/); assert.ok(!seen.includes("Some of its rows") && !seen.includes("Query this table") && !seen.includes("In a query") && !seen.includes("Copy CSV"));
+  assert.ok(!closed.asked.some((call) => call.operation === "describe"), "rows are never asked for"); assert.match(seen, /newUsers/); assert.ok(!seen.includes("Some of its rows") && !seen.includes("Query this table") && !seen.includes("In a query") && !seen.includes("Copy CSV") && !seen.includes("Download CSV"));
   const odd = warehouse({ query: true }, () => { throw new Error("no"); });
   await odd.page.click("Straight from your tools (4)"); await openRow(odd.page, "Traffic by day");
   seen = await odd.page.text();

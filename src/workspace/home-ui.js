@@ -234,7 +234,7 @@ function homeScreens(React, store, helpers = {}) {
     const newGoal = canEditGoals ? h(ui.Button, { variant: "brand", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal") : null;
     const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
-      data?.note ? h(ui.Notice, { title: "Note" }, data.note) : null,
+      data?.note ? h(ui.StudioCard, { padded: true }, h(ui.Stack, { gap: 1 }, ui.Caption("Note"), ui.Note(data.note))) : null,
       gapTotal > 0 ? h(ui.Callout, { tone: jobsNotHealthy.length ? "bad" : "attention", title: "Coverage gaps", detail: gapParts.join(" · "), action: firstGapAction }) : null,
       goals.length
         ? h(ui.CardGrid, { label: "Goals", min: "16rem", fit: true },

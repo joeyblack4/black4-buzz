@@ -127,6 +127,7 @@ test("Goals walkthrough: exposes gaps banner, unlinkedJobs, maintainedBy/revisio
   const rendered = words(tree);
 
   assert.match(rendered, /Quarterly target refresh pending CFO sign-off/);
+  assert.equal(all(tree, "div").filter((d) => d.props?.className === "notice").length, 0, "Goals note uses calm neutral StudioCard surface instead of loud yellow .notice box");
   assert.match(rendered, /Coverage gaps/);
   assert.match(rendered, /1 job needs attention/);
   assert.match(rendered, /1 job missing skills/);

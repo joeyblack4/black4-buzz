@@ -10656,8 +10656,18 @@ def _isolate_blockers(d, s, resuming=False):
     harness_err = _isolation_harness_blocker(harness, pays)
     if harness_err:
         blockers.append(harness_err)
-    if harness == "goose" and not installed("goose"):
-        blockers.append("goose is not installed on this machine")
+    if harness == "goose":
+        # Isolated rooms launch BIN/goose via b4-agent-run, which refuses any
+        # command whose realpath leaves RUNTIME (validate_runtime_command).
+        # A system-PATH goose or a symlink pointing outside RUNTIME passes
+        # `installed()` but cannot launch, so check the same two conditions.
+        goose_bin = BIN / "goose"
+        inside_runtime = os.path.realpath(goose_bin).startswith(os.path.realpath(RUNTIME) + os.sep)
+        if not (goose_bin.is_file() and os.access(goose_bin, os.X_OK) and inside_runtime):
+            blockers.append(
+                f"goose must be an executable file inside {BIN} under {RUNTIME}; "
+                f"isolated rooms launch {goose_bin}, not a system-PATH goose or a symlink pointing outside {RUNTIME}"
+            )
     if not agent_is_isolated(d) and not resuming:
         work_p = d / "work"
         if work_p.is_symlink():

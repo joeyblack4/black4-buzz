@@ -13,14 +13,23 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText }) {
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText, openExternal }) {
     const name = explorerTableName(summary), [open, setOpen] = React.useState(null), [copiedCsv, setCopiedCsv] = React.useState(false);
+    const [downloadingCsv, setDownloadingCsv] = React.useState(false), [downloadError, setDownloadError] = React.useState(null);
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); setCopiedCsv(false); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCopiedCsv(false); setDownloadingCsv(false); setDownloadError(null); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
     React.useEffect(() => { setCopiedCsv(false); }, [detail?.dataset?.sample]);
+    const canDownloadCsv = Boolean(mayQuery && openExternal && store.tableCsvLink && /^[A-Za-z0-9_]{1,200}$/.test(name));
+    const downloadCsv = async () => {
+      if (!canDownloadCsv || downloadingCsv) return;
+      setDownloadingCsv(true); setDownloadError(null);
+      try { openExternal(await store.tableCsvLink(businessId, name)); }
+      catch (err) { setDownloadError(String(err?.message ?? err ?? "Could not start CSV download.")); }
+      finally { setDownloadingCsv(false); }
+    };
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
     const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
 
@@ -49,13 +58,19 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
               sample ? h(ui.Stack, { gap: 2 },
                 h(ui.SectionTitle, { title: "Some of its rows" }),
                 rowsTable("Some of its rows", sample.columns, sample.rows, setOpen),
-                sample.rows.length && copyText ? h(ui.Actions, null, small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); })) : null) : null,
+                downloadError ? ui.ErrorLine(downloadError) : null,
+                (sample.rows.length && copyText) || canDownloadCsv ? h(ui.Actions, null,
+                  sample.rows.length && copyText ? small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); }) : null,
+                  canDownloadCsv ? small(downloadingCsv ? "Preparing CSV…" : "Download CSV", () => { void downloadCsv(); }, { loading: downloadingCsv, disabled: downloadingCsv }) : null) : null)
+                : canDownloadCsv && columns.length ? h(ui.Stack, { gap: 2 },
+                    downloadError ? ui.ErrorLine(downloadError) : null,
+                    h(ui.Actions, null, small(downloadingCsv ? "Preparing CSV…" : "Download CSV", () => { void downloadCsv(); }, { loading: downloadingCsv, disabled: downloadingCsv }))) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, openExternal, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
     const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
@@ -111,7 +126,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText, openExternal });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));

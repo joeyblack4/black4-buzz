@@ -90,6 +90,12 @@ function explorerStore(call, { now } = {}) {
     }
   }
 
+  /** A short-lived signed link that downloads a table as CSV in the person's browser. */
+  async function tableCsvLink(businessId, table, { limit = 500 } = {}) {
+    const link = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
+    return workspaceDownloadUrl(link);
+  }
+
   return {
     query: explorerQueryStore(call, emit),
     get revision() { return revision; },
@@ -97,5 +103,6 @@ function explorerStore(call, { now } = {}) {
     stateOf,
     load,
     loadDetail,
+    tableCsvLink,
   };
 }

@@ -183,6 +183,15 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     }
   }
 
+  async function downloadLink(businessId, { format = "json", from = "", to = "" } = {}) {
+    if (!businessId) throw new Error("Choose a business first.");
+    const args = { businessId, format };
+    if (String(from ?? "").trim()) args.from = String(from).trim();
+    if (String(to ?? "").trim()) args.to = String(to).trim();
+    const link = await ask("get_business_record_link", args);
+    return workspaceDownloadUrl(link);
+  }
+
   function dismiss(businessId) {
     const s = businesses.get(businessId);
     if (!s?.notice) return;
@@ -199,6 +208,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     saveGroup,
     saveTimezone,
     runExport,
+    downloadLink,
     dismiss,
   };
 }

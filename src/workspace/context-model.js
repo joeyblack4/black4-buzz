@@ -96,6 +96,16 @@ function contextUnwrap(result) {
   return parsed;
 }
 
+/** Business records and table CSVs need the requesting person's browser session on the app host. */
+function workspaceDownloadUrl(link) {
+  const prefix = `${CONTEXT_ORIGIN}/api/v1/client/downloads/`;
+  const url = link?.url;
+  if (typeof url !== "string" || !url.startsWith(prefix) || !/^[\w-]+\.[\w-]+$/.test(url.slice(prefix.length))) {
+    throw new Error("Black 4 didn't send a link for this file. Try again.");
+  }
+  return url;
+}
+
 /** Parse a Platform Control Context URL or internal Context panel target.
  * Brand Kit URLs (/context/brand) open Company > Brand and return null here. */
 function contextUrlParse(target) {

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, toolsSocialActionRequiresReview, toolsSocialActionHint, toolsConnectNotice, toolsCatalogCard, toolsCardSummary, toolsReadOnlyExplanation, toolsConnectionFacts, toolsCanWrite, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, toolsSocialActionRequiresReview, toolsSocialActionHint, toolsConnectNotice, toolsCatalogCard, toolsCardSummary, toolsReadOnlyExplanation, toolsConnectionFacts, toolsCanWrite, toolsAllowanceSummary, toolsGoogleAdsAllowance, toolsConnectionAdAccess, toolsSelectedResources, toolsScopeSummary, toolsTransportLabel, toolsConnectionCostSummary, toolsUnavailableCatalog, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -837,4 +837,279 @@ test("ToolsView Split shows notices, errors and Reconnect SignInCard while a too
   assert.match(narrowSignIn, /Check now/);
   assert.match(narrowSignIn, /Cancel/);
   assert.doesNotMatch(await renderDetail(false), /Finish signing in to Linear/);
+});
+
+// ---- 2027 Direction B & 100% Data-Model Exposure user walkthroughs ----
+
+test("Direction B Tools walkthrough: exposes Google Ads allowance, authFailure.detail, verified resources, scopes, and both ToolCard + EffectsPanel", async () => {
+  const allowance = {
+    name: "black4",
+    label: "Black 4 Google Ads allowance",
+    limit: 15000,
+    shared: true,
+    usedLast24h: 11250,
+    thisBusiness: 420,
+    state: "near_limit",
+    refusedAt: null,
+    summary: "75% of daily Basic access operations used.",
+    asOf: "2027-01-02T12:00:00Z",
+  };
+  const shopify = conn("shop-1", {
+    catalogId: "catalog-shopify",
+    connectorName: "shopify",
+    displayName: "Shopify",
+    status: "warning",
+    connectedAccountLabel: "cedarpine.myshopify.com",
+    siteBaseUrl: "https://cedarpine.example",
+    transport: "nango",
+    authFailure: { detectedAt: "2027-01-02T10:00:00Z", detail: "OAuth refresh token revoked by store admin" },
+    selectedResources: [
+      { kind: "shopify_store", id: "cedarpine.myshopify.com", verifiedAt: "2026-12-20T00:00:00Z", evidence: "Confirmed by owner in onboarding" },
+    ],
+    toolCard: {
+      what: "Manage store products, inventory, and orders.",
+      actions: [
+        { id: "read-orders", name: "Read orders", kind: "look" },
+        { id: "bulk-wipe", name: "Delete all products", kind: "publish", blocked: true },
+      ],
+    },
+    connectionView: {
+      version: 1,
+      standing: "needs_attention",
+      standingReason: "auth_expired",
+      reasonMessage: "Shopify sign-in expired.",
+      allowedEffects: {
+        read: [{ id: "r1", label: "Read catalog", mode: "allowed", verifiedState: "verified" }],
+        nativeDrafts: [],
+        directOrPaidActions: [],
+        reviewGatedActions: [{ id: "w1", label: "Publish product", mode: "review", verifiedState: "verified" }],
+        destructiveActions: [{ id: "d1", label: "Delete product", mode: "blocked", destructive: true, verifiedState: "verified" }],
+      },
+    },
+  });
+
+  const { store } = rig({
+    get_business_connections: {
+      connections: [shopify],
+      adAccess: [{ network: "google-ads", label: "Google Ads", access: "granted", route: "agency", accounts: [{ id: "900-111-2222", name: "Cedar & Pine Ads", route: "agency" }], connectionId: "google", allowance }],
+    },
+    verify_connection: {
+      businessId: "cedar",
+      connectionId: "shop-1",
+      status: "warning",
+      detail: "Missing inventory write scope.",
+      verifiedAt: "2027-01-02T12:05:00Z",
+      grantedScopes: ["read_products", "read_orders"],
+      scopeStatus: {
+        profileId: "shopify-core-v2",
+        status: "missing_scope",
+        desiredScopes: ["read_products", "read_orders", "write_inventory"],
+        grantedScopes: ["read_products", "read_orders"],
+        missingScopes: ["write_inventory"],
+        detail: "Store did not grant write_inventory.",
+      },
+    },
+    list_integration_catalog: { connectors: [] },
+    list_customer_access: { memberships: [], toolAccess: { people: [], groups: [] } },
+    check_ad_access: google({}, { state: "live", route: "agency", selected: [{ id: "900-111-2222", name: "Cedar & Pine Ads", route: "agency", reachable: true }], allowance }),
+  });
+
+  await store.load("cedar", { manage: true });
+  assert.equal(toolsCardSummary(shopify).hasBlocked, true);
+  assert.equal(toolsAllowanceSummary(allowance).percent, 75);
+  assert.equal(toolsSelectedResources(shopify).length, 1);
+  assert.equal(toolsTransportLabel("nango"), "Standard OAuth (Nango)");
+
+  // 1. Overview shows near-limit Google Ads allowance progress meter without opening Google Ads first.
+  const listScreen = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: false } }).ToolsView, {
+    businessId: "cedar", compact: true, openExternal: () => {},
+  });
+  const listText = await listScreen.text();
+  assert.match(listText, /Black 4 Google Ads allowance/);
+  assert.match(listText, /Near daily limit/);
+  assert.match(listText, /11,250 \/ 15,000 ops/);
+
+  // 2. Opening Shopify shows authFailure.detail, both ToolCard (with blocked flag) AND EffectsPanel, and after verify shows missingScopes & Connection details.
+  await store.verify("cedar", shopify);
+  assert.deepEqual(toolsScopeSummary(shopify, store.stateOf("cedar").verifications.get("shop-1")).missingScopes, ["write_inventory"]);
+
+  const detailScreen = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: false } }).ToolsView, {
+    businessId: "cedar", params: { tool: "shop-1" }, compact: true, openExternal: () => {},
+  });
+  await detailScreen.expand("Look, Draft, and Publish");
+  await detailScreen.expand("Connection details");
+  const detailText = await detailScreen.text();
+  assert.match(detailText, /OAuth refresh token revoked by store admin/);
+  assert.match(detailText, /1 permission is missing on Shopify/);
+  assert.match(detailText, /write_inventory/);
+  assert.match(detailText, /Blocked on this tool/);
+  assert.match(detailText, /Allowed actions & guardrails/);
+  assert.match(detailText, /Delete product \(destructive\)/);
+  assert.match(detailText, /https:\/\/cedarpine\.example/);
+  assert.match(detailText, /Standard OAuth \(Nango\)/);
+  assert.match(detailText, /Confirmed by owner in onboarding/);
+  assert.match(detailText, /read_products, read_orders/);
+});
+
+test("Direction B Tools walkthrough: Google Ads account binding, non-Google adAccess, staff get_tool_costs, and AddTool unavailable reasons", async () => {
+  const metaAds = conn("meta-1", {
+    catalogId: "catalog-meta-ads",
+    connectorName: "meta-ads",
+    displayName: "Meta Ads",
+    connectedAccountLabel: "Cedar & Pine Business",
+  });
+  const tregGoogle = conn("g-1", {
+    catalogId: "catalog-google-marketing",
+    connectorName: "google-marketing",
+    displayName: "Google Marketing",
+    transport: "treg",
+  });
+  const { store, named } = rig({
+    get_business_connections: {
+      connections: [metaAds, tregGoogle],
+      adAccess: [
+        { network: "meta-ads", label: "Meta Ads", access: "granted", route: "agency", accounts: [{ id: "act_42", name: "Cedar & Pine Meta", route: "agency" }], connectionId: "meta-1" },
+      ],
+    },
+    check_ad_access: (args) => {
+      if (args.network === "google-ads" && args.accountId) {
+        return {
+          businessId: "cedar",
+          networks: [{
+            network: "google-ads",
+            label: "Google Ads",
+            state: "waiting",
+            access: "not_granted",
+            summary: "Manager link request sent.",
+            identity: { label: "Black 4 Manager ID", value: "555-222-1111", setting: "google_ads_mcc" },
+            steps: ["Open Google Ads Admin", "Accept Black 4 manager link"],
+            accountLabel: "Google Ads Customer ID",
+            selected: [],
+            route: "link_pending",
+            lookup: {
+              id: args.accountId,
+              found: false,
+              name: null,
+              binding: null,
+              message: "Sent link request to 123-456-7890.",
+              causes: ["Invite pending acceptance"],
+              linkRequest: { status: "sent", detail: "Check Admin → Managers" },
+            },
+            checkedAt: "2027-01-02T12:10:00Z",
+          }],
+          google: { agencyAccount: "ops@black4.example", connectionId: "g-1", transport: "treg", products: [] },
+        };
+      }
+      return {
+        businessId: "cedar",
+        networks: [{
+          network: "google-ads",
+          label: "Google Ads",
+          state: "not_connected",
+          access: "not_granted",
+          summary: "Link your Google Ads account to Black 4.",
+          identity: { label: "Black 4 Manager ID", value: "555-222-1111", setting: "google_ads_mcc" },
+          steps: ["Copy your Customer ID", "Accept our manager invite"],
+          accountLabel: "Google Ads Customer ID",
+          selected: [{ id: "900-111-2222", name: "Cedar & Pine Search", route: "agency", reachable: false }],
+          route: "agency",
+          checkedAt: "2027-01-02T12:00:00Z",
+        }],
+        google: {
+          agencyAccount: "ops@black4.example",
+          connectionId: "g-1",
+          transport: "treg",
+          products: [{ kind: "ga4_property", route: "agency", access: "granted", summary: "GA4 connected.", steps: [], selected: [{ id: "300100200", name: "Store GA4", reachable: true }] }],
+          checkedAt: "2027-01-02T12:00:00Z",
+        },
+      };
+    },
+    get_tool_costs: {
+      month: "2027-01",
+      costs: [{
+        businessId: "cedar",
+        connector: "treg",
+        costs: 14,
+        usdMicro: 3_500_000,
+        credits: null,
+        unpricedCosts: 0,
+        pendingCosts: 0,
+        asOf: "2027-01-02T11:00:00Z",
+        breakdown: [{ target: "cedar-google-ads", agent: "Marcus", googleAds: true, costs: 14, usdMicro: 3_500_000, pendingCosts: 0 }],
+        googleAds: { costs: 14, usdMicro: 3_500_000, pendingCosts: 0, unnamedCosts: 0 },
+      }],
+    },
+    list_integration_catalog: {
+      nangoReachable: false,
+      error: "OAuth service temporarily restarting.",
+      connectors: [
+        {
+          catalogId: "catalog-posthog",
+          name: "posthog",
+          displayName: "PostHog",
+          category: "analytics",
+          authType: "api_key",
+          status: "active",
+          providerConfigured: true,
+          credentialEntry: true,
+          warehouseSources: ["posthog_events"],
+          toolTypes: ["analytics", "funnels"],
+          setup: { keyName: "Personal API Key", whoCanCreate: "Project admin", settings: "Grant read:events, expires in 1 year.", steps: ["Open Project Settings"] },
+        },
+        {
+          catalogId: "catalog-intercom",
+          name: "intercom",
+          displayName: "Intercom",
+          category: "communication",
+          authType: "oauth2",
+          status: "active",
+          providerConfigured: false,
+          connectUnavailableReason: "Intercom app credentials are not configured on this server.",
+          credentialEntry: false,
+          warehouseSources: [],
+          toolTypes: [],
+        },
+      ],
+    },
+    list_customer_access: { memberships: [], toolAccess: { people: [], groups: [] } },
+  });
+
+  await store.load("cedar", { manage: true });
+  await store.loadCatalog("cedar");
+  await store.loadToolCosts("cedar");
+
+  // 1. Model helpers expose adAccess, staff costs, and unavailable catalog reasons cleanly.
+  assert.equal(toolsConnectionAdAccess(metaAds, store.stateOf("cedar").adAccess).accounts[0].name, "Cedar & Pine Meta");
+  assert.equal(toolsConnectionCostSummary(tregGoogle, store.stateOf("cedar").toolCosts).usdText, "$3.50");
+  assert.equal(toolsUnavailableCatalog(store.stateOf("cedar").catalog)[0].reason, "Intercom app credentials are not configured on this server.");
+
+  // 2. Staff sees monthly provider costs on Google Marketing; non-staff never calls get_tool_costs.
+  const staffScreen = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: false }, staff: true }).ToolsView, {
+    businessId: "cedar", params: { tool: "g-1" }, compact: true, openExternal: () => {},
+  });
+  await staffScreen.expand("Provider costs (staff)");
+  const staffText = await staffScreen.text();
+  assert.match(staffText, /\$3\.50/);
+  assert.match(staffText, /cedar-google-ads/);
+  assert.match(staffText, /Agent: Marcus/);
+
+  // 3. Google Ads detail shows Black 4 Manager ID, Not reachable badge, and live account-ID check/link lookup result.
+  await store.loadAdNetwork("cedar", "google-ads", { check: true, accountId: "123-456-7890" });
+  assert.ok(named("check_ad_access").some((args) => args.accountId === "123-456-7890" && args.check === true));
+  const adsScreen = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: false } }).ToolsView, {
+    businessId: "cedar", params: { google: "google-ads" }, compact: true, openExternal: () => {},
+  });
+  const adsText = await adsScreen.text();
+  assert.match(adsText, /555-222-1111/);
+  assert.match(adsText, /Sent link request to 123-456-7890/);
+  assert.match(adsText, /Link request: sent/);
+
+  // 4. AddTool surfaces Nango-unreachable warning and Unavailable right now reasons.
+  const addScreen = drawn((React) => toolsTabScreens(React, store, { permissions: { view: true, manage: true, people: false } }).ToolsView, {
+    businessId: "cedar", params: { view: "add" }, compact: true, openExternal: () => {},
+  });
+  await addScreen.expand("Unavailable right now (1)");
+  const addText = await addScreen.text();
+  assert.match(addText, /OAuth service temporarily restarting/);
+  assert.match(addText, /Intercom app credentials are not configured on this server/);
 });

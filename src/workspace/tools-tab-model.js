@@ -128,6 +128,7 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
   const unproven = raw.unproven === true;
   const grouped = { look: [], draft: [], publish: [] };
   let hasMoney = false;
+  let hasBlocked = false;
   for (const item of raw.actions) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id ?? "").trim();
@@ -135,8 +136,10 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
     if (!name) continue;
     const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
     const money = item.money === true;
+    const blocked = item.blocked === true;
     if (money) hasMoney = true;
-    grouped[kind].push({ id: id || name, name, kind, money });
+    if (blocked) hasBlocked = true;
+    grouped[kind].push({ id: id || name, name, kind, money, blocked });
   }
   const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
   if (!counts.total && !what) return null;
@@ -159,6 +162,7 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
     unproven,
     readOnly,
     hasMoney,
+    hasBlocked,
     counts,
     buckets,
     summaryLine: summaryParts.join(" · "),
@@ -640,7 +644,12 @@ export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domai
 export function toolsGoogleCards(answer) {
   return TOOLS_GOOGLE.map((product) => {
     const card = (state, who, selected, more = {}) => {
-      const chosen = (Array.isArray(selected) ? selected : []).map((item) => ({ id: item.id, name: toolsResourceName(item.name || item.id) }));
+      const chosen = (Array.isArray(selected) ? selected : []).map((item) => ({
+        id: item.id,
+        name: toolsResourceName(item.name || item.id),
+        reachable: typeof item.reachable === "boolean" ? item.reachable : null,
+        route: item.route ?? null,
+      }));
       const status = state === "working" ? "active" : state === "broken" || chosen.length ? "attention" : "none";
       return { ...product, status, who, broken: state === "broken", chosen, own: false, connectionId: answer?.google?.connectionId ?? null, ...more,
         summary: status === "none" ? null : status === "attention" || !chosen.length ? who : `${toolsPlural(chosen.length, product.unit, product.units)}: ${chosen.map((item) => item.name).join(", ")}` };
@@ -648,19 +657,241 @@ export function toolsGoogleCards(answer) {
     if (product.tool === "ads") {
       const ads = (answer?.networks ?? []).find((network) => network?.network === "google-ads"), selected = ads?.selected ?? [];
       const linked = selected.filter((account) => account.route === "agency").length;
-      if (ads?.state === "removed") return card("broken", "Black 4's link was removed in Google Ads", selected);
-      if (selected.length && linked === selected.length) return card("working", "Linked to Black 4", selected);
-      if (linked) return card("waiting", `${linked} of ${selected.length} accounts linked to Black 4`, selected);
-      if (ads?.route === "link_pending") return card("waiting", "Waiting for your OK in Google Ads", selected);
-      if (ads?.route === "own_sign_in") return card("working", "On an earlier sign-in", selected);
-      return card("waiting", "Not linked to Black 4 yet", selected);
+      const meta = {
+        access: ads?.access ?? null,
+        summaryText: ads?.summary ?? null,
+        steps: Array.isArray(ads?.steps) ? ads.steps.filter(Boolean) : [],
+        identity: ads?.identity ?? null,
+        accountLabel: ads?.accountLabel ?? null,
+        checkedAt: ads?.checkedAt ?? null,
+        detail: ads?.detail ?? null,
+        allowance: ads?.allowance ?? null,
+        lookup: ads?.lookup ?? null,
+        reachable: Array.isArray(ads?.reachable) ? ads.reachable : null,
+        newlyReachable: Array.isArray(ads?.newlyReachable) ? ads.newlyReachable : null,
+        connectionId: ads?.connectionId ?? answer?.google?.connectionId ?? null,
+      };
+      if (ads?.state === "removed") return card("broken", "Black 4's link was removed in Google Ads", selected, meta);
+      if (selected.length && linked === selected.length) return card("working", "Linked to Black 4", selected, meta);
+      if (linked) return card("waiting", `${linked} of ${selected.length} accounts linked to Black 4`, selected, meta);
+      if (ads?.route === "link_pending") return card("waiting", "Waiting for your OK in Google Ads", selected, meta);
+      if (ads?.route === "own_sign_in") return card("working", "On an earlier sign-in", selected, meta);
+      return card("waiting", "Not linked to Black 4 yet", selected, meta);
     }
     const tool = (answer?.google?.products ?? []).find((item) => item?.kind === product.kind), selected = tool?.selected;
-    if (tool?.access === "access_removed") return card("broken", "Black 4's access was removed in Google", selected);
-    if (tool?.route === "own") return card("working", tool.signedInAs ? `Signed in as ${tool.signedInAs}` : "Signed in", selected, { own: true });
-    if (tool?.route === "agency") return card("working", "Read with Black 4's Google account", selected);
-    return card("waiting", "Nobody has signed in yet", selected);
+    const meta = {
+      access: tool?.access ?? null,
+      summaryText: tool?.summary ?? null,
+      steps: Array.isArray(tool?.steps) ? tool.steps.filter(Boolean) : [],
+      agencyAccount: answer?.google?.agencyAccount ?? null,
+      transport: answer?.google?.transport ?? null,
+      checkedAt: answer?.google?.checkedAt ?? null,
+      detail: answer?.google?.detail ?? null,
+    };
+    if (tool?.access === "access_removed") return card("broken", "Black 4's access was removed in Google", selected, meta);
+    if (tool?.route === "own") return card("working", tool.signedInAs ? `Signed in as ${tool.signedInAs}` : "Signed in", selected, { ...meta, own: true });
+    if (tool?.route === "agency") return card("working", "Read with Black 4's Google account", selected, meta);
+    return card("waiting", "Nobody has signed in yet", selected, meta);
   });
+}
+
+const TOOLS_AD_NETWORK_BY_CONNECTOR = Object.freeze({
+  "google-marketing": "google-ads",
+  "google-ads": "google-ads",
+  "meta-ads": "meta-ads",
+  "meta-ads-mcp": "meta-ads",
+  "linkedin-ads": "linkedin-ads",
+  "reddit-ads": "reddit-ads",
+  "x-ads": "x-ads",
+  "microsoft-ads": "microsoft-ads",
+});
+
+/** Ad-network key for a connection when it participates in `adAccess` / `check_ad_access`. */
+export function toolsAdNetworkFor(connection) {
+  const key = String(connection?.connectorName ?? "").trim().toLowerCase();
+  return TOOLS_AD_NETWORK_BY_CONNECTOR[key] ?? null;
+}
+
+/** Normalized Google Ads daily allowance meter from `get_business_connections.adAccess` or `check_ad_access`. */
+export function toolsAllowanceSummary(allowance) {
+  if (!allowance || typeof allowance !== "object") return null;
+  const limit = Number.isFinite(allowance.limit) && allowance.limit > 0 ? allowance.limit : null;
+  const used = Number.isFinite(allowance.usedLast24h) ? allowance.usedLast24h : 0;
+  const thisBusiness = Number.isFinite(allowance.thisBusiness) ? allowance.thisBusiness : null;
+  const percent = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const state = allowance.state === "refused" || allowance.state === "near_limit" ? allowance.state : "ok";
+  const tone = state === "refused" ? "bad" : state === "near_limit" ? "warn" : "brand";
+  const pillTone = state === "refused" || state === "near_limit" ? "attention" : "good";
+  const stateLabel = state === "refused" ? "Limit reached" : state === "near_limit" ? "Near daily limit" : "Healthy";
+  return {
+    name: allowance.name ?? null,
+    label: String(allowance.label ?? "Google Ads daily allowance"),
+    limit,
+    usedLast24h: used,
+    thisBusiness,
+    percent,
+    shared: allowance.shared === true,
+    state,
+    stateLabel,
+    tone,
+    pillTone,
+    summary: String(allowance.summary ?? "").trim() || null,
+    refusedAt: allowance.refusedAt ?? null,
+    asOf: allowance.asOf ?? null,
+  };
+}
+
+/** Active Google Ads allowance from either `check_ad_access` or `get_business_connections.adAccess`. */
+export function toolsGoogleAdsAllowance(adAccess = [], googleAnswer = null) {
+  const fromGoogle = (Array.isArray(googleAnswer?.networks) ? googleAnswer.networks : []).find((n) => n?.network === "google-ads")?.allowance;
+  const fromList = (Array.isArray(adAccess) ? adAccess : []).find((n) => n?.network === "google-ads")?.allowance;
+  return toolsAllowanceSummary(fromGoogle ?? fromList ?? null);
+}
+
+/** Matching ad-access summary (from `get_business_connections.adAccess` merged with live `check_ad_access`) for one connection. */
+export function toolsConnectionAdAccess(connection, adAccess = [], adNetworks = null) {
+  const network = toolsAdNetworkFor(connection);
+  if (!network) return null;
+  const base = (Array.isArray(adAccess) ? adAccess : []).find((entry) => entry?.network === network || (connection?.id && entry?.connectionId === connection.id)) ?? null;
+  const live = adNetworks?.get?.(network)?.value ?? null;
+  if (!base && !live) return null;
+  const routeLabels = { agency: "Linked to Black 4", link_pending: "Waiting for your OK", treg: "Treg sign-in", own_sign_in: "Your own sign-in", none: "Not linked" };
+  const route = live?.route ?? base?.route ?? "none";
+  const accounts = (Array.isArray(live?.selected) ? live.selected : Array.isArray(base?.accounts) ? base.accounts : []).map((acct) => ({
+    id: acct.id,
+    name: toolsResourceName(acct.name || acct.id),
+    route: acct.route ?? route,
+    routeLabel: routeLabels[acct.route ?? route] ?? String(acct.route ?? route),
+    reachable: typeof acct.reachable === "boolean" ? acct.reachable : null,
+  }));
+  return {
+    network,
+    label: live?.label ?? base?.label ?? toolsName(connection?.displayName),
+    access: live?.access ?? base?.access ?? "not_granted",
+    state: live?.state ?? null,
+    route,
+    routeLabel: routeLabels[route] ?? String(route),
+    summary: live?.summary ?? null,
+    identity: live?.identity ?? null,
+    steps: Array.isArray(live?.steps) ? live.steps.filter(Boolean) : [],
+    accountLabel: live?.accountLabel ?? "Account ID",
+    accounts,
+    lookup: live?.lookup ?? null,
+    checkedAt: live?.checkedAt ?? null,
+    detail: live?.detail ?? null,
+    allowance: toolsAllowanceSummary(live?.allowance ?? base?.allowance ?? null),
+  };
+}
+
+/** Normalized `selectedResources` from `get_business_connections` so every resource boundary is visible. */
+export function toolsSelectedResources(connection) {
+  const raw = Array.isArray(connection?.selectedResources) ? connection.selectedResources : [];
+  const kindLabels = {
+    google_ads_customer: "Google Ads account",
+    ga4_property: "Google Analytics property",
+    gsc_site: "Search Console site",
+    gtm_container: "Tag Manager container",
+    meta_ad_account: "Meta ad account",
+    linkedin_ad_account: "LinkedIn ad account",
+    reddit_ad_account: "Reddit ad account",
+    x_ad_account: "X ad account",
+    ahrefs_site: "Website",
+    shopify_store: "Shopify store",
+  };
+  return raw
+    .filter((item) => item && typeof item === "object" && item.id)
+    .map((item) => ({
+      kind: String(item.kind ?? ""),
+      kindLabel: kindLabels[item.kind] ?? String(item.kind ?? "Resource").replace(/_/g, " "),
+      id: String(item.id),
+      displayId: toolsResourceName(item.id),
+      verifiedAt: item.verifiedAt ?? null,
+      evidence: String(item.evidence ?? "").trim() || null,
+    }));
+}
+
+/** Normalized scope & verification record from `verify_connection` or `connection.scopeStatus`. */
+export function toolsScopeSummary(connection, verification = null) {
+  const scope = verification?.scopeStatus ?? connection?.scopeStatus ?? null;
+  const granted = Array.isArray(scope?.grantedScopes)
+    ? scope.grantedScopes
+    : Array.isArray(verification?.grantedScopes)
+      ? verification.grantedScopes
+      : [];
+  const missing = Array.isArray(scope?.missingScopes) ? scope.missingScopes : [];
+  const desired = Array.isArray(scope?.desiredScopes) ? scope.desiredScopes : [];
+  if (!scope && !granted.length && !verification?.detail) return null;
+  return {
+    status: scope?.status ?? (missing.length ? "missing_scope" : granted.length ? "complete" : null),
+    profileId: scope?.profileId ?? null,
+    grantedScopes: granted,
+    missingScopes: missing,
+    desiredScopes: desired,
+    verifiedAt: scope?.verifiedAt ?? verification?.verifiedAt ?? null,
+    detail: scope?.detail ?? verification?.detail ?? null,
+  };
+}
+
+/** Plain-English label for `connection.transport`. */
+export function toolsTransportLabel(transport) {
+  if (transport === "nango") return "Standard OAuth (Nango)";
+  if (transport === "treg") return "Dedicated project (Treg)";
+  if (transport === "agency") return "Black 4 agency sign-in";
+  if (transport === "own") return "Your company's own sign-in";
+  return transport ? String(transport) : null;
+}
+
+/** Monthly provider cost summary for one connection from staff `get_tool_costs` (unknown/pending never shown as $0). */
+export function toolsConnectionCostSummary(connection, toolCosts) {
+  if (!connection || !Array.isArray(toolCosts?.costs)) return null;
+  const name = String(connection.connectorName ?? "").trim().toLowerCase();
+  const candidates = new Set([name]);
+  if (name === "google-marketing" || connection.transport === "treg") candidates.add("treg");
+  const rows = toolCosts.costs.filter((row) => row && candidates.has(String(row.connector ?? "").trim().toLowerCase()));
+  if (!rows.length) return null;
+  const usdMicro = rows.reduce((sum, r) => sum + (Number.isFinite(r.usdMicro) ? r.usdMicro : 0), 0);
+  const calls = rows.reduce((sum, r) => sum + (Number.isFinite(r.costs) ? r.costs : 0), 0);
+  const unpricedCosts = rows.reduce((sum, r) => sum + (Number.isFinite(r.unpricedCosts) ? r.unpricedCosts : 0), 0);
+  const pendingCosts = rows.reduce((sum, r) => sum + (Number.isFinite(r.pendingCosts) ? r.pendingCosts : 0), 0);
+  const creditsRows = rows.filter((r) => typeof r.credits === "number" && Number.isFinite(r.credits));
+  const credits = creditsRows.length ? creditsRows.reduce((sum, r) => sum + r.credits, 0) : null;
+  const breakdown = rows.flatMap((r) => (Array.isArray(r.breakdown) ? r.breakdown : []));
+  const googleAds = rows.find((r) => r.googleAds)?.googleAds ?? null;
+  const asOf = rows.map((r) => r.asOf).filter(Boolean).sort().at(-1) ?? toolCosts.asOf ?? null;
+  const usdText = calls > 0 && unpricedCosts === 0 && pendingCosts === 0
+    ? connectionFormatUsdMicro(usdMicro) ?? "Spend unknown"
+    : calls > 0 && usdMicro > 0
+      ? `${connectionFormatUsdMicro(usdMicro)} confirmed (partial)`
+      : pendingCosts > 0
+        ? "Cost pending"
+        : unpricedCosts > 0
+          ? "Credits unpriced"
+          : "Spend unknown";
+  const tone = unpricedCosts > 0 || pendingCosts > 0 ? "attention" : calls > 0 ? "good" : "off";
+  return {
+    month: toolCosts.month ?? null,
+    usdText,
+    tone,
+    calls,
+    credits,
+    unpricedCosts,
+    pendingCosts,
+    asOf,
+    breakdown,
+    googleAds,
+  };
+}
+
+/** Catalog connectors that cannot be connected right now, kept visible with their exact `connectUnavailableReason`. */
+export function toolsUnavailableCatalog(catalog) {
+  return (Array.isArray(catalog) ? catalog : [])
+    .filter((c) => c?.catalogId && c.status !== "planned" && c.catalogId !== TOOLS_GOOGLE_ID && !c.credentialEntry && (!c.providerConfigured || Boolean(c.connectUnavailableReason)))
+    .map((c) => ({
+      ...c,
+      label: toolsName(c.displayName),
+      reason: String(c.connectUnavailableReason ?? "").trim() || "Not configured on this Black 4 server yet.",
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /** Whether a connector holds one connection per account (preferring server `setupSpec.capacity.kind`). */

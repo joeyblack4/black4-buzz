@@ -8504,6 +8504,94 @@ sys.exit(0)
         self.assertTrue((d_other / "home" / "grok" / "b4-token.json").is_file(), "logout must not touch other account's rooms")
         self.assertTrue((d_other / "home" / "grok" / "auth.json").is_file())
 
+    def test_grok_api_key_isolated_room_uses_config_and_env_without_auth_json(self):
+        """Grok API-key rooms authenticate via XAI_API_KEY + config.toml
+        (`preferred_method = "api_key"`): they never copy auth.json, never write
+        b4-token.json or auth_provider_command, never run `grok login`, and are
+        untouched by subscription seat sync or subscription sign-out."""
+        import stat as _stat
+        self._install_fake_helper_sudo()
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        (self.a.ROOT / "machine.json").write_text('{"name": "testbox"}')
+
+        # Fail loudly if `grok login` is ever invoked for an API-key room.
+        login_calls = self.home / "grok-key-login-calls.txt"
+        write_exe(self.a.BIN / "grok", f"""#!{PY}
+import json, sys
+if sys.argv[1:3] == ["agent", "stdio"]:
+    sys.stdin.readline()
+    print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush=True)
+    sys.exit(0)
+if sys.argv[1:2] == ["login"]:
+    with open({str(login_calls)!r}, "a") as f:
+        f.write("unexpected-login\\n")
+    sys.exit(99)
+sys.exit(0)
+""")
+
+        # Seed a Grok API key, its master home config.toml (preferred_method = "api_key"),
+        # and a stray auth.json in master grok-key to prove prepare_isolated_slot_home
+        # never copies auth.json into an isolated grok-key room.
+        self.a.save_key("grok", "xai-test-isolated-key", "https://api.x.ai/v1", "api")
+        m_key = self.a.slot_home("grok-key")
+        self.assertIn('preferred_method = "api_key"', (m_key / "config.toml").read_text())
+        self.assertTrue((m_key / "AGENTS.md").is_file())
+        (m_key / "auth.json").write_text(json.dumps({"refresh_token": "stray-key-auth-must-not-copy"}))
+        os.chmod(m_key / "auth.json", 0o600)
+
+        # Isolate a pre-existing grok-key agent and also provision a new isolated one.
+        self.a.RUNNER_FILE.write_text("{}")
+        d_iso = self.make_agent("grok", pays="key")
+        chk = self.a.isolate_check(d_iso.name)["agents"][0]
+        self.assertTrue(chk["ready"], chk)
+        self.assertEqual(chk["blockers"], [])
+
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(d_iso.name)["ok"])
+        d_prov = self.make_agent("grok", pays="key")
+        self.assertTrue(self.a.agent_is_isolated(d_prov))
+
+        for dg in (d_iso, d_prov):
+            env, _cmd, _args, _model_env, _perm = self.a.build_harness_env(dg, self.a.read_settings(dg), {"model": "grok-4.7", "effort": None, "checked": True})
+            room = dg / "home" / "grok-key"
+            self.assertEqual(env["GROK_HOME"], str(room))
+            self.assertEqual(env["XAI_API_KEY"], "xai-test-isolated-key")
+            cfg = (room / "config.toml").read_text()
+            self.assertEqual(_stat.S_IMODE((room / "config.toml").stat().st_mode), 0o600)
+            self.assertIn('preferred_method = "api_key"', cfg)
+            self.assertNotIn("auth_provider_command", cfg)
+            self.assertTrue((room / "AGENTS.md").is_file())
+            self.assertFalse((room / "auth.json").exists(), "grok-key room must never copy auth.json")
+            self.assertFalse((room / "b4-token.json").exists(), "grok-key room must never write b4-token.json")
+            self.assertFalse((dg / "state" / "grok-auth.sha256").exists())
+
+        self.assertFalse(login_calls.exists(), "grok login must never run for grok-key rooms")
+
+        # Subscription seat sync and subscription sign-out must leave grok-key rooms untouched.
+        m_sub = self.a.cli_home("grok", self.a.HOMES / "grok")
+        (m_sub / "auth.json").write_text(json.dumps({
+            "https://auth.x.ai::test-client": {
+                "key": "tok-sub-only",
+                "refresh_token": "rt-sub-only",
+                "auth_mode": "oidc",
+                "expires_at": int(time.time()) + 4 * 3600,
+            }
+        }))
+        self.a.CODEX_SYNC_LAST = 0.0
+        synced = self.a.sync_isolated_codex_seats(force=True)
+        for dg in (d_iso, d_prov):
+            self.assertNotIn(dg.name, synced.get(OWNER, []))
+            room = dg / "home" / "grok-key"
+            self.assertFalse((room / "b4-token.json").exists())
+            self.assertFalse((room / "auth.json").exists())
+            self.assertNotIn("auth_provider_command", (room / "config.toml").read_text())
+
+        self.assertEqual(self.a.logout("grok", "subscription"), {"ok": True})
+        for dg in (d_iso, d_prov):
+            room = dg / "home" / "grok-key"
+            self.assertIn('preferred_method = "api_key"', (room / "config.toml").read_text())
+            self.assertTrue((room / "AGENTS.md").is_file())
+
 
 class K6OsIsolationPr3(Base):
     """K6 PR 3: b4door split (`door-exec`, `door-split` / `--undo`, `move-root --undo`

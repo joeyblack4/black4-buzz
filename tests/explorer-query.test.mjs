@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
 import { settle } from "./fakes.mjs";
-import { explorerTableSql, explorerCell, explorerSheet, explorerSummary } from "../plugins/black4/plugin.js";
+import { explorerTableSql, explorerCell, explorerSheet, explorerCsv, explorerSummary } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "query-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind };`);
@@ -31,6 +31,8 @@ test("a table's first query is safe to run whatever the table is called", () => 
 test("copied rows paste as cells, and never as formulas", () => {
   assert.equal(explorerSheet({ columns: ["name", "total"], rows: [{ name: "=HYPERLINK(\"x\")", total: -4.5 }, { name: "two\tparts\nhere", total: null }, { name: "@sam", total: "1e3" }, { name: "-", total: { a: 1 } }] }),
     "name\ttotal\n'=HYPERLINK(\"x\")\t-4.5\ntwo parts here\t\n'@sam\t1e3\n'-\t{\"a\":1}");
+  assert.equal(explorerCsv({ columns: ["name", "total"], rows: [{ name: "=HYPERLINK(\"x\")", total: -4.5 }, { name: "a, \"b\"\nc", total: null }, { name: "@sam", total: 0 }, { name: "-", total: false }] }),
+    "name,total\n\"'=HYPERLINK(\"\"x\"\")\",-4.5\n\"a, \"\"b\"\"\nc\",\n'@sam,0\n'-,false");
   assert.equal(explorerCell(0), "0");
   assert.equal(explorerCell(false), "false");
   assert.equal(explorerCell(null), "");
@@ -56,6 +58,9 @@ test("a query runs once, shows its rows and opens one, and an edit says the rows
   assert.match(seen, /2 rows · from raw_orders/); assert.match(seen, /Walk-in \| 12 \| — \| 0/, "an empty cell isn't a zero"); assert.match(seen, /3 days old/);
   await b4.page.click("Copy for a spreadsheet");
   assert.deepEqual(b4.copied, ["channel\torders\nWalk-in\t12\n\t0"]);
+  await b4.page.click("Copy CSV");
+  assert.deepEqual(b4.copied, ["channel\torders\nWalk-in\t12\n\t0", "channel,orders\nWalk-in,12\n,0"]);
+  assert.match(await b4.page.text(), /Copied CSV/);
   await b4.page.type("SQL", "SELECT 1");
   assert.match(await b4.page.text(), /from the query before your change/);
   (await b4.page.settle()).filter((node) => node.type === "tr" && node.props.onClick)[1].props.onClick();
@@ -93,7 +98,7 @@ const VISITS = { name: "semantic_web_traffic_daily", table: "semantic_web_traffi
 const TABLES = [TRAFFIC, { ...TRAFFIC, name: "ga4_transactions", table: "raw_ga4_transactions", row_count: 0 }, { name: "raw_ga4_events", table: "raw_ga4_events", layer: "raw", connector: "ga4", row_count: 1364 }, { name: "shopify_orders", table: "raw_shopify_orders", layer: "raw", connector: "shopify", row_count: 48210 }, VISITS];
 const SAID = "One row per day per channel: sessions, users and revenue.";
 function warehouse(options = { query: true }, describe = null) {
-  const asked = [];
+  const asked = [], copied = [];
   const store = explorerStore(async (name, args) => {
     asked.push({ name, ...args });
     if (name === "query_warehouse") return answer();
@@ -102,7 +107,7 @@ function warehouse(options = { query: true }, describe = null) {
     if (args.keys) return { result: { datasets: [{ ...TRAFFIC, columns: { newUsers: "int64" } }] } };
     return { result: { datasets: TABLES } };
   });
-  return { asked, store, page: drawn((react) => explorerScreens(react, store, options).ExplorerSection, { businessId: "larkfield", compact: true }) };
+  return { asked, copied, store, page: drawn((react) => explorerScreens(react, store, options).ExplorerSection, { businessId: "larkfield", compact: true, copyText: (text) => copied.push(text) }) };
 }
 const openRow = async (page, title) => { const row = (await page.settle()).find((node) => node.type === "button" && node.props["data-variant"] === "row" && JSON.stringify(node.props).includes(`"${title}"`)); assert.ok(row, `a ${title} row`); row.props.onClick(); await settle(); };
 
@@ -136,12 +141,15 @@ test("the list opens on what's ready to use, says what each holds, and a search 
 });
 
 test("a table opens on some of its rows, and its query uses the names the warehouse knows", async () => {
-  const { page, asked, store } = warehouse();
+  const { page, asked, copied, store } = warehouse();
   await page.click("Straight from your tools (4)"); await openRow(page, "Traffic by day");
   const seen = await page.text();
   assert.deepEqual(asked.filter((call) => call.operation === "describe").map(({ table, layer }) => [table, layer]), [["raw_ga4_daily_traffic", "raw"]]);
   assert.match(seen, /As Google Analytics sent it/); assert.match(seen, /Some of its rows/); assert.match(seen, /2026-12-15 \| 41/); assert.match(seen, /new_users/);
   assert.ok(!/_loaded_at \|.*2026-12-15/.test(seen), "the warehouse's own columns aren't among the rows");
+  await page.click("Copy CSV");
+  assert.deepEqual(copied, ["day,new_users\n2026-12-15,41\n2026-12-14,"]);
+  assert.match(await page.text(), /Copied CSV/);
   await page.click("Query this table");
   assert.equal(store.query.stateOf("larkfield").sql, "SELECT * FROM raw_ga4_daily_traffic LIMIT 50", "its other name isn't a table the warehouse has");
 });
@@ -150,7 +158,7 @@ test("someone who can't read rows sees columns only, and a table that can't be d
   const closed = warehouse({});
   await closed.page.click("Straight from your tools (4)"); await openRow(closed.page, "Traffic by day");
   let seen = await closed.page.text();
-  assert.ok(!closed.asked.some((call) => call.operation === "describe"), "rows are never asked for"); assert.match(seen, /newUsers/); assert.ok(!seen.includes("Some of its rows") && !seen.includes("Query this table") && !seen.includes("In a query"));
+  assert.ok(!closed.asked.some((call) => call.operation === "describe"), "rows are never asked for"); assert.match(seen, /newUsers/); assert.ok(!seen.includes("Some of its rows") && !seen.includes("Query this table") && !seen.includes("In a query") && !seen.includes("Copy CSV"));
   const odd = warehouse({ query: true }, () => { throw new Error("no"); });
   await odd.page.click("Straight from your tools (4)"); await openRow(odd.page, "Traffic by day");
   seen = await odd.page.text();

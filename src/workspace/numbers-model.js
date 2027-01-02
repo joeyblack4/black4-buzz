@@ -160,6 +160,22 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
+/** Unconfirmed bound objects and answerable numbers that Confirm all covers.
+ * Disputed definitions and numbers waiting for data stay untouched. */
+export function numbersUnconfirmed(model) {
+  const things = (Array.isArray(model?.objects) ? model.objects : [])
+    .filter((object) => object?.key && object.binding && numbersStanding(object.binding).tone === "unknown");
+  const numbers = numbersSplit(model?.metrics).ready
+    .filter((metric) => numbersStanding(metric).tone === "unknown");
+  return { things, numbers };
+}
+
+/** Plain count for Confirm all: "2 things and 5 numbers", "1 thing", "3 numbers". */
+export function numbersUnconfirmedLabel({ things = [], numbers = [] } = {}) {
+  const count = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : "");
+  return [count(things.length, "thing", "things"), count(numbers.length, "number", "numbers")].filter(Boolean).join(" and ");
+}
+
 /** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
 export function numbersProof(metric) {
   const check = metric?.certification?.latestCheck;

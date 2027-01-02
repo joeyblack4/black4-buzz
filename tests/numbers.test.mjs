@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
 import { settle } from "./fakes.mjs";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersOwnPeriod, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates, numbersThings, numbersCounts, recordText, recordLine, recordFacts } from "../plugins/black4/plugin.js";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersUnconfirmed, numbersUnconfirmedLabel, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersOwnPeriod, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates, numbersThings, numbersCounts, recordText, recordLine, recordFacts } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
@@ -588,4 +588,82 @@ test("days that couldn't be read the first time are asked for again soon, and Re
   assert.deepEqual([read30(store).get("order_1").value, read30(store).get("order_1").points, read30(store).get("visit_1").problem], [5, [], "Black 4 is busy right now."]);
   busy = false; await store.loadValues("larkfield", { failed: "all" });
   assert.ok([...read30(store).values()].every((held) => held.value === 5 && held.points.some((point) => point.value === 5) && held.soon === undefined));
+});
+
+test("confirm all only covers unconfirmed bound things and ready numbers, and confirms them after a check", async () => {
+  const model = {
+    objects: [
+      { key: "order", plural: "Orders", binding: { verified_status: "needs_review" } },
+      { key: "customer", plural: "Customers", binding: { verified_status: "business_confirmed" } },
+      { key: "refund", plural: "Refunds", binding: { verified_status: "disputed" } },
+      { key: "ghost", plural: "Ghosts", binding: null },
+    ],
+    metrics: [
+      metric("leads", "order", { verified_status: "agent_inferred" }),
+      metric("orders", "order", { verified_status: "business_confirmed" }),
+      metric("margin", "order", { verified_status: "disputed" }),
+      metric("later", "ghost", { unbound_objects: ["ghost"], verified_status: "needs_review" }),
+    ],
+  };
+  const pending = numbersUnconfirmed(model);
+  assert.deepEqual(pending.things.map((thing) => thing.key), ["order"]);
+  assert.deepEqual(pending.numbers.map((item) => item.key), ["leads"]);
+  assert.equal(numbersUnconfirmedLabel(pending), "1 thing and 1 number");
+  assert.equal(numbersUnconfirmedLabel({ things: [], numbers: [metric("a"), metric("b")] }), "2 numbers");
+  assert.equal(numbersUnconfirmedLabel({ things: [], numbers: [] }), "");
+
+  let confirmed = false;
+  const { store, named } = rig({
+    inspect_warehouse: () => ({
+      result: {
+        objects: model.objects.map((o) => (confirmed && o.key === "order" ? { ...o, binding: { verified_status: "business_confirmed" } } : o)),
+        metrics: model.metrics.map((m) => (confirmed && m.key === "leads" ? { ...m, verified_status: "business_confirmed" } : m)),
+      },
+    }),
+    get_glossary_questions: { questions: [] },
+    query_metric: counted,
+    confirm_warehouse_definition: () => { confirmed = true; return {}; },
+  });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+
+  const viewer = drawn((react) => numbersScreens(react, store, { permissions: { view: true, answer: true, dispute: false } }).NumbersSection, { businessId: "larkfield", place: { section: "numbers" }, open() {}, onDraft() {} });
+  assert.doesNotMatch(await viewer.text(), /Confirm all/);
+
+  const admin = drawn((react) => numbersScreens(react, store, { permissions: { view: true, answer: true, dispute: true } }).NumbersSection, { businessId: "larkfield", place: { section: "numbers" }, open() {}, onDraft() {} });
+  assert.match(await admin.text(), /Confirm all 1 thing and 1 number still unconfirmed/);
+  await admin.click("Confirm all 1 thing and 1 number still unconfirmed");
+  assert.match(await admin.text(), /Confirm 1 thing and 1 number as right for this business\?/);
+  assert.equal(named("confirm_warehouse_definition").length, 0, "nothing is confirmed until the person confirms");
+  await admin.click("Confirm 1 thing and 1 number");
+  assert.deepEqual(named("confirm_warehouse_definition"), [
+    { businessId: "larkfield", kind: "binding", key: "order" },
+    { businessId: "larkfield", kind: "metric", key: "leads" },
+  ]);
+  const after = await admin.text();
+  assert.match(after, /Confirmed 1 thing and 1 number/);
+  assert.doesNotMatch(after, /Confirm all/);
+});
+
+test("confirm all stops on an error, reloads what was confirmed, and reports how far it got", async () => {
+  let count = 0;
+  const { store, named } = rig({
+    inspect_warehouse: () => ({
+      result: {
+        objects: [{ key: "order", plural: "Orders", binding: { verified_status: count > 0 ? "business_confirmed" : "needs_review" } }],
+        metrics: [metric("leads", "order", { verified_status: "needs_review" })],
+      },
+    }),
+    get_glossary_questions: { questions: [] },
+    confirm_warehouse_definition: (args) => {
+      if (args.kind === "metric") throw new Error("Black 4 is busy right now.");
+      count += 1;
+      return {};
+    },
+  });
+  await store.load("larkfield");
+  const res = await store.confirmAll("larkfield");
+  assert.equal(res.ok, false);
+  assert.match(store.stateOf("larkfield").notice.text, /Confirmed 1 of 2 before an error: Black 4 is busy right now\./);
+  assert.equal(store.stateOf("larkfield").model.objects[0].binding.verified_status, "business_confirmed", "reloaded so the confirmed binding reflects server state");
+  assert.equal(named("inspect_warehouse").length, 2);
 });

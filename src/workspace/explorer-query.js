@@ -21,6 +21,16 @@ export function explorerSheet({ columns = [], rows = [] } = {}) {
   return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join("\t")).join("\n");
 }
 
+/** The rows as RFC-4180 CSV text. Text that a spreadsheet would run as a formula stays text. */
+export function explorerCsv({ columns = [], rows = [] } = {}) {
+  const cell = (value) => {
+    let text = explorerCell(value);
+    if (/^[\t\r\n ]*[=+@-]/.test(text) && !/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(text.trim())) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
+  };
+  return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join(",")).join("\n");
+}
+
 /** What the answer covers: how many rows, how many are here, where from, and how old the oldest part is. */
 export function explorerSummary(result) {
   const shown = result.rows.length, all = Number.isFinite(result.row_count) ? result.row_count : shown, sets = Array.isArray(result.datasets) ? result.datasets : [];
@@ -66,15 +76,17 @@ function explorerQueryScreens(React, store) {
     rows: rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => onOpen(item.id) });
 
   function Answer({ result, copyText }) {
-    const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(false), row = open === null ? null : result.rows[open];
-    React.useEffect(() => { setOpen(null); setCopied(false); }, [result]);
+    const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(null), row = open === null ? null : result.rows[open];
+    React.useEffect(() => { setOpen(null); setCopied(null); }, [result]);
     if (row) return oneRow(result.columns, row, open, () => setOpen(null));
     return h(ui.Stack, { gap: 3 },
       ui.Caption(explorerSummary(result)),
       ...(result.freshness_warnings ?? []).map((warning) => h(ui.Callout, { key: warning, tone: "attention", title: "Some of this may be out of date", detail: warning })),
       result.rows.length ? rowsTable("What the query found", result.columns, result.rows, setOpen)
         : h(ui.EmptyState, { title: "No rows match", description: "The query ran and found nothing.", frame: "none" }),
-      result.rows.length && copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied(true); })) : null);
+      result.rows.length && copyText ? h(ui.Actions, null,
+        small(copied === "sheet" ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied("sheet"); }),
+        small(copied === "csv" ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(result)); setCopied("csv"); })) : null);
   }
 
   /** `state.result.asked` is what the rows answer: an edited query says they're from the one before. */

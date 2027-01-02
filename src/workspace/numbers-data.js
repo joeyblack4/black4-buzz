@@ -232,6 +232,30 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
       s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
     }),
+    /** Confirms every bound object and answerable number still at Black 4's standard.
+     * Disputed definitions and numbers waiting for data stay untouched. */
+    confirmAll: (businessId) => change(businessId, "confirm-all", async (s) => {
+      const pending = numbersUnconfirmed(s.model);
+      const items = [
+        ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
+        ...pending.numbers.map((metric) => ({ kind: "metric", key: metric.key })),
+      ];
+      if (!items.length) return;
+      let done = 0;
+      try {
+        for (const item of items) {
+          await ask("confirm_warehouse_definition", { businessId, kind: item.kind, key: item.key });
+          done += 1;
+        }
+      } catch (error) {
+        if (done > 0) await load(businessId, { force: true }).catch(() => {});
+        throw done > 0
+          ? new Error(`Confirmed ${done} of ${items.length} before an error: ${dataProblem(error)}`)
+          : error;
+      }
+      const what = numbersUnconfirmedLabel(pending);
+      s.notice = { tone: "done", text: `Confirmed ${what}. Agents that look them up see that your business counts them this way.` };
+    }),
     /** Black 4 counts the same month and compares. Nothing is confirmed by it. */
     compare: (businessId, metric, { report, period, theirs }) => change(businessId, `compare:${metric.key}`, async () => {
       await ask("record_metric_check", { businessId, name: metric.key, period, theirs, report: report.trim() });

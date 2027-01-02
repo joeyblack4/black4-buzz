@@ -13,13 +13,14 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery }) {
-    const name = explorerTableName(summary), [open, setOpen] = React.useState(null);
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText }) {
+    const name = explorerTableName(summary), [open, setOpen] = React.useState(null), [copiedCsv, setCopiedCsv] = React.useState(false);
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCopiedCsv(false); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
+    React.useEffect(() => { setCopiedCsv(false); }, [detail?.dataset?.sample]);
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
     const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
 
@@ -45,7 +46,10 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
           detail?.loading && !columns.length ? h(ui.Skeleton, { layout: "list" })
             : row ? oneRow(sample.columns, row, open, () => setOpen(null))
             : h(React.Fragment, null,
-              sample ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Some of its rows" }), rowsTable("Some of its rows", sample.columns, sample.rows, setOpen)) : null,
+              sample ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Some of its rows" }),
+                rowsTable("Some of its rows", sample.columns, sample.rows, setOpen),
+                sample.rows.length && copyText ? h(ui.Actions, null, small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); })) : null) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
@@ -107,7 +111,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));

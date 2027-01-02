@@ -232,6 +232,36 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
       s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
     }),
+    /** Send only the reviewed bindings and matched numbers. Never retry without proof. */
+    confirmAll: (businessId, displayed) => change(businessId, "confirm-all", async (s) => {
+      // load replaces the model. A refresh since the prompt opened invalidates that prompt.
+      const changed = () => new Error("The definitions or comparisons changed. Review them before confirming again.");
+      if (!displayed || displayed !== s.model) throw changed();
+      const pending = numbersUnconfirmed(displayed);
+      const reviewed = JSON.stringify(pending);
+      await load(businessId, { force: true });
+      if (s.error || s.empty || s.loading) throw new Error("Couldn't check the latest definitions. Try again.");
+      if (JSON.stringify(numbersUnconfirmed(s.model)) !== reviewed) throw changed();
+      const items = [
+        ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
+        ...pending.numbers.map(({ key, checkId }) => ({ kind: "metric", key, checkId })),
+      ];
+      if (!items.length) return;
+      let done = 0;
+      try {
+        for (const item of items) {
+          await ask("confirm_warehouse_definition", { businessId, ...item });
+          done += 1;
+        }
+      } catch (error) {
+        if (done > 0) await load(businessId, { force: true }).catch(() => {});
+        throw done > 0
+          ? new Error(`Confirmed ${done} of ${items.length} before an error: ${dataProblem(error)}`)
+          : error;
+      }
+      const what = numbersUnconfirmedLabel(pending);
+      s.notice = { tone: "done", text: `Confirmed ${what}. Agents that look them up see that your business counts them this way.` };
+    }),
     /** Black 4 counts the same month and compares. Nothing is confirmed by it. */
     compare: (businessId, metric, { report, period, theirs }) => change(businessId, `compare:${metric.key}`, async () => {
       await ask("record_metric_check", { businessId, name: metric.key, period, theirs, report: report.trim() });

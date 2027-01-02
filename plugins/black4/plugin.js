@@ -36524,13 +36524,40 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
+/** A person can vouch for a single number without a report. In a batch, each
+ * number needs its own current match. Bindings do not accept comparison IDs. */
+export function numbersUnconfirmed(model) {
+  const things = (Array.isArray(model?.objects) ? model.objects : [])
+    .filter((object) => object?.key && object.binding && numbersStanding(object.binding).tone === "unknown");
+  const numbers = numbersSplit(model?.metrics).ready
+    .filter((metric) => numbersStanding(metric).tone === "unknown")
+    .flatMap((metric) => {
+      const checkId = numbersCheckId(metric);
+      return checkId ? [{ ...metric, checkId }] : [];
+    });
+  return { things, numbers };
+}
+
+/** Plain count for Confirm all: "2 things and 5 numbers", "1 thing", "3 numbers". */
+export function numbersUnconfirmedLabel({ things = [], numbers = [] } = {}) {
+  const count = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : "");
+  return [count(things.length, "thing", "things"), count(numbers.length, "number", "numbers")].filter(Boolean).join(" and ");
+}
+
+function numbersCheckId(metric) {
+  const check = metric?.certification?.latestCheck;
+  if (check?.current !== true || check.matched !== true) return null;
+  if (check.metricKey != null && check.metricKey !== metric.key) return null;
+  return typeof check.id === "string" && check.id.trim() ? check.id : null;
+}
+
 /** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
 export function numbersProof(metric) {
   const check = metric?.certification?.latestCheck;
   if (!check) return null;
   const when = numbersPeriod(check.period), both = `${check.report || "Your report"} says ${numbersText(check.theirs, metric)}. Black 4 counts ${numbersText(check.ours, metric)}${when ? ` for ${when}` : ""}.`;
   if (!check.current) return { tone: "unknown", title: "Compared before this changed", text: `${both} How it's counted has changed since, so compare it again.`, checkId: null };
-  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: check.id ?? null } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
+  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: numbersCheckId(metric) } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
 }
 /** "2026-10-01..2026-10-31" as "October 2026", other spans as their days. */
 export function numbersPeriod(period) {
@@ -36805,6 +36832,36 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
       s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
     }),
+    /** Send only the reviewed bindings and matched numbers. Never retry without proof. */
+    confirmAll: (businessId, displayed) => change(businessId, "confirm-all", async (s) => {
+      // load replaces the model. A refresh since the prompt opened invalidates that prompt.
+      const changed = () => new Error("The definitions or comparisons changed. Review them before confirming again.");
+      if (!displayed || displayed !== s.model) throw changed();
+      const pending = numbersUnconfirmed(displayed);
+      const reviewed = JSON.stringify(pending);
+      await load(businessId, { force: true });
+      if (s.error || s.empty || s.loading) throw new Error("Couldn't check the latest definitions. Try again.");
+      if (JSON.stringify(numbersUnconfirmed(s.model)) !== reviewed) throw changed();
+      const items = [
+        ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
+        ...pending.numbers.map(({ key, checkId }) => ({ kind: "metric", key, checkId })),
+      ];
+      if (!items.length) return;
+      let done = 0;
+      try {
+        for (const item of items) {
+          await ask("confirm_warehouse_definition", { businessId, ...item });
+          done += 1;
+        }
+      } catch (error) {
+        if (done > 0) await load(businessId, { force: true }).catch(() => {});
+        throw done > 0
+          ? new Error(`Confirmed ${done} of ${items.length} before an error: ${dataProblem(error)}`)
+          : error;
+      }
+      const what = numbersUnconfirmedLabel(pending);
+      s.notice = { tone: "done", text: `Confirmed ${what}. Agents that look them up see that your business counts them this way.` };
+    }),
     /** Black 4 counts the same month and compares. Nothing is confirmed by it. */
     compare: (businessId, metric, { report, period, theirs }) => change(businessId, `compare:${metric.key}`, async () => {
       await ask("record_metric_check", { businessId, name: metric.key, period, theirs, report: report.trim() });
@@ -36967,8 +37024,10 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   };
 
   function List({ businessId, state, open, openTab }) {
-    const [query, setQuery] = React.useState("");
+    const [query, setQuery] = React.useState(""), [askingAll, setAskingAll] = React.useState(null);
     const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
+    const unconfirmed = permissions.dispute ? numbersUnconfirmed(state.model) : { things: [], numbers: [] };
+    const confirmLabel = numbersUnconfirmedLabel(unconfirmed), confirmingAll = state.busy === "confirm-all";
     const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
     const unread = ready.filter((metric) => valueOf(state, metric)?.problem).length;
     // The numbers this business stands behind come first; the rest keep their order.
@@ -36985,6 +37044,15 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       found.length ? h(ui.CardGrid, { label: "Your numbers" }, ...found.map((metric) => tile(state, metric, open))) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
         : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
+      !query && confirmLabel ? (askingAll === state.model
+        ? h(ui.Notice, { title: `Confirm ${confirmLabel} as right for this business?` },
+            unconfirmed.things.length ? ui.Line(`Things: ${numbersList(unconfirmed.things.map((item) => item.plural || item.key), Infinity)}.`) : null,
+            unconfirmed.numbers.length ? ui.Line(`Numbers: ${numbersList(unconfirmed.numbers.map(numbersName), Infinity)}.`) : null,
+            ui.Line("Only numbers with a current match to your report are included. Review other numbers individually. Disputed definitions stay as they are."),
+            h(ui.Actions, null,
+              small(`Confirm ${confirmLabel}`, () => { setAskingAll(null); return store.confirmAll(businessId, askingAll); }, { variant: "prominent", disabled: !!state.busy, loading: confirmingAll }),
+              small("Cancel", () => setAskingAll(null), { variant: "ghost", disabled: confirmingAll })))
+        : h(ui.Actions, null, small(`Confirm all eligible · ${confirmLabel}`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
@@ -37250,6 +37318,16 @@ export function explorerSheet({ columns = [], rows = [] } = {}) {
   return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join("\t")).join("\n");
 }
 
+/** The displayed rows as CSV for the clipboard. Text that a spreadsheet would run as a formula stays text. */
+export function explorerCsv({ columns = [], rows = [] } = {}) {
+  const cell = (value) => {
+    let text = explorerCell(value);
+    if (typeof value === "string" && /^(?:[=+@\t\r\n-]|\s+[=+@-])/.test(text)) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
+  };
+  return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join(",")).join("\n");
+}
+
 /** What the answer covers: how many rows, how many are here, where from, and how old the oldest part is. */
 export function explorerSummary(result) {
   const shown = result.rows.length, all = Number.isFinite(result.row_count) ? result.row_count : shown, sets = Array.isArray(result.datasets) ? result.datasets : [];
@@ -37295,15 +37373,17 @@ function explorerQueryScreens(React, store) {
     rows: rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => onOpen(item.id) });
 
   function Answer({ result, copyText }) {
-    const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(false), row = open === null ? null : result.rows[open];
-    React.useEffect(() => { setOpen(null); setCopied(false); }, [result]);
+    const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(null), row = open === null ? null : result.rows[open];
+    React.useEffect(() => { setOpen(null); setCopied(null); }, [result]);
     if (row) return oneRow(result.columns, row, open, () => setOpen(null));
     return h(ui.Stack, { gap: 3 },
       ui.Caption(explorerSummary(result)),
       ...(result.freshness_warnings ?? []).map((warning) => h(ui.Callout, { key: warning, tone: "attention", title: "Some of this may be out of date", detail: warning })),
       result.rows.length ? rowsTable("What the query found", result.columns, result.rows, setOpen)
         : h(ui.EmptyState, { title: "No rows match", description: "The query ran and found nothing.", frame: "none" }),
-      result.rows.length && copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied(true); })) : null);
+      result.rows.length && copyText ? h(ui.Actions, null,
+        small(copied === "sheet" ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied("sheet"); }),
+        small(copied === "csv" ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(result)); setCopied("csv"); })) : null);
   }
 
   /** `state.result.asked` is what the rows answer: an edited query says they're from the one before. */
@@ -37437,13 +37517,14 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery }) {
-    const name = explorerTableName(summary), [open, setOpen] = React.useState(null);
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, copyText }) {
+    const name = explorerTableName(summary), [open, setOpen] = React.useState(null), [copiedCsv, setCopiedCsv] = React.useState(false);
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCopiedCsv(false); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
+    React.useEffect(() => { setCopiedCsv(false); }, [detail?.dataset?.sample]);
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
     const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
 
@@ -37469,7 +37550,10 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
           detail?.loading && !columns.length ? h(ui.Skeleton, { layout: "list" })
             : row ? oneRow(sample.columns, row, open, () => setOpen(null))
             : h(React.Fragment, null,
-              sample ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Some of its rows" }), rowsTable("Some of its rows", sample.columns, sample.rows, setOpen)) : null,
+              sample ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Some of its rows" }),
+                rowsTable("Some of its rows", sample.columns, sample.rows, setOpen),
+                sample.rows.length && copyText ? h(ui.Actions, null, small(copiedCsv ? "Copied CSV" : "Copy CSV", () => { copyText(explorerCsv(sample)); setCopiedCsv(true); })) : null) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
@@ -37531,7 +37615,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, copyText });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));

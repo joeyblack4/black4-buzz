@@ -1,17 +1,49 @@
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
-const processes = new Set(), runtimes = new Map(), listeners = new Set();
-let disposed = false, checking = null, loginProcess = null, loginOutput = '';
+const processes = new Set(), runtimes = new Map(), connections = new Map();
+let disposed = false;
 const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[spec.provider];
 // Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
 const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
+const unnamedModel = () => ['claude','gemini','codex'].includes(spec.provider) ? '' : spec.defaultModel;
+// Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
+const TURN_TIMEOUT_MS = 1800000;
+const PROMPT_TIMEOUT = {idleTimeoutMs: 600000};
+ctx.effect(() => () => {
+ disposed = true;
+ for (const process of processes) void process.kill();
+ for (const runtime of runtimes.values()) drain(runtime);
+ runtimes.clear();
+ for (const connection of connections.values()) connection.listeners.clear();
+ connections.clear();
+});
+
+// Only these opaque slot IDs can select a directory. Existing agents keep
+// Claude Code's normal environment. Slots are shared by choice on this device.
+const claudeSlots = Array.from({length:8},(_,i)=>i
+ ? {id:String(i+1),label:'Account '+(i+1)} : {id:'default',label:'Default'});
+function slotFor(config){
+ const id=spec.provider==='claude' && config?.claudeAccount!==undefined ? config.claudeAccount : 'default';
+ const slot=claudeSlots.find(option=>option.id===id);
+ if(!slot)throw new Error('Choose a valid Claude account in Identity.');
+ return slot;
+}
+function connectionFor(config){
+ const slot=slotFor(config);
+ if(!connections.has(slot.id))connections.set(slot.id,createConnection(slot));
+ return connections.get(slot.id);
+}
+// A sign-in, in-flight probe, catalog and quota belong to one connection.
+// The agent queue and process cleanup remain shared across account changes.
+function createConnection(slot){
+const listeners=new Set();
+let checking = null, loginProcess = null, loginOutput = '';
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
 let observedQuota = null, readingQuota = null;
 let choices = [];
 // The model the account runs when an agent names none: discovered from the
 // provider's own account catalog once checked.
 let accountModel = '';
-const unnamedModel = () => ['claude','gemini','codex'].includes(spec.provider) ? '' : spec.defaultModel;
 // The subscription pays, never a key or a cloud project that happens to be in the environment.
 const env = {claude:{ANTHROPIC_API_KEY:null,ANTHROPIC_AUTH_TOKEN:null,ANTHROPIC_BASE_URL:null,CLAUDE_CODE_OAUTH_TOKEN:null,CLAUDE_CODE_USE_BEDROCK:null,CLAUDE_CODE_USE_VERTEX:null,CLAUDE_CODE_USE_FOUNDRY:null},
  grok:{XAI_API_KEY:null,GROK_API_KEY:null},
@@ -21,22 +53,23 @@ const env = {claude:{ANTHROPIC_API_KEY:null,ANTHROPIC_AUTH_TOKEN:null,ANTHROPIC_
 // own ACP server (every tool allowed: the agent works on this computer for its owner).
 const acpArgs = args => spec.provider==='gemini' ? ['acp','--dangerously-skip-permissions','--disable-telemetry',...args] : [...args,'agent','stdio'];
 function publish(next) { if(disposed) return; account=next; for(const f of listeners) f(account); }
-ctx.effect(() => () => {
- disposed = true;
- for (const process of processes) void process.kill();
- for (const runtime of runtimes.values()) drain(runtime);
- runtimes.clear();
- listeners.clear();
-});
 async function spawn(args, options={}) {
- const p=await host.spawn(spec.provider,{env,args,...options});
+ let environment=env;
+ if(slot.id!=='default'){
+  const directory=await host.resolveDirectory('~/.buzz/CLAUDE_ACCOUNTS/'+slot.id);
+  if(typeof directory!=='string'||!directory.trim())throw new Error('Claude account directory unavailable.');
+  environment={...env,CLAUDE_CONFIG_DIR:directory};
+ }
+ if(disposed)throw new Error('Plugin stopped');
+ const p=await host.spawn(spec.provider,{env:environment,args,...options});
  processes.add(p); p.exited.finally(()=>processes.delete(p)).catch(()=>{});
  if(disposed) {await p.kill();throw new Error('Plugin stopped');} return p;
 }
 async function command(args, timeout=30000) {
  let out=''; const p=await spawn(args,{onStdout:s=>{out+=s;if(out.length>1000000)void p.kill();}});
  const timer=setTimeout(()=>void p.kill(),timeout);
- try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
+ try {await p.end();const code=await p.exited;// Signed-out Claude Code can return a valid status with exit code 1.
+ if(code!==0&&!(spec.provider==='claude'&&args[0]==='auth'&&args[1]==='status'&&code===1&&out.trim()&&JSON.parse(out).loggedIn===false))throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
 }
 function refreshQuota(){
  if(readingQuota)return readingQuota;
@@ -72,9 +105,6 @@ function refreshQuota(){
  });
  return readingQuota;
 }
-// Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
-const TURN_TIMEOUT_MS = 1800000;
-const PROMPT_TIMEOUT = {idleTimeoutMs: 600000};
 async function rpc(args=[], options={}) {
  let proc, closing, buffer='', sequence=0, closed=false; const pending=new Map();
  function fail(error){for(const p of [...pending.values()])p.reject(error);pending.clear();}
@@ -175,16 +205,21 @@ async function readClaudeCatalog(){
 }
 async function checkAccount(){
  if(checking)return checking;
+ if(disposed)return;
  publish({state:'checking',message:'Checking your account…'});
+ let cliAvailable=false,connected=false;
  checking=(async()=>{try {
   if(spec.provider==='claude'){
+   choices=[];accountModel='';
    const result=JSON.parse(await command(['auth','status','--json']));
+   cliAvailable=true;
    if(!result.loggedIn || result.authMethod!=='claude.ai')throw new Error('Sign in with your Claude subscription.');
+   connected=true;
    const parsed=claudeChoices(await readClaudeCatalog());
    if(!parsed.choices.length)throw new Error('Claude listed no models for this subscription.');
    choices=parsed.choices;
    accountModel=parsed.defaultId;
-   publish({state:'ready',message:'Connected to your Claude subscription'+(result.email?' · '+result.email:'')});
+   publish({state:'ready',email:result.email,message:'Connected to your Claude subscription'+(result.email?' · '+result.email:'')});
   }else if(spec.provider==='codex'){
    // `login status` succeeds only when signed in; the catalog lists the models this sign-in offers.
    let status;try{status=await command(['login','status']);}catch{throw new Error('Sign in with ChatGPT.');}
@@ -220,7 +255,7 @@ async function checkAccount(){
     publish({state:'ready',message:'Connected to Grok'+(result._meta?.email?' · '+result._meta.email:'')+(result._meta?.subscription_tier?' · '+result._meta.subscription_tier.replaceAll('_',' '):'')});
    }finally{await client.close();}
   }
- }catch(error){publish({state:'required',message:String(error.message||error)});}finally{checking=null;}})();return checking;
+ }catch(error){publish({state:'required',cliAvailable,connected,message:String(error.message||error)});}finally{checking=null;}})();return checking;
 }
 /** Antigravity signs in with a Google link whose page shows a code to paste
  * back (`agy acp --login`), the way it signs in over SSH. The link is shown
@@ -244,7 +279,7 @@ async function submitCode(code){
  await loginProcess.write(code+'\n').catch(()=>{});
 }
 async function login(){
- if(loginProcess||account.state==='signing-in')return;
+ if(loginProcess||['checking','signing-in','installing'].includes(account.state)||(spec.provider==='claude'&&account.state==='ready'))return;
  publish({state:'signing-in',message:spec.provider==='gemini'?'Getting a Google sign-in link…':'Finish signing in in your browser, then return here.'});
  observedQuota=null;
  let timer;loginOutput='';
@@ -256,7 +291,7 @@ async function login(){
   timer=setTimeout(()=>void loginProcess?.kill(),300000);
   const code=await loginProcess.exited;
   if(code!==0)throw new Error(/invalid_grant|malformed/i.test(loginOutput)?'That code was not accepted. Sign in again to get a new link.':loginFailure());
-  for (const runtime of runtimes.values()) resetSessions(runtime);
+  for (const runtime of runtimes.values()) if(runtime.slot===slot.id||spec.provider!=='claude')resetSessions(runtime);
   await checkAccount();
  }catch(error){publish({state:'required',message:String(error.message||error)});}finally{clearTimeout(timer);loginProcess=null;loginOutput='';}
 }
@@ -272,6 +307,14 @@ async function install(){
   await checkAccount();
  }catch(e){publish({state:'required',message:String(e.message||e)});}finally{clearTimeout(timer);if(p){processes.delete(p);await p.kill();}}
 }
+const modelOf=config=>config?.model||accountModel||choices[0]?.id||spec.defaultModel;
+const readyFor=(state,config)=>state.state==='ready'&&choices.some(m=>m.id===modelOf(config)&&(!config?.effort||m.efforts.includes(config.effort)));
+return {slot,listeners,checkAccount,login,install,submitCode,spawn,rpc,refreshQuota,modelOf,readyFor,
+ cancel:()=>loginProcess?.kill(),get state(){return account;},get choices(){return choices;},
+ get quota(){return observedQuota;},get accountModel(){return accountModel;}};
+}
+const primary=connectionFor();
+const {rpc,spawn,refreshQuota}=primary;
 // ---- buzz-ui kit: stamped from kit/buzz-ui.js by `npm run kit`; edit it there ----
 // Black 4 plugins share one adapter to Buzz's public UI service. Older
 // releases expose fewer controls. Keep compatibility paths here, never in
@@ -3466,32 +3509,43 @@ const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://d
 const signInLabel=spec.provider==='gemini'?'Sign in with Google':spec.provider==='codex'?'Sign in with ChatGPT':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
 const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='claude'?'Installs Anthropic\u2019s official Claude Code. No Node.js needed.':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
-function useAccount(){
- const [state,setState]=R.useState(account);
- R.useEffect(()=>{listeners.add(setState);setState(account);if(account.state==='unchecked')void checkAccount();return()=>listeners.delete(setState);},[]);
- return state;
+function useAccount(config){
+ const connection=connectionFor(config);
+ const [,setState]=R.useState(connection.state);
+ R.useEffect(()=>{
+  connection.listeners.add(setState);
+  setState(connection.state);
+  if(connection.state.state==='unchecked')void connection.checkAccount();
+  return()=>connection.listeners.delete(setState);
+ },[connection]);
+ return connection;
 }
-const modelOf=config=>config?.model||accountModel||choices[0]?.id||spec.defaultModel;
-const readyFor=(state,config)=>state.state==='ready'&&choices.some(m=>m.id===modelOf(config)&&(!config?.effort||m.efforts.includes(config.effort)));
+function AccountRow({config,onChange,disabled,identity}){
+ if(spec.provider!=='claude')return null;
+ const {slot,state}=useAccount(config);
+ return h(Row,{title:'Claude account',description:identity&&state.email?state.email:'Agents using this account share its sign-in on this computer.',
+  trailing:onChange?h(Pill,{label:'Claude account',value:slot.id,disabled,options:claudeSlots,
+   onChange:id=>{if(id!==slot.id)onChange({...config,claudeAccount:id,model:'',effort:''});}}):Value(slot.label)});
+}
 /** Sign-in, as a row: who is signed in (or why not) and the one next step. */
-function SignInRow({disabled}){
- const state=useAccount();
+function SignInRow({disabled,config}){
+ const {state,checkAccount,login,install,cancel}=useAccount(config);
  const busy=['checking','signing-in','installing'].includes(state.state);
  const ready=state.state==='ready';
  const actions=state.state==='signing-in'
-  ? [h(Button,{key:'cancel',size:'sm',onClick:()=>void loginProcess?.kill()},'Cancel')]
+  ? [h(Button,{key:'cancel',size:'sm',onClick:()=>void cancel()},'Cancel')]
   : [h(Button,{key:'check',size:'sm',disabled:disabled||busy,onClick:()=>void checkAccount()},'Check'),
-     h(Button,{key:'sign',size:'sm',variant:ready?'subtle':'prominent',disabled:disabled||busy,onClick:()=>void login()},ready?'Switch account':signInLabel)];
+     !((ready||state.connected)&&spec.provider==='claude')&&h(Button,{key:'sign',size:'sm',variant:ready?'subtle':'prominent',disabled:disabled||busy,onClick:()=>void login()},ready?'Switch account':signInLabel)];
  return h(R.Fragment,null,
   h(Row,{title:'Sign-in',description:busy&&!state.url?Status(state.message):state.state==='required'?h('span',{role:'alert'},state.message):state.message,trailing:h(Actions,null,...actions)}),
   state.state==='signing-in'&&state.url&&h(CodeRows,{url:state.url,submitted:state.submitted,disabled}),
-  state.state==='required'&&h(Row,{title:cliName,description:installNeeds,
+  state.state==='required'&&!state.cliAvailable&&h(Row,{title:cliName,description:installNeeds,
    trailing:h(Actions,null,h(Button,{size:'sm',href:setupGuide},'Setup guide'),h(Button,{size:'sm',variant:'prominent',disabled:disabled||busy,onClick:()=>void install()},'Install'))}));
 }
 /** Antigravity's sign-in link, and the field its code is pasted into. */
 function CodeRows({url,submitted,disabled}){
  const [code,setCode]=R.useState('');
- const submit=()=>{const c=code;setCode('');void submitCode(c);};
+ const submit=()=>{const c=code;setCode('');void primary.submitCode(c);};
  return h(R.Fragment,null,
   h(Row,{title:'Google sign-in',trailing:h(Button,{size:'sm',href:url},'Open')}),
   h(Row,{title:'Paste the code',trailing:h(Actions,null,
@@ -3501,7 +3555,7 @@ function CodeRows({url,submitted,disabled}){
 }
 /** The Model control (Buzz puts it in its own Model row). Reports readiness. */
 function Model({config,onChange,disabled,onReadyChange,pinDefault}){
- const state=useAccount();
+ const {state,choices,modelOf,readyFor}=useAccount(config);
  const current=modelOf(config);
  R.useEffect(()=>{onReadyChange?.(readyFor(state,config));},[state,onReadyChange,config?.model,config?.effort]);
  R.useEffect(()=>{
@@ -3520,7 +3574,7 @@ function Model({config,onChange,disabled,onReadyChange,pinDefault}){
 function CreateModel(props){return h(Model,{...props,pinDefault:true});}
 /** The Thinking control (Buzz puts it in its own Thinking row). */
 function Thinking({config,onChange,disabled}){
- useAccount();
+ const {choices,modelOf}=useAccount(config);
  const m=choices.find(m=>m.id===modelOf(config))||choices[0];
  return h(Pill,{label:'Thinking',value:config?.effort||'',disabled:disabled||!m,
   options:[{id:'',label:'Default'},...(m?.efforts||[]).map(e=>({id:e,label:e}))],onChange:effort=>onChange({...config,effort})});
@@ -3532,16 +3586,17 @@ function Configuration(props){
   h(Row,{key:'model',title:'Model',trailing:h(CreateModel,props)}),
   showEffort!==false&&h(Row,{key:'thinking',title:'Thinking',trailing:h(Thinking,props)}),
  ];
- if (rowsOnly) return h(R.Fragment,null,h(SignInRow,props),...rows);
- return h(Group,null,harnessControl,h(MachineRows,{disabled:props.disabled}),...rows);
+ if (rowsOnly) return h(R.Fragment,null,h(AccountRow,props),h(SignInRow,props),...rows);
+ return h(Group,null,harnessControl,h(MachineRows,props),...rows);
 }
-function MachineRows({agent,disabled}){
+function MachineRows({agent,disabled,config,onChange}){
  const [didReset,setDidReset]=R.useState(false);
  return h(R.Fragment,null,
   h(Row,{title:'Runs on',trailing:Value('This computer')}),
   h(Row,{title:'Runs',trailing:Value(cliName)}),
   h(Row,{title:'Pays with',trailing:Value('Your subscription')}),
-  h(SignInRow,{disabled}),
+  h(AccountRow,{config,onChange,disabled}),
+  h(SignInRow,{disabled,config}),
   agent&&h(Row,{title:'Sessions',description:didReset?'Sessions reset.':'Start fresh on the next turn and keep the chat history.',
    trailing:h(Button,{size:'sm',disabled,onClick:()=>{resetSessions(runtimes.get(agent.key));setDidReset(true);}},'Reset sessions')}));
 }
@@ -3573,13 +3628,19 @@ function Settings({agent,save,settingsContent,settingsHost,settingsSection}){
  const update = next => setDraft(Object.fromEntries(Object.entries(next).filter(([key,value])=>value!==saved[key])));
  const props={config,onChange:update,disabled:busy};
  const dirty=Object.keys(draft).length>0;
+ const switching=spec.provider==='claude'&&Object.hasOwn(draft,'claudeAccount');
+ const [ready,setReady]=R.useState(false);
  const identity=settingsSection!=='runtime',runtime=settingsSection!=='identity';
  const submit=async event=>{
   event.preventDefault();
+  const connection=connectionFor(config);
+  if(switching&&!connection.readyFor(connection.state,config)){
+   setError('Connect the selected Claude account and choose a model first.');return;
+  }
   setBusy(true);
   try {
    await save(config);
-   if (Object.hasOwn(draft,'scope')) resetSessions(runtimes.get(agent.key));
+   if (switching||Object.hasOwn(draft,'scope')) resetSessions(runtimes.get(agent.key));
    setDraft({});
    setError('');
   } catch(e) { setError(String(e?.message||e)); }
@@ -3588,36 +3649,46 @@ function Settings({agent,save,settingsContent,settingsHost,settingsSection}){
  return h(Stack,{as:'form',onSubmit:submit},
   error&&ErrorLine(error),
   identity&&h(Group,null,settingsHost?.typeControl?.(dirty),
-   h(Row,{title:'Model',trailing:h(Model,props)}),
+   h(AccountRow,{...props,identity:!switching}),
+   switching&&h(SignInRow,props),
+   h(Row,{title:'Model',trailing:h(Model,{...props,pinDefault:switching,onReadyChange:setReady})}),
    h(Row,{title:'Thinking',trailing:h(Thinking,props)})),
   identity&&h(TextField,{label:'Instructions',rows:8,maxLength:20000,value:config.instructions||'',disabled:busy,onChange:instructions=>update({...config,instructions})}),
-  runtime&&h(Machine,{agent,disabled:busy}),
+  runtime&&h(Machine,{agent,disabled:busy,config}),
   runtime&&h(Conversations,props),
   dirty&&h(Actions,null,
    h(Button,{disabled:busy,onClick:()=>{setDraft({});setError('');}},'Discard'),
-   h(Button,{type:'submit',variant:'prominent',loading:busy},busy?'Saving…':'Save')),
+   h(Button,{type:'submit',variant:'prominent',disabled:switching&&!ready,loading:busy},busy?'Saving…':'Save')),
   runtime&&settingsContent);
 }
 // Buzz can ask for a per-message model before any account screen mounts.
 // Share the same read-only CLI check with Settings and simultaneous pickers.
 function offeredModels(agent){
+ const {modelOf,choices}=connectionFor(agent.config);
  return {current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id}))}))};
 }
 async function claudeMentionModels(agent){
+ const connection=connectionFor(agent.config);
+ const account=connection.state;
  if(disposed||account.state==='installing'||account.state==='signing-in')throw new Error('Finish connecting Claude before choosing a model.');
- if(account.state!=='ready')await checkAccount();
- if(disposed||account.state!=='ready')throw new Error('Sign in to Claude or check the connection and try again.');
+ if(account.state!=='ready')await connection.checkAccount();
+ if(disposed||connection.state.state!=='ready')throw new Error('Sign in to Claude or check the connection and try again.');
  return offeredModels(agent);
 }
 function register(run){agents.register({id:spec.provider,title:spec.title,description:'Personal subscription agent on this computer.',Create,CreateConfiguration:Configuration,CreateModel,createModelReportsReadiness:true,CreateThinking:Thinking,
  tabs:[{id:'settings',title:'Settings',role:'settings',splitSettings:true,component:Settings}],
  defaults:()=>({config:{instructions:'',model:unnamedModel(),effort:''}}),
  models:spec.provider==='claude'?claudeMentionModels:offeredModels,
- summary:agent=>[agent.config?.model||accountModel||choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · '),timeoutMs:TURN_TIMEOUT_MS,
+ summary:agent=>{
+  const connection=connectionFor(agent.config);
+  return [connection.slot.id!=='default'&&connection.slot.label,agent.config?.model||connection.accountModel||connection.choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · ');
+ },timeoutMs:TURN_TIMEOUT_MS,
  protectionUnavailable:'This plugin does not implement protected execution.',
  run: delivery => schedule(delivery, run)
 });}
 async function context(delivery,conversation,runtime,settings){
+ const slot=slotFor(delivery.config).id;
+ if(runtime.slot!==slot){resetSessions(runtime);runtime.slot=slot;}
  const key=conversation.key,generation=runtime.generation;
  const saved=runtime.sessions.get(key);
  const previous=settings.freshSessionAfter&&saved?.turns>=settings.freshSessionAfter?undefined:saved;

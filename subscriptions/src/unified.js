@@ -20,7 +20,7 @@ export function apply(ctx) {
     return h(ui.Stack, { gap: "section" },
       h(ui.Header, { title: "Black 4 Local Subscriptions", subtitle: "Connect a subscription to run agents on this computer." }),
       ...active.map(({ providerName, SignInRow }) => h(ui.Stack, { key: providerName, gap: 2 },
-        h(ui.SectionTitle, { title: providerName === "Codex" ? "ChatGPT (Codex)" : providerName }),
+        h(ui.SectionTitle, { title: providerName === "Codex" ? "ChatGPT (Codex)" : providerName === "Claude" ? "Claude · Default" : providerName }),
         h(ui.Group, null, h(SignInRow, { disabled: false })))));
   }
   ctx.settingsCards?.register({ id: "subscriptions", title: "Black 4 Local Subscriptions", component: SubscriptionsSettings });

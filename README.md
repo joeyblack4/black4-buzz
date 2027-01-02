@@ -734,6 +734,20 @@ holds **Machine** (the CLI and subscription on this computer, Sign-in and
 Reset sessions) and **Conversations**. Use **Attention** for local schedules
 and watches. Black 4 hardware agents use **Heartbeat** for standing work.
 
+For Claude, choose **Claude account** when creating an agent or in **Identity**.
+**Default** keeps this computer’s usual Claude Code sign-in. Choose an unused
+slot from **Account 2** through **Account 8**, click **Sign in with Claude**,
+and verify the email before choosing **Model** and **Thinking**. Save the
+agent. To share that sign-in, select the same slot on another agent. Each slot
+uses Claude Code’s own storage on this computer. Signing in connects the slot
+even if you discard the agent edit. The plugin settings card and provider quota
+show the default account. Check additional accounts on the agent itself.
+
+Switching accounts starts a new Claude session and preserves the Buzz chat
+and agent workspace. A disconnected extra account stops work until it is
+connected again. There is no automatic account rotation. These slots separate
+sign-ins and session history, and agents retain the same local file permissions.
+
 **Parallel work** defaults to two active conversations per agent in the
 community, including Attention. Mentions in different conversations can run
 together. Each conversation handles its own mentions in order.

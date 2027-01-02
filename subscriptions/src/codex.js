@@ -11,7 +11,7 @@ register(async(delivery,conversation,runtime,settings)=>{
  try{
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
-  const model=delivery.model||delivery.config?.model||accountModel,effort=delivery.effort||delivery.config?.effort;
+  const model=delivery.model||delivery.config?.model||primary.accountModel,effort=delivery.effort||delivery.config?.effort;
   const toml=s=>JSON.stringify(String(s));
   const args=['exec',...(c.previous?['resume']:[]),'--json','--skip-git-repo-check','--dangerously-bypass-approvals-and-sandbox',
    '-c','mcp_servers.buzz.url='+toml(c.server.url),

@@ -37,7 +37,7 @@ test('creation blocks signed-out users, signs in locally, lists exact resolved C
  assert.equal(ready,true);assert(launches.find(x=>x.args.includes('--claudeai')));
  assert(launches.every(x=>x.env.ANTHROPIC_API_KEY===null));
  assert.equal(config.model,'claude-opus-5-6','creation pins the exact resolved default model id');
- const model=ui.root.findAll(x=>x.props.role==='listbox')[0];
+ const model=ui.root.findAllByProps({label:'Model'}).find(n=>n.props.options).findAll(x=>x.props.role==='listbox')[0];
  assert.deepEqual(model.findAll(x=>x.props.role==='option').map(x=>x.props['data-value']),
   ['claude-opus-5-6','claude-fable-5-2','claude-sonnet-5-6','claude-opus-5-5','claude-haiku-4-5-20251001']);
  await act(async()=>{model.findAll(x=>x.props['data-value']==='claude-opus-5-5')[0].props.onClick();});

@@ -9,10 +9,10 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const history = JSON.stringify({ note: 'Context', messages: [1, 2, 3, 4, 5].map(id => ({ id })) });
 
-function fixture({ signedIn = true } = {}) {
+function fixture({ signedIn = true, accounts, resolveDirectory = async path => path } = {}) {
  let type, dispose;
  const launches = [];
- const probes = [];
+ const probes = [], calls = [];
  const scopes = [];
  const cursors = [];
  const context = 'Current request\n<buzz-event>\nExample\n</buzz-event>';
@@ -37,14 +37,17 @@ function fixture({ signedIn = true } = {}) {
    },
   },
   host: {
-   resolveDirectory: async path => path,
+   resolveDirectory,
    serveMcp: async () => ({ url: 'http://localhost/mcp', headers: [], close: async () => {} }),
-   spawn: async (_id, { args, cwd, onStdout }) => {
+   spawn: async (_id, { args, cwd, onStdout, env }) => {
+    const profile = env.CLAUDE_CONFIG_DIR?.split('/').at(-1) || 'default';
+    calls.push({ args, env, profile });
     if (args[0] === 'auth') {
      probes.push('auth');
+     if (args[1] === 'login') accounts[profile] = 'claude-test-' + profile;
      return {
-      end: async () => onStdout(JSON.stringify({ loggedIn: signedIn, authMethod: 'claude.ai' })),
-      exited: Promise.resolve(0), kill: async () => {},
+      end: async () => onStdout(JSON.stringify({ loggedIn: accounts ? !!accounts[profile] : signedIn, authMethod: 'claude.ai', email: profile+'@example.test' })),
+      exited: Promise.resolve(accounts && !accounts[profile] ? 1 : 0), kill: async () => {},
      };
     }
     if (args.includes('stream-json')) {
@@ -54,7 +57,7 @@ function fixture({ signedIn = true } = {}) {
      return {
       write: async line => {
        const req = JSON.parse(line);
-       onStdout(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { models: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-5', displayName: 'Sonnet' }, { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] }] } } }) + '\n');
+       onStdout(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { models: accounts ? [{ value: 'opus', resolvedModel: accounts[profile], supportedEffortLevels: ['high'] }] : [{ value: 'sonnet', resolvedModel: 'claude-sonnet-5', displayName: 'Sonnet' }, { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] }] } } }) + '\n');
       },
       end: async () => finish(0), kill: async () => finish(0), exited,
      };
@@ -62,7 +65,7 @@ function fixture({ signedIn = true } = {}) {
     let finish;
     const exited = new Promise(resolve => { finish = resolve; });
     const launch = {
-     args, cwd,
+     args, cwd, profile,
      finish() { onStdout(JSON.stringify({ session_id: `session-${launches.indexOf(launch)}` })); finish(0); },
     };
     launches.push(launch);
@@ -74,7 +77,7 @@ function fixture({ signedIn = true } = {}) {
   agent: { key: 'neon' }, thread, config, current: () => true,
   signal: new AbortController().signal, ...options,
  });
- return { type, start, launches, probes, signIn: () => { signedIn = true; }, scopes, cursors, context, dispose };
+ return { type, start, launches, probes, calls, signIn: () => { signedIn = true; }, scopes, cursors, context, dispose };
 }
 
 test('the Claude mention picker works before opening settings and runs the chosen model', async t => {
@@ -307,4 +310,84 @@ test('runtime settings keep sign-in out of Identity, save choices and reset afte
  h.launches[1].finish();
  await after;
  await act(async () => screen.unmount());
+});
+
+test('parallel Claude agents use separate catalogs, account folders, models and effort', async t => {
+ const accounts = { default: 'claude-test-1', 2: 'claude-test-2', 3: 'claude-test-3' };
+ const h = fixture({ accounts });
+ t.after(h.dispose);
+ const agents = Object.keys(accounts).map(key => ({
+  key, config: key === 'default' ? {} : { claudeAccount: key, effort: 'high' },
+ }));
+ const menus = await Promise.all(agents.map(agent => h.type.models(agent)));
+ for (const [i, agent] of agents.entries()) {
+  assert.deepEqual(menus[i].models.map(m => m.id), [accounts[agent.key]]);
+ }
+ const turns = agents.map(agent => h.start('same', agent.config, {agent}));
+ await flush();
+ assert.equal(h.launches.length, 3);
+ for (const {args, env, profile} of h.calls) {
+  assert.equal(env.CLAUDE_CONFIG_DIR, profile === 'default' ? undefined : '~/.buzz/CLAUDE_ACCOUNTS/' + profile);
+  assert.equal(env.ANTHROPIC_API_KEY, null);
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, null);
+  if (args[0] !== '-p') continue;
+  assert.equal(args[args.indexOf('--model') + 1], accounts[profile]);
+  if (profile !== 'default') assert.equal(args[args.indexOf('--effort') + 1], 'high');
+ }
+ h.launches.forEach(launch => launch.finish());
+ await Promise.all(turns);
+});
+
+test('the same thread stays serial and cannot resume a different Claude account', async t => {
+ const h = fixture({ accounts: { default: 'claude-test-1', 2: 'claude-test-2' } });
+ t.after(h.dispose);
+ const turns = [{}, {claudeAccount:'2'}, {claudeAccount:'2'}, {}].map(config => h.start('one', config));
+ for (let i=0; i<4; i++) {
+  await flush();
+  assert.equal(h.launches.length, i+1);
+  assert.equal(h.launches[i].args.includes('--resume'), i===2);
+  assert.equal(h.cursors[i], i===2 ? 'cursor-2' : undefined);
+  h.launches[i].finish();
+ }
+ await Promise.all(turns);
+});
+
+test('bad slots, missing directories, lost sign-ins and mismatched choices never run on Default', async t => {
+ const accounts = { default: 'claude-test-1', 2: 'claude-test-2' };
+ const h = fixture({ accounts, resolveDirectory: async path => path.endsWith('/3') ? '' : path });
+ t.after(h.dispose);
+ await assert.rejects(h.start('a', {claudeAccount:'../default'}), /valid Claude/);
+ await assert.rejects(h.start('b', {claudeAccount:'3'}), /Connect Account 3/);
+ assert.equal(h.calls.length, 0);
+ const config = {claudeAccount:'2'};
+ await assert.rejects(h.start('a', config, {model:accounts.default}), /Choose a model/);
+ await assert.rejects(h.start('a', config, {effort:'max'}), /thinking/);
+ delete accounts[2];
+ await assert.rejects(h.start('b', config), /Connect Account 2/);
+ assert.equal(h.launches.length, 0);
+ assert.ok(h.calls.every(c => c.profile==='2'));
+});
+
+test('Identity signs into the selected slot, resets stale choices and saves an exact model', async t => {
+ const h = fixture({ accounts:{default:'claude-test-1'} });
+ t.after(h.dispose);
+ const saved = [];
+ const agent = {key:'test',config:{model:'claude-test-1',effort:'high',parallelWork:6}};
+ let screen;
+ await act(async () => {screen=create(React.createElement(h.type.tabs[0].component,{
+  agent,settingsSection:'identity',save:async config=>saved.push(config),
+ }));});
+ const pick = label => screen.root.findAllByProps({label}).find(n=>n.props.options);
+ await act(async () => pick('Claude account').props.onChange('2'));
+ assert.equal(pick('Model').props.disabled,true);
+ assert.equal(screen.root.findAllByProps({title:'Claude CLI'}).length,0);
+ assert.equal(screen.root.findByProps({type:'submit'}).props.disabled,true);
+ const sign = screen.root.findAllByType('button').find(n=>n.findAllByType('span').some(s=>s.children.includes('Sign in with Claude')));
+ await act(async()=>sign.props.onClick({}));
+ assert.deepEqual(h.calls.filter(c=>c.args.includes('login')).map(c=>c.profile),['2']);
+ assert.equal(pick('Model').props.value,'claude-test-2');
+ await act(async()=>screen.root.findByType('form').props.onSubmit({preventDefault(){}}));
+ assert.deepEqual(saved,[{claudeAccount:'2',model:'claude-test-2',effort:'',parallelWork:6}]);
+ assert.equal((await h.type.models(agent)).current,'claude-test-1');
+ await act(async()=>screen.unmount());
 });

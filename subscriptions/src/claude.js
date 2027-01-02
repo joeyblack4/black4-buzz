@@ -29,12 +29,23 @@ register(async(delivery,conversation,runtime,settings)=>{
  const stop=async()=>{stopped=true;await close();};
  delivery.signal.addEventListener('abort',stop,{once:true});delivery.interruptible?.(stop);
  try{
+  const connection=connectionFor(delivery.config);
+  const {modelOf,spawn}=connection;
+  if(connection.slot.id!=='default'){
+   if(['signing-in','installing'].includes(connection.state.state))throw new Error('Finish connecting this Claude account first.');
+   await connection.checkAccount();
+   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
+   if(connection.state.state!=='ready')throw new Error('Connect '+connection.slot.label+' in Identity before running Claude.');
+  }
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
   const savedModel=modelOf(delivery.config);
   const model=delivery.model||savedModel;
   // A different model may not support the saved model's effort levels.
   const effort=delivery.effort||(model===savedModel?delivery.config?.effort:undefined);
+  if(connection.slot.id!=='default'&&!connection.readyFor(connection.state,{model,effort})){
+   throw new Error('Choose a model and thinking level offered by '+connection.slot.label+' in Identity.');
+  }
   const stream = windows && c.system.length > 24000 ? claudePromptStream() : null;
   const promptArgs = stream
    ? ['--input-format','stream-json','--output-format','stream-json','--verbose','--system-prompt-snapshot','off']

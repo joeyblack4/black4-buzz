@@ -22033,23 +22033,35 @@ function homeScreens(React, store, helpers = {}) {
   const back = (onBack, label = "All goals") => h(ui.BackButton, { label, onClick: onBack });
 
   // ---- New goal / edit goal ---------------------------------------------------
-  function GoalForm({ businessId, goal = null, onDone, onCancel, onUnsaved }) {
-    const before = goal ? workGoalText(goal) : "";
-    const [text, setText] = React.useState(before);
+  function GoalForm({ businessId, goal = null, onDone, onCancel, onUnsaved, openTab }) {
+    const initialTitle = String(goal?.title ?? "").trim();
+    const initialMeasure = workGoalMore(goal) || initialTitle;
+    const [title, setTitle] = React.useState(initialTitle);
+    const [measure, setMeasure] = React.useState(goal ? initialMeasure : "");
+    const [details, setDetails] = React.useState("");
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
-    useUnsavedText(React, onUnsaved, text !== before);
+    const dirty = goal
+      ? (title !== initialTitle || measure !== initialMeasure || details.trim().length > 0)
+      : (title.trim().length > 0 || measure.trim().length > 0 || details.trim().length > 0);
+    useUnsavedText(React, onUnsaved, dirty);
 
     const save = async (event) => {
       event?.preventDefault?.();
       if (saving) return;
-      const problem = workGoalFormError(text, goal);
-      if (problem) { setError(problem); return; }
+      const cleanTitle = title.trim();
+      const cleanMeasure = (measure.trim() || cleanTitle);
+      if (!cleanTitle) { setError("Write the goal first, like Grow online sales to $51,000 a month."); return; }
+      if (cleanTitle.length > 200) { setError("Keep the goal title under 200 characters."); return; }
+      if (cleanMeasure.length > 500) { setError("Keep the measure under 500 characters. Put extra context in Details."); return; }
       setSaving(true);
       setError("");
       try {
+        const cleanDetails = details.trim();
         const saved = await store.saveGoal(businessId, {
-          ...workGoalFromText(text),
+          goal: cleanTitle,
+          measure: cleanMeasure,
+          ...(cleanDetails ? { details: cleanDetails } : {}),
           ...(goal ? { path: goal.path, expectedRevision: goal.revision } : {}),
         });
         onDone?.(saved);
@@ -22062,15 +22074,28 @@ function homeScreens(React, store, helpers = {}) {
 
     const header = h(ui.PanelHeader, { navigation: back(onCancel, goal ? "Back to goal" : undefined), hideTrailing: true });
     return h(ui.Subview, { header },
-      h(ui.PanelBody, null,
-        h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
-          h(ui.TitleBlock, { title: goal ? "Change this goal" : "New goal" }),
-          h(ui.TextField, { label: "What do you want to happen?", description: "Say how you'll know it worked, and anything agents should know.",
-            placeholder: "Grow online sales from $41,000 to $51,000 a month by June", rows: 5, maxLength: 5000, value: text, onChange: setText, autoFocus: true, disabled: saving }),
-          error ? ui.ErrorLine(error) : null,
-          h(ui.Actions, null,
-            h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
-            h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel")))));
+      h(ui.PanelBody, { narrow: true },
+        h(ui.FormSheet, {
+          title: goal ? "Change this goal" : "New goal",
+          subtitle: "Every agent reads your goals before starting work.",
+          error,
+          onSubmit: save,
+          actions: [
+            h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"),
+            h(ui.Button, { key: "save", variant: "brand", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
+          ],
+        },
+        h(ui.Stack, { gap: 1 },
+          ui.Caption("Goal"),
+          h(ui.Input, { "aria-label": "Goal", placeholder: "Grow online sales to $51,000 a month by June", maxLength: 200, value: title, onChange: (e) => setTitle(e.target.value), autoFocus: true, disabled: saving })),
+        h(ui.TextField, { label: "How you'll measure it", description: "State the concrete target or outcome so agents know what counts as progress.",
+          placeholder: "Move monthly net merchandise revenue from $41,000 to $51,000 with contribution margin above 35%.", rows: 3, maxLength: 500, value: measure, onChange: setMeasure, disabled: saving }),
+        goal
+          ? h(ui.Disclosure, { title: "Goal document & details", summary: goal.path },
+              h(ui.Stack, { gap: 2 },
+                h(ui.TextField, { label: "Replace full details (optional)", description: "Leave blank to keep the existing document body unchanged.", rows: 4, maxLength: 20000, value: details, onChange: setDetails, disabled: saving }),
+                goal.path && openTab ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => openTab("context", { params: { path: goal.path } }) }, "Open full document in Context")) : null))
+          : h(ui.TextField, { label: "Details for agents (optional)", description: "Constraints, priorities, or context agents should respect.", placeholder: "Focus on core repeat-buyer SKUs; pause low-margin clearance spend.", rows: 4, maxLength: 20000, value: details, onChange: setDetails, disabled: saving }))));
   }
 
   function jobRow(job, onOpen) {
@@ -22091,6 +22116,11 @@ function homeScreens(React, store, helpers = {}) {
     const SHOWN = 8;
     const jobs = workJobListGroups({ unlinkedJobs: Array.isArray(goal.jobs) ? goal.jobs : [] }).flatMap((group) => group.jobs);
     const shown = showAllJobs || jobs.length <= SHOWN + 1 ? jobs : jobs.slice(0, SHOWN);
+    const activeJobs = jobs.filter((job) => !["paused", "done"].includes(job.status));
+    const healthyJobs = activeJobs.filter((job) => !workNeedsAttention(job));
+    const healthPct = activeJobs.length ? Math.round((healthyJobs.length / activeJobs.length) * 100) : 0;
+    const updatedAgo = goal.updatedAt ? workAgo(goal.updatedAt, now()) : null;
+    const maintainedLabel = goal.maintainedBy === "black4" ? "Maintained by Black 4" : goal.maintainedBy === "customer" ? "Maintained by your team" : null;
     const newJob = () => openTab?.("jobs", { params: { newJob: goal.path } });
     const menu = [
       ...(canEditGoals ? [{ label: "Change goal", onSelect: onEdit }] : []),
@@ -22099,21 +22129,43 @@ function homeScreens(React, store, helpers = {}) {
     const header = h(ui.PanelHeader, {
       navigation: back(onBack),
       actions: canCreateJobs || menu.length ? h(ui.Actions, null,
-        canCreateJobs ? h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job") : null,
+        canCreateJobs ? h(ui.Button, { size: "sm", variant: "brand", onClick: newJob }, "New job") : null,
         menu.length ? h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu }) : null) : undefined,
     });
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
-        h(ui.StatusHeader, { mark: h(ui.GlyphTile, { glyph: "radar", tone: "green" }), title: goal.title || goal.path }),
-        workGoalMore(goal) ? ui.Paragraph(workGoalMore(goal)) : null,
-        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs), bricks: true }) : null,
+        h(ui.StatusHeader, {
+          mark: h(ui.GlyphTile, { glyph: "radar", tone: jobs.length ? "blue" : undefined }),
+          title: goal.title || goal.path,
+          detail: [maintainedLabel, updatedAgo ? `Updated ${updatedAgo}` : null].filter(Boolean).join(" · ") || undefined,
+        }),
+        workGoalMore(goal) ? h(ui.TakeawayBox, { eyebrow: null }, workGoalMore(goal)) : null,
+        activeJobs.length
+          ? h(ui.StudioCard, { padded: true },
+              h(ui.Stack, { gap: 2 },
+                h(ui.ProgressBar, {
+                  percent: healthPct,
+                  value: `${healthyJobs.length} of ${activeJobs.length} active`,
+                  label: healthyJobs.length === activeJobs.length ? "All on track" : `${activeJobs.length - healthyJobs.length} need attention`,
+                  tone: healthyJobs.length === activeJobs.length ? "brand" : "warn",
+                }),
+                jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs) }) : null))
+          : null,
         jobs.length
           ? h(ui.Stack, { gap: 2 },
-              h(ui.ListGroup, { label: "Jobs working on it" }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
+              h(ui.ListGroup, { label: "Jobs working on it", count: jobs.length }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
               shown.length < jobs.length
                 ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowAllJobs(true) }, `Show all ${jobs.length}`)) : null)
           : h(ui.EmptyState, { glyph: "clock", title: "Nothing is working on this yet", description: "Start a job and an agent can help you get there.", frame: "none",
-              action: canCreateJobs ? h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") : undefined })));
+              action: canCreateJobs ? h(ui.Button, { variant: "brand", onClick: newJob }, "New job") : undefined }),
+        h(ui.Disclosure, { title: "Goal details", summary: goal.path },
+          h(ui.FactList, { items: [
+            goal.path ? { label: "Document path", value: goal.path, onOpen: openTab ? () => openTab("context", { params: { path: goal.path } }) : undefined } : null,
+            maintainedLabel ? { label: "Maintained by", value: goal.maintainedBy === "black4" ? "Black 4" : "Your team" } : null,
+            Number.isFinite(goal.revision) ? { label: "Revision", value: `v${goal.revision}` } : null,
+            updatedAgo ? { label: "Last updated", value: `${updatedAgo} (${goal.updatedAt})` } : null,
+            goal.id ? { label: "Goal ID", value: goal.id } : null,
+          ].filter(Boolean) }))));
   }
 
   // ---- Home overview ------------------------------------------------------------
@@ -22159,11 +22211,11 @@ function homeScreens(React, store, helpers = {}) {
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: showGoals }, "Show all goals") })));
     }
     if (view?.kind === "new" && canEditGoals) {
-      return h(GoalForm, { businessId, onUnsaved: setEditing, onCancel: () => setView(null),
+      return h(GoalForm, { businessId, openTab, onUnsaved: setEditing, onCancel: () => setView(null),
         onDone: (saved) => setView({ kind: "goal", ref: saved.path }) });
     }
     if (view?.kind === "edit" && goal && canEditGoals) {
-      return h(GoalForm, { businessId, goal, onUnsaved: setEditing, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
+      return h(GoalForm, { businessId, goal, openTab, onUnsaved: setEditing, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
     }
     if (view?.kind === "goal" && goal) {
       return h(GoalDetail, {
@@ -22174,21 +22226,51 @@ function homeScreens(React, store, helpers = {}) {
     }
 
     const goals = Array.isArray(data?.goals) ? data.goals : [];
-    const newGoal = canEditGoals ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal") : null;
+    const unlinkedJobs = Array.isArray(data?.unlinkedJobs) ? data.unlinkedJobs : [];
+    const gaps = data?.gaps ?? {};
+    const goalsWithoutJobs = Array.isArray(gaps.goalsWithoutJobs) ? gaps.goalsWithoutJobs : [];
+    const jobsMissingSkills = Array.isArray(gaps.jobsMissingSkills) ? gaps.jobsMissingSkills : [];
+    const jobsNotHealthy = Array.isArray(gaps.jobsNotHealthy) ? gaps.jobsNotHealthy : [];
+    const gapTotal = goalsWithoutJobs.length + jobsMissingSkills.length + jobsNotHealthy.length;
+    const gapParts = [
+      jobsNotHealthy.length ? `${jobsNotHealthy.length} ${jobsNotHealthy.length === 1 ? "job needs attention" : "jobs need attention"}` : null,
+      jobsMissingSkills.length ? `${jobsMissingSkills.length} ${jobsMissingSkills.length === 1 ? "job missing skills" : "jobs missing skills"}` : null,
+      goalsWithoutJobs.length ? `${goalsWithoutJobs.length} ${goalsWithoutJobs.length === 1 ? "goal without a job" : "goals without jobs"}` : null,
+    ].filter(Boolean);
+    const firstGapAction = jobsNotHealthy.length && openTab
+      ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openTab("jobs", { params: { job: jobsNotHealthy[0] } }) }, "Open job")
+      : jobsMissingSkills.length && openTab
+        ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => openTab("jobs", { params: { job: jobsMissingSkills[0] } }) }, "Fix skills")
+        : goalsWithoutJobs.length
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => setView({ kind: "goal", ref: goalsWithoutJobs[0] }) }, "Open goal")
+          : null;
+    const asOfAgo = data?.asOf ? workAgo(data.asOf, now()) : null;
+    const newGoal = canEditGoals ? h(ui.Button, { variant: "brand", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal") : null;
     const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
+      data?.note ? h(ui.StudioCard, { padded: true }, h(ui.Stack, { gap: 1 }, ui.Caption("Note"), ui.Note(data.note))) : null,
+      gapTotal > 0 ? h(ui.Callout, { tone: jobsNotHealthy.length ? "bad" : "attention", title: "Coverage gaps", detail: gapParts.join(" · "), action: firstGapAction }) : null,
       goals.length
         ? h(ui.CardGrid, { label: "Goals", min: "16rem", fit: true },
             ...goals.map((entry) => {
               const look = goalLook(entry);
+              const entryJobs = Array.isArray(entry.jobs) ? entry.jobs : [];
+              const dots = entryJobs.slice(0, 10).map((job) => {
+                const jLook = jobLook(job);
+                return { id: job.id, tone: jLook.tone, label: `${job.name}: ${jLook.label}` };
+              });
+              const footBits = [
+                look.foot,
+                entry.maintainedBy === "black4" ? "Black 4" : null,
+                entry.updatedAt ? workAgo(entry.updatedAt, now()) : null,
+              ].filter(Boolean).join(" · ");
               return h(ui.StatusCard, {
                 key: entry.id || entry.path,
-                mark: h(ui.GlyphTile, { glyph: "radar", tone: entry.jobs?.length ? "green" : undefined }),
+                mark: h(ui.GlyphTile, { glyph: "radar", tone: entryJobs.length ? "blue" : undefined }),
                 title: entry.title || entry.path,
                 detail: workGoalMore(entry) || undefined,
-                status: look.need ? h(ui.SignalPill, { tone: "attention" }, look.label) : undefined,
-                bricks: look.bricks.length ? look.bricks : undefined,
-                foot: look.foot,
+                status: look.need ? h(ui.SignalPill, { tone: "attention" }, look.label) : dots.length ? h(ui.RunDots, { label: look.foot, items: dots }) : undefined,
+                foot: footBits,
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
@@ -22198,7 +22280,7 @@ function homeScreens(React, store, helpers = {}) {
               title: "What are you working toward?",
               description: "Write it down once. Every agent reads your goals before it starts work.",
               frame: "none",
-              action: canEditGoals ? h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal") : undefined,
+              action: canEditGoals ? h(ui.Button, { variant: "brand", onClick: () => setView({ kind: "new" }) }, "Add a goal") : undefined,
             }),
             openTab
               ? h(ui.Stack, { gap: 2 },
@@ -22223,7 +22305,13 @@ function homeScreens(React, store, helpers = {}) {
                       onOpen: () => openTab("you"),
                     }) : null))
               : null),
-);
+      unlinkedJobs.length
+        ? h(ui.Disclosure, { title: "Jobs not linked to a goal", summary: `${unlinkedJobs.length} ${unlinkedJobs.length === 1 ? "job" : "jobs"}` },
+            h(ui.Stack, { gap: 2 },
+              ui.Caption("These jobs run for this business without a linked goal."),
+              h(ui.ListGroup, null, ...unlinkedJobs.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id } }))))))
+        : null,
+      asOfAgo ? ui.Caption(`Updated ${asOfAgo}`) : null);
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
   }
 
@@ -42838,6 +42926,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     unpin: (row) => change(businessId, { action: "unpin", id: row.id }),
     mode: (row, pinnedMode) => change(businessId, { action: "mode", id: row.id, pinnedMode }),
     pinJob: (job, thread, goalPath) => change(businessId, { action: "add", thread, title: String(job.name).slice(0, 300), goalPath, jobId: job.id }),
+    pinThread: (thread, title = null, goalPath = null, jobId = null) => change(businessId, { action: "add", thread, title: title ? String(title).slice(0, 300) : null, goalPath, jobId }),
+    attachThread: (row, thread) => change(businessId, { action: "thread", id: row.id, thread }),
     linkJob: (items, job) => linkJob(businessId, items, job),
     order: (ids) => change(businessId, { action: "order", ids }, { guess: (rows) => rows.map((row) => ids.includes(row.id) ? { ...row, pin: ids.indexOf(row.id) } : row) }),
   });
@@ -43070,6 +43160,19 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const MY_WORK_CHECKS = { slack: "Direct messages and mentions you haven't answered.", gmail: "Emails that ask you something and that you haven't answered." };
 const MY_WORK_CADENCES = [{ id: "morning", label: "Every morning" }, { id: "twice_daily", label: "Twice a day" }, { id: "every_2h", label: "Every 2 hours" }];
+const MY_WORK_PULSE_MINUTES = [
+  { id: "15", label: "Every 15 minutes" },
+  { id: "30", label: "Every 30 minutes" },
+  { id: "60", label: "Every hour" },
+  { id: "120", label: "Every 2 hours" },
+  { id: "240", label: "Every 4 hours" },
+  { id: "1440", label: "Once a day" },
+];
+const MY_WORK_HOURS = Array.from({ length: 24 }, (_, hour) => ({
+  id: String(hour),
+  label: hour === 0 ? "12:00 AM" : hour < 12 ? `${hour}:00 AM` : hour === 12 ? "12:00 PM" : `${hour - 12}:00 PM`,
+}));
+const MY_WORK_TIMEZONES = ["America/Los_Angeles", "America/Denver", "America/Chicago", "America/New_York", "UTC", "Europe/London", "Europe/Berlin", "Asia/Tokyo"];
 const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
 /** One line per item or the whole card: kept on this computer. */
 const MY_WORK_DENSITY = "ai.black4.work-density";
@@ -43111,11 +43214,68 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
         canSave && settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
-          h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
-            disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
+          h(ui.Group, null,
+            ...[...new Set([...MY_WORK_CHECKED, ...(Array.isArray(settings.pulse.tools) ? settings.pulse.tools : [])])].map((kind) => h(ui.SwitchRow, {
+              key: kind,
+              label: MY_WORK_TOOL_WORDS[kind] ?? kind.charAt(0).toUpperCase() + kind.slice(1).replace(/[_-]+/g, " "),
+              description: MY_WORK_CHECKS[kind] ?? "Connected personal tool checked for open items.",
+              checked: settings.pulse.tools.includes(kind),
+              disabled: state.toolBusy === true,
+              onCheckedChange: (on) => reread(act.tool(kind, on, stopped)),
+            })),
+            Number.isFinite(settings.pulse.everyMinutes)
+              ? h(ui.Row, {
+                  title: "Check interval",
+                  description: "Interval between personal tool checks.",
+                  trailing: h(ui.Popup, {
+                    label: "Tool check interval",
+                    value: String(settings.pulse.everyMinutes),
+                    options: MY_WORK_PULSE_MINUTES.some((opt) => opt.id === String(settings.pulse.everyMinutes))
+                      ? MY_WORK_PULSE_MINUTES
+                      : [{ id: String(settings.pulse.everyMinutes), label: `Every ${settings.pulse.everyMinutes} min` }, ...MY_WORK_PULSE_MINUTES],
+                    onChange: (val) => void act.settings({ pulse: { ...settings.pulse, everyMinutes: Number(val) } }),
+                  }),
+                })
+              : null,
+            settings.runner.jobId && openJob
+              ? h(ui.Row, {
+                  title: "Personal check job",
+                  description: myWorkChecked(checkJob),
+                  trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: () => openJob(settings.runner.jobId) }, "Open job"),
+                })
+              : null),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
-          settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
+          settings.pulse.tools.length && !(settings.runner.jobId && openJob) ? ui.Note(myWorkChecked(checkJob)) : null) : null,
         staff ? h(ui.Section, { title: "Pinned threads and jobs" },
+          h(ui.Group, null,
+            h(ui.SwitchRow, {
+              label: "Run daily pinned check-ins",
+              description: "Let your agent follow up on pinned threads and jobs once a day.",
+              checked: settings.pinned?.on === true,
+              onCheckedChange: (on) => act.settings({ pinned: { ...settings.pinned, on } }),
+            }),
+            Number.isFinite(settings.pinned?.hour)
+              ? h(ui.Row, {
+                  title: "Daily run hour",
+                  trailing: h(ui.Popup, {
+                    label: "Daily run hour",
+                    value: String(settings.pinned.hour),
+                    options: MY_WORK_HOURS,
+                    onChange: (hour) => act.settings({ pinned: { ...settings.pinned, hour: Number(hour) } }),
+                  }),
+                })
+              : null,
+            settings.pinned?.timezone
+              ? h(ui.Row, {
+                  title: "Time zone",
+                  trailing: h(ui.Popup, {
+                    label: "Pinned check-in time zone",
+                    value: settings.pinned.timezone,
+                    options: [...new Set([settings.pinned.timezone, ...MY_WORK_TIMEZONES])].map((tz) => ({ id: tz, label: tz })),
+                    onChange: (timezone) => act.settings({ pinned: { ...settings.pinned, timezone } }),
+                  }),
+                })
+              : null),
           h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
             options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
           ui.Note("The daily run isn't built yet, so no agent acts on this today. Your choice shows on each pinned item."),
@@ -43134,9 +43294,42 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           h(ui.Group, null, ...goals.map((goal, at) => h(ui.Row, { key: goal.path, title: goal.title, trailing: h(React.Fragment, null,
             h(ui.IconButton, { label: `Move ${goal.title} up`, glyph: "up", disabled: at === 0, onClick: () => moveGoal(goal.path, -1) }),
             h(ui.IconButton, { label: `Move ${goal.title} down`, glyph: "down", disabled: at === goals.length - 1, onClick: () => moveGoal(goal.path, 1) })) })))) : null,
+        Array.isArray(settings.routes) && goals.length && (channels.length || settings.routes.length) ? h(ui.Section, { title: "Goal channels" },
+          ui.Note("Where a new Buzz thread for each goal goes. Existing threads are always reused."),
+          h(ui.Group, null, ...goals.map((goal) => {
+            const current = settings.routes.find((route) => route.goalPath === goal.path) ?? null;
+            const channelOpts = [
+              { id: "", label: "No default channel" },
+              ...(current && !channels.some((c) => c.id === current.channelId) ? [{ id: current.channelId, label: `#${current.channelId}` }] : []),
+              ...channels.map((channel) => ({ id: channel.id, label: channel.name })),
+            ];
+            const setRoute = (channelId) => {
+              const rest = settings.routes.filter((route) => route.goalPath !== goal.path);
+              const communityOrigin = origin || current?.communityOrigin || "";
+              const next = channelId && communityOrigin ? [...rest, { goalPath: goal.path, communityOrigin, channelId }] : rest;
+              void act.settings({ routes: next.slice(0, 100) });
+            };
+            return h(ui.Row, {
+              key: goal.path,
+              title: goal.title,
+              trailing: h(ui.Popup, { label: `Default channel for ${goal.title}`, value: current?.channelId ?? "", options: channelOpts, onChange: setRoute }),
+            });
+          }))) : null,
+        settings.sharing ? h(ui.Section, { title: "Sharing" },
+          h(ui.Group, null, h(ui.SwitchRow, {
+            label: "Share Pinned and Active with teammates",
+            description: "Teammates can view your Pinned and Active items read-only. Private tool items stay visible only to you.",
+            checked: settings.sharing.teammates === true,
+            onCheckedChange: (teammates) => act.settings({ sharing: { teammates } }),
+          }))) : null,
         h(ui.Section, { title: "Clearing" },
-          h(ui.Group, null, h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
-            onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
+          h(ui.Group, null,
+            h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
+              onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) }),
+            settings.done && typeof settings.done.offerNote === "boolean"
+              ? h(ui.SwitchRow, { label: "Offer a wrap-up note on done", description: "Prompt for a quick note when clearing an item.", checked: settings.done.offerNote === true,
+                  onCheckedChange: (offerNote) => act.settings({ done: { ...settings.done, offerNote } }) })
+              : null))));
   }
 
   /** Answers a thread, or asks an agent there to carry on, without opening it. What is typed is kept outside the panel. */
@@ -43303,18 +43496,27 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       tick();
     };
 
+    const activeThread = here?.channelId && origin ? { communityOrigin: origin, channelId: here.channelId, rootId: here.rootId ?? here.channelId } : null;
+    const activeAlreadyPinned = activeThread && groups.pinned.some((item) => item.thread && myWorkKey(item.thread) === myWorkKey(activeThread));
+
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
+      const hasPrivate = row?.sources?.some((source) => source.private === true) === true;
       const chips = [myWorkUrgent(item, now) ? { label: "Urgent", tone: "amber", title: "A Review to decide, or a job that is stuck, late or due soon" } : null, ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned && staff ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
-        row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null,
+        row?.impact === "high" ? { label: "High impact", tone: "blue", title: row.impactReason ?? "Judged by your own Claude" } : null,
+        row?.impact === "low" ? { label: "Low impact", title: row.impactReason ?? "Judged by your own Claude" } : null,
+        row?.proactive ? { label: "Proactive", tone: "purple" } : null,
+        hasPrivate ? { label: "Private", title: "Came from your own connected tool — only you see this" } : null,
+        item.goal ? { label: item.goal.title } : null,
         ...sourcesOf(item).map((source) => ({ label: source.label, title: "Where this came from" })), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         // A thread opens first, so where it was found elsewhere is one more step away.
         ...sourcesOf(item).filter((source) => source.url).map((source) => ({ label: `Open in ${source.label}`, onSelect: () => openExternal(source.url) })),
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
+        ...(row && !item.thread && canSave && activeThread ? [{ label: "Attach current Buzz thread", onSelect: () => act.attachThread(row, activeThread) }] : []),
         ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
         ...(canSave ? (row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
@@ -43329,8 +43531,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const reviews = row?.sources.filter((source) => source.open && source.kind === "review").length ?? 0, replying = roster && (wide || (!compact && isOpen(item)));
       const detail = chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip }));
       const quiet = said ? said.label : reviews ? h(ui.Chip, { label: [`${reviews} ${reviews === 1 ? "review" : "reviews"}`, atOf(item) ? myWorkShortAgo(atOf(item), now) : null].filter(Boolean).join(" · "), tone: "amber" }) : atOf(item) ? myWorkShortAgo(atOf(item), now) : null;
-      const summary = problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line;
-      const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
+      const reasonNote = row?.impactReason ? `Why: ${row.impactReason}` : null;
+      const summary = problem?.id === item.id
+        ? h(React.Fragment, null, line, " ", ui.Alert(problem.text))
+        : reasonNote ? h(React.Fragment, null, line, " · ", ui.Caption(reasonNote)) : line;
+      const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(reasonNote ? `${line} · ${reasonNote}` : line), h(ui.Actions, null, ...detail)) : null,
         compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,
         post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
           h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id, buzzNow) }, "Dismiss"))) : null,
@@ -43370,7 +43575,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pill = (value, label) => ({ value, label: `${label} ${counts[value]}` });
 
     return h(React.Fragment, null,
-      h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
+      h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null,
+        canSave && activeThread && !activeAlreadyPinned ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => void act.pinThread(activeThread) }, "Pin thread") : null,
+        h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
         h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         canSave ? h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } }) : null) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `What's waiting on you and what's moving. Updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
@@ -43394,16 +43601,16 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
       !chosen.length ? null
         : state.view.confirm && nudges.size
-          ? h(ui.DecisionBar, { status: myWorkAsk([...nudges.values()].map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
+          ? h(ui.DecisionBar, { status: myWorkAsk([...nudges.values()].map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", variant: "brand", onClick: push }, "Send"))
         : state.view.linkTo !== null && toLink.length
           ? h(ui.DecisionBar, { stacked: true, status: `Link ${toLink.length} ${toLink.length === 1 ? "item" : "items"} to a job. Your team and agents will see the link on the job.` },
             h(ui.Popup, { label: "Job to link", value: state.view.linkTo, placeholder: "Choose a job", disabled: state.linking, options: linkJobs.map((job) => ({ id: job.id, label: job.name })), onChange: (id) => { state.view.linkTo = id; tick(); } }),
             h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", disabled: state.linking, onClick: linkCancel }, "Cancel"),
-              h(ui.Button, { size: "sm", disabled: state.linking || !linkJobs.some((job) => job.id === state.view.linkTo), onClick: () => link(linkJobs.find((job) => job.id === state.view.linkTo)) }, state.linking ? "Linking" : "Link")))
+              h(ui.Button, { size: "sm", variant: "brand", disabled: state.linking || !linkJobs.some((job) => job.id === state.view.linkTo), onClick: () => link(linkJobs.find((job) => job.id === state.view.linkTo)) }, state.linking ? "Linking" : "Link")))
           : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
             h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"),
             toLink.length ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { Object.assign(state.view, { linkTo: "", linkAlone: false }); tick(); } }, toLink.length === chosen.length ? "Link to job" : `Link ${toLink.length} to job`) : null,
-            toPush.length ? h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, toPush.length === chosen.length ? "Push forward →" : `Push ${toPush.length} forward →`) : null));
+            toPush.length ? h(ui.Button, { size: "sm", variant: "brand", onClick: () => { state.view.confirm = true; tick(); } }, toPush.length === chosen.length ? "Push forward →" : `Push ${toPush.length} forward →`) : null));
   }
   return { MyWorkView };
 }

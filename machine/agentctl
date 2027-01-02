@@ -347,6 +347,16 @@ class Fail(Exception):
     """A request that cannot be done; the message is the reply's plain sentence."""
 
 
+class LocalFault(Exception):
+    """This machine could not ask the question, so there is no answer to record.
+
+    Distinct from both answers and from being offline. A check that cannot read
+    its own config, or cannot build the environment to launch a CLI, knows
+    nothing about the sign-in -- and the last answer must not be stood up on it,
+    which is how a stale "signed in" once outlived a machine that was broken.
+    """
+
+
 def fail(message):
     raise Fail(message)
 
@@ -1493,8 +1503,12 @@ def cli_home(harness, base=None, extra=()):
     home = private_dir(base or HOMES / harness)
     private_dir(home.parent)
     path = home / "config.toml"
+    # Absent is a fact: no config yet, so there is nothing of the CLI's to keep.
+    # Unreadable is not -- it is this machine failing at a file it owns, and
+    # saying "" there would hand the CLI a config we only guessed at.
     try: old = path.read_text()
     except FileNotFoundError: old = ""
+    except OSError as problem: raise LocalFault(f"{path} cannot be read: {problem}") from problem
     new = old
     for setting in (DEVICE[harness]["setting"], *extra): new = toml_with(new, *setting)
     if new != old: write_private(path, new)
@@ -1527,8 +1541,10 @@ def call_codex_account(read_quota=False, refresh_token=False):
     refresh_token=True under a per-account lock."""
     cli = device_cli("codex")
     if not cli: return None, None
+    # Built before the try, for the reason in run_grok_check.
+    env = device_env("codex")
     try:
-        proc = subprocess.Popen([cli, "app-server"], cwd=private_dir(RUN / "check"), env=device_env("codex"),
+        proc = subprocess.Popen([cli, "app-server"], cwd=private_dir(RUN / "check"), env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except OSError:
         return None, None
@@ -1580,8 +1596,12 @@ def run_grok_check():
     (True/False/None, None): Grok does not report the account."""
     cli = device_cli("grok")
     if not cli: return None, None
+    # Built before the try on purpose: a LocalFault from here means this machine
+    # could not ask, which `except OSError` below would otherwise file as the CLI
+    # failing to launch -- and that becomes "the last answer stands".
+    env = device_env("grok")
     try:
-        done = subprocess.run([cli, "models"], cwd=private_dir(RUN / "check"), env=device_env("grok"),
+        done = subprocess.run([cli, "models"], cwd=private_dir(RUN / "check"), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     except (subprocess.TimeoutExpired, OSError):
         return None, None
@@ -2565,7 +2585,16 @@ def run_check(slot, wait=False):
         except OSError: return
         cred, old = last_check(slot)
         if not cred: return
-        ok, account = check_slot(slot)
+        try:
+            ok, account = check_slot(slot)
+        except LocalFault as problem:
+            # This machine could not ask, so it has learned nothing: the answer
+            # becomes unknown and says why, rather than the last one standing.
+            # The renderer already draws None as "sign-in unknown".
+            write_private(CRED_RUN / f"{slot}-check.json",
+                          json.dumps({"hash": cred, "ok": None, "at": time.time(),
+                                      "account": old.get("account"), "why": str(problem)[:200]}))
+            return
         if ok is None: ok = old.get("ok")  # could not tell (offline): the last answer stands
         write_private(CRED_RUN / f"{slot}-check.json",
                       json.dumps({"hash": cred, "ok": ok, "at": time.time(), "account": account or old.get("account")}))
@@ -2804,7 +2833,21 @@ def doctor():
     lines, the supervisor, free disk and each activated agent. `healthy` is
     false when the install itself is wrong (deploy.sh fails on it); a harness
     that only needs signing in leaves it true."""
+    # Before machine_status(), which creates ROOT/agents itself.
+    # Two roots, and either being wrong makes every answer below about the wrong
+    # place. RUNTIME holds the binaries (BIN); ROOT holds pins.json, agents/ and
+    # accounts/. A runner that has ever run leaves at least one of those, so a
+    # ROOT with none of them was not found rather than found empty -- which is
+    # how `sudo agentctl doctor` reports "pins.json is missing" on a host whose
+    # pins sit safely under the real root.
+    nowhere = not BIN.is_dir() or not (PINS.exists() or (ROOT / "agents").is_dir() or (ROOT / "accounts").is_dir())
     status = machine_status()
+    # Where we looked is part of the answer. Every path comes from $HOME unless
+    # BLACK4_RUNTIME_ROOT or runner.json names the runtime (set_root), so running
+    # this under sudo -- which resets HOME to /root -- points it at a root that
+    # holds nothing, and every harness below then reads as "not installed" and
+    # the connector as "missing". Say which root was read instead of reporting an
+    # empty one as an empty machine.
     problems = [] if read_json(PINS) else ["pins.json is missing; run machine/deploy.sh again."]
     for row in status["harnesses"]:
         if row["id"] in PINNED and not row["installed"]: problems.append(f"{row['label']} is not installed.")
@@ -2829,6 +2872,14 @@ def doctor():
     if free < DISK_MIN_GB: problems.append(f"Only {free:.1f} GB of disk is free.")
     agents = [{"pubkey": d.name, "name": read_settings(d).get("name"), "running": bool(running(d)),
                "keepsStopping": keeps_stopping(d)} for d in active]
+    if nowhere:
+        # Everything above looked inside a root that holds nothing, so every
+        # answer it gave is about the wrong place: each harness absent, the
+        # connector missing, the pins gone. Report where it looked instead,
+        # because those are one problem wearing six faces.
+        problems = [f"no install under root {ROOT} and runtime {RUNTIME}: nothing here was examined. "
+                    "Name them with BLACK4_WORKFORCE_ROOT and BLACK4_RUNTIME_ROOT, or run as the account "
+                    "that owns them (sudo resets HOME, and both roots are looked for under it)."]
     return {**status, "healthy": not problems, "problems": problems, "connector": connector, "cron": cron,
             "persistence": "systemd" if LINUX else "cron",
             "supervisor": bool(supervisor_pid()), "diskFreeGB": round(free, 1), "agents": agents}

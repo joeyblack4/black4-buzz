@@ -10784,7 +10784,14 @@ def isolate_agent(pubkey):
 
         # Verify both the Black 4 connector and this agent's harness program actually
         # start and answer initialize as the agent's OS user before moving any files.
-        probe_failures = _probe_isolated_room_programs(d, s)
+        # An unexpected probe error rolls back a fresh isolation just like a failed
+        # check; a resume keeps its journal record and re-raises as before.
+        try:
+            probe_failures = _probe_isolated_room_programs(d, s)
+        except Exception as exc:
+            if resuming:
+                raise
+            probe_failures = [f"unexpected {type(exc).__name__}: {exc}"]
         if probe_failures:
             if not resuming:
                 for empty_sub in (d / "home" / "work", d / "home", d / "state"):

@@ -86,10 +86,10 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
         if (Array.isArray(data?.sources)) { const { receiptId, started, ...loading } = data; s.loading = loading; s.loadingError = null; }
         s.notice = { tone: "done", text: data?.started?.length ? `${label} is ${sync ? "updating" : "loading"}. This can take a few minutes.` : `${label} is already up to date or loading.` };
       }),
-    /** Pauses nightly ingestion for one source (manage_warehouse_ingestion operation: pause). */
+    /** Pauses nightly ingestion for one source (manage_warehouse_ingestion action: pause). */
     pause: (businessId, source) =>
       change(businessId, `pause:${source.sourceKey}`, async (s) => {
-        await ask("manage_warehouse_ingestion", { businessId, sourceKey: source.sourceKey, operation: "pause", idempotencyKey: key() });
+        await ask("manage_warehouse_ingestion", { businessId, sourceKey: source.sourceKey, action: "pause", idempotencyKey: key() });
         await loadSources(businessId, { force: true });
         s.notice = { tone: "done", text: `${source.tool} nightly refreshes are paused.` };
       }),

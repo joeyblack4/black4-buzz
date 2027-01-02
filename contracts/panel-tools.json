@@ -58,7 +58,7 @@
     "get_tool_costs": { "tabs": ["tools"], "sends": ["businessId"] },
     "get_warehouse_loading": { "tabs": ["data"], "sends": ["businessId"] },
     "start_warehouse_loading": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "resourceId", "sync", "resume", "idempotencyKey", "agent", "model"] },
-    "manage_warehouse_ingestion": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "operation", "idempotencyKey"] },
+    "manage_warehouse_ingestion": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "action", "idempotencyKey"] },
     "get_warehouse_table_csv_link": { "tabs": ["data"], "sends": ["businessId", "table", "limit"] },
     "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup", "compact", "keys", "layer", "table", "object", "recordKey", "window", "limit", "definitionKey"] },
     "query_metric": { "tabs": ["data"], "sends": ["businessId", "name", "also", "window", "grain", "by"] },

@@ -131,10 +131,12 @@ test("Data Sources walkthrough: renders per-resource firstLoadProgress bars, Pau
     businessId: "biz-1",
     params: { source: "hubspot" },
   });
-  const loadText = words(view.draw());
+  const loadTree = view.draw();
+  const loadText = words(loadTree);
   assert.match(loadText, /First load progress/);
   assert.match(loadText, /48 req\/min/);
   assert.match(loadText, /4,500 \/ 10,000 rows \(45%\)/);
+  assert.ok(all(loadTree, "span").some((n) => String(n.props?.className ?? "").includes("text-label-sm") && /Contacts/i.test(words(n))), "Per-resource progress label uses body-strong text-label-sm instead of oversized heading font");
   view.close();
 
   const shopView = stage((React) => dataTabScreens(React, store, { permissions: { loading: true, places: true, manage: true, staff: false } }).DataView, {

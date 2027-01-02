@@ -36971,7 +36971,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
                 const total = Number.isFinite(res.providerTotal) && res.providerTotal > 0 ? res.providerTotal : null;
                 const pct = Number.isFinite(res.percent) ? res.percent : total ? Math.round((landed / total) * 100) : 0;
                 const countLabel = total ? `${landed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} rows` : `${landed.toLocaleString("en-US")} rows`;
-                return h(ui.ProgressBar, { key: res.name, percent: pct, value: dataSetName(res.name, source.sourceKey), label: `${countLabel}${Number.isFinite(res.percent) ? ` (${Math.round(res.percent)}%)` : ""}`, tone: res.status === "failed" ? "bad" : "brand" });
+                return h(ui.ProgressBar, { key: res.name, percent: pct, value: ui.Strong(dataSetName(res.name, source.sourceKey)), label: `${countLabel}${Number.isFinite(res.percent) ? ` (${Math.round(res.percent)}%)` : ""}`, tone: res.status === "failed" ? "bad" : "brand" });
               })))
         : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,

@@ -3813,10 +3813,21 @@ function Settings({agent,save,settingsContent,settingsHost,settingsSection}){
    h(Button,{type:'submit',variant:'prominent',loading:busy},busy?'Saving…':'Save')),
   runtime&&settingsContent);
 }
+// Buzz can ask for a per-message model before any account screen mounts.
+// Share the same read-only CLI check with Settings and simultaneous pickers.
+function offeredModels(agent){
+ return {current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id}))}))};
+}
+async function claudeMentionModels(agent){
+ if(disposed||account.state==='installing'||account.state==='signing-in')throw new Error('Finish connecting Claude before choosing a model.');
+ if(account.state!=='ready')await checkAccount();
+ if(disposed||account.state!=='ready')throw new Error('Sign in to Claude or check the connection and try again.');
+ return offeredModels(agent);
+}
 function register(run){agents.register({id:spec.provider,title:spec.title,description:'Personal subscription agent on this computer.',Create,CreateConfiguration:Configuration,CreateModel,createModelReportsReadiness:true,CreateThinking:Thinking,
  tabs:[{id:'settings',title:'Settings',role:'settings',splitSettings:true,component:Settings}],
  defaults:()=>({config:{instructions:'',model:unnamedModel(),effort:''}}),
- models:agent=>({current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id,label:id}))}))}),
+ models:spec.provider==='claude'?claudeMentionModels:offeredModels,
  summary:agent=>[agent.config?.model||accountModel||choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · '),timeoutMs:TURN_TIMEOUT_MS,
  protectionUnavailable:'This plugin does not implement protected execution.',
  run: delivery => schedule(delivery, run)
@@ -4019,7 +4030,10 @@ register(async(delivery,conversation,runtime,settings)=>{
  try{
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
-  const model=delivery.model||delivery.config?.model||accountModel||choices[0]?.id||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
+  const savedModel=modelOf(delivery.config);
+  const model=delivery.model||savedModel;
+  // A different model may not support the saved model's effort levels.
+  const effort=delivery.effort||(model===savedModel?delivery.config?.effort:undefined);
   const stream = windows && c.system.length > 24000 ? claudePromptStream() : null;
   const promptArgs = stream
    ? ['--input-format','stream-json','--output-format','stream-json','--verbose','--system-prompt-snapshot','off']

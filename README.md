@@ -694,6 +694,11 @@ Grok Build for Grok. Install it from its folder:
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fsubscriptions
 ```
 
+For Claude, open **Identity → Model** on the computer running the agent and
+save your default. You can also pick a model for one message when mentioning
+the agent. Buzz gets the choices from your Claude Code sign-in, even before
+you open Settings. To refresh them, use **Settings → Machine → Check**.
+
 Codex: each turn is one `codex exec --json` (resuming the conversation's
 thread), with Buzz's tools as Codex's `buzz` MCP server and Buzz's
 instructions on stdin. **Install** runs OpenAI's standalone installer

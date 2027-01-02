@@ -6,6 +6,9 @@ the room work in #546/#547 merges without conflicts. Run from the repo root:
 python3 -m unittest discover -s machine/tests -p test_isolate_probe.py
 """
 import json
+import os
+import tempfile
+from pathlib import Path
 
 import test_agentctl as ta
 
@@ -109,3 +112,67 @@ print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush
         self.assertEqual(rec["status"], "in_progress")
         self.assertTrue((d / "home").is_dir(), "resume must not roll back the half-made room")
         self.assertTrue((d / "state").is_dir())
+
+
+class IsolateBlockersGooseRuntime(ta.Base):
+    """`isolate --check` must agree with the room probe and b4-agent-run's
+    validate_runtime_command: goose counts only as an executable BIN/goose
+    whose realpath stays inside RUNTIME. A system-PATH goose or a BIN/goose
+    symlink leaving RUNTIME passes `installed()` but cannot launch a room, so
+    `_isolate_blockers` must block it instead of reporting ready."""
+
+    def _goose_agent(self):
+        self.sign_in()
+        d = self.make_agent("goose")
+        (d / "work").mkdir(exist_ok=True)
+        return d
+
+    def _goose_blockers(self, d):
+        return [b for b in self.a._isolate_blockers(d, self.a.read_settings(d)) if "goose" in b]
+
+    def _check_row(self, d):
+        res = self.a.isolate_check(d.name)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(res["agents"]), 1, res)
+        row = res["agents"][0]
+        self.assertEqual(row["pubkey"], d.name)
+        return row
+
+    def _assert_blocked(self, d):
+        self.assertTrue(self._goose_blockers(d), "a goose that cannot launch a room must be a blocker")
+        row = self._check_row(d)
+        self.assertFalse(row["ready"], row)
+        self.assertTrue(any("goose" in b for b in row["blockers"]), row)
+
+    def test_system_path_goose_outside_bin_is_blocked(self):
+        d = self._goose_agent()
+        system_bin = self.home / "system-bin"
+        system_bin.mkdir()
+        ta.write_exe(system_bin / "goose", "#!/bin/sh\nexit 0\n")
+        self.a.agent_path = lambda: f"{self.a.BIN}:{system_bin}:/usr/bin:/bin"
+        # The old `installed("goose")` gate finds this goose and reports ready.
+        self.assertTrue(self.a.installed("goose"), "setup: goose must be findable on PATH but absent from BIN")
+        self.assertFalse((self.a.BIN / "goose").exists())
+        self._assert_blocked(d)
+
+    def test_bin_goose_symlink_outside_runtime_is_blocked(self):
+        d = self._goose_agent()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "goose"
+        ta.write_exe(target, "#!/bin/sh\nexit 0\n")
+        goose_bin = self.a.BIN / "goose"
+        goose_bin.symlink_to(target)
+        # is_file() and X_OK both follow the symlink and pass; only the
+        # realpath-inside-RUNTIME check catches it.
+        self.assertTrue(goose_bin.is_file() and os.access(goose_bin, os.X_OK))
+        self.assertFalse(os.path.realpath(goose_bin).startswith(os.path.realpath(self.a.RUNTIME) + os.sep))
+        self._assert_blocked(d)
+
+    def test_executable_bin_goose_inside_runtime_passes(self):
+        d = self._goose_agent()
+        ta.write_exe(self.a.BIN / "goose", "#!/bin/sh\nexit 0\n")
+        self.assertEqual(self._goose_blockers(d), [])
+        row = self._check_row(d)
+        self.assertTrue(row["ready"], row)
+        self.assertEqual(row["blockers"], [])

@@ -30,9 +30,16 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   function GoogleQuestion({ eyebrow, ask, job, onAnswer, foot = null }) {
     const { busy } = store.state;
     const press = (choice, variant) => small(choice.label, () => { void onAnswer(choice.value); }, { key: choice.value, variant, disabled: !!busy, loading: busy === `${job}:${choice.value}` });
-    return h(ui.Callout, { tone: "attention", eyebrow, title: ask.title,
-      detail: h(ui.Stack, { gap: 2 }, ...ask.lines.map((line, at) => h(React.Fragment, { key: at }, ui.Line(line))), ui.Paragraph(ask.question)),
-      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.lead, "prominent"), ...ask.beside.map((choice) => press(choice, "outline")), press(ask.no, ask.reads ? "ghost" : "outline")),
+    const modeLabel = ask.change === true ? "Makes a change" : ask.change === false ? "Read only" : null;
+    const expiry = ask.expiresAt && typeof youAskExpiryLabel === "function" ? youAskExpiryLabel(ask.expiresAt) : null;
+    const fullEyebrow = [eyebrow, modeLabel, expiry].filter(Boolean).join(" · ");
+    const metaLine = [ask.service, ask.tool].filter(Boolean).join(" / ");
+    return h(ui.Callout, { tone: "attention", eyebrow: fullEyebrow, title: ask.title,
+      detail: h(ui.Stack, { gap: 2 },
+        metaLine ? ui.Caption(metaLine) : null,
+        ...ask.lines.map((line, at) => h(React.Fragment, { key: at }, ui.Line(line))),
+        ui.Paragraph(ask.question)),
+      action: h(ui.Stack, { gap: 2 }, h(ui.Actions, null, press(ask.lead, "brand"), ...ask.beside.map((choice) => press(choice, "outline")), press(ask.no, ask.reads ? "ghost" : "outline")),
         ask.more.length ? h(ui.Actions, null, ui.Caption(ask.reads ? "Or only:" : "Or stop asking:"), ...ask.more.map((choice) => press(choice, "ghost"))) : null, foot) });
   }
   const Ask = ({ ask }) => h(GoogleQuestion, { ask, eyebrow: "Waiting for your yes", job: `ask:${ask.id}`, onAnswer: (choice) => store.answerAsk(ask.id, choice) });
@@ -59,13 +66,14 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ? h(GoogleQuestion, { ask: reading, eyebrow: reading.progress ? `Last step · ${reading.progress}` : "Last step", job: "reading", onAnswer: store.askReading, foot: ui.Caption("“Always” lasts 90 days. Google asks one question for each kind of reading.") })
       : h(ui.Callout, { tone: "attention", eyebrow: "Last step", title: `Let your agents read what comes from outside ${step.domain}`,
         detail: "Google asks you before an AI app reads mail or files from other companies. Answer now, four questions at most, and your agents won’t stop for these later.",
-        action: h(ui.Actions, null, small("Answer Google now", () => { void store.askReading(); }, { variant: "prominent", disabled: !!busy, loading: busy === "reading:start" }),
+        action: h(ui.Actions, null, small("Answer Google now", () => { void store.askReading(); }, { variant: "brand", disabled: !!busy, loading: busy === "reading:start" }),
           small("Not now", () => setLater(true), { variant: "ghost", disabled: !!busy })) }), forAdmin);
   }
 
   function Accounts({ accounts, apps, open }) {
     const { profile, profileError, signIn } = store.state;
     const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in"
+      : a.leftover ? "Old sign-in waiting to be removed."
       : a.status === "partial" ? (a.reasonMessage || `${a.email ?? a.label} has partial access. Reconnect to add other services.`)
       : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
       : a.earlier ? "Sign in again by January 31 to keep it working."
@@ -74,9 +82,10 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
     const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
-    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : (a.status === "attention" || a.status === "partial" || a.earlier) ? "attention" : a.status === "active" ? "good" : "off");
+    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : (a.status === "attention" || a.status === "partial" || a.earlier || a.leftover) ? "attention" : a.status === "active" ? "good" : "off");
     const accountPill = (a) => (signIn?.provider === a.provider || a.unfinished
       ? h(ui.SignalPill, { tone: "moving" }, "Signing in")
+      : a.leftover ? h(ui.SignalPill, { tone: "attention" }, "Cleanup needed")
       : a.status === "partial" ? h(ui.SignalPill, { tone: "attention" }, "Partial access")
       : a.status === "attention" ? h(ui.SignalPill, { tone: "attention" }, "Needs reconnect")
       : a.earlier ? h(ui.SignalPill, { tone: "attention" }, "Sign in again")
@@ -104,14 +113,14 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         eyebrow: `Who can help: ${handoff.whoCanHelp}`,
         title: handoff.headline,
         detail: handoff.explanation || undefined,
-        action: copyText && message ? copy("Copy message for IT", "handoff", message, "prominent") : undefined,
+        action: copyText && message ? copy("Copy message for IT", "handoff", message, "brand") : undefined,
       }) : null,
       handoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT" }, h(ui.Stack, { gap: 2 },
         ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null,
       account.approval && copyText ? h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
         ui.Paragraph("Send a short note to whoever runs Microsoft 365 at your company, or share one of the direct approval links below. Once they approve, come back and connect your account."),
         h(ui.Actions, null,
-          message ? copy("Copy message for IT", "note", message, "prominent") : null,
+          message ? copy("Copy message for IT", "note", message, "brand") : null,
           copy("Copy link: read only", "read", account.approval.readOnlyUrl),
           copy("Copy link: read and edit", "write", account.approval.readWriteUrl)))) : null);
   }
@@ -155,7 +164,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${google ? "email, calendar or files" : account.what}. They can't change anything until you say so.`),
       google ? h(GooglePicker, { picked, onChange: setPicked }) : account.providerPermission ? ui.Line(account.providerPermission) : null,
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address, google ? { googleTools: picked } : undefined); } }, google ? "Sign in with Google" : `Continue to ${account.label}`)),
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address, google ? { googleTools: picked } : undefined); } }, google ? "Sign in with Google" : `Continue to ${account.label}`)),
       google ? h(React.Fragment, null, h(GoogleSignInHelp, { openExternal }), ui.Line(account.providerPermission)) : null,
       h(Approval, { account, copyText, email: address }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true, ...(google && held?.length ? { googleTools: held } : {}) }); else void store.setWrites(account, writes); };
@@ -186,11 +195,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         title: account.email,
         detail: headerDetail,
         status: h(ui.SignalPill, { tone: acctTone }, statusLabel),
-        action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" || account.earlier ? "prominent" : "outline", loading: starting, disabled: !!busy }),
+        action: choosing ? null : small(actionLabel, () => { if (google && account.status !== "attention") setChoosing(true); else void connect(account.email, google ? { googleTools: held?.length ? held : null } : { requestWrites: account.canWrite }); }, { variant: account.status === "attention" || account.status === "partial" || account.earlier ? "brand" : "outline", loading: starting, disabled: !!busy }),
       }),
       account.lastStep && !choosing ? h(LastStep, { step: account.lastStep, copyText }) : null,
       choosing ? h(ui.Stack, { gap: 3 }, h(GooglePicker, { picked, onChange: setPicked }),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Sign in with Google"),
+        h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: !!busy, loading: starting, onClick: () => { void connect(account.email, { googleTools: picked }); } }, "Sign in with Google"),
           small("Cancel", () => { setPicked(held?.length ? held : YOU_GOOGLE_TOOLS.map((tool) => tool.id)); setChoosing(false); }, { variant: "ghost", disabled: !!busy })),
         account.writes ? ui.Line("This sets Google back to read only. You can turn changes on again after.") : null,
         h(GoogleSignInHelp, { openExternal }))
@@ -205,6 +214,32 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           { id: "edit", title: "Read and edit", description: editDescription }] }),
         account.providerPermission ? ui.Line(account.providerPermission) : null),
       h(Approval, { account, copyText, email: account.email }),
+      h(ui.Disclosure, { title: "Account details & tools" }, (() => {
+        const personalEntry = Array.isArray(store.state.personalTools)
+          ? store.state.personalTools.find((c) => c?.provider === account.provider) ?? null
+          : null;
+        return h(ui.Stack, { gap: 3 },
+          h(ui.Group, null,
+            account.verifiedAt ? h(ui.Row, { title: "Last verified", trailing: ui.Value(reviewsTabFormatAge(account.verifiedAt) || account.verifiedAt) }) : null,
+            h(ui.Row, { title: "Write permissions granted", trailing: ui.Value(account.canWrite ? "Yes" : "No") }),
+            account.standingReason ? h(ui.Row, { title: "Status reason", trailing: ui.Value(account.standingReason) }) : null,
+            account.googleReadingAnsweredAt ? h(ui.Row, { title: "External reading approved", trailing: ui.Value(reviewsTabFormatAge(account.googleReadingAnsweredAt) || account.googleReadingAnsweredAt) }) : null),
+          personalEntry?.services?.length
+            ? h(ui.Group, null, ...personalEntry.services.map((svc) => h(ui.Row, {
+                key: svc.name,
+                title: svc.name,
+                description: [
+                  Array.isArray(svc.reads) && svc.reads.length ? `Reads: ${svc.reads.join(", ")}` : null,
+                  Array.isArray(svc.changes) && svc.changes.length ? `Changes: ${svc.changes.join(", ")}` : null,
+                  svc.prefix ? `Prefix: ${svc.prefix}` : null,
+                ].filter(Boolean).join(" · ") || "Connected service",
+              })))
+            : store.state.personalToolsError
+              ? h(ui.Failure, { message: store.state.personalToolsError, retry: () => void store.loadPersonalTools({ force: true }) })
+              : store.loadPersonalTools
+                ? h(ui.Actions, null, small(store.state.personalToolsLoading ? "Loading…" : "Load available tools", () => void store.loadPersonalTools({ force: true }), { loading: store.state.personalToolsLoading, disabled: store.state.personalToolsLoading }))
+                : null);
+      })()),
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 
@@ -267,7 +302,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const filled = !!app.open?.note;
     return h(ui.Stack, { gap: "section" },
       app.open ? h(ui.Stack, { gap: 3 },
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => { void (filled ? Promise.resolve() : take(setups.address, "address")).then(() => openExternal(app.open.href)); } }, filled || !copyText ? app.open.label : `Copy address and ${app.open.label.replace(/^O/, "o")}`)),
+        h(ui.Actions, null, h(ui.Button, { variant: "brand", onClick: () => { void (filled ? Promise.resolve() : take(setups.address, "address")).then(() => openExternal(app.open.href)); } }, filled || !copyText ? app.open.label : `Copy address and ${app.open.label.replace(/^O/, "o")}`)),
         filled ? ui.Line(app.open.note) : null) : null,
       filled ? h(ui.Disclosure, { title: "Do it by hand" }, steps) : steps,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Then ask it this" }), copyable(setups.firstMessage, "first", "Copy", ui.Paragraph(setups.firstMessage)),
@@ -292,7 +327,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             title: "Allow access to your own accounts?",
             detail: summaryText,
             action: h(ui.Actions, null,
-              h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"),
+              h(ui.Button, { variant: "brand", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"),
               small("Don't allow", () => { void store.setApp(app, false); }, { variant: "ghost", disabled: busy })),
           })
         : h(React.Fragment, null,
@@ -303,7 +338,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
                 : "It can't open your accounts in a scheduled job yet. Allow it to read your email, calendar and files in jobs you make private to you. Someone else runs this agent, so allow it only if you trust them with that."),
               h(ui.Actions, null, small(app.scheduled ? "Stop in scheduled jobs" : "Allow in scheduled jobs", () => { void store.setAppSchedule(app, !app.scheduled); }, { disabled: busy, loading: store.state.busy === `schedule:${app.id}` }))),
             app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
-              : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
+              : h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
   }
 
   function Titles({ titles, done, onDraft }) {
@@ -316,23 +351,30 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ...titles.map((t) => h(ui.TextField, { key: t.businessId ?? "", label: t.businessId ? t.name : "Job title", optional: true, rows: 1, maxLength: 120, value: value(t), disabled: busy,
         placeholder: t.businessId ? titles[0].title || "Same as above" : "Store manager", onChange: (text) => setDraft((held) => ({ ...held, [t.businessId ?? ""]: text })),
         description: t.businessId ? undefined : titles.length > 1 ? "Used everywhere, unless you give one company its own below." : undefined })),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
   }
 
   function Overview({ businessId, businessName, agents, keys, accounts, apps, asks, setups, open }) {
-    const { me, meError, keysError, agentsError } = store.state;
+    const { me, meError, keysError, agentsError, profile } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
+    const titleOverrides = (Array.isArray(profile?.businessJobTitles) ? profile.businessJobTitles : []).filter((t) => t?.override && t.jobTitle);
     const brokenAccounts = accounts.filter((a) => a.status === "attention");
+    const unfinishedAccounts = accounts.filter((a) => a.unfinished);
+    const leftoverAccounts = accounts.filter((a) => a.leftover);
     const pendingApps = apps.filter((app) => app.state === "pending"), earlier = accounts.filter((a) => a.earlier);
     const attentionParts = [
       agents.asking.length ? toolsPlural(agents.asking.length, "agent waiting to be accepted", "agents waiting to be accepted") : null,
       brokenAccounts.length ? toolsPlural(brokenAccounts.length, "account needs reconnecting", "accounts need reconnecting") : null,
+      unfinishedAccounts.length ? toolsPlural(unfinishedAccounts.length, "unfinished sign-in", "unfinished sign-ins") : null,
+      leftoverAccounts.length ? toolsPlural(leftoverAccounts.length, "old sign-in needs cleanup", "old sign-ins need cleanup") : null,
       pendingApps.length ? toolsPlural(pendingApps.length, "app asking for your accounts", "apps asking for your accounts") : null,
       earlier.length ? "Google needs you to sign in again by January 31" : null,
     ].filter(Boolean);
     const singleJump = attentionParts.length === 1
       ? (agents.asking.length === 1 ? () => open({ agent: agents.asking[0].key })
         : brokenAccounts.length === 1 ? () => open({ account: brokenAccounts[0].provider })
+        : unfinishedAccounts.length === 1 ? () => open({ account: unfinishedAccounts[0].provider })
+        : leftoverAccounts.length === 1 ? () => open({ account: leftoverAccounts[0].provider })
         : pendingApps.length === 1 ? () => open({ app: pendingApps[0].id })
         : earlier.length ? () => open({ account: earlier[0].provider }) : undefined)
       : undefined;
@@ -363,7 +405,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           })
         : null,
       places.length > 1 ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where you work" }),
-        h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: h(ui.SignalPill, { tone: b.here ? "good" : "off" }, b.role) })))) : null,
+        h(ui.Group, null, ...places.map((b) => {
+          const override = titleOverrides.find((t) => t.businessId === b.id);
+          return h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, override ? `Title override: ${override.jobTitle}` : b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: h(ui.SignalPill, { tone: b.here ? "good" : "off" }, b.role) });
+        }))) : titleOverrides.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Company job titles" }),
+        h(ui.Group, null, ...titleOverrides.map((t) => h(ui.Row, { key: t.businessId, title: t.businessName || t.businessId, description: "Company-specific title override", trailing: ui.Value(t.jobTitle) })))) : null,
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Agents that work for you", subtitle: "An agent never gets more access than you have." }),
         part(store.state.agents, agentsError, () => h(ui.Stack, { gap: 4 },
@@ -400,7 +446,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         eyebrow: "Waiting for you",
         title: "Accept to let this agent work for you",
         detail: "If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them here too.",
-        action: h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"),
+        action: h(ui.Button, { variant: "brand", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"),
       }) : null,
       h(ui.Group, null,
         agent.where ? h(ui.Row, { title: "Where it works", description: agent.where }) : null,

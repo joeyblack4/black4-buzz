@@ -11,7 +11,8 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   let revision = 0;
   const listeners = new Set(), inflight = new Map(), age = screenAge(now);
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
-    profile: null, profileError: null, signIn: null, busy: null, notice: null,
+    profile: null, profileError: null, personalTools: null, personalToolsLoading: false, personalToolsError: null,
+    signIn: null, busy: null, notice: null,
     // What came of each question answered here, by its id, and the question about reading that is out.
     answers: {}, reading: null,
     // Last AI app connection check for a business (`{ businessId, loading, result, error }`).
@@ -128,8 +129,27 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
     }
   }
 
+  async function loadPersonalTools({ force = false } = {}) {
+    if (state.personalToolsLoading) return state.personalTools;
+    if (!force && state.personalTools && !state.personalToolsError) return state.personalTools;
+    state.personalToolsLoading = true;
+    state.personalToolsError = null;
+    emit();
+    try {
+      const data = await ask("list_personal_connections");
+      state.personalTools = Array.isArray(data?.connections) ? data.connections : [];
+      state.personalToolsError = null;
+    } catch (error) {
+      state.personalToolsError = youProblem(error);
+    } finally {
+      state.personalToolsLoading = false;
+      emit();
+    }
+    return state.personalTools;
+  }
+
   return {
-    state, load, lookFor, check, checkConnection,
+    state, load, lookFor, check, checkConnection, loadPersonalTools,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a sign-in and gives the page to open. Nothing is connected until the person finishes there. */

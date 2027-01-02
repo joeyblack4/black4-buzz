@@ -232,25 +232,25 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
       await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
       s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
     }),
-    /** Confirms every bound object and answerable number still at Black 4's standard.
-     * Disputed definitions and numbers waiting for data stay untouched. */
+    /** Send only the reviewed bindings and matched numbers. Never retry without proof. */
     confirmAll: (businessId, displayed) => change(businessId, "confirm-all", async (s) => {
-      // A refresh must never add definitions to the batch someone just approved.
-      const pending = numbersUnconfirmed(displayed);
-      const changed = () => new Error("The definitions changed. Review them before confirming again.");
+      // load replaces the model. A refresh since the prompt opened invalidates that prompt.
+      const changed = () => new Error("The definitions or comparisons changed. Review them before confirming again.");
       if (!displayed || displayed !== s.model) throw changed();
+      const pending = numbersUnconfirmed(displayed);
+      const reviewed = JSON.stringify(pending);
       await load(businessId, { force: true });
       if (s.error || s.empty || s.loading) throw new Error("Couldn't check the latest definitions. Try again.");
-      if (JSON.stringify(numbersUnconfirmed(s.model)) !== JSON.stringify(pending)) throw changed();
+      if (JSON.stringify(numbersUnconfirmed(s.model)) !== reviewed) throw changed();
       const items = [
         ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
-        ...pending.numbers.map((metric) => ({ kind: "metric", key: metric.key })),
+        ...pending.numbers.map(({ key, checkId }) => ({ kind: "metric", key, checkId })),
       ];
       if (!items.length) return;
       let done = 0;
       try {
         for (const item of items) {
-          await ask("confirm_warehouse_definition", { businessId, kind: item.kind, key: item.key });
+          await ask("confirm_warehouse_definition", { businessId, ...item });
           done += 1;
         }
       } catch (error) {

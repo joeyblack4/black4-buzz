@@ -590,6 +590,31 @@ test("days that couldn't be read the first time are asked for again soon, and Re
   assert.ok([...read30(store).values()].every((held) => held.value === 5 && held.points.some((point) => point.value === 5) && held.soon === undefined));
 });
 
+const compared = (key, comparison = {}, over = {}) => metric(key, "order", {
+  certification: { certified: false, latestCheck: check({ id: "check-" + key, metricKey: key, ...comparison }) }, ...over,
+});
+
+test("Confirm all passes each current match and skips numbers without usable proof", async () => {
+  const { store, named } = rig({
+    inspect_warehouse: semantics(
+      compared("orders"), compared("leads"), metric("unchecked"), compared("stale", { current: false }),
+      compared("mismatch", { matched: false }), compared("unknown", { id: null }), compared("blank", { id: " " }),
+      compared("wrong", { metricKey: "leads" }), compared("invalid", { current: "false" }),
+      compared("disputed", {}, { verified_status: "disputed" }), compared("waiting", {}, { unbound_objects: ["order"] }),
+    ),
+    get_glossary_questions: { questions: [] },
+    confirm_warehouse_definition: {},
+  });
+  await store.load("larkfield");
+  const model = store.stateOf("larkfield").model;
+  assert.deepEqual(numbersUnconfirmed(model).numbers.map((m) => m.checkId), ["check-leads", "check-orders"]);
+  assert.equal((await store.confirmAll("larkfield", model)).ok, true);
+  assert.deepEqual(named("confirm_warehouse_definition"), [
+    { businessId: "larkfield", kind: "metric", key: "leads", checkId: "check-leads" },
+    { businessId: "larkfield", kind: "metric", key: "orders", checkId: "check-orders" },
+  ]);
+});
+
 test("confirm all only covers unconfirmed bound things and ready numbers, and confirms them after a check", async () => {
   const model = {
     objects: [
@@ -599,7 +624,8 @@ test("confirm all only covers unconfirmed bound things and ready numbers, and co
       { key: "ghost", plural: "Ghosts", binding: null },
     ],
     metrics: [
-      metric("leads", "order", { verified_status: "agent_inferred" }),
+      compared("leads", {}, { verified_status: "agent_inferred" }),
+      metric("unchecked"),
       metric("orders", "order", { verified_status: "business_confirmed" }),
       metric("margin", "order", { verified_status: "disputed" }),
       metric("later", "ghost", { unbound_objects: ["ghost"], verified_status: "needs_review" }),
@@ -630,15 +656,18 @@ test("confirm all only covers unconfirmed bound things and ready numbers, and co
   assert.doesNotMatch(await viewer.text(), /Confirm all/);
 
   const admin = drawn((react) => numbersScreens(react, store, { permissions: { view: true, answer: true, dispute: true } }).NumbersSection, { businessId: "larkfield", place: { section: "numbers" }, open() {}, onDraft() {} });
-  assert.match(await admin.text(), /Confirm all 1 thing and 1 number still unconfirmed/);
-  await admin.click("Confirm all 1 thing and 1 number still unconfirmed");
+  assert.match(await admin.text(), /Confirm all eligible · 1 thing and 1 number/);
+  await admin.click("Confirm all eligible · 1 thing and 1 number");
   assert.match(await admin.text(), /Confirm 1 thing and 1 number as right for this business\?/);
+  assert.match(await admin.text(), /Things: Orders\./);
+  assert.match(await admin.text(), /Numbers: Leads\./);
+  assert.match(await admin.text(), /Only numbers with a current match/);
   assert.equal(named("confirm_warehouse_definition").length, 0, "nothing is confirmed until the person confirms");
   await admin.click("Confirm 1 thing and 1 number");
   await settle();
   assert.deepEqual(named("confirm_warehouse_definition"), [
     { businessId: "larkfield", kind: "binding", key: "order" },
-    { businessId: "larkfield", kind: "metric", key: "leads" },
+    { businessId: "larkfield", kind: "metric", key: "leads", checkId: "check-leads" },
   ]);
   const after = await admin.text();
   assert.match(after, /Confirmed 1 thing and 1 number/);
@@ -651,7 +680,7 @@ test("confirm all stops on an error, reloads what was confirmed, and reports how
     inspect_warehouse: () => ({
       result: {
         objects: [{ key: "order", plural: "Orders", binding: { verified_status: count > 0 ? "business_confirmed" : "needs_review" } }],
-        metrics: [metric("leads", "order", { verified_status: "needs_review" })],
+        metrics: [compared("leads")],
       },
     }),
     get_glossary_questions: { questions: [] },
@@ -667,17 +696,22 @@ test("confirm all stops on an error, reloads what was confirmed, and reports how
   assert.match(store.stateOf("larkfield").notice.text, /Confirmed 1 of 2 before an error: Black 4 is busy right now\./);
   assert.equal(store.stateOf("larkfield").model.objects[0].binding.verified_status, "business_confirmed", "reloaded so the confirmed binding reflects server state");
   assert.equal(named("inspect_warehouse").length, 3);
+  assert.equal(named("confirm_warehouse_definition").length, 2, "never retry a failed metric without proof");
 });
 
 test("Confirm all refuses a changed batch or an unavailable refresh before writing", async () => {
   for (const current of [
-    semantics(metric("orders"), metric("extra")),
-    semantics(metric("replacement")),
-    semantics(metric("orders", "order", { description: "Changed definition" })),
-    semantics(metric("orders", "order", { verified_status: "disputed" })),
+    semantics(compared("orders"), compared("extra")),
+    semantics(compared("replacement")),
+    semantics(compared("orders", {}, { description: "Changed definition" })),
+    semantics(compared("orders", {}, { verified_status: "disputed" })),
+    semantics(compared("orders", { id: "different-proof" })),
+    semantics(compared("orders", { matched: false })),
+    semantics(compared("orders", { current: false })),
+    semantics(metric("orders")),
     null,
   ]) {
-    let response = semantics(metric("orders"));
+    let response = semantics(compared("orders"));
     const { store, named } = rig({
       inspect_warehouse: () => response,
       get_glossary_questions: { questions: [] },
@@ -688,4 +722,32 @@ test("Confirm all refuses a changed batch or an unavailable refresh before writi
     assert.equal((await store.confirmAll("larkfield", displayed)).ok, false);
     assert.equal(named("confirm_warehouse_definition").length, 0);
   }
+});
+
+test("A refreshed list invalidates the old prompt even with identical proof", async () => {
+  const { store, named } = rig({
+    inspect_warehouse: () => semantics(compared("orders")),
+    get_glossary_questions: { questions: [] },
+  });
+  await store.load("larkfield");
+  const displayed = store.stateOf("larkfield").model;
+  await store.load("larkfield", { force: true });
+  assert.equal((await store.confirmAll("larkfield", displayed)).ok, false);
+  assert.equal(named("confirm_warehouse_definition").length, 0);
+});
+
+test("A lost comparison stops the entire batch before even a binding can be written", async () => {
+  const current = semantics(compared("orders"));
+  current.result.objects[0].binding = { verified_status: "needs_review" };
+  let reads = 0;
+  const { store, named } = rig({
+    inspect_warehouse: () => {
+      if (++reads === 2) current.result.metrics[0].certification.latestCheck.current = false;
+      return current;
+    },
+    get_glossary_questions: { questions: [] },
+  });
+  await store.load("larkfield");
+  assert.equal((await store.confirmAll("larkfield", store.stateOf("larkfield").model)).ok, false);
+  assert.equal(named("confirm_warehouse_definition").length, 0);
 });

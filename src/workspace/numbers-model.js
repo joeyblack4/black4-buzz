@@ -160,13 +160,17 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
-/** Unconfirmed bound objects and answerable numbers that Confirm all covers.
- * Disputed definitions and numbers waiting for data stay untouched. */
+/** A person can vouch for a single number without a report. In a batch, each
+ * number needs its own current match. Bindings do not accept comparison IDs. */
 export function numbersUnconfirmed(model) {
   const things = (Array.isArray(model?.objects) ? model.objects : [])
     .filter((object) => object?.key && object.binding && numbersStanding(object.binding).tone === "unknown");
   const numbers = numbersSplit(model?.metrics).ready
-    .filter((metric) => numbersStanding(metric).tone === "unknown");
+    .filter((metric) => numbersStanding(metric).tone === "unknown")
+    .flatMap((metric) => {
+      const checkId = numbersCheckId(metric);
+      return checkId ? [{ ...metric, checkId }] : [];
+    });
   return { things, numbers };
 }
 
@@ -176,13 +180,20 @@ export function numbersUnconfirmedLabel({ things = [], numbers = [] } = {}) {
   return [count(things.length, "thing", "things"), count(numbers.length, "number", "numbers")].filter(Boolean).join(" and ");
 }
 
+function numbersCheckId(metric) {
+  const check = metric?.certification?.latestCheck;
+  if (check?.current !== true || check.matched !== true) return null;
+  if (check.metricKey != null && check.metricKey !== metric.key) return null;
+  return typeof check.id === "string" && check.id.trim() ? check.id : null;
+}
+
 /** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
 export function numbersProof(metric) {
   const check = metric?.certification?.latestCheck;
   if (!check) return null;
   const when = numbersPeriod(check.period), both = `${check.report || "Your report"} says ${numbersText(check.theirs, metric)}. Black 4 counts ${numbersText(check.ours, metric)}${when ? ` for ${when}` : ""}.`;
   if (!check.current) return { tone: "unknown", title: "Compared before this changed", text: `${both} How it's counted has changed since, so compare it again.`, checkId: null };
-  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: check.id ?? null } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
+  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: numbersCheckId(metric) } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
 }
 /** "2026-10-01..2026-10-31" as "October 2026", other spans as their days. */
 export function numbersPeriod(period) {

@@ -589,16 +589,25 @@ test("8h: SharePoint Way 1 signs in right in the panel, offers IT approval note,
     { businessId: "alpine", businessName: "Alpine Bakery", initialSource: "sharepoint", permissions: admin, openExternal: (url) => opened.push(url), onCopyLink: (text) => copied.push(text) },
   );
 
-  // 1. Lands directly on SharePoint sign-in + IT approval card without calling read:"sites" while signed out
+  // 1. Lands directly on SharePoint sign-in with IT approval folded to one quiet line without calling read:"sites" while signed out
   const initialText = await screen.text();
   assert.match(initialText, /Connect a folder/);
   assert.match(initialText, /Sign in with Microsoft/);
-  assert.match(initialText, /If Microsoft asks for IT approval/);
-  assert.match(initialText, /Need admin approval/);
+  assert.match(initialText, /Microsoft asks for IT approval\?/);
+  assert.doesNotMatch(initialText, /If Microsoft asks for IT approval|Copy message for IT|Open approval link/);
   assert.doesNotMatch(initialText, /Link a folder|Linked SharePoint|Unlink|site approval/i);
   assert.equal(calls.some((c) => c.name === "connect_context_sharepoint" && c.args.read === "sites"), false);
 
-  // 2. Copy message for IT (delegated scopes + Black 4 folder limit + approvalUrl) and Open approval link
+  // 2. Opening the quiet disclosure reveals the IT approval box (outline button, exact copied text) and Open approval link
+  await screen.expand("Microsoft asks for IT approval?");
+  const expandedText = await screen.text();
+  assert.match(expandedText, /If Microsoft asks for IT approval/);
+  assert.match(expandedText, /Need admin approval/);
+  assert.doesNotMatch(expandedText, /or an AADSTS error/i);
+  const wordsOf = (n) => (Array.isArray(n) ? n.map(wordsOf).join("") : n && typeof n === "object" ? wordsOf(n.props?.children) : n == null || typeof n === "boolean" ? "" : String(n));
+  const copyItButton = (await screen.settle()).find((n) => n.type === "button" && wordsOf(n) === "Copy message for IT");
+  assert.ok(copyItButton, "Copy message for IT button is rendered once opened");
+  assert.equal(copyItButton.props["data-variant"], "outline", "Copy message for IT stays outline, never a second black button");
   await screen.click("Copy message for IT");
   assert.equal(copied.length, 1);
   assert.match(copied[0], /Alpine Bakery/);
@@ -608,7 +617,6 @@ test("8h: SharePoint Way 1 signs in right in the panel, offers IT approval note,
   assert.match(copied[0], /limits agent reads to the specific SharePoint folders we connect/i);
   assert.match(copied[0], /Global Administrator or Cloud Application Administrator/);
   assert.ok(copied[0].includes(approvalUrl));
-  assert.doesNotMatch(initialText, /or an AADSTS error/i);
   await screen.click("Open approval link");
   assert.deepEqual(opened, [approvalUrl]);
 
@@ -876,4 +884,99 @@ test("8h: account switch clears previous browse state, drops late responses, and
   const raceText = await raceScreen.text();
   assert.match(raceText, /Sign in with Microsoft/);
   assert.doesNotMatch(raceText, /Signed in as|revoked@alpine\.example/);
+});
+
+test("8h polish: IT approval stays folded by default and opens automatically only after a sign-in comes back without working", async () => {
+  const approvalUrl = "https://login.microsoftonline.com/organizations/v2.0/adminconsent?client_id=11111111-2222-4333-8444-555555555555&state=signin.alpine";
+  const connectLink = "https://connect.nango.dev/session-sp-it";
+  let mode = "pending"; // "pending" | "finalize_fail" | "failing_after_finalize" | "sites_sign_in_required"
+  let linksAccess = { app: false, approvalUrl };
+  const copied = [];
+
+  const call = workspaceCall({ valid: () => true }, { current: business, staff: false, account: { name: "Pat" } }, async (name, args) => {
+    if (name === "start_connection") {
+      return { externalConnectionId: `ext-${mode}`, connectLink, expiresAt: new Date(Date.now() + 600_000).toISOString() };
+    }
+    if (name === "finalize_connection") {
+      if (mode === "pending") {
+        const pending = new Error("Waiting");
+        pending.serverCode = "connect_session_pending";
+        throw pending;
+      }
+      if (mode === "finalize_fail") {
+        throw new Error("Need admin approval (AADSTS90097).");
+      }
+      if (mode === "failing_after_finalize") {
+        linksAccess = { account: "alex@alpine.example", failing: true, app: false, approvalUrl };
+        return { connection: { id: "conn-sp-fail", businessId: "alpine", status: "warning" } };
+      }
+      if (mode === "sites_sign_in_required") {
+        linksAccess = { account: "alex@alpine.example", failing: false, app: false, approvalUrl };
+        return { connection: { id: "conn-sp-race", businessId: "alpine", status: "active" } };
+      }
+    }
+    if (name === "connect_context_sharepoint") {
+      if (args.read === "links") return { step: "folder", read: { links: [], shares: [], teams: [], access: linksAccess } };
+      if (args.read === "sites" && mode === "sites_sign_in_required") {
+        const err = new Error("Sign in with Microsoft first, then choose a site.");
+        err.serverCode = "sign_in_required";
+        throw err;
+      }
+    }
+    return {};
+  });
+
+  const store = contextStore(call);
+  const screen = drawn(
+    (react) => contextSourceScreens(react, store, { pollMs: 10 }).ContextSourceView,
+    { businessId: "alpine", businessName: "Alpine Bakery", initialSource: "sharepoint", permissions: admin, openExternal: () => {}, onCopyLink: (text) => copied.push(text) },
+  );
+
+  // 1. Folded on initial load, while waiting on sign-in, and after Cancel
+  const initial = await screen.text();
+  assert.match(initial, /Microsoft asks for IT approval\?/);
+  assert.doesNotMatch(initial, /If Microsoft asks for IT approval|Copy message for IT/);
+
+  await screen.click("Sign in");
+  const waiting = await screen.text();
+  assert.match(waiting, /Finish signing in to SharePoint/);
+  assert.match(waiting, /Microsoft asks for IT approval\?/);
+  assert.doesNotMatch(waiting, /If Microsoft asks for IT approval|Copy message for IT/);
+
+  await screen.click("Cancel");
+  assert.doesNotMatch(await screen.text(), /If Microsoft asks for IT approval|Copy message for IT/);
+
+  // 2. Auto-opens when finalize_connection comes back with an error, and copies the exact note unchanged
+  mode = "finalize_fail";
+  await screen.click("Sign in");
+  await screen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  const afterFinalizeFail = await screen.text();
+  assert.match(afterFinalizeFail, /Need admin approval \(AADSTS90097\)/);
+  assert.match(afterFinalizeFail, /If Microsoft asks for IT approval/);
+  assert.match(afterFinalizeFail, /Copy message for IT/);
+  await screen.click("Copy message for IT");
+  assert.equal(copied.length, 1);
+  assert.match(copied[0], /Files\.Read\.All, Sites\.Read\.All, User\.Read/);
+  assert.ok(copied[0].includes(approvalUrl));
+
+  // 3. Auto-opens when finalize_connection finishes but refreshed access is failing
+  mode = "failing_after_finalize";
+  await screen.click("Sign in");
+  await screen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  const afterFailingRefresh = await screen.text();
+  assert.match(afterFailingRefresh, /isn't working yet/i);
+  assert.match(afterFailingRefresh, /If Microsoft asks for IT approval/);
+  assert.match(afterFailingRefresh, /Copy message for IT/);
+
+  // 4. Auto-opens when sites returns sign_in_required right after sign-in
+  mode = "sites_sign_in_required";
+  await screen.click("Sign in again");
+  await screen.settle();
+  await new Promise((r) => setTimeout(r, 40));
+  const afterSitesReject = await screen.text();
+  assert.match(afterSitesReject, /Sign in with Microsoft/);
+  assert.match(afterSitesReject, /If Microsoft asks for IT approval/);
+  assert.match(afterSitesReject, /Copy message for IT/);
 });

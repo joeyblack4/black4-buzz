@@ -7,8 +7,10 @@ defined when it is bound at module level (assignment, import, def/class) or
 assigned under a `global` statement in any scope; builtins and runtime
 dunders (__name__, __file__, ...) count too.
 
-Targets: machine/agentctl plus every tracked *.py file. A file with a star
-import is skipped: its names cannot be known statically.
+Targets: every tracked *.py file, plus tracked extensionless files under
+machine/ whose first line is a python shebang, so new machine scripts are
+checked without editing this list. A file with a star import is skipped:
+its names cannot be known statically.
 """
 import ast
 import builtins
@@ -25,10 +27,24 @@ RUNTIME_DUNDER = re.compile(r"^__[a-z_]+__$")
 
 def targets():
     tracked = subprocess.run(
-        ["git", "-C", str(ROOT), "ls-files", "-z", "*.py"],
+        ["git", "-C", str(ROOT), "ls-files", "-z"],
         capture_output=True, text=True, check=True,
     ).stdout.split("\0")
-    return [ROOT / "machine" / "agentctl"] + [ROOT / p for p in tracked if p]
+    paths = []
+    for name in tracked:
+        if not name:
+            continue
+        path = ROOT / name
+        if name.endswith(".py"):
+            paths.append(path)
+        elif name.startswith("machine/") and not path.suffix and has_python_shebang(path):
+            paths.append(path)
+    return paths
+
+
+def has_python_shebang(path):
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        return bool(re.match(r"^#!.*\bpython", handle.readline()))
 
 
 def module_bindings(table):

@@ -551,6 +551,50 @@ def pids_for_uid(target_uid, proc_root=Path("/proc")):
     return found
 
 
+def _teardown_user_group(cfg, user, uid, ctrl_uid):
+    """Remove the agent OS user and group, verifying they are actually gone.
+
+    A failed userdel/groupdel (e.g. exit 8, a process respawned after SIGKILL)
+    must not report success over a surviving account: raise HelperError so
+    main() prints it and exits 1. Already-absent user/group stays a no-op.
+    """
+    if uid and uid != ctrl_uid and uid != 0:
+        for _ in range(10):
+            if not pids_for_uid(uid):
+                break
+            time.sleep(0.1)
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        pass
+    else:
+        res = _run_cmd(["/usr/sbin/userdel", user], check=False)
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            pass
+        else:
+            raise HelperError(
+                f"userdel failed ({res.returncode}), user {user} still exists: "
+                f"{(res.stderr or res.stdout).strip()[:200]}"
+            )
+    try:
+        g = grp.getgrnam(user)
+    except KeyError:
+        return
+    if cfg["controlUser"] in g.gr_mem:
+        _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
+    res = _run_cmd(["/usr/sbin/groupdel", user], check=False)
+    try:
+        grp.getgrnam(user)
+    except KeyError:
+        return
+    raise HelperError(
+        f"groupdel failed ({res.returncode}), group {user} still exists: "
+        f"{(res.stderr or res.stdout).strip()[:200]}"
+    )
+
+
 def verb_setup(cfg, pubkey):
     validate_pubkey(pubkey)
     user = agent_os_user(pubkey)
@@ -770,18 +814,7 @@ def verb_remove(cfg, args):
     agents_dir = Path(cfg["rootDir"]) / "agents"
     if agents_dir.is_dir():
         remove_tree_nofollow(agents_dir, pubkey)
-    try:
-        pwd.getpwnam(user)
-        _run_cmd(["/usr/sbin/userdel", user], check=False)
-    except KeyError:
-        pass
-    try:
-        g = grp.getgrnam(user)
-        if cfg["controlUser"] in g.gr_mem:
-            _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
-        _run_cmd(["/usr/sbin/groupdel", user], check=False)
-    except KeyError:
-        pass
+    _teardown_user_group(cfg, user, uid, ctrl_uid)
     print(json.dumps({"ok": True, "osUser": user}))
 
 
@@ -830,18 +863,7 @@ def verb_release(cfg, args):
             os.fchmod(rfd, 0o700)
         finally:
             os.close(rfd)
-    try:
-        pwd.getpwnam(user)
-        _run_cmd(["/usr/sbin/userdel", user], check=False)
-    except KeyError:
-        pass
-    try:
-        g = grp.getgrnam(user)
-        if cfg["controlUser"] in g.gr_mem:
-            _run_cmd(["/usr/bin/gpasswd", "-d", cfg["controlUser"], user], check=False)
-        _run_cmd(["/usr/sbin/groupdel", user], check=False)
-    except KeyError:
-        pass
+    _teardown_user_group(cfg, user, uid, ctrl_pw.pw_uid)
     print(json.dumps({"ok": True, "osUser": user, "released": True}))
 
 

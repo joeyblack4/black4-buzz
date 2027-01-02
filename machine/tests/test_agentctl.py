@@ -8600,6 +8600,129 @@ sys.exit(0)
             self.assertTrue((room / "AGENTS.md").is_file())
 
 
+class K6GrokIsolatedConfigAllowlist(Base):
+    """An isolated Grok subscription room's `config.toml` is exactly the two
+    forced settings (`[cli] auto_update = false`, `[auth] auth_provider_command`)
+    and never reads the master config: planted secrets (top-level, `[auth]`,
+    unknown sections) never reach the room on `isolate` or on seat sync, and a
+    populated, symlinked, unreadable or missing master config changes nothing."""
+
+    _install_fake_helper_sudo = K6OsIsolationPr2._install_fake_helper_sudo
+    _enable_isolation = K6OsIsolationPr2._enable_isolation
+
+    def _subscription_master(self):
+        """Fake grok CLI (answers the isolate probe and `login` through the
+        provider helper) plus a master subscription home holding a 4h token.
+        Returns the master home; each test plants its own config.toml."""
+        self._install_fake_helper_sudo()
+        self.a.use_account(OWNER)
+        write_exe(self.a.BIN / "grok", f"""#!{PY}
+import datetime, json, os, pathlib, re, subprocess, sys, time
+args = sys.argv[1:]
+gh = pathlib.Path(os.environ["GROK_HOME"])
+if args[:2] == ["agent", "stdio"]:
+    sys.stdin.readline()
+    print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush=True)
+    sys.exit(0)
+if args[:1] == ["login"]:
+    cfg = (gh / "config.toml").read_text()
+    m = re.search(r'auth_provider_command\\s*=\\s*"([^"]+)"', cfg)
+    if not m:
+        sys.exit(2)
+    r = subprocess.run([m.group(1)], env=os.environ, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(3)
+    out = json.loads(r.stdout)
+    exp_dt = datetime.datetime.fromtimestamp(time.time() + int(out["expires_in"]), tz=datetime.timezone.utc)
+    auth = {{"https://auth.x.ai::test-client": {{"key": out["access_token"], "auth_mode": "external", "expires_at": exp_dt.strftime("%Y-%m-%dT%H:%M:%S.000000Z")}}}}
+    (gh / "auth.json").write_text(json.dumps(auth))
+    os.chmod(gh / "auth.json", 0o600)
+    sys.exit(0)
+sys.exit(0)
+""")
+        m = self.a.cli_home("grok", self.a.HOMES / "grok")
+        (m / "auth.json").write_text(json.dumps({
+            "https://auth.x.ai::test-client": {
+                "key": "tok-master-4h", "refresh_token": "rt-master-secret-never-copy",
+                "auth_mode": "oidc", "expires_at": int(time.time()) + 4 * 3600,
+            }
+        }))
+        os.chmod(m / "auth.json", 0o600)
+        return m
+
+    def _minimal(self):
+        return (f'[cli]\nauto_update = false\n\n[auth]\n'
+                f'auth_provider_command = "{self.a.grok_auth_provider_bin()}"\n')
+
+    def test_isolated_grok_config_drops_planted_secrets_on_isolate_and_sync(self):
+        m = self._subscription_master()
+        (m / "config.toml").write_text(
+            'api_key = "xai-fake-secret-top"\n'
+            'token = "fake-secret-top"\n\n'
+            '[cli]\nauto_update = true\ntheme = "dark"\n\n'
+            '[auth]\napi_key = "xai-fake-secret-auth"\npreferred_method = "api_key"\ntoken = "fake-secret-auth"\n\n'
+            '[mcp]\ntoken = "fake-secret-mcp"\n\n'
+            '[unknown_section]\nsecret = "fake-secret-unknown"\n'
+        )
+
+        d = self.make_agent("grok", pays="subscription")
+        self._enable_isolation()
+        self.assertTrue(self.a.isolate_agent(d.name)["ok"])
+        cfg = (d / "home" / "grok" / "config.toml").read_text()
+        self.assertEqual(cfg, self._minimal(), "room config is exactly the two forced settings")
+        for secret in ("xai-fake-secret-top", "fake-secret-top", "xai-fake-secret-auth",
+                       "fake-secret-auth", "fake-secret-mcp", "fake-secret-unknown",
+                       "rt-master-secret-never-copy", "theme", "preferred_method"):
+            self.assertNotIn(secret, cfg)
+
+        # Seat sync with a changed master config: newly planted secrets still
+        # never reach the room, and the config stays exactly minimal.
+        (m / "config.toml").write_text(
+            '[cli]\nauto_update = true\ntheme = "light"\n\n'
+            '[auth]\ntoken = "fake-secret-auth-v2"\n\n'
+            '[other]\napi_key = "xai-fake-secret-other-v2"\n'
+        )
+        self.a.CODEX_SYNC_LAST = 0.0
+        synced = self.a.sync_isolated_codex_seats(force=True)
+        self.assertIn(d.name, synced.get(OWNER, []))
+        cfg2 = (d / "home" / "grok" / "config.toml").read_text()
+        self.assertEqual(cfg2, self._minimal())
+        for secret in ("fake-secret-auth-v2", "xai-fake-secret-other-v2",
+                       "fake-secret-top", "xai-fake-secret-top", "theme"):
+            self.assertNotIn(secret, cfg2)
+
+    def test_populated_symlink_unreadable_or_missing_master_config_still_minimal(self):
+        m = self._subscription_master()
+        cfg = m / "config.toml"
+        secret_text = 'api_key = "xai-fake-secret"\n[cli]\ntheme = "dark"\n[auth]\ntoken = "fake-secret"\n'
+        minimal = self._minimal().encode("utf-8")
+
+        # The builder takes no master path and never reads it, so every master
+        # state — missing, populated, symlinked, unreadable — yields the same
+        # minimal config with no secret. (Isolating against an unreadable master
+        # fails earlier in slot_home/cli_home, which reads it to force auto_update;
+        # that path is unchanged here. The room config itself never touches master.)
+        cfg.unlink()
+        self.assertEqual(self.a._grok_isolated_config_bytes(), minimal, "missing master config")
+
+        cfg.write_text(secret_text)
+        self.assertEqual(self.a._grok_isolated_config_bytes(), minimal, "populated master config")
+
+        target = self.home / "outside-config.toml"
+        target.write_text(secret_text)
+        cfg.unlink()
+        cfg.symlink_to(target)
+        self.assertEqual(self.a._grok_isolated_config_bytes(), minimal, "symlinked master config")
+
+        cfg.unlink()
+        cfg.write_text(secret_text)
+        os.chmod(cfg, 0o000)
+        try:
+            self.assertEqual(self.a._grok_isolated_config_bytes(), minimal, "unreadable master config")
+        finally:
+            os.chmod(cfg, 0o600)
+
+
 class K6OsIsolationPr3(Base):
     """K6 PR 3: b4door split (`door-exec`, `door-split` / `--undo`, `move-root --undo`
     rollback) and `agent.sock` self-service Unix domain socket with SO_PEERCRED

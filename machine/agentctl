@@ -3142,7 +3142,15 @@ def schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, s
     for j in due_jobs:
         if not isinstance(j, dict) or not j.get("id"): continue
         if j.get("competingRuns"): continue
-        keys.append(f"job:{j['id']}:{j.get('slotAt') or ''}")
+        slot = j.get("slotAt") or ""
+        # A job due at several businesses is several units of work, and the server hands them
+        # out one business at a time. Keying the whole job made the first agent's claim look
+        # like the whole slot, so a second agent on this machine was turned away from the
+        # businesses the first was not doing. `competingRuns` jobs are exempt above, which is
+        # why this never showed: the jobs that would expose it are the ones skipped here.
+        businesses = [str(b) for b in (j.get("businessIds") or []) if b]
+        for business in businesses or [""]:
+            keys.append(f"job:{j['id']}:{slot}:{business}" if business else f"job:{j['id']}:{slot}")
     if actionable_reviews > 0:
         biz_key = ",".join(sorted(str(b) for b in review_businesses if b)) or "any"
         if scope == "shared" and not specialist:
@@ -3196,7 +3204,12 @@ def release_schedule_claims(d, keys):
 
 
 def schedule_due_signature(due_jobs, actionable_reviews, review_businesses):
-    jobs_sig = sorted((str(j.get("id") or ""), str(j.get("slotAt") or "")) for j in due_jobs if isinstance(j, dict))
+    # The businesses belong in the signature: without them "due at A and B" and "only B still
+    # due" are the same string, so finishing A and leaving B looked like nothing had changed
+    # and B's wake was suppressed for the whole SCHEDULE_SAME_SIG_COOLDOWN.
+    jobs_sig = sorted((str(j.get("id") or ""), str(j.get("slotAt") or ""),
+                       sorted(str(b) for b in (j.get("businessIds") or []) if b))
+                      for j in due_jobs if isinstance(j, dict))
     rev_sig = (int(actionable_reviews or 0), sorted(str(b) for b in review_businesses if b))
     return json.dumps({"jobs": jobs_sig, "reviews": rev_sig}, sort_keys=True)
 
@@ -3225,6 +3238,16 @@ def extract_mcp_data(result):
     return data if isinstance(data, dict) else None
 
 
+def due_businesses(due_jobs):
+    """Every business with work due, in the order the server reported them, without repeats."""
+    out = []
+    for j in due_jobs:
+        if not isinstance(j, dict): continue
+        for b in (j.get("businessIds") or []):
+            if b and str(b) not in out: out.append(str(b))
+    return out
+
+
 def build_schedule_wake_prompt(s, picked, check_data, spec=None):
     """Focused one-shot prompt built from what Platform Control just reported as due."""
     name = (s.get("name") or "a Black 4 agent").replace('"', "'")
@@ -3247,6 +3270,13 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
         summary_bits = []
         if due_jobs:
             summary_bits.append("due jobs: " + ", ".join(f'{j.get("name") or j.get("id")} ({j.get("id")})' for j in due_jobs[:5]))
+            # The machine knows which businesses are due -- `ONLY_BIZ_RE` scrapes one back out
+            # of this prompt for its own check arguments -- and used to tell the agent none of
+            # them, because the operator's text is copied verbatim and nothing was added to it.
+            # This line is ours, not theirs, so saying it here changes no operator instruction.
+            named = [business_id] if business_id else due_businesses(due_jobs)
+            if named:
+                summary_bits.append("businessId " + ", ".join(str(b) for b in named))
         if actionable_reviews > 0:
             summary_bits.append(f"{actionable_reviews} open review decision(s)")
         parts.append(f"Scheduled wake trigger (zero-token host check): {'; '.join(summary_bits) or 'work due now'}.")
@@ -3265,11 +3295,17 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
         )
     if due_jobs:
         job_lines = ", ".join(f'{j.get("name") or j.get("id")} ({j.get("id")})' for j in due_jobs[:5])
-        target_biz = business_id or (due_jobs[0].get("businessIds", [None])[0] if isinstance(due_jobs[0], dict) else None)
-        biz_arg = f', onlyBusinessId "{target_biz}"' if target_biz else ""
+        # Every business with work due, not the first business of the first job. An explicit
+        # onlyBusinessId still overrides: it is a limit the operator set, not a guess.
+        target_bizes = [business_id] if business_id else due_businesses(due_jobs)
+        biz_arg = f', onlyBusinessId "{target_bizes[0]}"' if len(target_bizes) == 1 else ""
+        each_biz = ", ".join(f'"{b}"' for b in target_bizes)
         lines.append(
             f"2. Run due standing jobs ({job_lines}): call start_next_standing_run with agent \"{name}\", model {model_str}, scope \"{scope}\"{biz_arg} "
             "(via tool_search or call_tool if deferred). If due is false (another agent already claimed the slot), end cleanly and post nothing."
+            + (f" Work has come due at more than one business ({each_biz}): the server hands out one business at a time, so make this call once per business, "
+               f"passing onlyBusinessId for each in turn. A business another agent has already claimed answers due false; go on to the next one."
+               if len(target_bizes) > 1 else "")
         )
         lines.append(
             "3. Otherwise do the run completely, exactly as its instructions say, for every business marked run: read its skills and goals, do the work, and publish what it asks for. "
@@ -3281,8 +3317,10 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
             f"End the run's summary with your context setting ({compact}) and, if your harness shows them, the tokens this run used."
         )
         lines.append(
-            f"5. Call start_next_standing_run again with the same filters (scope \"{scope}\"{biz_arg}) and repeat until due is false. "
-            "Do not start another run after 30 minutes of work, but never close a run undone to move on."
+            f"5. Call start_next_standing_run again with the same filters (scope \"{scope}\"{biz_arg}) and repeat until due is false"
+            + (f", then move to the next business ({each_biz}) and do the same, until every one of them answers due false. "
+               if len(target_bizes) > 1 else ". ")
+            + "Do not start another run after 30 minutes of work, but never close a run undone to move on."
         )
     parts.append("\n\n".join(lines))
     return "\n\n---\n\n".join(parts) + "\n"
@@ -3537,7 +3575,7 @@ def run_schedule_pass(d, now=None):
             return next_state
 
         due_jobs = []
-        seen_jobs = set()
+        seen_jobs = {}
         actionable_reviews = 0
         review_businesses = []
         next_slots = []
@@ -3562,8 +3600,18 @@ def run_schedule_pass(d, now=None):
                 if not isinstance(j, dict): continue
                 jid = (j.get("id"), j.get("slotAt"))
                 if jid not in seen_jobs:
-                    seen_jobs.add(jid)
+                    seen_jobs[jid] = j
                     due_jobs.append(j)
+                else:
+                    # Same job and slot reported by a later filter pass. Keeping only the first
+                    # row dropped the businesses the other passes allow, and the signature and
+                    # the claim keys are both computed from these rows -- so the union has to be
+                    # preserved here or a business is invisible downstream.
+                    prior = seen_jobs[jid]
+                    merged = [str(b) for b in (prior.get("businessIds") or []) if b]
+                    for b in (j.get("businessIds") or []):
+                        if b and str(b) not in merged: merged.append(str(b))
+                    if merged: prior["businessIds"] = merged
             if idx == 0:
                 actionable_reviews = int(part.get("actionableReviews") or 0)
                 if isinstance(part.get("reviewBusinessIds"), list):

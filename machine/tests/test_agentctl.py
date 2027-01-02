@@ -6770,6 +6770,81 @@ for line in sys.stdin:
         self.assertTrue(st1_again.get("cooldown"))
         self.assertFalse((self.home / "acp-trace.json").exists(), "same-signature cooldown must not spin every 60s")
 
+    def test_remaining_business_wakes_again_for_the_same_job_and_slot(self):
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        first, second = "biz-meadowlark", "biz-willow"
+        t0 = time.time()
+
+        def check(offset, businesses):
+            reply = json.loads(json.dumps(self.DUE))
+            reply["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"] = businesses
+            self.install_fake_mcp(reply)
+            with mock.patch.object(self.a.time, "time", return_value=t0 + offset):
+                return self.a.run_schedule_pass(d, now=t0 + offset)
+
+        # The turn succeeds but completes only the first business. The server still offers the second.
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(check(0, [first, second])["lastOutcome"], "ok")
+            wake.assert_called_once()
+            with self.subTest("both businesses reach the first prompt"):
+                prompt = wake.call_args.args[3]
+                self.assertIn(first, prompt)
+                self.assertIn(second, prompt)
+            wake.reset_mock()
+            state = check(65, [second])
+            self.assertFalse(state.get("cooldown"), "a smaller due set is a new wake")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(second, prompt)
+            self.assertNotIn(first, prompt)
+            wake.reset_mock()
+            self.assertTrue(check(130, [second]).get("cooldown"))
+            wake.assert_not_called()
+
+    def test_two_filter_passes_keep_every_business_for_the_same_job_and_slot(self):
+        """Two label passes report the same job and slot for different businesses. Keeping only
+        the first row dropped the second business before the prompt, the signature and the
+        claim keys were built from it."""
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on",
+                                  "scheduleFilters": {"labelIds": ["lbl-a", "lbl-b"], "checkReviews": False}})
+        # One reply per label, each naming the business that label's pass is allowed to see.
+        self.a.BLACK4_MCP.parent.mkdir(parents=True, exist_ok=True)
+        write_exe(self.a.BLACK4_MCP, f"""#!{PY}
+import json, sys
+body = json.loads(sys.stdin.read() or "{{}}")
+label = json.dumps(body).count("lbl-b")
+biz = "biz-willow" if label else "biz-meadowlark"
+print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
+    "due": True,
+    "dueJobs": [{{"id": "sw_demo", "name": "Morning orders", "slotAt": "2026-12-15T14:40:00.000Z",
+                 "businessIds": [biz], "private": False}}],
+    "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None}}}}}}}}))
+""")
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-meadowlark", prompt)
+            self.assertIn("biz-willow", prompt, "the second pass's business must survive the merge")
+
+    def test_vm_claim_only_blocks_another_agent_for_the_same_business(self):
+        one, two = self.home / "one", self.home / "two"
+        now = time.time()
+
+        def blocked(agent, business):
+            job = {"id": "sw_demo", "slotAt": "2026-12-15T14:40:00Z", "businessIds": [business]}
+            keys = self.a.schedule_claim_keys(agent, {}, [job], 0, [], "shared", False)
+            return self.a.claim_schedule_items(agent, keys, now)[1]
+
+        self.assertFalse(blocked(one, "biz-meadowlark"))
+        self.assertFalse(blocked(one, "biz-meadowlark"), "the owner may reclaim its slot")
+        self.assertTrue(blocked(two, "biz-meadowlark"), "another agent must skip that business")
+        self.assertFalse(blocked(two, "biz-willow"), "a different business remains available")
+
     def test_failed_wake_releases_claim_and_backs_off(self):
         self.sign_in()
         self.install_fake_mcp({

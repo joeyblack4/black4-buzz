@@ -184,7 +184,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // `focus`: with a decision open, the list hides so the work takes the whole width.
   // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
   const assigneeChoice = bridge.assignee ?? reviewAssigneeChoice(bridge.storage);
-  let view = { filter: null, entry: null, goals: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false, past: REVIEW_PAST_START };
+  let view = { filter: null, entry: null, goals: {}, areas: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false, past: REVIEW_PAST_START };
   const viewListeners = new Set();
   const setView = (patch) => {
     view = { ...view, ...patch };
@@ -203,28 +203,30 @@ function reviewsPart(ctx, bridge, services = {}) {
     // Of those, only the decisions the message linked (`linked`).
     if (only) {
       const scope = { only }, queue = reviewPickedQueue(store.scopedQueue(scope), linked), error = queue ? null : store.scopedError(scope);
-      return { choices: { goals: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
+      return { choices: { goals: null, areas: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, area: REVIEW_ANY, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
         order: queue ? reviewShown(queue) : [] };
     }
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
-    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
+    const all = { goals: reviewGoalChoices(base), areas: reviewAreaChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
     const goal = reviewGoalNow(all.goals, view.goals[at]);
+    const area = reviewNamedNow(all.areas, view.areas[at]);
     const job = reviewNamedNow(all.jobs, view.jobs[at]);
     const label = reviewNamedNow(all.labels, view.labels[at]);
-    const named = job !== REVIEW_ANY || label !== REVIEW_ANY;
-    const scope = { businessId, goal, job, label };
+    const named = area !== REVIEW_ANY || job !== REVIEW_ANY || label !== REVIEW_ANY;
+    const scope = { businessId, goal, area, job, label };
     const exact = !named && goal === REVIEW_ALL_GOALS ? base : store.scopedQueue(scope);
     const now = exact && exact !== base ? exact : null;
     const choices = {
       // With no goal anywhere there is nothing to choose between.
       goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
+      areas: reviewMenuChoices(all.areas, now && reviewAreaChoices(now), area),
       jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
       labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels, { none: true }), label),
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
+    return { choices, goal, area, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
   const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null, search = "") => {
@@ -233,15 +235,15 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (!connected) return;
       if (only) { store.readScoped(work.scope).catch(() => {}); return; }
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
-      if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
-    }, [businessId ?? "", work.goal, work.job, work.label, connected, only?.join(",") ?? ""]);
+      if (work.goal !== REVIEW_ALL_GOALS || work.area !== REVIEW_ANY || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
+    }, [businessId ?? "", work.goal, work.area, work.job, work.label, connected, only?.join(",") ?? ""]);
     return work;
   };
-  /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
+  /** Chooses a goal, area, job or label (`kind`: "goals", "areas", "jobs" or "labels") for one business. */
   const choose = (kind, businessId, id) => setView({ [kind]: { ...view[kind], [businessId ?? ""]: id } });
   /** What the menus need, the same for the page and the side panel. `change(kind)`: the handler for one menu. */
-  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), job: work.job, jobs: work.choices.jobs, onJob: change("jobs"),
-    label: work.label, labels: work.choices.labels, onLabel: change("labels") });
+  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), area: work.area, areas: work.choices.areas, onArea: change("areas"),
+    job: work.job, jobs: work.choices.jobs, onJob: change("jobs"), label: work.label, labels: work.choices.labels, onLabel: change("labels") });
   /** Where the list goes while a job's or label's answer is on its way, or didn't arrive. */
   const narrowing = (work) => (!work.waiting ? null : work.error
     ? h(ui.Failure, { message: "Could not load decisions.", retry: () => store.readScoped(work.scope).catch(() => {}), retryLabel: "Try again" })

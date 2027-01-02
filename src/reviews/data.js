@@ -166,6 +166,8 @@ function reviewListed(queue) {
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
+        area: typeof item.area === "string" && item.area.trim() ? item.area.trim() : (typeof item.card?.area === "string" && item.card.area.trim() ? item.card.area.trim() : null),
+        testOnly: item.testOnly === true || review.testOnly === true,
         capture: item.capture && typeof item.capture === "object" ? item.capture : review.capture && typeof review.capture === "object" ? review.capture : null,
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
@@ -178,6 +180,7 @@ function reviewListed(queue) {
 // ---- assignees: scope Reviews & notifications to what belongs to you --------
 const REVIEW_ASSIGNEE_ALL = "all";
 const REVIEW_ASSIGNEE_MINE = "mine";
+const REVIEW_ASSIGNEE_UNASSIGNED = "unassigned";
 
 /** Normalizes assignee metadata from a review/item (gracefully null when an
  * older API omits it). Supports flat (`assigneeUserId`, `assigneeName`,
@@ -216,9 +219,22 @@ function reviewHasAssignees(queue) {
   return reviewListed(queue).some(reviewSaysWhose);
 }
 
-/** Whether an entry matches the active assignee filter ("all" or "mine"). One that doesn't say whose it is (approved
- * work to follow up) is never hidden by the filter. */
+/** True when the queue has at least one unassigned waiting review alongside assignee metadata. */
+function reviewHasUnassigned(queue) {
+  if (!reviewHasAssignees(queue)) return false;
+  return reviewListed(queue).some((entry) => {
+    const whose = reviewAssigneeOf(null, entry);
+    return !whose.userId && !whose.name && whose.assignedToMe !== true;
+  });
+}
+
+/** Whether an entry matches the active assignee filter ("all", "mine", or "unassigned"). One that doesn't say whose it is (approved
+ * work to follow up) is never hidden by "mine". */
 function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (assignee === REVIEW_ASSIGNEE_UNASSIGNED) {
+    const whose = reviewAssigneeOf(null, entry);
+    return !whose.userId && !whose.name && whose.assignedToMe !== true;
+  }
   if (assignee !== REVIEW_ASSIGNEE_MINE) return true;
   const whose = reviewAssigneeOf(null, entry);
   return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
@@ -236,7 +252,7 @@ function reviewAssigneeChoice(storage) {
   return {
     get: () => value,
     set(next) {
-      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
+      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : next === REVIEW_ASSIGNEE_UNASSIGNED ? REVIEW_ASSIGNEE_UNASSIGNED : REVIEW_ASSIGNEE_MINE;
       if (chosen === value) return;
       value = chosen;
       for (const listener of [...listeners]) listener();
@@ -323,6 +339,25 @@ function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
   const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
   return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
+/** Business areas listed by `review_queue.areas` (`[{ area, decisions }]`). */
+function reviewAreaChoices(queue) {
+  const out = [];
+  for (const row of Array.isArray(queue?.areas) ? queue.areas : []) {
+    const area = typeof row?.area === "string" ? row.area.trim().slice(0, 120) : "";
+    const count = Number.isInteger(row?.decisions) && row.decisions > 0 ? row.decisions : 0;
+    if (area && area !== REVIEW_ANY && count && !out.some((other) => other.id === area) && out.length < 100) {
+      out.push({ id: area, name: plain(area, 120) || area, count });
+    }
+  }
+  return out;
+}
+/** Whether an entry matches the active area filter. */
+function reviewServesArea(entry, area) {
+  if (!area || area === REVIEW_ANY) return true;
+  const mine = typeof entry?.area === "string" ? entry.area.trim() : (typeof entry?.card?.area === "string" ? entry.card.area.trim() : "");
+  return mine ? mine.toLowerCase() === String(area).trim().toLowerCase() : true;
+}
+
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
   if (!goal || goal === REVIEW_ALL_GOALS) return true;
@@ -848,11 +883,21 @@ function reviewByline(review, item) {
 /** What Black 4 found in the work when it was published, for this item: what to look at first, then notes.
  * Null when the server sent no checks (a customer's view, an older server). */
 function reviewChecks(review, item) {
-  const found = review?.checks?.findings;
-  if (!Array.isArray(found)) return null;
+  const checks = review?.checks;
+  if (!checks || typeof checks !== "object") return null;
+  const hasFindings = Array.isArray(checks.findings);
+  const found = hasFindings ? checks.findings : [];
   const here = found.filter((entry) => typeof entry?.message === "string" && entry.message.trim() && (!entry.itemKey || entry.itemKey === item?.key))
     .map((entry) => ({ message: entry.message.trim(), fix: typeof entry.fix === "string" ? entry.fix.trim() : "", warning: entry.severity === "warning" }));
-  return { findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)], warnings: here.filter((entry) => entry.warning).length };
+  const score = typeof checks.score === "number" && Number.isFinite(checks.score) ? checks.score : null;
+  const notes = Array.isArray(checks.notes) ? checks.notes.map((n) => plain(String(n ?? ""), 300)).filter(Boolean) : [];
+  if (!hasFindings && score === null && !notes.length) return null;
+  return {
+    findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)],
+    warnings: typeof checks.warnings === "number" ? checks.warnings : here.filter((entry) => entry.warning).length,
+    ...(score !== null ? { score } : {}),
+    ...(notes.length ? { notes } : {}),
+  };
 }
 
 /** What a redo replaces, in words: Platform Control's `supersedes` on a
@@ -1050,6 +1095,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
+  const voidStates = new Map(); // asset key -> { state, action, message }
   const shelfStates = new Map(); // asset key -> { state, action, message }
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
@@ -1215,8 +1261,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
   /** One way to write each narrowing: nothing chosen is left out. */
-  const scopeOf = ({ businessId, goal, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
-    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const scopeOf = ({ businessId, goal, area, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(area && area !== REVIEW_ANY ? { area } : {}), ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
   const WHOLE = "{}";
   const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
   /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
@@ -1236,7 +1282,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
-        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
+        if ((scope.area ?? null) !== (data.area ?? null) || (scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
@@ -1270,7 +1316,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
     const mintedVoid = meta?.voidToken;
-    if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
+    if (data.decideIn === "card" && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
     if (Array.isArray(meta?.assignableReviewers)) reviewers.set(data.businessId, meta.assignableReviewers.filter((person) => typeof person?.userId === "string" && person.userId));
@@ -1383,6 +1429,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const canSendBack = (review, item) => answerable(review, item) && reviewMaySendBack(item);
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
+  const canVoid = (review) => !!review && review.audience === "staff" && review.decideIn === "card"
+    && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
+  const voidStatus = (review) => (review ? voidStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null);
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
@@ -1405,13 +1454,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
         if (stale()) return null;
         const checkedAt = now();
+        const changedFields = Array.isArray(data?.changedFields) ? data.changedFields.map((f) => plain(String(f ?? ""), 80)).filter(Boolean) : [];
         let next;
         if (data?.canUndo === true) {
-          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), checkedAt };
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), changedFields, checkedAt };
         } else if (data?.code === "undo_disabled") {
-          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), checkedAt };
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), changedFields, checkedAt };
         } else {
-          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", checkedAt };
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", changedFields, checkedAt };
         }
         // Never overwrite an active creation or already-created undo Review with a late check.
         const current = undoStates.get(key);
@@ -1605,6 +1655,55 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of gone) reviews.delete(reviewAssetKey(entry.businessId, entry.assetId)); // read again when it is opened next
     changed();
     return { gone, left };
+  };
+
+  /** Staff only: voids a review as test work (`void_review`) or restores a voided one (`restore_review`) using its single-use voidToken. */
+  const voidReview = async (review, { restore = false, reason = "" } = {}) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (voidStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const action = restore ? "restore" : "void";
+    voidStates.set(key, { state: "saving", action, message: "" });
+    changed();
+    let token = voidTokens.get(key);
+    try {
+      if (!token || token.expiresAt - now() < REVIEW_TOKEN_RENEW_MS) {
+        await open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true });
+        if (stale()) return null;
+        token = voidTokens.get(key);
+      }
+      if (!token) {
+        voidStates.set(key, { state: "failed", action, message: restore ? "Restoring isn't available on this review right now." : "Voiding isn't available on this review right now." });
+        changed();
+        return { ok: false };
+      }
+      voidTokens.delete(key);
+      const trimmed = String(reason ?? "").trim().slice(0, 500);
+      const args = {
+        businessId: review.businessId,
+        assetId: review.assetId,
+        voidToken: token.token,
+        ...(!restore && trimmed ? { reason: trimmed } : {}),
+      };
+      const result = await call(restore ? "restore_review" : "void_review", args, { timeoutMs });
+      if (stale()) return null;
+      const { data } = answer(result);
+      const nextVoided = restore ? null : (data?.review?.voided ?? { by: "Staff", at: new Date(now()).toISOString(), ...(trimmed ? { reason: trimmed } : {}) });
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, voided: nextVoided };
+      voidStates.delete(key);
+      changed();
+      void open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
+      Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+      return { ok: true, voided: nextVoided };
+    } catch (error) {
+      if (stale()) return null;
+      voidStates.set(key, { state: "failed", action, message: plain(error?.message ?? error, 240) || "Couldn't update test status." });
+      changed();
+      return { ok: false, error };
+    }
   };
 
   /** Shelves or unshelves a review through the app-only tool using its
@@ -2024,7 +2123,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, voidStates, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -2032,7 +2131,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
-    canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
+    canShelve, shelfStatus, shelve, canVoid, voidStatus, voidReview, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
     undoStatus, checkUndo, createUndo,
@@ -2045,6 +2144,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       timers.clear();
       tokens.clear();
       voidTokens.clear();
+      voidStates.clear();
       shelfStates.clear();
       assignStates.clear();
       reviewers.clear();

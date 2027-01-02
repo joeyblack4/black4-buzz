@@ -85,10 +85,22 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
     const pick = chosen ?? (typing && name.trim() ? { name } : null);
     const close = () => { setChanging(false); setTarget(""); setName(""); setWhy(""); };
     const send = () => { if (pick && !saving) void carry.hand(review, pick, why).then((ok) => { if (ok) { close(); onHanded?.(); } }); };
+    const handoffs = Array.isArray(data.handoffs) ? data.handoffs : [];
+    const attempts = Array.isArray(data.attempts) ? data.attempts : [];
+    const withdrawals = Array.isArray(data.withdrawals) ? data.withdrawals : [];
+    const historyCount = handoffs.length + attempts.length + withdrawals.length;
+    const scheduleTiming = data.standingJob
+      ? [
+          data.standingJob.lastRunAt ? `Last run ${workAgo(data.standingJob.lastRunAt) || data.standingJob.lastRunAt}` : null,
+          data.standingJob.nextRunAt ? `Next run ${workAgo(data.standingJob.nextRunAt) || data.standingJob.nextRunAt}` : null,
+        ].filter(Boolean).join(" · ")
+      : "";
     return h(ui.Stack, { gap: 3 },
       h(ui.Stack, { gap: 1 },
         h(ui.Actions, null, ui.Strong(data.executor.agent || "The agent that prepared it"), h(ui.SignalPill, { tone: stands.tone }, stands.label)),
-        stands.detail ? ui.Caption(stands.detail) : null),
+        stands.detail ? ui.Caption(stands.detail) : null,
+        scheduleTiming ? ui.Caption(scheduleTiming) : null,
+        data.guidance ? ui.Caption(data.guidance) : null),
       handed && !changing ? h(ui.QuietLine, { glyph: "circleCheck" }, `Handed to ${handed}. It starts the next time it checks Black 4.`) : null,
       data.canClaim && !changing ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => setChanging(true) }, "Hand to another agent")) : null,
       problem ? ui.ErrorLine(problem) : null,
@@ -99,8 +111,31 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
         h(ui.TextField, { label: "Why", optional: true, rows: 2, maxLength: 1000, value: why, disabled: saving, onChange: setWhy }),
         ui.Caption("The approval stays as it is. The agent checks what was already done before it carries on."),
         h(ui.Actions, null,
-          h(ui.Button, { key: "send", variant: "prominent", disabled: !pick, loading: saving, onClick: send }, pick ? `Hand to ${pick.name.trim()}` : "Hand it over"),
-          h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null);
+          h(ui.Button, { key: "send", variant: "brand", disabled: !pick, loading: saving, onClick: send }, pick ? `Hand to ${pick.name.trim()}` : "Hand it over"),
+          h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null,
+      historyCount ? h(ui.Disclosure, {
+        title: "Follow-through history",
+        summary: [
+          handoffs.length ? `${handoffs.length} ${handoffs.length === 1 ? "handoff" : "handoffs"}` : null,
+          attempts.length ? `${attempts.length} ${attempts.length === 1 ? "attempt" : "attempts"}` : null,
+          withdrawals.length ? `${withdrawals.length} ${withdrawals.length === 1 ? "withdrawal" : "withdrawals"}` : null,
+        ].filter(Boolean).join(" · "),
+      }, h(ui.Stack, { gap: 2 },
+        handoffs.length ? h(ui.Group, null, ...handoffs.map((hRow, i) => h(ui.Row, {
+          key: `h-${hRow.revision ?? i}`,
+          title: `Handed to ${hRow.executor}`,
+          description: [hRow.reason, hRow.at ? (workAgo(hRow.at) || hRow.at) : null].filter(Boolean).join(" · "),
+        }))) : null,
+        attempts.length ? h(ui.Group, null, ...attempts.map((aRow, i) => h(ui.Row, {
+          key: `a-${aRow.decision_id ?? i}`,
+          title: `Provider attempt: ${aRow.status}`,
+          description: [aRow.provider_request_id ? `Request ${aRow.provider_request_id}` : null, aRow.completed_at ? (workAgo(aRow.completed_at) || aRow.completed_at) : null].filter(Boolean).join(" · ") || undefined,
+        }))) : null,
+        withdrawals.length ? h(ui.Group, null, ...withdrawals.map((wRow, i) => h(ui.Row, {
+          key: `w-${wRow.item_key ?? i}-${wRow.version ?? i}`,
+          title: `Withdrawn: ${wRow.item_key} (v${wRow.version})`,
+          description: [wRow.reason, wRow.withdrawn_at ? (workAgo(wRow.withdrawn_at) || wRow.withdrawn_at) : null].filter(Boolean).join(" · "),
+        }))) : null)) : null);
   }
 
   /** `stuck`: nobody is doing it, so it opens by itself, or says so on its line where opening would take the work's room (`open` false). */

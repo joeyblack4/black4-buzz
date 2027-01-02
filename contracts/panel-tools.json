@@ -107,7 +107,7 @@
     "get_agent_activity": { "tabs": ["jobs"], "sends": ["businessId", "before"] },
     "open_review": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "itemKey"] },
     "decide_review_item": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "version", "itemKey", "verdict", "decisionToken", "feedback"] },
-    "review_queue": { "tabs": ["reviews"], "sends": ["businessId", "goal", "job", "label", "order", "only", "embed", "kind", "sort"] },
+    "review_queue": { "tabs": ["reviews"], "sends": ["businessId", "goal", "area", "job", "label", "order", "only", "embed", "kind", "sort"] },
     "get_review_file": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "path", "version"] },
     "assign_review": { "tabs": ["reviews"], "sends": ["businessId", "assetId", "assigneeUserId"] },
     "get_review_follow_through": { "tabs": ["reviews"], "sends": ["businessId", "assetId"] },

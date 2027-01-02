@@ -21,7 +21,7 @@ function reviewScreens(React, store, bridge) {
     label: destination.name,
     picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
     pictures: destination.logos?.length > 1 ? destination.logos : undefined,
-    tone: destination.systemObject ? "green" : undefined,
+    tone: destination.systemObject ? "blue" : undefined,
     title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name,
   });
   /** Clear, unmistakable logo tile for rows and collapsed cards when a target tool is known. */
@@ -263,20 +263,40 @@ function reviewScreens(React, store, bridge) {
       h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description }))));
   }
 
-  /** Evidence, provenance and the pinned request: one closed disclosure. */
+  /** Evidence, provenance, pinned request, and secondary review actions: one closed disclosure. */
   function Details({ review, item }) {
+    const [shelveNote, setShelveNote] = React.useState("");
+    const [voidReason, setVoidReason] = React.useState("");
     const card = item.card ?? {};
     const brief = item.brief ?? {};
     const change = item.change && !item.change.erased ? item.change : null;
+    const changeErased = item.change?.erased === true;
     const origin = reviewOrigin(review, item);
+    const { maker } = reviewByline(review, item);
+    const producer = item.producer ?? review.producer ?? null;
+    const producerEffort = typeof producer?.effort === "string" && producer.effort.trim() ? plain(producer.effort, 40) : null;
     const row = (title, text) => (text ? h(Row, { key: title, title, description: text }) : null);
     // The goals it serves: the review's own, else as the queue lists them.
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const assignee = reviewAssigneeOf(review, item);
+    const decision = item.decision ?? null;
+    const affectsLabel = typeof card.affects === "string" && card.affects.trim() ? capital(card.affects.trim().replace(/_/g, " ")) : "";
+    const madeWithText = [madeWith(maker), producerEffort ? `Effort: ${producerEffort}` : null, maker.personVerified ? "Verified person" : null].filter(Boolean).join(" · ");
+    const publishedText = review.publishedAt ? (workAgo(review.publishedAt) || review.publishedAt) : "";
+    const decidedText = decision?.decidedAt ? [decision.reviewer || null, workAgo(decision.decidedAt) || decision.decidedAt].filter(Boolean).join(" · ") : "";
+    const executedText = decision?.completedAt || decision?.executedBy
+      ? [decision.executedBy ? `By ${plain(String(decision.executedBy), 80)}` : null, decision.completedAt ? (workAgo(decision.completedAt) || decision.completedAt) : null].filter(Boolean).join(" · ")
+      : "";
+    const canShelve = Boolean(store.canShelve?.(review)) && !review.shelved;
+    const shelf = store.shelfStatus?.(review) ?? null;
+    const canVoid = Boolean(store.canVoid?.(review));
+    const voidState = store.voidStatus?.(review) ?? null;
     return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
         h(Group, null,
+          row("Affects", affectsLabel),
+          row("Area", typeof card.area === "string" ? card.area : (typeof item.area === "string" ? item.area : "")),
           row("Tradeoff", card.tradeoff),
           // Said above as "Why now" and "If you approve" unless the card has shorter words for them.
           row("Why, in full", card.whyNow ? brief.why : ""),
@@ -287,26 +307,56 @@ function reviewScreens(React, store, bridge) {
           row("Evidence", brief.baselineSource ? `${brief.baselineSource}${brief.baselineObservedAt ? ` · ${brief.baselineObservedAt}` : ""}` : ""),
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
-          row("Made with", madeWith(reviewByline(review, item).maker)),
+          row("Made with", madeWithText),
           row("Asked by", item.requestedBy),
+          row("Published", publishedText),
           row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
+          row("Decided", decidedText),
+          row("Executed", executedText),
           row("Job", origin.jobName || origin.jobId),
           row("Goal", goals.map((goal) => goal.title).join(" · ")),
-          row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}`)),
+          row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}${item.testOnly ? " · Test item" : ""}`)),
         change ? h("div", null, h(SectionTitle, { title: "Pinned request" }),
           h(Stack, { gap: 2 },
-            Caption(`${change.method} ${change.endpoint} · ${change.connector}${change.connection ? ` (${change.connection})` : ""}${change.records != null ? ` · ${change.records} records` : ""}`),
-            Pre(change.lines.map((line) => `${line.label}: ${line.value}`).join("\n") + (change.more ? `\n… ${change.more} more` : "")))) : null,
-        h(Checks, { review, item })));
+            Caption(`${change.method} ${change.endpoint} · ${change.connector}${change.connection ? ` (${change.connection})` : ""}${change.connectionId && change.connectionId !== change.connection ? ` · ${change.connectionId}` : ""}${change.records != null ? ` · ${change.records} records` : ""}`),
+            Pre(change.lines.map((line) => `${line.label}: ${line.value}`).join("\n") + (change.more ? `\n… ${change.more} more` : ""))))
+          : changeErased ? h(ui.Notice, { title: "Pinned request removed" }, Line("The exact provider payload was cleared for retention, while the decision record stays intact.")) : null,
+        h(Checks, { review, item }),
+        canShelve ? h(ui.FormSheet, {
+          title: "Shelve with a note",
+          subtitle: "Sets the whole review aside without a verdict so your team remembers why.",
+          error: shelf?.state === "failed" ? shelf.message : undefined,
+          onSubmit: () => { void store.shelve(review, { unshelve: false, note: shelveNote }); setShelveNote(""); },
+          actions: h(Button, { type: "submit", size: "sm", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "shelve" }, "Shelve with note"),
+        }, h(TextField, { label: "Note", optional: true, rows: 1, maxLength: 300, placeholder: "e.g. Waiting on Q2 budget", value: shelveNote, onChange: setShelveNote })) : null,
+        canVoid ? (review.voided
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: "Test work (staff)", subtitle: "Restoring counts this review as real work again. Work already stopped stays stopped." }),
+              voidState?.state === "failed" ? Line(voidState.message, { danger: true, role: "alert" }) : null,
+              h(Actions, null, h(Button, { size: "sm", variant: "outline", loading: voidState?.state === "saving" && voidState.action === "restore", onClick: () => void store.voidReview(review, { restore: true }) }, "Restore review")))
+          : h(ui.FormSheet, {
+              title: "Void as test work (staff)",
+              subtitle: "Removes this review from the queue and marks its items as test work without recording a verdict.",
+              error: voidState?.state === "failed" ? voidState.message : undefined,
+              onSubmit: () => { void store.voidReview(review, { restore: false, reason: voidReason }); setVoidReason(""); },
+              actions: h(Button, { type: "submit", size: "sm", variant: "destructive", loading: voidState?.state === "saving" && voidState.action === "void" }, "Void as test"),
+            }, h(TextField, { label: "Reason", optional: true, rows: 1, maxLength: 500, placeholder: "e.g. QA test run", value: voidReason, onChange: setVoidReason }))) : null));
   }
 
   /** What Black 4's own checks found in the page. They are for the agent that made it, so they sit in Details. */
   function Checks({ review, item }) {
     const checks = reviewChecks(review, item);
-    if (!checks?.findings.length) return null;
+    if (!checks) return null;
     const once = checks.findings.filter((entry, at) => checks.findings.findIndex((other) => other.message === entry.message) === at);
-    return h("div", null, h(SectionTitle, { title: "Notes for the agent that made it" }),
-      h(Group, null, ...once.map((entry, at) => h(Row, { key: at, title: entry.message, description: entry.fix || undefined }))));
+    const meta = [
+      typeof checks.score === "number" ? `Score ${checks.score}` : null,
+      checks.warnings ? `${checks.warnings} ${checks.warnings === 1 ? "warning" : "warnings"}` : null,
+    ].filter(Boolean).join(" · ");
+    const checkNotes = Array.isArray(checks.notes) ? checks.notes : [];
+    return h("div", null, h(SectionTitle, { title: "Notes for the agent that made it", subtitle: meta || undefined }),
+      h(Stack, { gap: 2 },
+        once.length ? h(Group, null, ...once.map((entry, at) => h(Row, { key: at, title: entry.message, description: entry.fix || undefined }))) : null,
+        checkNotes.length ? h(Group, null, ...checkNotes.map((text, at) => h(Row, { key: `note-${at}`, title: text }))) : null));
   }
 
   // ---- deciding --------------------------------------------------------------------
@@ -404,7 +454,14 @@ function reviewScreens(React, store, bridge) {
       const after = reviewAfterApproval(decision, follow);
       const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
       const undoState = undoAttemptId ? store.undoStatus?.(review.businessId, undoAttemptId) : null;
-      const undoReason = undoState?.state === "unavailable" && undoState.reason ? Caption(undoState.reason) : null;
+      const undoPreviewText = undoState?.state === "ready"
+        ? [undoState.summary || null, undoState.changedFields?.length ? `Restores: ${undoState.changedFields.join(", ")}` : null].filter(Boolean).join(" · ")
+        : "";
+      const undoPreview = undoPreviewText ? Caption(undoPreviewText) : null;
+      const undoReasonText = undoState?.state === "unavailable"
+        ? [undoState.reason || null, undoState.changedFields?.length ? `Changed since: ${undoState.changedFields.join(", ")}` : null].filter(Boolean).join(" · ")
+        : "";
+      const undoReason = undoReasonText ? Caption(undoReasonText) : null;
       const undoError = undoState?.state === "failed" && undoState.message ? Line(undoState.message, { danger: true, role: "alert" }) : null;
       const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
       const startUndo = async () => {
@@ -422,7 +479,7 @@ function reviewScreens(React, store, bridge) {
           ? h(Button, { key: "open-undo", variant: "outline", shape: "capsule", onClick: () => onOpenReview({ businessId: review.businessId, assetId: undoState.assetId, itemKey: undoState.itemKey }) }, "Open undo review")
           : null;
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
-          undoReason, undoError, undoCreatedNote,
+          undoPreview, undoReason, undoError, undoCreatedNote,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
@@ -466,7 +523,7 @@ function reviewScreens(React, store, bridge) {
         shelfLine,
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
-      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
+      h(Button, { key: "approve", variant: "brand", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
       ...sendBack,
       shelfButton);
   }
@@ -505,7 +562,7 @@ function reviewScreens(React, store, bridge) {
     }
     return h(DecisionBar, { status: h(Stack, { gap: 2 }, Caption(report.read ? "Read · A report: nothing to approve" : "A report: nothing to approve"), errLine) },
       !report.read ? h(Button, { key: "read", variant: "outline", shape: "capsule", loading: saving && status.as === "read", onClick: () => void store.markReport(review, "read") }, "Mark read") : null,
-      h(Button, { key: "done", variant: "prominent", shape: "capsule", loading: saving && status.as === "done", onClick: () => void store.markReport(review, "done") }, "Done"));
+      h(Button, { key: "done", variant: "brand", shape: "capsule", loading: saving && status.as === "done", onClick: () => void store.markReport(review, "done") }, "Done"));
   }
 
   /** One review item, work first, with the decision bar. `entry`: a locator
@@ -675,6 +732,13 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         fit ? null : among,
         Question(headline),
+        // Voided as test work by staff: clearly marked above the work.
+        review.voided ? h(ui.Callout, {
+          tone: "attention",
+          eyebrow: ["Voided as test work", review.voided.by ? `by ${plain(review.voided.by, 80)}` : null, review.voided.at ? workAgo(review.voided.at) : null].filter(Boolean).join(" · "),
+          title: plain(review.voided.reason, 280) || "This review is marked as test work.",
+          detail: "Pending items are view-only and decisions count as test items.",
+        }) : null,
         // Someone who was sent an earlier version is told that this is not it, before they decide.
         since ? h(ui.Callout, { tone: "attention", title: `Your link is to version ${entry.version}. This is version ${since}, the newest.` }) : null,
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
@@ -918,16 +982,20 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Search field plus Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+  /** The Search field plus Assignee, Customer, Goal, Area, Job and Label menus over a queue, and the names of what they chose. `goals`, `areas`, `jobs`
    * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, area = REVIEW_ANY, areas = null, onArea = null, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
+    const hasUnassigned = reviewHasUnassigned(store.queue ?? queue) || reviewHasUnassigned(queue);
     const mineCount = hasAssignees && !counting
-      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && reviewServesArea(entry, area) && entry.assignedToMe === true).length
       : 0;
-    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
+    const unassignedCount = hasUnassigned && !counting
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && reviewServesArea(entry, area) && reviewMatchesAssignee(entry, REVIEW_ASSIGNEE_UNASSIGNED)).length
+      : 0;
+    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE || assignee === REVIEW_ASSIGNEE_UNASSIGNED)
       ? h(ui.FilterPills, {
         key: "assignee",
         label: "Assignee",
@@ -935,23 +1003,25 @@ function reviewScreens(React, store, bridge) {
         onChange: onAssignee,
         items: [
           { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+          ...(hasUnassigned || assignee === REVIEW_ASSIGNEE_UNASSIGNED ? [{ value: REVIEW_ASSIGNEE_UNASSIGNED, label: unassignedCount ? `Unassigned · ${unassignedCount}` : "Unassigned" }] : []),
           { value: REVIEW_ASSIGNEE_ALL, label: "All" },
         ],
       })
       : null;
     // Counted as the list is: yours, or everyone's.
     const counted = (name, count) => count ? `${name} · ${count}` : name;
-    // A goal or a job only when the reviews here have one; staff always get their labels.
+    // A goal, area or job only when the reviews here have one; staff always get their labels.
     const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
       options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
     const narrowers = [
       narrow("goal", "Goal", "All goals", goal, goals, onGoal, "Work the decisions behind one goal first"),
+      narrow("area", "Area", "All areas", area, areas, onArea, "Work decisions in one business area"),
       narrow("job", "Job", "All jobs", job, jobs, onJob, "Only what one job made"),
       narrow("label", "Label", "All labels", label, labels, onLabel, "Only what jobs with one label made"),
     ].filter(Boolean);
     const nameOf = (choices, value) => choices?.find((choice) => choice.id === value)?.name;
     // What the menus narrowed to, for an empty list's words.
-    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
+    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(areas, area), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
     // The Customer menu: every business with decisions waiting, as the server
     // counts them (the list itself is capped), and the one chosen even when
     // its last decision has just gone.
@@ -1017,13 +1087,13 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, area = REVIEW_ANY, areas = null, onArea = null, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
     const query = String(search ?? "").trim();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewServesArea(entry, area) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
     const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
-    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, area, areas, onArea, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
     const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
@@ -1043,9 +1113,14 @@ function reviewScreens(React, store, bridge) {
           const version = reviewVersionOf(entry, group.items.filter((other) => other.assetId === entry.assetId));
           // Under "Assigned to me" every row is yours; only a list of everyone's says whose each one is.
           const assigned = assignee === REVIEW_ASSIGNEE_MINE && entry.assignedToMe ? "" : reviewAssigneeLabel(entry);
+          const rowChips = [
+            standing?.(entry) === "blocked" ? { label: "Open problem", glyph: "alert", tone: "amber" } : null,
+            entry.testOnly ? { label: "Test" } : null,
+            version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
+            assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
+          ].filter(Boolean);
           return h(SelectRow, { key: entry.id, title: row.title, subtitle: notes?.get(entry.id) || receiptWords(receipt) || row.line, meta: reviewAgeWords(entry.age),
-            chips: assigned || version || standing?.(entry) === "blocked" ? [standing?.(entry) === "blocked" ? { label: "Open problem", glyph: "alert", tone: "amber" } : null, version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
-              assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null].filter(Boolean) : undefined,
+            chips: rowChips.length ? rowChips : undefined,
             avatar: rowTile(row),
             // The queue's own picture only: one that came with an opened review would push the rows below it down.
             thumbnail: store.queuePicture(entry), thumbnailComing: store.queuePictureComing(entry),
@@ -1063,6 +1138,9 @@ function reviewScreens(React, store, bridge) {
         : h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
             description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
             action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined })) : null,
+      Number.isInteger(queue.waitingOnCustomer) && queue.waitingOnCustomer > 0
+        ? Caption(`${queue.waitingOnCustomer} ${queue.waitingOnCustomer === 1 ? "decision is" : "decisions are"} waiting on the customer's approver.`)
+        : null,
       // Yours come first in what the server lists, so only a list full of yours leaves some of them out.
       queue.truncated && query
         ? Note(`Searching the first ${queue.listed} of ${queue.total} waiting decisions.`)

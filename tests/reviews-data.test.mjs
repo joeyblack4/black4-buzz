@@ -6,7 +6,8 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
-  reviewGoalChoices, reviewGoalNow, reviewMatchesSearch, reviewShown, reviewFollowUps, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy , reviewChecks } = await freshPlugin();
+  reviewGoalChoices, reviewGoalNow, reviewAreaChoices, reviewServesArea, reviewHasUnassigned, reviewMatchesAssignee, REVIEW_ASSIGNEE_UNASSIGNED, reviewPastEntry, REVIEW_SHELVED, reviewCarry, reviewCarryScreens,
+  reviewMatchesSearch, reviewShown, reviewFollowUps, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy, reviewChecks } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
 const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "text", text: JSON.stringify({ data }) }], ...(meta ? { _meta: { "ai.black4/review-card": meta } } : {}) });
@@ -1004,4 +1005,98 @@ test("waiting list search matches title, business, job, destination, assignee, g
   assert.equal(follow.stuck.entries[0].title, "Send spring newsletter");
   const allFollow = reviewFollowUps(queue, { search: "   " });
   assert.deepEqual([allFollow.stuck.total, allFollow.open.total, allFollow.total], [12, 5, 17]);
+});
+
+// ---- 2027 Direction B & 100% Data-Model Exposure user walkthroughs ----
+
+test("Direction B Reviews walkthrough: area & unassigned filters, void/restore staff workflow, shelve note, undo changedFields, shelved metadata, and follow-through history", async () => {
+  // 1. Area choices, unassigned filter, and testOnly flag on queue items.
+  const queue = {
+    kind: "black4_review_queue", total: 2, listed: 2, waitingOnCustomer: 3,
+    areas: [{ area: "Paid Media", decisions: 2 }],
+    reviews: [{
+      businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", title: "Spring menu",
+      items: [
+        { key: "hero", version: 1, title: "Update hero", area: "Paid Media", testOnly: true, assigneeUserId: "u_sam", assigneeName: "Sam Roe", assignedToMe: false, age: "1h" },
+        { key: "price", version: 1, title: "Adjust price", area: "Paid Media", age: "2h" },
+      ],
+    }],
+  };
+  assert.deepEqual(reviewAreaChoices(queue), [{ id: "Paid Media", name: "Paid Media", count: 2 }]);
+  assert.equal(reviewHasUnassigned(queue), true);
+  const listed = reviewOrder(queue);
+  assert.equal(listed.find((e) => e.key === "hero").testOnly, true);
+  assert.equal(reviewServesArea(listed[0], "Paid Media"), true);
+  assert.equal(reviewServesArea(listed[0], "SEO"), false);
+  assert.deepEqual(listed.filter((e) => reviewMatchesAssignee(e, REVIEW_ASSIGNEE_UNASSIGNED)).map((e) => e.key), ["price"]);
+
+  // 2. Checks score & notes preserved when present.
+  assert.deepEqual(reviewChecks({ checks: { findings: [], score: 94, notes: ["Checked mobile layout"] } }, { key: "hero" }), {
+    findings: [], warnings: 0, score: 94, notes: ["Checked mobile layout"],
+  });
+
+  // 3. Shelved reviews expose takeaway, items count, job name, and version.
+  const shelvedRow = reviewPastEntry(REVIEW_SHELVED, "business-crumb", {
+    assetId: "rv_old", title: "Q2 banner", version: 2, takeaway: "Awaits spring photography", items: 3,
+    job: { jobId: "j_1", jobName: "Seasonal refresh" },
+    shelved: { at: "2027-01-01T00:00:00Z", by: "Pat Doe", note: "Hold until April" },
+  });
+  assert.match(shelvedRow.line, /Hold until April/);
+  assert.match(shelvedRow.line, /Awaits spring photography/);
+  assert.deepEqual(shelvedRow.metaChips.map((c) => c.label), ["Seasonal refresh", "3 items", "v2"]);
+
+  // 4. Staff void_review & restore_review keep single-use voidToken across voided state, and checkUndo retains changedFields.
+  let voidedState = null;
+  const { store, calls } = data({
+    open_review: () => tool({ ...bakery(), voided: voidedState, publishedAt: "2027-01-02T01:00:00Z" }, {
+      decisionTokens: { hero: { token: token(1), version: 1, expiresAt: new Date(2_000_000).toISOString() } },
+      voidToken: { token: token(9), expiresAt: new Date(2_000_000).toISOString() },
+    }),
+    void_review: (args) => {
+      voidedState = { by: "Operator", at: "2027-01-02T02:00:00Z", reason: args.reason ?? null };
+      return tool({ review: { businessId: args.businessId, assetId: args.assetId, voided: voidedState }, testItems: 2, stoppedDecisions: 0, next: "" });
+    },
+    restore_review: (args) => {
+      voidedState = null;
+      return tool({ review: { businessId: args.businessId, assetId: args.assetId, voided: null }, restoredItems: 2, next: "" });
+    },
+    check_review_undo: () => tool({ canUndo: true, attemptId: "att_1", decisionId: "dec_1", actionId: "shopify:update", summary: "Reverts hero copy.", changedFields: ["title", "body_html"] }),
+  });
+
+  const opened = await store.open(BAKERY);
+  assert.equal(store.canVoid(opened), true);
+  const voidRes = await store.voidReview(opened, { restore: false, reason: "QA dry run" });
+  assert.equal(voidRes.ok, true);
+  assert.equal(calls.find((c) => c.name === "void_review")?.args?.reason, "QA dry run");
+  await settle();
+  const afterVoid = store.cachedReview("business-crumb", "rv_bakery");
+  assert.equal(afterVoid.voided.reason, "QA dry run");
+  assert.equal(store.canVoid(afterVoid), true, "voidToken stays available for staff Restore on voided reviews");
+
+  const restoreRes = await store.voidReview(afterVoid, { restore: true });
+  assert.equal(restoreRes.ok, true);
+  assert.ok(calls.some((c) => c.name === "restore_review"));
+
+  const undo = await store.checkUndo("business-crumb", "att_1");
+  assert.equal(undo.state, "ready");
+  assert.deepEqual(undo.changedFields, ["title", "body_html"]);
+  assert.equal(undo.summary, "Reverts hero copy.");
+
+  // 5. Follow-through carry store retains handoffs, attempts, withdrawals, standingJob times, and guidance.
+  const carry = reviewCarry(async () => tool({
+    assetId: "rv_bakery", revision: 2, canClaim: true,
+    executor: { agent: "Marcus", state: "checking", lastCheckAt: "2027-01-02T02:00:00Z" },
+    standingJob: { scheduled: true, jobName: "Menu sync", scheduleSummary: "Daily 9am", lastRunAt: "2027-01-02T01:00:00Z", nextRunAt: "2027-01-03T01:00:00Z" },
+    targets: [],
+    handoffs: [{ revision: 1, executor: "Marcus", reason: "Owner switched specialist", at: "2027-01-02T01:30:00Z" }],
+    attempts: [{ decision_id: "dec_1", status: "succeeded", provider_request_id: "req_99", completed_at: "2027-01-02T01:45:00Z" }],
+    withdrawals: [{ version: 1, item_key: "old_hero", reason: "Replaced by v2", withdrawn_at: "2027-01-02T00:30:00Z" }],
+    guidance: "Marcus checks every 5 minutes.",
+  }));
+  await carry.read({ businessId: "business-crumb", assetId: "rv_bakery" });
+  const carryState = carry.state({ businessId: "business-crumb", assetId: "rv_bakery" }).data;
+  assert.equal(carryState.handoffs.length, 1);
+  assert.equal(carryState.attempts.length, 1);
+  assert.equal(carryState.withdrawals.length, 1);
+  assert.equal(carryState.guidance, "Marcus checks every 5 minutes.");
 });

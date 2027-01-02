@@ -210,6 +210,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     unpin: (row) => change(businessId, { action: "unpin", id: row.id }),
     mode: (row, pinnedMode) => change(businessId, { action: "mode", id: row.id, pinnedMode }),
     pinJob: (job, thread, goalPath) => change(businessId, { action: "add", thread, title: String(job.name).slice(0, 300), goalPath, jobId: job.id }),
+    pinThread: (thread, title = null, goalPath = null, jobId = null) => change(businessId, { action: "add", thread, title: title ? String(title).slice(0, 300) : null, goalPath, jobId }),
+    attachThread: (row, thread) => change(businessId, { action: "thread", id: row.id, thread }),
     linkJob: (items, job) => linkJob(businessId, items, job),
     order: (ids) => change(businessId, { action: "order", ids }, { guess: (rows) => rows.map((row) => ids.includes(row.id) ? { ...row, pin: ids.indexOf(row.id) } : row) }),
   });

@@ -2833,6 +2833,14 @@ def doctor():
     lines, the supervisor, free disk and each activated agent. `healthy` is
     false when the install itself is wrong (deploy.sh fails on it); a harness
     that only needs signing in leaves it true."""
+    # Before machine_status(), which creates ROOT/agents itself.
+    # Two roots, and either being wrong makes every answer below about the wrong
+    # place. RUNTIME holds the binaries (BIN); ROOT holds pins.json, agents/ and
+    # accounts/. A runner that has ever run leaves at least one of those, so a
+    # ROOT with none of them was not found rather than found empty -- which is
+    # how `sudo agentctl doctor` reports "pins.json is missing" on a host whose
+    # pins sit safely under the real root.
+    nowhere = not BIN.is_dir() or not (PINS.exists() or (ROOT / "agents").is_dir() or (ROOT / "accounts").is_dir())
     status = machine_status()
     # Where we looked is part of the answer. Every path comes from $HOME unless
     # BLACK4_RUNTIME_ROOT or runner.json names the runtime (set_root), so running
@@ -2840,7 +2848,6 @@ def doctor():
     # holds nothing, and every harness below then reads as "not installed" and
     # the connector as "missing". Say which root was read instead of reporting an
     # empty one as an empty machine.
-    nowhere = not BIN.is_dir()
     problems = [] if read_json(PINS) else ["pins.json is missing; run machine/deploy.sh again."]
     for row in status["harnesses"]:
         if row["id"] in PINNED and not row["installed"]: problems.append(f"{row['label']} is not installed.")
@@ -2870,8 +2877,9 @@ def doctor():
         # answer it gave is about the wrong place: each harness absent, the
         # connector missing, the pins gone. Report where it looked instead,
         # because those are one problem wearing six faces.
-        problems = [f"no runtime at {BIN}: nothing here was examined. Name it with BLACK4_RUNTIME_ROOT, "
-                    "or run as the account that owns it (sudo resets HOME, so the root is looked for under /root)."]
+        problems = [f"no install under root {ROOT} and runtime {RUNTIME}: nothing here was examined. "
+                    "Name them with BLACK4_WORKFORCE_ROOT and BLACK4_RUNTIME_ROOT, or run as the account "
+                    "that owns them (sudo resets HOME, and both roots are looked for under it)."]
     return {**status, "healthy": not problems, "problems": problems, "connector": connector, "cron": cron,
             "persistence": "systemd" if LINUX else "cron",
             "supervisor": bool(supervisor_pid()), "diskFreeGB": round(free, 1), "agents": agents}

@@ -89,6 +89,23 @@ class ALocalFaultDoesNotStandTheLastAnswer(ta.DeviceBase):
 
 
 class DoctorNamesTheRootItRead(ta.Base):
+    def test_a_runtime_that_is_there_but_a_root_that_is_not_is_also_nowhere(self):
+        # The case that fooled me on the real host: BLACK4_RUNTIME_ROOT named, so
+        # the binaries were found, but ROOT still came from $HOME -- so pins.json
+        # was looked for in a root that was never the runner's, and reported
+        # missing while it sat safe under the real one.
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        runtime = self.a.RUNTIME
+        self.a.set_root(Path(elsewhere.name), runtime=str(runtime))
+        self.assertTrue(self.a.BIN.is_dir(), "setup: the runtime must still be found")
+        self.assertFalse(self.a.PINS.exists(), "setup: the root must hold no pins")
+
+        r = self.a.doctor()
+        self.assertEqual(len(r["problems"]), 1, r["problems"])
+        self.assertIn("no install under root", r["problems"][0])
+        self.assertNotIn("pins.json is missing", r["problems"][0])
+
     def test_an_empty_root_is_one_problem_not_six_faces_of_it(self):
         elsewhere = tempfile.TemporaryDirectory()
         self.addCleanup(elsewhere.cleanup)
@@ -100,8 +117,9 @@ class DoctorNamesTheRootItRead(ta.Base):
         self.assertEqual(len(r["problems"]), 1, r["problems"])
         said = r["problems"][0]
         # The one problem that explains the rest, naming where it looked.
-        self.assertIn("no runtime at", said)
+        self.assertIn("no install under root", said)
         self.assertIn("BLACK4_RUNTIME_ROOT", said)
+        self.assertIn("BLACK4_WORKFORCE_ROOT", said)
         # and not the absences it used to report from the wrong place.
         self.assertNotIn("is not installed", said)
         self.assertNotIn("pins.json is missing", said)

@@ -694,6 +694,11 @@ Grok Build for Grok. Install it from its folder:
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fsubscriptions
 ```
 
+For Claude, open **Identity → Model** on the computer running the agent and
+save your default. You can also pick a model for one message when mentioning
+the agent. Buzz gets the choices from your Claude Code sign-in, even before
+you open Settings. To refresh them, use **Settings → Machine → Check**.
+
 Codex: each turn is one `codex exec --json` (resuming the conversation's
 thread), with Buzz's tools as Codex's `buzz` MCP server and Buzz's
 instructions on stdin. **Install** runs OpenAI's standalone installer
@@ -730,7 +735,8 @@ Reset sessions) and **Conversations**. Use **Attention** for local schedules
 and watches. Black 4 hardware agents use **Heartbeat** for standing work.
 
 **Parallel work** defaults to two active conversations per agent in the
-community, including Attention. Buzz queues direct mentions in order.
+community, including Attention. Mentions in different conversations can run
+together. Each conversation handles its own mentions in order.
 **Session per** defaults to Thread. DMs and Solo chats always have one
 session. **Fresh session after** counts completed turns and defaults to
 Never. **Reset sessions** starts fresh on the next turn and keeps the Buzz

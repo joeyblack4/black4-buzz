@@ -31,7 +31,10 @@ register(async(delivery,conversation,runtime,settings)=>{
  try{
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
-  const model=delivery.model||delivery.config?.model||accountModel||choices[0]?.id||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
+  const savedModel=modelOf(delivery.config);
+  const model=delivery.model||savedModel;
+  // A different model may not support the saved model's effort levels.
+  const effort=delivery.effort||(model===savedModel?delivery.config?.effort:undefined);
   const stream = windows && c.system.length > 24000 ? claudePromptStream() : null;
   const promptArgs = stream
    ? ['--input-format','stream-json','--output-format','stream-json','--verbose','--system-prompt-snapshot','off']

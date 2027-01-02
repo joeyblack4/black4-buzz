@@ -9,9 +9,10 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const history = JSON.stringify({ note: 'Context', messages: [1, 2, 3, 4, 5].map(id => ({ id })) });
 
-function fixture() {
+function fixture({ signedIn = true } = {}) {
  let type, dispose;
  const launches = [];
+ const probes = [];
  const scopes = [];
  const cursors = [];
  const context = 'Current request\n<buzz-event>\nExample\n</buzz-event>';
@@ -40,18 +41,20 @@ function fixture() {
    serveMcp: async () => ({ url: 'http://localhost/mcp', headers: [], close: async () => {} }),
    spawn: async (_id, { args, cwd, onStdout }) => {
     if (args[0] === 'auth') {
+     probes.push('auth');
      return {
-      end: async () => onStdout(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })),
+      end: async () => onStdout(JSON.stringify({ loggedIn: signedIn, authMethod: 'claude.ai' })),
       exited: Promise.resolve(0), kill: async () => {},
      };
     }
     if (args.includes('stream-json')) {
+     probes.push('models');
      let finish;
      const exited = new Promise(resolve => { finish = resolve; });
      return {
       write: async line => {
        const req = JSON.parse(line);
-       onStdout(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { models: [{ value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] }] } } }) + '\n');
+       onStdout(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { models: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-5', displayName: 'Sonnet' }, { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] }] } } }) + '\n');
       },
       end: async () => finish(0), kill: async () => finish(0), exited,
      };
@@ -71,8 +74,121 @@ function fixture() {
   agent: { key: 'neon' }, thread, config, current: () => true,
   signal: new AbortController().signal, ...options,
  });
- return { type, start, launches, scopes, cursors, context, dispose };
+ return { type, start, launches, probes, signIn: () => { signedIn = true; }, scopes, cursors, context, dispose };
 }
+
+test('the Claude mention picker works before opening settings and runs the chosen model', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ const config = { model: 'claude-opus-5-5', effort: 'high' };
+ const [first, second] = await Promise.all([h.type.models({config}), h.type.models({config})]);
+ assert.deepEqual(first.models.map(m => m.id), ['claude-sonnet-5', 'claude-opus-5-5']);
+ assert.equal(first.current, config.model);
+ assert.deepEqual(second, first);
+ assert.deepEqual(await h.type.models({config}), first);
+ assert.deepEqual(h.probes, ['auth', 'models']);
+ assert.equal(h.launches.length, 0);
+ const turn = h.start('a', config, { model: first.models[0].id });
+ await flush();
+ const [launch] = h.launches;
+ assert.equal(launch.args[launch.args.indexOf('--model') + 1], 'claude-sonnet-5');
+ assert.ok(!launch.args.includes('--effort'));
+ launch.finish();
+ await turn;
+ const next = h.start('a', config);
+ await flush();
+ const args = h.launches[1].args;
+ assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-5');
+ assert.equal(args[args.indexOf('--effort') + 1], 'high');
+ h.launches[1].finish();
+ await next;
+});
+
+test('a signed-out Claude picker retries after sign-in without launching a turn', async t => {
+ const h = fixture({ signedIn: false });
+ t.after(h.dispose);
+ await assert.rejects(async () => h.type.models({config:{}}), /sign in/i);
+ h.signIn();
+ assert.equal((await h.type.models({config:{}})).models.length, 2);
+ assert.deepEqual(h.probes, ['auth', 'auth', 'models']);
+ assert.equal(h.launches.length, 0);
+});
+
+test('Identity saves the selected Claude model with the other settings intact', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ const saves = [];
+ const agent = { key: 'test', config: { model: 'claude-opus-5-5', effort: 'high', parallelWork: 6 } };
+ let screen;
+ await act(async () => {
+  screen = create(React.createElement(h.type.tabs[0].component, {
+   agent, settingsSection: 'identity', save: async config => saves.push(config),
+  }));
+ });
+ const picker = screen.root.findAllByProps({ label: 'Model' }).find(n => n.props.options);
+ assert.equal(picker.props.value, agent.config.model);
+ await act(async () => picker.props.onChange('claude-sonnet-5'));
+ await act(async () => screen.root.findByType('form').props.onSubmit({ preventDefault() {} }));
+ assert.deepEqual(saves, [{ model: 'claude-sonnet-5', effort: '', parallelWork: 6 }]);
+ await act(async () => screen.unmount());
+});
+
+test('Buzz delivers mentions one at a time while six different threads can work', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ const held = [];
+ const settings = { parallelWork: 6, scope: 'thread' };
+ // Buzz delivers the next mention only when run returns. It separately tracks
+ // the work passed to workingUntil, including work queued for a busy thread.
+ const deliver = async () => {
+  for (const thread of ['a', 'a', 'b', 'c', 'd', 'e', 'f', 'g']) {
+   await h.start(thread, settings, {
+    trigger: { type: 'mention' }, workingUntil: done => held.push(done),
+   });
+  }
+ };
+ const delivered = deliver();
+ await flush();
+ assert.equal(h.launches.length, 6);
+ await delivered;
+ assert.equal(held.length, 8);
+ assert.equal(h.launches.filter(l => l.args.includes('--resume')).length, 0);
+ h.launches[1].finish();
+ await held[2];
+ await flush();
+ assert.equal(h.launches.length, 7);
+ assert.ok(!h.launches[6].args.includes('--resume'));
+ h.launches[0].finish();
+ await held[0];
+ await flush();
+ assert.equal(h.launches.length, 8);
+ assert.ok(h.launches[7].args.includes('session-0'));
+ for (const launch of h.launches.slice(2)) launch.finish();
+ await Promise.all(held);
+});
+
+test('Buzz tracks failure and Stop after the mention has returned', async t => {
+ const h = fixture();
+ t.after(h.dispose);
+ t.mock.timers.enable({ apis: ['setTimeout'] });
+ const held = [];
+ let stop;
+ const mention = { trigger: { type: 'mention' }, workingUntil: done => held.push(done) };
+ await h.start('slow', { maxTurnMinutes: 5 }, mention);
+ await h.start('slow', {}, { ...mention, interruptible: onStop => { stop = onStop; } });
+ await flush();
+ await stop();
+ await held[1];
+ const deadline = new AbortController();
+ await h.start('slow', {}, { ...mention, signal: deadline.signal });
+ const expired = assert.rejects(held[2], /Buzz timed out/);
+ deadline.abort(new DOMException('Deadline', 'TimeoutError'));
+ await expired;
+ const failed = assert.rejects(held[0], /Turn timed out/);
+ t.mock.timers.tick(300_000);
+ await failed;
+ assert.equal(h.launches.length, 1);
+});
 
 test('limits parallel work per agent, skips canceled jobs and admits mentions before queued Attention', async t => {
  const h = fixture();

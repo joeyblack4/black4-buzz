@@ -634,6 +634,7 @@
         "agents.register(0).run(0).ignored",
         "agents.register(0).run(0).acknowledged",
         "agents.register(0).run(0).interruptible",
+        "agents.register(0).run(0).workingUntil",
         "agents.register(0).run(0).model",
         "agents.register(0).run(0).effort",
         "agents.register(0).run(0).config",

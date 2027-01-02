@@ -29440,6 +29440,10 @@ function contextPhotosScreens(React, store) {
     const [query, setQuery] = React.useState("");
     const [submittedQuery, setSubmittedQuery] = React.useState("");
     const [kind, setKind] = React.useState("image");
+    const [statusFilter, setStatusFilter] = React.useState("");
+    const [sourceFilter, setSourceFilter] = React.useState("");
+    const [orientationFilter, setOrientationFilter] = React.useState("");
+    const [sortBy, setSortBy] = React.useState("");
     const [results, setResults] = React.useState(null);
     const [loading, setLoading] = React.useState(true);
     const [loadingMore, setLoadingMore] = React.useState(false);
@@ -29454,7 +29458,7 @@ function contextPhotosScreens(React, store) {
     const detailSeq = React.useRef(0);
     const prevBusinessRef = React.useRef(businessId);
 
-    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false } = {}) => {
+    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false, status = statusFilter, source = sourceFilter, orientation = orientationFilter, sort = sortBy } = {}) => {
       const seq = ++searchSeq.current;
       const effectiveQuery = String(nextQuery ?? "");
       if (append) {
@@ -29469,6 +29473,10 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          ...(status ? { status } : {}),
+          ...(source ? { source } : {}),
+          ...(orientation ? { orientation } : {}),
+          ...(sort ? { sort } : {}),
           thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
@@ -29536,6 +29544,7 @@ function contextPhotosScreens(React, store) {
       const activeQuery = businessChanged ? "" : submittedQuery;
       if (businessChanged && query) setQuery("");
       if (businessChanged && submittedQuery) setSubmittedQuery("");
+      if (businessChanged) { setStatusFilter(""); setSourceFilter(""); setOrientationFilter(""); setSortBy(""); }
       setResults(null);
       setError("");
       setSelectedId(null);
@@ -29543,8 +29552,8 @@ function contextPhotosScreens(React, store) {
       setDetailError("");
       setDetailErrorCode(null);
       setDetailLoading(false);
-      void runSearch(activeQuery, kind);
-    }, [businessId, kind]);
+      void runSearch(activeQuery, kind, businessChanged ? { status: "", source: "", orientation: "", sort: "" } : {});
+    }, [businessId, kind, statusFilter, sourceFilter, orientationFilter, sortBy]);
 
     const selectedSummary = selectedId && Array.isArray(results?.assets)
       ? results.assets.find((item) => item.assetId === selectedId) ?? null
@@ -29585,7 +29594,7 @@ function contextPhotosScreens(React, store) {
         title,
         navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
         actions: openExternal && openUrl
-          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, headerOpenLabel))
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "brand", onClick: () => openExternal(openUrl) }, headerOpenLabel))
           : undefined,
       });
 
@@ -29639,7 +29648,11 @@ function contextPhotosScreens(React, store) {
                 tags.length
                   ? h(ui.Stack, { gap: 2 },
                       h(ui.SectionTitle, { title: "Tags" }),
-                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, { key: `${tag.key}:${tag.value}:${idx}`, label: `${tag.key}: ${tag.value}` }))))
+                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, {
+                        key: `${tag.key}:${tag.value}:${idx}`,
+                        label: `${tag.key}: ${tag.value}`,
+                        title: [tag.source ? `Source: ${tag.source}` : null, typeof tag.confidence === "number" ? `Confidence: ${Math.round(tag.confidence * 100)}%` : null, tag.model ? `Model: ${tag.model}` : null].filter(Boolean).join(" · ") || undefined,
+                      }))))
                   : null,
                 occurrences.length
                   ? h(ui.Stack, { gap: 2 },
@@ -29657,7 +29670,18 @@ function contextPhotosScreens(React, store) {
                             : undefined,
                         });
                       })))
-                  : null);
+                  : null,
+                h(ui.Disclosure, { title: "Asset details", glyph: "settings" },
+                  h(ui.FactList, { items: [
+                    detail.assetId ? { label: "Asset ID", value: detail.assetId } : null,
+                    detail.sha256 ? { label: "SHA-256", value: String(detail.sha256).slice(0, 16) } : null,
+                    detail.createdAt ? { label: "Created", value: contextPhotoDate(detail.createdAt) || detail.createdAt } : null,
+                    detail.firstPublishedAt ? { label: "First published", value: contextPhotoDate(detail.firstPublishedAt) || detail.firstPublishedAt } : null,
+                    detail.contentType ? { label: "Content type", value: detail.contentType } : null,
+                    sizeText ? { label: "File size", value: sizeText } : null,
+                    dims ? { label: "Dimensions", value: dims } : null,
+                    tags.some((t) => t.model || t.confidence != null) ? { label: "Tag provenance", value: [...new Set(tags.map((t) => [t.source, t.model].filter(Boolean).join("/")).filter(Boolean))].join(", ") } : null,
+                  ].filter(Boolean) })));
 
       return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, body));
     }
@@ -29737,7 +29761,7 @@ function contextPhotosScreens(React, store) {
               onChange: setQuery,
             }),
             h(ui.Actions, null,
-              h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
+              h(ui.Button, { type: "submit", size: "sm", variant: "brand", disabled: loading }, "Search"),
               query.trim() || submittedQuery.trim()
                 ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
                 : null,
@@ -29756,6 +29780,56 @@ function contextPhotosScreens(React, store) {
             ],
             onChange: setKind,
           }),
+          h(ui.Actions, null,
+            h(ui.Pill, {
+              label: "Status",
+              value: statusFilter,
+              disabled: loading,
+              onChange: setStatusFilter,
+              options: [
+                { id: "", label: "All statuses" },
+                { id: "keep", label: "Keep" },
+                { id: "candidate", label: "Candidate" },
+                { id: "archive", label: "Archived" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Source",
+              value: sourceFilter,
+              disabled: loading,
+              onChange: setSourceFilter,
+              options: [
+                { id: "", label: "All sources" },
+                { id: "shopify", label: "Shopify" },
+                { id: "instagram", label: "Instagram" },
+                { id: "sharepoint", label: "SharePoint" },
+                { id: "gmail", label: "Email" },
+                { id: "agent", label: "Agent" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Orientation",
+              value: orientationFilter,
+              disabled: loading,
+              onChange: setOrientationFilter,
+              options: [
+                { id: "", label: "Any shape" },
+                { id: "landscape", label: "Landscape" },
+                { id: "portrait", label: "Portrait" },
+                { id: "square", label: "Square" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Sort photos",
+              value: sortBy,
+              disabled: loading,
+              onChange: setSortBy,
+              options: [
+                { id: "", label: "Best match" },
+                { id: "newest", label: "Newest" },
+                { id: "score", label: "Highest score" },
+              ],
+            })),
           listBody));
 
     if (embedded) return h(React.Fragment, null, topBar, content);
@@ -30472,7 +30546,20 @@ function contextScreens(React, store, helpers = {}) {
                 meta: `v${rel.revision}`,
                 onOpen: () => onOpenDoc?.(rel.path),
               })))
-          : null);
+          : null,
+        h(ui.Disclosure, { title: "Document details", glyph: "settings" },
+          h(ui.FactList, { items: [
+            doc.path ? { label: "Path", value: doc.path } : null,
+            doc.maintainedBy ? { label: "Maintained by", value: doc.maintainedBy === "black4" ? "Black 4" : "Your team" } : null,
+            doc.audience ? { label: "Audience", value: doc.audience === "internal" ? "Staff only" : "Business & staff" } : null,
+            Number.isFinite(doc.revision) ? { label: "Revision", value: `v${doc.revision}` } : null,
+            Number.isFinite(doc.bodyBytes) ? { label: "Size", value: contextFormatBytes(doc.bodyBytes) } : null,
+            doc.createdBy || doc.createdAt ? { label: "Created", value: [doc.createdBy, doc.createdAt ? contextFormatAge(doc.createdAt) : null].filter(Boolean).join(" · ") } : null,
+            doc.updatedBy || doc.updatedAt ? { label: "Updated", value: [doc.updatedBy, doc.updatedAt ? contextFormatAge(doc.updatedAt) : null].filter(Boolean).join(" · ") } : null,
+            doc.file?.name ? { label: "Original file", value: [doc.file.name, doc.file.contentType, doc.file.sizeBytes ? contextFormatBytes(doc.file.sizeBytes) : null].filter(Boolean).join(" · ") } : null,
+            doc.file?.sha256 ? { label: "File SHA-256", value: String(doc.file.sha256).slice(0, 16) } : null,
+            doc.id ? { label: "Document ID", value: doc.id } : null,
+          ].filter(Boolean) })));
     } else if (tab === "history" && version) {
       const opened = store.versionState(businessId, doc.path, version), then = opened?.data, text = contextStripLeadingTitle(then?.body, then?.title);
       tabBody = opened?.error ? h(ui.Failure, { message: opened.error, retry: () => void store.loadVersion(businessId, doc.path, version).catch(() => {}) })
@@ -30501,7 +30588,7 @@ function contextScreens(React, store, helpers = {}) {
                     subtitle: [by.detail, Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null, rev.origin?.provider ? `Synced (${rev.origin.provider})` : null, rev.changeNote].filter(Boolean).join(" · ") || undefined,
                     meta: now ? "Now" : contextFormatAge(rev.changedAt),
                     chips: [
-                      { label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" },
+                      { label: by.badge, tone: by.badge === "Agent" ? "blue" : "neutral" },
                       ...(rev.audience === "internal" ? [{ label: "Staff only" }] : []),
                     ],
                     onOpen: () => (now ? setTab("document") : setVersion(rev.revision)),
@@ -30563,11 +30650,30 @@ function contextScreens(React, store, helpers = {}) {
           : null);
     } else {
       const loadingMeta = bizState?.referencesLoading || bizState?.deliveriesLoading;
+      const unresolvedRefs = (Array.isArray(refData?.unresolved) ? refData.unresolved : []).filter((r) => !r.sourceDocumentId || r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+      const ambiguousRefs = (Array.isArray(refData?.ambiguous) ? refData.ambiguous : []).filter((r) => !r.sourceDocumentId || r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+      const coverage = refData?.coverage ?? null;
       tabBody = h(ui.Stack, { gap: 4 },
         h(ui.Actions, null,
           h(ui.Button, { size: "sm", variant: "outline", onClick: () => setTab("preview") }, "Preview what agents receive")),
         metaError ? h(ui.Failure, { message: metaError }) : null,
         loadingMeta && !refData && !bizState?.deliveries ? ui.Status("Loading references and delivery receipts") : null,
+        unresolvedRefs.length || ambiguousRefs.length
+          ? h(ui.Callout, {
+              tone: "attention",
+              title: "Reference warnings",
+              detail: [
+                unresolvedRefs.length ? `${unresolvedRefs.length} unresolved (${unresolvedRefs.slice(0, 3).map((r) => r.raw || r.targetPath || r.label || "link").join(", ")})` : null,
+                ambiguousRefs.length ? `${ambiguousRefs.length} ambiguous (${ambiguousRefs.slice(0, 3).map((r) => r.raw || r.label || "link").join(", ")})` : null,
+              ].filter(Boolean).join(" · "),
+            })
+          : null,
+        coverage
+          ? ui.Caption([
+              Number.isFinite(coverage.linkedDocuments) && Number.isFinite(coverage.totalDocuments) ? `${coverage.linkedDocuments} of ${coverage.totalDocuments} docs linked` : null,
+              Number.isFinite(coverage.resolvedReferences) ? `${coverage.resolvedReferences} resolved references` : null,
+            ].filter(Boolean).join(" · "))
+          : null,
         deliveries.latest ? h(ui.Disclosure, { title: "Delivery history", defaultOpen: false },
           h(ui.Stack, { gap: 2 },
             deliveries.latest.status !== "unchanged" ? ui.Note("This document changed after the last delivery.") : null,
@@ -42024,6 +42130,16 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         ui.Line("Agents use these as reference. What's above comes first."),
         parts.seenFonts.length ? h(ui.ListGroup, { label: "Fonts" }, ...parts.seenFonts.map(fontRow)) : null,
         parts.seenRules.length ? h(ui.ListGroup, { label: "Words, layout and motion" }, ...parts.seenRules.map(ruleRow)) : null)) : null,
+      h(ui.Disclosure, { title: "Brand Kit details", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            kit.kitRevision != null ? { label: "Kit revision", value: `v${kit.kitRevision}` } : null,
+            kit.updatedAt ? { label: "Updated", value: [reviewsTabFormatAge(kit.updatedAt), kit.updatedBy].filter(Boolean).join(" · ") } : null,
+            Array.isArray(kit.sources) && kit.sources.length ? { label: "Sources", value: kit.sources.map((s) => brandHost(s.url) || s.title || s.id).filter(Boolean).slice(0, 6).join(", ") } : null,
+            kit.extraction?.status || kit.extraction?.finishedAt ? { label: "Extraction", value: [kit.extraction.status, kit.extraction.finishedAt ? reviewsTabFormatAge(kit.extraction.finishedAt) : null].filter(Boolean).join(" · ") } : null,
+            Array.isArray(kit.gaps) && kit.gaps.length ? { label: "Gaps", value: kit.gaps.join(", ") } : null,
+            kit.omitted ? { label: "Omitted entries", value: typeof kit.omitted === "number" ? String(kit.omitted) : JSON.stringify(kit.omitted) } : null,
+          ].filter(Boolean) }))),
       partial ? ui.Line("This kit is too long to show all of it here. Agents still get the rest.", { role: "status" }) : null);
   }
 
@@ -42129,9 +42245,25 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const logo = asset?.kind === "logo", cancel = () => { store.dismiss(businessId); setStep(null); };
     const approve = async () => { if ((await store.approve(businessId, brand, [found])).ok) back(); };
     const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
-    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
-      ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
-      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
+    const dims = (entry.original?.width && entry.original?.height) ? `${entry.original.width} × ${entry.original.height}` : (entry.width && entry.height) ? `${entry.width} × ${entry.height}` : null;
+    const facts = [
+      [kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role],
+      ["Value", kind === "color" ? entry.value : null],
+      ["Size", entry.size],
+      ["Weight", entry.weight],
+      ["Line height", entry.lineHeight],
+      ["Letter spacing", entry.letterSpacing],
+      ["Font asset", entry.fontAssetId],
+      ["Alt text", asset ? entry.alt : null],
+      ["Dimensions", asset ? dims : null],
+      ["Rights note", asset ? entry.rightsNote : null],
+      ["Model use", asset ? entry.modelUse : null],
+      ["Attribution", asset ? entry.attribution : null],
+      ["Expires on", asset ? entry.expiresOn : null],
+      ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null],
+      ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
+      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null],
+    ].filter(([, value]) => value);
     return h(ui.Stack, { gap: 4 },
       asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
       h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
@@ -42208,7 +42340,13 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       h(ui.TextField, { label: "Name", rows: 1, maxLength: 120, value: draft.name, placeholder: "Wren Goods", disabled: busy || archived, autoFocus: !opened, onChange: set("name"), error: taken }),
       h(ui.TextField, { label: "Website", optional: true, rows: 1, maxLength: 2048, value: draft.website, placeholder: "wren.example", disabled: busy || archived, onChange: set("website"), error: badSite, description: "Black 4 uses it to find which of your accounts belong to this brand." }),
       h(ui.TextField, { label: "What it sells", optional: true, rows: 2, maxLength: 1000, value: draft.description, disabled: busy || archived, onChange: set("description") }),
-      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id })))) : null,
+      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id, description: [r.kind, r.connectionId ? `Connection ${r.connectionId}` : null].filter(Boolean).join(" · ") || undefined })))) : null,
+      opened ? h(ui.Disclosure, { title: "Brand record", glyph: "settings" },
+        h(ui.FactList, { items: [
+          opened.brandId ? { label: "Brand ID", value: opened.brandId } : null,
+          opened.revision != null ? { label: "Revision", value: `v${opened.revision}` } : null,
+          opened.updatedAt ? { label: "Updated", value: [reviewsTabFormatAge(opened.updatedAt), opened.updatedBy].filter(Boolean).join(" · ") } : null,
+        ].filter(Boolean) })) : null,
       asking === "save" && name && !taken && !badSite ? h(Confirm, { title: opened ? `Save ${name}?` : `Add ${name} as a brand?`, lines: [website ? `Website: ${brandHost(website)}.` : "No website yet.", opened ? null : "It starts with an empty Brand Kit of its own."], yes: opened ? "Save" : "Add brand", no: "Go back", state, loading: state.busy === "brand", onYes: () => save(), onNo: () => ask(null) })
         : asking === "archive" ? h(Confirm, { title: `Archive ${opened.name}?`, lines: ["Agents stop working under this brand. Its Brand Kit is kept, and you can bring it back."], yes: "Archive", no: "Keep it", danger: true, state, loading: state.busy === "brand", onYes: () => save("archived"), onNo: () => ask(null) })
         : asking === "restore" ? h(Confirm, { title: `Bring ${opened.name} back?`, lines: ["Agents can work under this brand again."], yes: "Bring it back", no: "Cancel", state, loading: state.busy === "brand", onYes: () => save("active"), onNo: () => ask(null) })

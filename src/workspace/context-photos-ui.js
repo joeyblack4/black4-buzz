@@ -121,6 +121,10 @@ function contextPhotosScreens(React, store) {
     const [query, setQuery] = React.useState("");
     const [submittedQuery, setSubmittedQuery] = React.useState("");
     const [kind, setKind] = React.useState("image");
+    const [statusFilter, setStatusFilter] = React.useState("");
+    const [sourceFilter, setSourceFilter] = React.useState("");
+    const [orientationFilter, setOrientationFilter] = React.useState("");
+    const [sortBy, setSortBy] = React.useState("");
     const [results, setResults] = React.useState(null);
     const [loading, setLoading] = React.useState(true);
     const [loadingMore, setLoadingMore] = React.useState(false);
@@ -135,7 +139,7 @@ function contextPhotosScreens(React, store) {
     const detailSeq = React.useRef(0);
     const prevBusinessRef = React.useRef(businessId);
 
-    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false } = {}) => {
+    const runSearch = async (nextQuery = submittedQuery, nextKind = kind, { offset = 0, append = false, status = statusFilter, source = sourceFilter, orientation = orientationFilter, sort = sortBy } = {}) => {
       const seq = ++searchSeq.current;
       const effectiveQuery = String(nextQuery ?? "");
       if (append) {
@@ -150,6 +154,10 @@ function contextPhotosScreens(React, store) {
         const res = await store.searchAssets(businessId, {
           ...(effectiveQuery.trim() ? { query: effectiveQuery.trim() } : {}),
           ...(nextKind && nextKind !== "all" ? { kind: nextKind } : {}),
+          ...(status ? { status } : {}),
+          ...(source ? { source } : {}),
+          ...(orientation ? { orientation } : {}),
+          ...(sort ? { sort } : {}),
           thumbnails: true,
           limit: 40,
           ...(offset > 0 ? { offset } : {}),
@@ -217,6 +225,7 @@ function contextPhotosScreens(React, store) {
       const activeQuery = businessChanged ? "" : submittedQuery;
       if (businessChanged && query) setQuery("");
       if (businessChanged && submittedQuery) setSubmittedQuery("");
+      if (businessChanged) { setStatusFilter(""); setSourceFilter(""); setOrientationFilter(""); setSortBy(""); }
       setResults(null);
       setError("");
       setSelectedId(null);
@@ -224,8 +233,8 @@ function contextPhotosScreens(React, store) {
       setDetailError("");
       setDetailErrorCode(null);
       setDetailLoading(false);
-      void runSearch(activeQuery, kind);
-    }, [businessId, kind]);
+      void runSearch(activeQuery, kind, businessChanged ? { status: "", source: "", orientation: "", sort: "" } : {});
+    }, [businessId, kind, statusFilter, sourceFilter, orientationFilter, sortBy]);
 
     const selectedSummary = selectedId && Array.isArray(results?.assets)
       ? results.assets.find((item) => item.assetId === selectedId) ?? null
@@ -266,7 +275,7 @@ function contextPhotosScreens(React, store) {
         title,
         navigation: h(ui.BackButton, { label: "Photos", onClick: closeDetail }),
         actions: openExternal && openUrl
-          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(openUrl) }, headerOpenLabel))
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "brand", onClick: () => openExternal(openUrl) }, headerOpenLabel))
           : undefined,
       });
 
@@ -320,7 +329,11 @@ function contextPhotosScreens(React, store) {
                 tags.length
                   ? h(ui.Stack, { gap: 2 },
                       h(ui.SectionTitle, { title: "Tags" }),
-                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, { key: `${tag.key}:${tag.value}:${idx}`, label: `${tag.key}: ${tag.value}` }))))
+                      h(ui.ChipRow, null, ...tags.slice(0, 20).map((tag, idx) => h(ui.Chip, {
+                        key: `${tag.key}:${tag.value}:${idx}`,
+                        label: `${tag.key}: ${tag.value}`,
+                        title: [tag.source ? `Source: ${tag.source}` : null, typeof tag.confidence === "number" ? `Confidence: ${Math.round(tag.confidence * 100)}%` : null, tag.model ? `Model: ${tag.model}` : null].filter(Boolean).join(" · ") || undefined,
+                      }))))
                   : null,
                 occurrences.length
                   ? h(ui.Stack, { gap: 2 },
@@ -338,7 +351,18 @@ function contextPhotosScreens(React, store) {
                             : undefined,
                         });
                       })))
-                  : null);
+                  : null,
+                h(ui.Disclosure, { title: "Asset details", glyph: "settings" },
+                  h(ui.FactList, { items: [
+                    detail.assetId ? { label: "Asset ID", value: detail.assetId } : null,
+                    detail.sha256 ? { label: "SHA-256", value: String(detail.sha256).slice(0, 16) } : null,
+                    detail.createdAt ? { label: "Created", value: contextPhotoDate(detail.createdAt) || detail.createdAt } : null,
+                    detail.firstPublishedAt ? { label: "First published", value: contextPhotoDate(detail.firstPublishedAt) || detail.firstPublishedAt } : null,
+                    detail.contentType ? { label: "Content type", value: detail.contentType } : null,
+                    sizeText ? { label: "File size", value: sizeText } : null,
+                    dims ? { label: "Dimensions", value: dims } : null,
+                    tags.some((t) => t.model || t.confidence != null) ? { label: "Tag provenance", value: [...new Set(tags.map((t) => [t.source, t.model].filter(Boolean).join("/")).filter(Boolean))].join(", ") } : null,
+                  ].filter(Boolean) })));
 
       return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, body));
     }
@@ -418,7 +442,7 @@ function contextPhotosScreens(React, store) {
               onChange: setQuery,
             }),
             h(ui.Actions, null,
-              h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
+              h(ui.Button, { type: "submit", size: "sm", variant: "brand", disabled: loading }, "Search"),
               query.trim() || submittedQuery.trim()
                 ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
                 : null,
@@ -437,6 +461,56 @@ function contextPhotosScreens(React, store) {
             ],
             onChange: setKind,
           }),
+          h(ui.Actions, null,
+            h(ui.Pill, {
+              label: "Status",
+              value: statusFilter,
+              disabled: loading,
+              onChange: setStatusFilter,
+              options: [
+                { id: "", label: "All statuses" },
+                { id: "keep", label: "Keep" },
+                { id: "candidate", label: "Candidate" },
+                { id: "archive", label: "Archived" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Source",
+              value: sourceFilter,
+              disabled: loading,
+              onChange: setSourceFilter,
+              options: [
+                { id: "", label: "All sources" },
+                { id: "shopify", label: "Shopify" },
+                { id: "instagram", label: "Instagram" },
+                { id: "sharepoint", label: "SharePoint" },
+                { id: "gmail", label: "Email" },
+                { id: "agent", label: "Agent" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Orientation",
+              value: orientationFilter,
+              disabled: loading,
+              onChange: setOrientationFilter,
+              options: [
+                { id: "", label: "Any shape" },
+                { id: "landscape", label: "Landscape" },
+                { id: "portrait", label: "Portrait" },
+                { id: "square", label: "Square" },
+              ],
+            }),
+            h(ui.Pill, {
+              label: "Sort photos",
+              value: sortBy,
+              disabled: loading,
+              onChange: setSortBy,
+              options: [
+                { id: "", label: "Best match" },
+                { id: "newest", label: "Newest" },
+                { id: "score", label: "Highest score" },
+              ],
+            })),
           listBody));
 
     if (embedded) return h(React.Fragment, null, topBar, content);

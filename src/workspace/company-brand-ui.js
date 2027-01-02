@@ -86,6 +86,16 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
         ui.Line("Agents use these as reference. What's above comes first."),
         parts.seenFonts.length ? h(ui.ListGroup, { label: "Fonts" }, ...parts.seenFonts.map(fontRow)) : null,
         parts.seenRules.length ? h(ui.ListGroup, { label: "Words, layout and motion" }, ...parts.seenRules.map(ruleRow)) : null)) : null,
+      h(ui.Disclosure, { title: "Brand Kit details", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            kit.kitRevision != null ? { label: "Kit revision", value: `v${kit.kitRevision}` } : null,
+            kit.updatedAt ? { label: "Updated", value: [reviewsTabFormatAge(kit.updatedAt), kit.updatedBy].filter(Boolean).join(" · ") } : null,
+            Array.isArray(kit.sources) && kit.sources.length ? { label: "Sources", value: kit.sources.map((s) => brandHost(s.url) || s.title || s.id).filter(Boolean).slice(0, 6).join(", ") } : null,
+            kit.extraction?.status || kit.extraction?.finishedAt ? { label: "Extraction", value: [kit.extraction.status, kit.extraction.finishedAt ? reviewsTabFormatAge(kit.extraction.finishedAt) : null].filter(Boolean).join(" · ") } : null,
+            Array.isArray(kit.gaps) && kit.gaps.length ? { label: "Gaps", value: kit.gaps.join(", ") } : null,
+            kit.omitted ? { label: "Omitted entries", value: typeof kit.omitted === "number" ? String(kit.omitted) : JSON.stringify(kit.omitted) } : null,
+          ].filter(Boolean) }))),
       partial ? ui.Line("This kit is too long to show all of it here. Agents still get the rest.", { role: "status" }) : null);
   }
 
@@ -191,9 +201,25 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const logo = asset?.kind === "logo", cancel = () => { store.dismiss(businessId); setStep(null); };
     const approve = async () => { if ((await store.approve(businessId, brand, [found])).ok) back(); };
     const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
-    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
-      ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
-      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
+    const dims = (entry.original?.width && entry.original?.height) ? `${entry.original.width} × ${entry.original.height}` : (entry.width && entry.height) ? `${entry.width} × ${entry.height}` : null;
+    const facts = [
+      [kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && (entry.role === name || !brandAssetSays(entry)) ? null : entry.role],
+      ["Value", kind === "color" ? entry.value : null],
+      ["Size", entry.size],
+      ["Weight", entry.weight],
+      ["Line height", entry.lineHeight],
+      ["Letter spacing", entry.letterSpacing],
+      ["Font asset", entry.fontAssetId],
+      ["Alt text", asset ? entry.alt : null],
+      ["Dimensions", asset ? dims : null],
+      ["Rights note", asset ? entry.rightsNote : null],
+      ["Model use", asset ? entry.modelUse : null],
+      ["Attribution", asset ? entry.attribution : null],
+      ["Expires on", asset ? entry.expiresOn : null],
+      ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null],
+      ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
+      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null],
+    ].filter(([, value]) => value);
     return h(ui.Stack, { gap: 4 },
       asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
       h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
@@ -270,7 +296,13 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
       h(ui.TextField, { label: "Name", rows: 1, maxLength: 120, value: draft.name, placeholder: "Wren Goods", disabled: busy || archived, autoFocus: !opened, onChange: set("name"), error: taken }),
       h(ui.TextField, { label: "Website", optional: true, rows: 1, maxLength: 2048, value: draft.website, placeholder: "wren.example", disabled: busy || archived, onChange: set("website"), error: badSite, description: "Black 4 uses it to find which of your accounts belong to this brand." }),
       h(ui.TextField, { label: "What it sells", optional: true, rows: 2, maxLength: 1000, value: draft.description, disabled: busy || archived, onChange: set("description") }),
-      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id })))) : null,
+      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id, description: [r.kind, r.connectionId ? `Connection ${r.connectionId}` : null].filter(Boolean).join(" · ") || undefined })))) : null,
+      opened ? h(ui.Disclosure, { title: "Brand record", glyph: "settings" },
+        h(ui.FactList, { items: [
+          opened.brandId ? { label: "Brand ID", value: opened.brandId } : null,
+          opened.revision != null ? { label: "Revision", value: `v${opened.revision}` } : null,
+          opened.updatedAt ? { label: "Updated", value: [reviewsTabFormatAge(opened.updatedAt), opened.updatedBy].filter(Boolean).join(" · ") } : null,
+        ].filter(Boolean) })) : null,
       asking === "save" && name && !taken && !badSite ? h(Confirm, { title: opened ? `Save ${name}?` : `Add ${name} as a brand?`, lines: [website ? `Website: ${brandHost(website)}.` : "No website yet.", opened ? null : "It starts with an empty Brand Kit of its own."], yes: opened ? "Save" : "Add brand", no: "Go back", state, loading: state.busy === "brand", onYes: () => save(), onNo: () => ask(null) })
         : asking === "archive" ? h(Confirm, { title: `Archive ${opened.name}?`, lines: ["Agents stop working under this brand. Its Brand Kit is kept, and you can bring it back."], yes: "Archive", no: "Keep it", danger: true, state, loading: state.busy === "brand", onYes: () => save("archived"), onNo: () => ask(null) })
         : asking === "restore" ? h(Confirm, { title: `Bring ${opened.name} back?`, lines: ["Agents can work under this brand again."], yes: "Bring it back", no: "Cancel", state, loading: state.busy === "brand", onYes: () => save("active"), onNo: () => ask(null) })

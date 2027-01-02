@@ -47,7 +47,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   };
 
   function List({ businessId, state, open, openTab }) {
-    const [query, setQuery] = React.useState(""), [askingAll, setAskingAll] = React.useState(false);
+    const [query, setQuery] = React.useState(""), [askingAll, setAskingAll] = React.useState(null);
     const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
     const unconfirmed = permissions.dispute ? numbersUnconfirmed(state.model) : { things: [], numbers: [] };
     const confirmLabel = numbersUnconfirmedLabel(unconfirmed), confirmingAll = state.busy === "confirm-all";
@@ -67,13 +67,13 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       found.length ? h(ui.CardGrid, { label: "Your numbers" }, ...found.map((metric) => tile(state, metric, open))) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
         : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
-      !query && confirmLabel ? (askingAll
+      !query && confirmLabel ? (askingAll === state.model
         ? h(ui.Notice, { title: `Confirm ${confirmLabel} as right for this business?` },
-            ui.Line("Each is confirmed as it reads now; a later change to its definition asks again. Disputed definitions stay as they are."),
+            ui.Line("If a definition changes later, you’ll be asked to confirm it again. Disputed definitions stay as they are."),
             h(ui.Actions, null,
-              small(`Confirm ${confirmLabel}`, async () => { if ((await store.confirmAll(businessId)).ok) setAskingAll(false); }, { variant: "prominent", disabled: !!state.busy, loading: confirmingAll }),
-              small("Cancel", () => setAskingAll(false), { variant: "ghost", disabled: confirmingAll })))
-        : h(ui.Actions, null, small(`Confirm all ${confirmLabel} still unconfirmed`, () => setAskingAll(true), { disabled: !!state.busy }))) : null,
+              small(`Confirm ${confirmLabel}`, () => { setAskingAll(null); return store.confirmAll(businessId, askingAll); }, { variant: "prominent", disabled: !!state.busy, loading: confirmingAll }),
+              small("Cancel", () => setAskingAll(null), { variant: "ghost", disabled: confirmingAll })))
+        : h(ui.Actions, null, small(`Confirm all ${confirmLabel} still unconfirmed`, () => setAskingAll(state.model), { disabled: !!state.busy, loading: confirmingAll }))) : null,
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,

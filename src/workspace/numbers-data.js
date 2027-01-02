@@ -234,8 +234,14 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     }),
     /** Confirms every bound object and answerable number still at Black 4's standard.
      * Disputed definitions and numbers waiting for data stay untouched. */
-    confirmAll: (businessId) => change(businessId, "confirm-all", async (s) => {
-      const pending = numbersUnconfirmed(s.model);
+    confirmAll: (businessId, displayed) => change(businessId, "confirm-all", async (s) => {
+      // A refresh must never add definitions to the batch someone just approved.
+      const pending = numbersUnconfirmed(displayed);
+      const changed = () => new Error("The definitions changed. Review them before confirming again.");
+      if (!displayed || displayed !== s.model) throw changed();
+      await load(businessId, { force: true });
+      if (s.error || s.empty || s.loading) throw new Error("Couldn't check the latest definitions. Try again.");
+      if (JSON.stringify(numbersUnconfirmed(s.model)) !== JSON.stringify(pending)) throw changed();
       const items = [
         ...pending.things.map((object) => ({ kind: "binding", key: object.key })),
         ...pending.numbers.map((metric) => ({ kind: "metric", key: metric.key })),

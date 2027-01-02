@@ -857,7 +857,8 @@ function jobsScreens(React, store, helpers = {}) {
       setBusy(true);
       setError("");
       try {
-        await store.restoreIdea(businessId, jobId);
+        const version = typeof full?.version === "number" ? full.version : (typeof job?.version === "number" ? job.version : null);
+        await store.restoreIdea(businessId, jobId, version);
         onRestoredIdea?.(jobId);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't return this to Ideas."));

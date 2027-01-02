@@ -635,6 +635,7 @@ test("confirm all only covers unconfirmed bound things and ready numbers, and co
   assert.match(await admin.text(), /Confirm 1 thing and 1 number as right for this business\?/);
   assert.equal(named("confirm_warehouse_definition").length, 0, "nothing is confirmed until the person confirms");
   await admin.click("Confirm 1 thing and 1 number");
+  await settle();
   assert.deepEqual(named("confirm_warehouse_definition"), [
     { businessId: "larkfield", kind: "binding", key: "order" },
     { businessId: "larkfield", kind: "metric", key: "leads" },
@@ -661,9 +662,30 @@ test("confirm all stops on an error, reloads what was confirmed, and reports how
     },
   });
   await store.load("larkfield");
-  const res = await store.confirmAll("larkfield");
+  const res = await store.confirmAll("larkfield", store.stateOf("larkfield").model);
   assert.equal(res.ok, false);
   assert.match(store.stateOf("larkfield").notice.text, /Confirmed 1 of 2 before an error: Black 4 is busy right now\./);
   assert.equal(store.stateOf("larkfield").model.objects[0].binding.verified_status, "business_confirmed", "reloaded so the confirmed binding reflects server state");
-  assert.equal(named("inspect_warehouse").length, 2);
+  assert.equal(named("inspect_warehouse").length, 3);
+});
+
+test("Confirm all refuses a changed batch or an unavailable refresh before writing", async () => {
+  for (const current of [
+    semantics(metric("orders"), metric("extra")),
+    semantics(metric("replacement")),
+    semantics(metric("orders", "order", { description: "Changed definition" })),
+    semantics(metric("orders", "order", { verified_status: "disputed" })),
+    null,
+  ]) {
+    let response = semantics(metric("orders"));
+    const { store, named } = rig({
+      inspect_warehouse: () => response,
+      get_glossary_questions: { questions: [] },
+    });
+    await store.load("larkfield");
+    const displayed = store.stateOf("larkfield").model;
+    response = current;
+    assert.equal((await store.confirmAll("larkfield", displayed)).ok, false);
+    assert.equal(named("confirm_warehouse_definition").length, 0);
+  }
 });

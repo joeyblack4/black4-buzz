@@ -211,7 +211,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
   async function createJob(businessId, { kind = "recurring", name, summary = null, why = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
-    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
+    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null, dueAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
@@ -228,6 +228,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       approval: "review",
       ...(!isProject && schedule ? { schedule } : {}),
       ...(endsAt ? { endsAt } : {}),
+      ...(dueAt ? { dueAt } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
     let job = answer?.job ?? null;

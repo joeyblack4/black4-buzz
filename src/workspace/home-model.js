@@ -28,7 +28,7 @@ const WORK_UPDATE_LABELS = Object.freeze({
 
 const WORK_UPDATE_TONES = Object.freeze({
   moving: "blue",
-  decision: "green",
+  decision: "blue",
   shipped: "good",
   question: "amber",
   blocker: "amber",

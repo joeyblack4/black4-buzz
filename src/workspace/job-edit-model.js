@@ -230,6 +230,7 @@ export function jobDraft(job, businessId) {
   return {
     name: job.name ?? "", summary: job.summary ?? "", why: job.why ?? "", instructions: job.instructions ?? "",
     schedule: jobScheduleDraft(job.schedule ?? null, job.endsAt),
+    due: jobEndsDay(job.dueAt),
     asks: job.approval !== "auto",
     reviewer: job.businessAssignees?.[businessId]?.userId || job.assigneeUserId || "",
     goals: [...(job.goalPaths ?? [])], skills: (job.skills ?? []).map((skill) => skill?.name ?? skill),
@@ -266,6 +267,9 @@ export function jobChanges(job, draft, businessId) {
     if (own || several) changes.businessAssignees = { [businessId]: draft.reviewer };
     if (!several && (!own || !draft.reviewer)) changes.assigneeUserId = draft.reviewer || null;
   }
+  if (job.kind === "project" && (draft.due ?? "") !== (from.due ?? "")) {
+    changes.dueAt = jobEndsAt(draft.due);
+  }
   if (job.kind !== "project" && !jobSame(draft.schedule, from.schedule)) {
     const { schedule } = jobScheduleFrom(draft.schedule);
     const { ends, ...shape } = draft.schedule, { ends: hadEnds, ...hadShape } = from.schedule;
@@ -275,7 +279,7 @@ export function jobChanges(job, draft, businessId) {
   return changes;
 }
 
-const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
+const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", dueAt: "the due date", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
   contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
 
 const jobFieldList = (fields) => jobList([...new Set(fields.map((field) => JOB_FIELD_WORDS[field] ?? field))]);
@@ -307,6 +311,7 @@ function jobNewFields(draft, businessId, { kind = "recurring" } = {}) {
   return { kind, name: draft.name, summary: draft.summary, why: draft.why, instructions: draft.instructions, goalPaths: draft.goals, approval: draft.asks ? "review" : "auto",
     schedule: recurring ? jobScheduleFrom(draft.schedule).schedule ?? null : null,
     ...(recurring && draft.schedule.ends ? { endsAt: jobEndsAt(draft.schedule.ends) } : {}),
+    ...(!recurring && draft.due ? { dueAt: jobEndsAt(draft.due) } : {}),
     ...(draft.skills.length ? { skills: draft.skills } : {}), ...(files.length ? { contextPaths: files } : {}),
     ...(draft.reviewer ? { assigneeUserId: draft.reviewer } : {}),
     ...(draft.note.trim() ? { businessNotes: { [businessId]: draft.note.trim() } } : {}) };

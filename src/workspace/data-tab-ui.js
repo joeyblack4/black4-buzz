@@ -36,7 +36,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const pill = ({ tone, label }) => h(ui.SignalPill, { tone, busy: tone === "moving" }, label);
     const card = (source) => h(ui.StatusCard, { key: source.sourceKey, mark: sourceMark(source), title: source.tool, detail: dataSourceNote(source), status: pill(dataSignal(dataSourceGroup(source), source)),
       // An up-to-date source keeps its button inside, so the page stays calm.
-      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
+      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "brand" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
     const exportCard = (link, group) => h(ui.StatusCard, { key: link.linkId, mark: mark(link.provider, link.tool), title: link.tool, detail: link.message, status: pill(dataSignal(group)), onOpen: () => open({ link: link.linkId }) });
     const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone);
     // What needs a person comes first, then what's moving: one grid, in the order it matters.
@@ -46,7 +46,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     if (!sources.length && !(exportLinks ?? []).length) {
       return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
         description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
-        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
+        action: openTab ? h(ui.Button, { variant: "brand", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
       state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
@@ -90,30 +90,64 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const said = dataSourceStep(source), step = act?.id === "sync_now" && said === "Update it now." ? "" : said;
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
+    const loadResources = Array.isArray(source.load?.resources) ? source.load.resources : [];
+    const canPause = Boolean(permissions.manage && source.state === "loaded" && typeof store.pause === "function");
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
-        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
+        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "brand" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
       step ? ui.Paragraph(step) : null,
-      source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
+      source.state === "loading" && (source.load?.estimatedFinishAt || loadResources.length)
+        ? h(ui.StudioCard, { padded: true },
+            h(ui.Stack, { gap: 3 },
+              ui.Strong("First load progress"),
+              source.load?.estimatedFinishAt ? ui.Caption(`Estimated finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${Number.isFinite(source.load?.requestsPerMinute) ? ` · ${source.load.requestsPerMinute} req/min` : ""}`) : null,
+              ...loadResources.map((res) => {
+                const landed = Number.isFinite(res.rowsLanded) ? res.rowsLanded : 0;
+                const total = Number.isFinite(res.providerTotal) && res.providerTotal > 0 ? res.providerTotal : null;
+                const pct = Number.isFinite(res.percent) ? res.percent : total ? Math.round((landed / total) * 100) : 0;
+                const countLabel = total ? `${landed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} rows` : `${landed.toLocaleString("en-US")} rows`;
+                return h(ui.ProgressBar, { key: res.name, percent: pct, value: dataSetName(res.name, source.sourceKey), label: `${countLabel}${Number.isFinite(res.percent) ? ` (${Math.round(res.percent)}%)` : ""}`, tone: res.status === "failed" ? "bad" : "brand" });
+              })))
+        : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
       source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
         h(ui.Group, null, ...source.landed.map((set) => h(ui.Row, { key: set.name, title: dataSetName(set.name, source.sourceKey),
           description: !set.lastLandedAt ? "Nothing has arrived yet" : `Updated ${reviewsTabFormatAge(set.lastLandedAt)}${set.status === "stale" ? ". Running late." : ""}`,
           trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
       more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
-      source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
-      source.connectionId && openTab && act?.id !== "tools" ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+      h(ui.Disclosure, { title: "Technical details", glyph: "settings" },
+        h(ui.Stack, { gap: 2 },
+          h(ui.FactList, { items: [
+            { label: "Source key", value: source.sourceKey },
+            source.state ? { label: "State", value: source.state } : null,
+            source.lastLandedAt ? { label: "Last landed", value: source.lastLandedAt } : null,
+            source.connectionId ? { label: "Connection ID", value: source.connectionId } : null,
+          ].filter(Boolean) }),
+          source.detail ? ui.Pre(source.detail) : null)),
+      (source.connectionId && openTab && act?.id !== "tools") || canPause
+        ? h(ui.Actions, null,
+            source.connectionId && openTab && act?.id !== "tools" ? small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" }) : null,
+            canPause ? small("Pause nightly refresh", () => store.pause(businessId, source), { variant: "ghost", disabled: !!state.busy, loading: state.busy === `pause:${source.sourceKey}` }) : null)
+        : null);
   }
 
   function LinkDetail({ link, openExternal }) {
     const setup = link.setup, fact = (title, value) => h(ui.Row, { key: title, title, trailing: ui.Value(value) });
+    const metaItems = [
+      link.state ? { label: "Status", value: link.state } : null,
+      link.datasetId ? { label: "Dataset ID", value: link.datasetId } : null,
+      link.since ? { label: "Active since", value: link.since } : null,
+      link.waitingOn ? { label: "Waiting on", value: link.waitingOn } : null,
+      link.lastLandedAt ? { label: "Last landed", value: reviewsTabFormatAge(link.lastLandedAt) || link.lastLandedAt } : null,
+    ].filter(Boolean);
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null, h(ui.Row, { icon: rowMark(link.provider, link.tool), title: link.tool, description: link.message })),
       link.nextStep ? ui.Paragraph(link.nextStep) : null,
+      metaItems.length ? h(ui.FactList, { label: "Export details", items: metaItems }) : null,
       setup ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Enter these in Search Console", subtitle: "A verified owner of the site has to do this." }),
         h(ui.Group, null, fact("Cloud project ID", setup.project), fact("Dataset name", setup.dataset), fact("Dataset location", setup.location)),
-        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "prominent" }),
+        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "brand" }),
           setup.connectedLogin === "not_owner" ? small("See who owns the site", () => openExternal(setup.ownersUrl)) : null)) : null,
       link.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(link.detail)) : null);
   }
@@ -127,11 +161,14 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       const result = await store.savePlace(businessId, { name, settings, newKey: !holdsKey });
       if (result.ok) onSaved(result.value);
     };
-    return h(ui.Stack, { gap: 3 },
-      ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
-        value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
-        h(ui.Button, { variant: "ghost", onClick: onCancel }, "Cancel")));
+    return h(ui.FormSheet, {
+      onSubmit: save,
+      actions: [
+        h(ui.Button, { key: "cancel", variant: "ghost", onClick: onCancel }, "Cancel"),
+        h(ui.Button, { key: "save", variant: "brand", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
+      ],
+    }, ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
+      value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })));
   }
 
   function SnowflakeKey({ setup, copyText }) {
@@ -248,7 +285,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
         ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, {
-            businessId, copyText, sources: state.loading?.sources, compact,
+            businessId, copyText, openExternal, sources: state.loading?.sources, compact,
             initialTable: place.table ?? null,
             initialLayer: place.layer ?? null,
             onTableChange: (table) => setPlace(table ? { section: "explorer", table } : { section: "explorer" }),

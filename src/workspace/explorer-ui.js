@@ -13,15 +13,39 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery }) {
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery, onSelectTable, openExternal }) {
     const name = explorerTableName(summary), [open, setOpen] = React.useState(null);
+    const [csvBusy, setCsvBusy] = React.useState(false), [csvError, setCsvError] = React.useState("");
     const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
-    React.useEffect(() => { setOpen(null); read(false); }, [businessId, name]);
+    React.useEffect(() => { setOpen(null); setCsvError(""); read(false); }, [businessId, name]);
 
     const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
     const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
     const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
-    const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
+    const colStats = (col) => {
+      const parts = [
+        col.description || null,
+        col.null_pct != null ? `${Math.round(col.null_pct)}% null` : null,
+        col.approx_unique != null ? `~${col.approx_unique.toLocaleString("en-US")} unique` : null,
+        col.min != null && col.max != null ? `${col.min} → ${col.max}` : null,
+      ].filter(Boolean);
+      return parts.join(" · ") || undefined;
+    };
+    const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: colStats(col), trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
+    const downloadCsv = async () => {
+      if (csvBusy || typeof store.csvLink !== "function" || !openExternal) return;
+      setCsvBusy(true); setCsvError("");
+      try {
+        const res = await store.csvLink(businessId, name);
+        openExternal(res.url);
+      } catch (err) {
+        setCsvError(String(err?.message ?? err ?? "Couldn't download CSV."));
+      } finally { setCsvBusy(false); }
+    };
+    const lineage = detail?.dataset?.lineage;
+    const dependsOn = Array.isArray(lineage?.depends_on) ? lineage.depends_on : [];
+    const referencedBy = Array.isArray(lineage?.referenced_by) ? lineage.referenced_by : [];
+    const activity = Array.isArray(detail?.dataset?.activity) ? detail.dataset.activity : [];
 
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
@@ -34,12 +58,17 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
           h(ui.StatusHeader, {
-            mark: ready ? h(ui.GlyphTile, { glyph: "database", label: "Ready to use" }) : mark(source),
+            mark: ready ? h(ui.GlyphTile, { glyph: "database", label: "Ready to use", tone: "blue" }) : mark(source),
             title: onBack ? undefined : explorerTitle(summary),
             status: ready ? h(ui.SignalPill, { tone: "good" }, "Ready to use") : h(ui.SignalPill, { tone: "off" }, `As ${source.id ? source.label : "its tool"} sent it`),
             detail: [rows, activityWhen(dataset.last_refresh_at) ? `Updated ${activityWhen(dataset.last_refresh_at)}` : "Never updated"].filter(Boolean).join(" · "),
-            action: onQuery ? small("Query this table", () => onQuery(name)) : undefined,
+            action: (onQuery || (openExternal && typeof store.csvLink === "function"))
+              ? h(ui.Actions, null,
+                  onQuery ? small("Query this table", () => onQuery(name), { variant: "brand" }) : null,
+                  openExternal && typeof store.csvLink === "function" ? small("Download CSV", downloadCsv, { loading: csvBusy, disabled: csvBusy }) : null)
+              : undefined,
           }),
+          csvError ? ui.ErrorLine(csvError) : null,
           dataset.description ? ui.Paragraph(dataset.description) : null,
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => read(true) }) : null,
           detail?.loading && !columns.length ? h(ui.Skeleton, { layout: "list" })
@@ -48,10 +77,27 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
               sample ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Some of its rows" }), rowsTable("Some of its rows", sample.columns, sample.rows, setOpen)) : null,
               columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
                 : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
+          dependsOn.length || referencedBy.length
+            ? h(ui.Disclosure, { title: `Lineage (${dependsOn.length + referencedBy.length})` },
+                h(ui.Stack, { gap: 2 },
+                  dependsOn.length ? h(ui.ListGroup, { label: "Depends on" }, ...dependsOn.map((dep) => h(ui.SelectRow, { key: dep, title: dep, onOpen: onSelectTable ? () => onSelectTable(dep) : undefined }))) : null,
+                  referencedBy.length ? h(ui.ListGroup, { label: "Referenced by" }, ...referencedBy.map((ref) => h(ui.SelectRow, { key: ref, title: ref, onOpen: onSelectTable ? () => onSelectTable(ref) : undefined }))) : null))
+            : null,
+          detail?.dataset?.transform_sql
+            ? h(ui.Disclosure, { title: "Transform SQL", glyph: "settings" }, ui.Pre(detail.dataset.transform_sql))
+            : null,
+          activity.length
+            ? h(ui.Disclosure, { title: `Recent activity (${activity.length})` },
+                h(ui.Group, null, ...activity.slice(0, 15).map((evt, idx) => h(ui.Row, {
+                  key: evt.id || idx,
+                  title: evt.event || evt.action || evt.status || "Update",
+                  description: [evt.detail || evt.message, evt.at ? activityWhen(evt.at) : null].filter(Boolean).join(" · ") || undefined,
+                }))))
+            : null,
           mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, sources, compact = false, copyText, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText, openExternal = null, initialTable = null, initialLayer = null, onTableChange = null, onTableMissing = null }) {
     useStore();
     const state = store.stateOf(businessId);
     const targetKey = initialTable ? `${businessId}|${initialLayer ?? ""}|${initialTable}` : "";
@@ -107,12 +153,22 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); selectTable(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
-    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask, openExternal, onSelectTable: (t) => { const hit = explorerFindDataset(datasets, { table: t }); if (hit) selectTable(explorerTableName(hit)); } });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => selectTable(null));
     if (compact && selected) return table(() => selectTable(null));
 
+    const da = state.dataAccess;
+    const accessParts = da ? [
+      Array.isArray(da.hiddenAreas) && da.hiddenAreas.length ? `Hidden areas: ${da.hiddenAreas.join(", ")}` : null,
+      da.rowScope ? `Row scope: ${da.rowScope}` : null,
+      da.columnScope ? `Column scope: ${da.columnScope}` : null,
+      da.note || null,
+    ].filter(Boolean) : [];
+    const accessBanner = accessParts.length ? h(ui.Notice, { title: "Scoped data access" }, ui.Line(accessParts.join(" · "))) : null;
+
     const controls = h(ui.Stack, { gap: 3 },
+      accessBanner,
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search your data, like orders or visits", value: query, onChange: setQuery }),
         mayQuery ? small("Write a query", () => selectTable(QUERY)) : null,

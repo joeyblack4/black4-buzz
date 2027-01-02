@@ -105,12 +105,19 @@ function explorerRowCount(n) {
 }
 
 function explorerColumnsList(columns) {
-  if (Array.isArray(columns)) return columns.filter((c) => c?.name).map((c) => ({ name: String(c.name), type: String(c.type ?? ""), description: String(c.description ?? "") }));
+  const statsOf = (c) => ({
+    null_pct: typeof c?.null_pct === "number" ? c.null_pct : null,
+    approx_unique: typeof c?.approx_unique === "number" ? c.approx_unique : null,
+    min: c?.min !== undefined && c?.min !== null ? String(c.min) : null,
+    max: c?.max !== undefined && c?.max !== null ? String(c.max) : null,
+  });
+  if (Array.isArray(columns)) return columns.filter((c) => c?.name).map((c) => ({ name: String(c.name), type: String(c.type ?? ""), description: String(c.description ?? ""), ...statsOf(c) }));
   if (!columns || typeof columns !== "object") return [];
   return Object.entries(columns).map(([name, info]) => ({
     name,
     type: typeof info === "string" ? info : String(info?.type ?? info?.data_type ?? ""),
     description: typeof info === "object" && info?.description ? String(info.description) : "",
+    ...(typeof info === "object" && info ? statsOf(info) : { null_pct: null, approx_unique: null, min: null, max: null }),
   }));
 }
 

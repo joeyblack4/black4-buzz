@@ -86,6 +86,13 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
         if (Array.isArray(data?.sources)) { const { receiptId, started, ...loading } = data; s.loading = loading; s.loadingError = null; }
         s.notice = { tone: "done", text: data?.started?.length ? `${label} is ${sync ? "updating" : "loading"}. This can take a few minutes.` : `${label} is already up to date or loading.` };
       }),
+    /** Pauses nightly ingestion for one source (manage_warehouse_ingestion operation: pause). */
+    pause: (businessId, source) =>
+      change(businessId, `pause:${source.sourceKey}`, async (s) => {
+        await ask("manage_warehouse_ingestion", { businessId, sourceKey: source.sourceKey, operation: "pause", idempotencyKey: key() });
+        await loadSources(businessId, { force: true });
+        s.notice = { tone: "done", text: `${source.tool} nightly refreshes are paused.` };
+      }),
     /** Saves a Snowflake connection. A new one gets a key pair; the person installs its public half. */
     savePlace: (businessId, { name, settings, newKey }) => change(businessId, `save:${name}`, async (s) => {
       const saved = (await ask("save_warehouse_connection", { businessId, name, engine: "snowflake", settings, ...(newKey ? { newKey: true } : {}) }))?.result;

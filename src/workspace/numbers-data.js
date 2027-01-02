@@ -219,9 +219,41 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     setWindow(businessId, window) { stateOf(businessId).window = window; emit(); return loadValues(businessId); },
-    answer: (businessId, question, text) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
-      await ask("answer_glossary_question", { businessId, object: question.object, questionId: question.questionId, answer: text.trim() });
+    answer: (businessId, question, text, { chosen = null, chosenMeans = null } = {}) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
+      await ask("answer_glossary_question", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        answer: text.trim(),
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+      });
       s.notice = { tone: "done", text: "Answer saved. Black 4 will change how it counts to match, or say why nothing needs to change." };
+    }),
+    /** Reads candidate record choices or previews before/after metric impact for a glossary question. */
+    choices: async (businessId, question, { chosen = null, chosenMeans = null, window = null } = {}) => {
+      const answer = await ask("get_glossary_choices", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+        ...(window ? { window } : {}),
+      });
+      return answer?.result ?? answer;
+    },
+    /** Applies a previewed glossary choice directly as a binding version (connections:manage). */
+    applyChoice: (businessId, question, { chosen = null, chosenMeans = null, answer = "", basedOnVersion = null } = {}) => change(businessId, `apply:${numbersQuestionId(question)}`, async (s) => {
+      await ask("apply_glossary_answer", {
+        businessId,
+        object: question.object,
+        questionId: question.questionId,
+        ...(Array.isArray(chosen) ? { chosen } : {}),
+        ...(chosenMeans ? { chosenMeans } : {}),
+        ...(answer.trim() ? { answer: answer.trim() } : {}),
+        ...(Number.isInteger(basedOnVersion) ? { basedOnVersion } : {}),
+      });
+      s.notice = { tone: "done", text: "Applied to how Black 4 counts this object." };
     }),
     dispute: (businessId, metric, note) => change(businessId, `status:${metric.key}`, async (s) => {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });

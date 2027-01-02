@@ -58,7 +58,17 @@ function reviewPastEntry(kind, businessId, entry) {
   const system = row.destination?.shortLabel ?? null;
   const base = { id: kind === REVIEW_DECIDED ? entry.id : entry.assetId, businessId, assetId: entry.assetId, key, title: row.title, row };
   if (kind === REVIEW_SHELVED) {
-    return { ...base, at: entry.shelved?.at, line: [system, reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null)].filter(Boolean).join(" · ") };
+    const jobName = plain(entry.job?.jobName ?? entry.job?.name ?? "", 80) || null;
+    const itemCount = Number.isInteger(entry.items) && entry.items > 1 ? `${entry.items} items` : null;
+    const versionText = Number.isInteger(entry.version) && entry.version > 1 ? `v${entry.version}` : null;
+    const takeaway = typeof entry.takeaway === "string" && entry.takeaway.trim() ? plain(entry.takeaway, 180) : null;
+    const shelfNote = reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null);
+    return {
+      ...base,
+      at: entry.shelved?.at,
+      metaChips: [jobName ? { label: jobName, glyph: "clock" } : null, itemCount ? { label: itemCount } : null, versionText ? { label: versionText } : null].filter(Boolean),
+      line: [system, shelfNote, takeaway].filter(Boolean).join(" · "),
+    };
   }
   // Server's resultText leads on failed/unsure; otherwise what a person said, then resultText, then who it waits on, then which work it was.
   const quote = reviewQuoted(entry.feedback);
@@ -172,7 +182,7 @@ function reviewPastScreens(React, past, { ui, rowTile }) {
     return h(ui.Stack, { gap: 4 },
       ...groups.map((group, at) => h(ui.ListGroup, { key: `${group.label ?? "all"}-${at}`, label: group.label },
         ...group.entries.map((entry) => h(ui.SelectRow, { key: entry.id, title: entry.title, subtitle: entry.line || undefined, meta: lane === REVIEW_DECIDED ? reviewPastWhen(entry.at) : reviewPastDate(entry.at), avatar: rowTile(entry.row),
-          status: entry.state, chips: entry.test ? [{ label: "Test" }] : undefined,
+          status: entry.state, chips: [...(entry.metaChips ?? []), ...(entry.test ? [{ label: "Test" }] : [])].length ? [...(entry.metaChips ?? []), ...(entry.test ? [{ label: "Test" }] : [])] : undefined,
           selected: !!selected && selected.assetId === entry.assetId && (!entry.key || selected.itemKey === entry.key), onOpen: () => onOpen(entry) })))),
       list.error ? h(ui.Failure, { message: "Could not load more.", retry: list.next ? more : retry, retryLabel: "Try again" })
         : list.next ? h(ui.Actions, null, h(ui.Button, { variant: "outline", size: "sm", loading: list.more, onClick: more }, lane === REVIEW_DECIDED ? "Load older decisions" : "Load more")) : null);

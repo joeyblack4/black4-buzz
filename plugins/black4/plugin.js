@@ -9058,6 +9058,8 @@ function reviewListed(queue) {
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
+        area: typeof item.area === "string" && item.area.trim() ? item.area.trim() : (typeof item.card?.area === "string" && item.card.area.trim() ? item.card.area.trim() : null),
+        testOnly: item.testOnly === true || review.testOnly === true,
         capture: item.capture && typeof item.capture === "object" ? item.capture : review.capture && typeof review.capture === "object" ? review.capture : null,
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
@@ -9070,6 +9072,7 @@ function reviewListed(queue) {
 // ---- assignees: scope Reviews & notifications to what belongs to you --------
 const REVIEW_ASSIGNEE_ALL = "all";
 const REVIEW_ASSIGNEE_MINE = "mine";
+const REVIEW_ASSIGNEE_UNASSIGNED = "unassigned";
 
 /** Normalizes assignee metadata from a review/item (gracefully null when an
  * older API omits it). Supports flat (`assigneeUserId`, `assigneeName`,
@@ -9108,9 +9111,22 @@ function reviewHasAssignees(queue) {
   return reviewListed(queue).some(reviewSaysWhose);
 }
 
-/** Whether an entry matches the active assignee filter ("all" or "mine"). One that doesn't say whose it is (approved
- * work to follow up) is never hidden by the filter. */
+/** True when the queue has at least one unassigned waiting review alongside assignee metadata. */
+function reviewHasUnassigned(queue) {
+  if (!reviewHasAssignees(queue)) return false;
+  return reviewListed(queue).some((entry) => {
+    const whose = reviewAssigneeOf(null, entry);
+    return !whose.userId && !whose.name && whose.assignedToMe !== true;
+  });
+}
+
+/** Whether an entry matches the active assignee filter ("all", "mine", or "unassigned"). One that doesn't say whose it is (approved
+ * work to follow up) is never hidden by "mine". */
 function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (assignee === REVIEW_ASSIGNEE_UNASSIGNED) {
+    const whose = reviewAssigneeOf(null, entry);
+    return !whose.userId && !whose.name && whose.assignedToMe !== true;
+  }
   if (assignee !== REVIEW_ASSIGNEE_MINE) return true;
   const whose = reviewAssigneeOf(null, entry);
   return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
@@ -9128,7 +9144,7 @@ function reviewAssigneeChoice(storage) {
   return {
     get: () => value,
     set(next) {
-      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
+      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : next === REVIEW_ASSIGNEE_UNASSIGNED ? REVIEW_ASSIGNEE_UNASSIGNED : REVIEW_ASSIGNEE_MINE;
       if (chosen === value) return;
       value = chosen;
       for (const listener of [...listeners]) listener();
@@ -9215,6 +9231,25 @@ function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
   const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
   return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
+/** Business areas listed by `review_queue.areas` (`[{ area, decisions }]`). */
+function reviewAreaChoices(queue) {
+  const out = [];
+  for (const row of Array.isArray(queue?.areas) ? queue.areas : []) {
+    const area = typeof row?.area === "string" ? row.area.trim().slice(0, 120) : "";
+    const count = Number.isInteger(row?.decisions) && row.decisions > 0 ? row.decisions : 0;
+    if (area && area !== REVIEW_ANY && count && !out.some((other) => other.id === area) && out.length < 100) {
+      out.push({ id: area, name: plain(area, 120) || area, count });
+    }
+  }
+  return out;
+}
+/** Whether an entry matches the active area filter. */
+function reviewServesArea(entry, area) {
+  if (!area || area === REVIEW_ANY) return true;
+  const mine = typeof entry?.area === "string" ? entry.area.trim() : (typeof entry?.card?.area === "string" ? entry.card.area.trim() : "");
+  return mine ? mine.toLowerCase() === String(area).trim().toLowerCase() : true;
+}
+
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
   if (!goal || goal === REVIEW_ALL_GOALS) return true;
@@ -9740,11 +9775,21 @@ function reviewByline(review, item) {
 /** What Black 4 found in the work when it was published, for this item: what to look at first, then notes.
  * Null when the server sent no checks (a customer's view, an older server). */
 function reviewChecks(review, item) {
-  const found = review?.checks?.findings;
-  if (!Array.isArray(found)) return null;
+  const checks = review?.checks;
+  if (!checks || typeof checks !== "object") return null;
+  const hasFindings = Array.isArray(checks.findings);
+  const found = hasFindings ? checks.findings : [];
   const here = found.filter((entry) => typeof entry?.message === "string" && entry.message.trim() && (!entry.itemKey || entry.itemKey === item?.key))
     .map((entry) => ({ message: entry.message.trim(), fix: typeof entry.fix === "string" ? entry.fix.trim() : "", warning: entry.severity === "warning" }));
-  return { findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)], warnings: here.filter((entry) => entry.warning).length };
+  const score = typeof checks.score === "number" && Number.isFinite(checks.score) ? checks.score : null;
+  const notes = Array.isArray(checks.notes) ? checks.notes.map((n) => plain(String(n ?? ""), 300)).filter(Boolean) : [];
+  if (!hasFindings && score === null && !notes.length) return null;
+  return {
+    findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)],
+    warnings: typeof checks.warnings === "number" ? checks.warnings : here.filter((entry) => entry.warning).length,
+    ...(score !== null ? { score } : {}),
+    ...(notes.length ? { notes } : {}),
+  };
 }
 
 /** What a redo replaces, in words: Platform Control's `supersedes` on a
@@ -9942,6 +9987,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
+  const voidStates = new Map(); // asset key -> { state, action, message }
   const shelfStates = new Map(); // asset key -> { state, action, message }
   const assignStates = new Map(); // asset key -> { state, message }
   const reviewers = new Map(); // business id -> the people a review there can be given to
@@ -10107,8 +10153,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
   /** One way to write each narrowing: nothing chosen is left out. */
-  const scopeOf = ({ businessId, goal, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
-    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const scopeOf = ({ businessId, goal, area, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(area && area !== REVIEW_ANY ? { area } : {}), ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
   const WHOLE = "{}";
   const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
   /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
@@ -10128,7 +10174,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
-        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
+        if ((scope.area ?? null) !== (data.area ?? null) || (scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
@@ -10162,7 +10208,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
     const mintedVoid = meta?.voidToken;
-    if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
+    if (data.decideIn === "card" && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
     if (Array.isArray(meta?.assignableReviewers)) reviewers.set(data.businessId, meta.assignableReviewers.filter((person) => typeof person?.userId === "string" && person.userId));
@@ -10275,6 +10321,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const canSendBack = (review, item) => answerable(review, item) && reviewMaySendBack(item);
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
+  const canVoid = (review) => !!review && review.audience === "staff" && review.decideIn === "card"
+    && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
+  const voidStatus = (review) => (review ? voidStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null);
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
   const undoKey = (businessId, attemptId) => `${businessId}/${attemptId}`;
@@ -10297,13 +10346,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const { data } = answer(await call("check_review_undo", { businessId, attemptId }, { timeoutMs }));
         if (stale()) return null;
         const checkedAt = now();
+        const changedFields = Array.isArray(data?.changedFields) ? data.changedFields.map((f) => plain(String(f ?? ""), 80)).filter(Boolean) : [];
         let next;
         if (data?.canUndo === true) {
-          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), checkedAt };
+          next = { state: "ready", attemptId, decisionId: data.decisionId ?? null, actionId: data.actionId ?? null, summary: plain(data.summary, 240), changedFields, checkedAt };
         } else if (data?.code === "undo_disabled") {
-          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), checkedAt };
+          next = { state: "disabled", code: "undo_disabled", reason: plain(data.reason, 240), changedFields, checkedAt };
         } else {
-          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", checkedAt };
+          next = { state: "unavailable", code: typeof data?.code === "string" ? data.code : "unavailable", reason: plain(data?.reason, 280) || "This change can't be undone right now.", changedFields, checkedAt };
         }
         // Never overwrite an active creation or already-created undo Review with a late check.
         const current = undoStates.get(key);
@@ -10497,6 +10547,55 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of gone) reviews.delete(reviewAssetKey(entry.businessId, entry.assetId)); // read again when it is opened next
     changed();
     return { gone, left };
+  };
+
+  /** Staff only: voids a review as test work (`void_review`) or restores a voided one (`restore_review`) using its single-use voidToken. */
+  const voidReview = async (review, { restore = false, reason = "" } = {}) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (voidStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const action = restore ? "restore" : "void";
+    voidStates.set(key, { state: "saving", action, message: "" });
+    changed();
+    let token = voidTokens.get(key);
+    try {
+      if (!token || token.expiresAt - now() < REVIEW_TOKEN_RENEW_MS) {
+        await open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true });
+        if (stale()) return null;
+        token = voidTokens.get(key);
+      }
+      if (!token) {
+        voidStates.set(key, { state: "failed", action, message: restore ? "Restoring isn't available on this review right now." : "Voiding isn't available on this review right now." });
+        changed();
+        return { ok: false };
+      }
+      voidTokens.delete(key);
+      const trimmed = String(reason ?? "").trim().slice(0, 500);
+      const args = {
+        businessId: review.businessId,
+        assetId: review.assetId,
+        voidToken: token.token,
+        ...(!restore && trimmed ? { reason: trimmed } : {}),
+      };
+      const result = await call(restore ? "restore_review" : "void_review", args, { timeoutMs });
+      if (stale()) return null;
+      const { data } = answer(result);
+      const nextVoided = restore ? null : (data?.review?.voided ?? { by: "Staff", at: new Date(now()).toISOString(), ...(trimmed ? { reason: trimmed } : {}) });
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, voided: nextVoided };
+      voidStates.delete(key);
+      changed();
+      void open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
+      Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+      return { ok: true, voided: nextVoided };
+    } catch (error) {
+      if (stale()) return null;
+      voidStates.set(key, { state: "failed", action, message: plain(error?.message ?? error, 240) || "Couldn't update test status." });
+      changed();
+      return { ok: false, error };
+    }
   };
 
   /** Shelves or unshelves a review through the app-only tool using its
@@ -10916,7 +11015,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
+      for (const map of [tokens, voidTokens, voidStates, shelfStates, assignStates, reviewers, reportStates, undoStates, undoFlights, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped, missingRead]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -10924,7 +11023,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
-    canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
+    canShelve, shelfStatus, shelve, canVoid, voidStatus, voidReview, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
     undoStatus, checkUndo, createUndo,
@@ -10937,6 +11036,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       timers.clear();
       tokens.clear();
       voidTokens.clear();
+      voidStates.clear();
       shelfStates.clear();
       assignStates.clear();
       reviewers.clear();
@@ -11124,7 +11224,7 @@ function reviewScreens(React, store, bridge) {
     label: destination.name,
     picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
     pictures: destination.logos?.length > 1 ? destination.logos : undefined,
-    tone: destination.systemObject ? "green" : undefined,
+    tone: destination.systemObject ? "blue" : undefined,
     title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name,
   });
   /** Clear, unmistakable logo tile for rows and collapsed cards when a target tool is known. */
@@ -11366,20 +11466,40 @@ function reviewScreens(React, store, bridge) {
       h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description }))));
   }
 
-  /** Evidence, provenance and the pinned request: one closed disclosure. */
+  /** Evidence, provenance, pinned request, and secondary review actions: one closed disclosure. */
   function Details({ review, item }) {
+    const [shelveNote, setShelveNote] = React.useState("");
+    const [voidReason, setVoidReason] = React.useState("");
     const card = item.card ?? {};
     const brief = item.brief ?? {};
     const change = item.change && !item.change.erased ? item.change : null;
+    const changeErased = item.change?.erased === true;
     const origin = reviewOrigin(review, item);
+    const { maker } = reviewByline(review, item);
+    const producer = item.producer ?? review.producer ?? null;
+    const producerEffort = typeof producer?.effort === "string" && producer.effort.trim() ? plain(producer.effort, 40) : null;
     const row = (title, text) => (text ? h(Row, { key: title, title, description: text }) : null);
     // The goals it serves: the review's own, else as the queue lists them.
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const assignee = reviewAssigneeOf(review, item);
+    const decision = item.decision ?? null;
+    const affectsLabel = typeof card.affects === "string" && card.affects.trim() ? capital(card.affects.trim().replace(/_/g, " ")) : "";
+    const madeWithText = [madeWith(maker), producerEffort ? `Effort: ${producerEffort}` : null, maker.personVerified ? "Verified person" : null].filter(Boolean).join(" · ");
+    const publishedText = review.publishedAt ? (workAgo(review.publishedAt) || review.publishedAt) : "";
+    const decidedText = decision?.decidedAt ? [decision.reviewer || null, workAgo(decision.decidedAt) || decision.decidedAt].filter(Boolean).join(" · ") : "";
+    const executedText = decision?.completedAt || decision?.executedBy
+      ? [decision.executedBy ? `By ${plain(String(decision.executedBy), 80)}` : null, decision.completedAt ? (workAgo(decision.completedAt) || decision.completedAt) : null].filter(Boolean).join(" · ")
+      : "";
+    const canShelve = Boolean(store.canShelve?.(review)) && !review.shelved;
+    const shelf = store.shelfStatus?.(review) ?? null;
+    const canVoid = Boolean(store.canVoid?.(review));
+    const voidState = store.voidStatus?.(review) ?? null;
     return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
         h(Group, null,
+          row("Affects", affectsLabel),
+          row("Area", typeof card.area === "string" ? card.area : (typeof item.area === "string" ? item.area : "")),
           row("Tradeoff", card.tradeoff),
           // Said above as "Why now" and "If you approve" unless the card has shorter words for them.
           row("Why, in full", card.whyNow ? brief.why : ""),
@@ -11390,26 +11510,56 @@ function reviewScreens(React, store, bridge) {
           row("Evidence", brief.baselineSource ? `${brief.baselineSource}${brief.baselineObservedAt ? ` · ${brief.baselineObservedAt}` : ""}` : ""),
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
-          row("Made with", madeWith(reviewByline(review, item).maker)),
+          row("Made with", madeWithText),
           row("Asked by", item.requestedBy),
+          row("Published", publishedText),
           row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
+          row("Decided", decidedText),
+          row("Executed", executedText),
           row("Job", origin.jobName || origin.jobId),
           row("Goal", goals.map((goal) => goal.title).join(" · ")),
-          row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}`)),
+          row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}${item.testOnly ? " · Test item" : ""}`)),
         change ? h("div", null, h(SectionTitle, { title: "Pinned request" }),
           h(Stack, { gap: 2 },
-            Caption(`${change.method} ${change.endpoint} · ${change.connector}${change.connection ? ` (${change.connection})` : ""}${change.records != null ? ` · ${change.records} records` : ""}`),
-            Pre(change.lines.map((line) => `${line.label}: ${line.value}`).join("\n") + (change.more ? `\n… ${change.more} more` : "")))) : null,
-        h(Checks, { review, item })));
+            Caption(`${change.method} ${change.endpoint} · ${change.connector}${change.connection ? ` (${change.connection})` : ""}${change.connectionId && change.connectionId !== change.connection ? ` · ${change.connectionId}` : ""}${change.records != null ? ` · ${change.records} records` : ""}`),
+            Pre(change.lines.map((line) => `${line.label}: ${line.value}`).join("\n") + (change.more ? `\n… ${change.more} more` : ""))))
+          : changeErased ? h(ui.Notice, { title: "Pinned request removed" }, Line("The exact provider payload was cleared for retention, while the decision record stays intact.")) : null,
+        h(Checks, { review, item }),
+        canShelve ? h(ui.FormSheet, {
+          title: "Shelve with a note",
+          subtitle: "Sets the whole review aside without a verdict so your team remembers why.",
+          error: shelf?.state === "failed" ? shelf.message : undefined,
+          onSubmit: () => { void store.shelve(review, { unshelve: false, note: shelveNote }); setShelveNote(""); },
+          actions: h(Button, { type: "submit", size: "sm", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "shelve" }, "Shelve with note"),
+        }, h(TextField, { label: "Note", optional: true, rows: 1, maxLength: 300, placeholder: "e.g. Waiting on Q2 budget", value: shelveNote, onChange: setShelveNote })) : null,
+        canVoid ? (review.voided
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: "Test work (staff)", subtitle: "Restoring counts this review as real work again. Work already stopped stays stopped." }),
+              voidState?.state === "failed" ? Line(voidState.message, { danger: true, role: "alert" }) : null,
+              h(Actions, null, h(Button, { size: "sm", variant: "outline", loading: voidState?.state === "saving" && voidState.action === "restore", onClick: () => void store.voidReview(review, { restore: true }) }, "Restore review")))
+          : h(ui.FormSheet, {
+              title: "Void as test work (staff)",
+              subtitle: "Removes this review from the queue and marks its items as test work without recording a verdict.",
+              error: voidState?.state === "failed" ? voidState.message : undefined,
+              onSubmit: () => { void store.voidReview(review, { restore: false, reason: voidReason }); setVoidReason(""); },
+              actions: h(Button, { type: "submit", size: "sm", variant: "destructive", loading: voidState?.state === "saving" && voidState.action === "void" }, "Void as test"),
+            }, h(TextField, { label: "Reason", optional: true, rows: 1, maxLength: 500, placeholder: "e.g. QA test run", value: voidReason, onChange: setVoidReason }))) : null));
   }
 
   /** What Black 4's own checks found in the page. They are for the agent that made it, so they sit in Details. */
   function Checks({ review, item }) {
     const checks = reviewChecks(review, item);
-    if (!checks?.findings.length) return null;
+    if (!checks) return null;
     const once = checks.findings.filter((entry, at) => checks.findings.findIndex((other) => other.message === entry.message) === at);
-    return h("div", null, h(SectionTitle, { title: "Notes for the agent that made it" }),
-      h(Group, null, ...once.map((entry, at) => h(Row, { key: at, title: entry.message, description: entry.fix || undefined }))));
+    const meta = [
+      typeof checks.score === "number" ? `Score ${checks.score}` : null,
+      checks.warnings ? `${checks.warnings} ${checks.warnings === 1 ? "warning" : "warnings"}` : null,
+    ].filter(Boolean).join(" · ");
+    const checkNotes = Array.isArray(checks.notes) ? checks.notes : [];
+    return h("div", null, h(SectionTitle, { title: "Notes for the agent that made it", subtitle: meta || undefined }),
+      h(Stack, { gap: 2 },
+        once.length ? h(Group, null, ...once.map((entry, at) => h(Row, { key: at, title: entry.message, description: entry.fix || undefined }))) : null,
+        checkNotes.length ? h(Group, null, ...checkNotes.map((text, at) => h(Row, { key: `note-${at}`, title: text }))) : null));
   }
 
   // ---- deciding --------------------------------------------------------------------
@@ -11507,7 +11657,14 @@ function reviewScreens(React, store, bridge) {
       const after = reviewAfterApproval(decision, follow);
       const alert = decision?.changeState === "unsure" || decision?.changeState === "failed";
       const undoState = undoAttemptId ? store.undoStatus?.(review.businessId, undoAttemptId) : null;
-      const undoReason = undoState?.state === "unavailable" && undoState.reason ? Caption(undoState.reason) : null;
+      const undoPreviewText = undoState?.state === "ready"
+        ? [undoState.summary || null, undoState.changedFields?.length ? `Restores: ${undoState.changedFields.join(", ")}` : null].filter(Boolean).join(" · ")
+        : "";
+      const undoPreview = undoPreviewText ? Caption(undoPreviewText) : null;
+      const undoReasonText = undoState?.state === "unavailable"
+        ? [undoState.reason || null, undoState.changedFields?.length ? `Changed since: ${undoState.changedFields.join(", ")}` : null].filter(Boolean).join(" · ")
+        : "";
+      const undoReason = undoReasonText ? Caption(undoReasonText) : null;
       const undoError = undoState?.state === "failed" && undoState.message ? Line(undoState.message, { danger: true, role: "alert" }) : null;
       const undoCreatedNote = undoState?.state === "created" ? Caption("Undo review opened — approve it to put the change back.") : null;
       const startUndo = async () => {
@@ -11525,7 +11682,7 @@ function reviewScreens(React, store, bridge) {
           ? h(Button, { key: "open-undo", variant: "outline", shape: "capsule", onClick: () => onOpenReview({ businessId: review.businessId, assetId: undoState.assetId, itemKey: undoState.itemKey }) }, "Open undo review")
           : null;
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after, alert ? { danger: true, role: "alert" } : undefined) : null,
-          undoReason, undoError, undoCreatedNote,
+          undoPreview, undoReason, undoError, undoCreatedNote,
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
@@ -11569,7 +11726,7 @@ function reviewScreens(React, store, bridge) {
         shelfLine,
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
-      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
+      h(Button, { key: "approve", variant: "brand", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
       ...sendBack,
       shelfButton);
   }
@@ -11608,7 +11765,7 @@ function reviewScreens(React, store, bridge) {
     }
     return h(DecisionBar, { status: h(Stack, { gap: 2 }, Caption(report.read ? "Read · A report: nothing to approve" : "A report: nothing to approve"), errLine) },
       !report.read ? h(Button, { key: "read", variant: "outline", shape: "capsule", loading: saving && status.as === "read", onClick: () => void store.markReport(review, "read") }, "Mark read") : null,
-      h(Button, { key: "done", variant: "prominent", shape: "capsule", loading: saving && status.as === "done", onClick: () => void store.markReport(review, "done") }, "Done"));
+      h(Button, { key: "done", variant: "brand", shape: "capsule", loading: saving && status.as === "done", onClick: () => void store.markReport(review, "done") }, "Done"));
   }
 
   /** One review item, work first, with the decision bar. `entry`: a locator
@@ -11778,6 +11935,13 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         fit ? null : among,
         Question(headline),
+        // Voided as test work by staff: clearly marked above the work.
+        review.voided ? h(ui.Callout, {
+          tone: "attention",
+          eyebrow: ["Voided as test work", review.voided.by ? `by ${plain(review.voided.by, 80)}` : null, review.voided.at ? workAgo(review.voided.at) : null].filter(Boolean).join(" · "),
+          title: plain(review.voided.reason, 280) || "This review is marked as test work.",
+          detail: "Pending items are view-only and decisions count as test items.",
+        }) : null,
         // Someone who was sent an earlier version is told that this is not it, before they decide.
         since ? h(ui.Callout, { tone: "attention", title: `Your link is to version ${entry.version}. This is version ${since}, the newest.` }) : null,
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
@@ -12021,16 +12185,20 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Search field plus Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+  /** The Search field plus Assignee, Customer, Goal, Area, Job and Label menus over a queue, and the names of what they chose. `goals`, `areas`, `jobs`
    * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, area = REVIEW_ANY, areas = null, onArea = null, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
+    const hasUnassigned = reviewHasUnassigned(store.queue ?? queue) || reviewHasUnassigned(queue);
     const mineCount = hasAssignees && !counting
-      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && reviewServesArea(entry, area) && entry.assignedToMe === true).length
       : 0;
-    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
+    const unassignedCount = hasUnassigned && !counting
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && reviewServesArea(entry, area) && reviewMatchesAssignee(entry, REVIEW_ASSIGNEE_UNASSIGNED)).length
+      : 0;
+    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE || assignee === REVIEW_ASSIGNEE_UNASSIGNED)
       ? h(ui.FilterPills, {
         key: "assignee",
         label: "Assignee",
@@ -12038,23 +12206,25 @@ function reviewScreens(React, store, bridge) {
         onChange: onAssignee,
         items: [
           { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+          ...(hasUnassigned || assignee === REVIEW_ASSIGNEE_UNASSIGNED ? [{ value: REVIEW_ASSIGNEE_UNASSIGNED, label: unassignedCount ? `Unassigned · ${unassignedCount}` : "Unassigned" }] : []),
           { value: REVIEW_ASSIGNEE_ALL, label: "All" },
         ],
       })
       : null;
     // Counted as the list is: yours, or everyone's.
     const counted = (name, count) => count ? `${name} · ${count}` : name;
-    // A goal or a job only when the reviews here have one; staff always get their labels.
+    // A goal, area or job only when the reviews here have one; staff always get their labels.
     const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
       options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
     const narrowers = [
       narrow("goal", "Goal", "All goals", goal, goals, onGoal, "Work the decisions behind one goal first"),
+      narrow("area", "Area", "All areas", area, areas, onArea, "Work decisions in one business area"),
       narrow("job", "Job", "All jobs", job, jobs, onJob, "Only what one job made"),
       narrow("label", "Label", "All labels", label, labels, onLabel, "Only what jobs with one label made"),
     ].filter(Boolean);
     const nameOf = (choices, value) => choices?.find((choice) => choice.id === value)?.name;
     // What the menus narrowed to, for an empty list's words.
-    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
+    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(areas, area), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
     // The Customer menu: every business with decisions waiting, as the server
     // counts them (the list itself is capped), and the one chosen even when
     // its last decision has just gone.
@@ -12120,13 +12290,13 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
-  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, area = REVIEW_ANY, areas = null, onArea = null, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, search = "", onSearch = null, filters = true, lane = "decide", onLane, exact = false, removal }) {
     useStore();
     const query = String(search ?? "").trim();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewServesArea(entry, area) && reviewMatchesAssignee(entry, assignee) && reviewMatchesSearch(entry, search)) })).filter((group) => group.items.length);
     const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee, search });
-    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, area, areas, onArea, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee, search, onSearch,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
     const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
@@ -12146,9 +12316,14 @@ function reviewScreens(React, store, bridge) {
           const version = reviewVersionOf(entry, group.items.filter((other) => other.assetId === entry.assetId));
           // Under "Assigned to me" every row is yours; only a list of everyone's says whose each one is.
           const assigned = assignee === REVIEW_ASSIGNEE_MINE && entry.assignedToMe ? "" : reviewAssigneeLabel(entry);
+          const rowChips = [
+            standing?.(entry) === "blocked" ? { label: "Open problem", glyph: "alert", tone: "amber" } : null,
+            entry.testOnly ? { label: "Test" } : null,
+            version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
+            assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
+          ].filter(Boolean);
           return h(SelectRow, { key: entry.id, title: row.title, subtitle: notes?.get(entry.id) || receiptWords(receipt) || row.line, meta: reviewAgeWords(entry.age),
-            chips: assigned || version || standing?.(entry) === "blocked" ? [standing?.(entry) === "blocked" ? { label: "Open problem", glyph: "alert", tone: "amber" } : null, version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
-              assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null].filter(Boolean) : undefined,
+            chips: rowChips.length ? rowChips : undefined,
             avatar: rowTile(row),
             // The queue's own picture only: one that came with an opened review would push the rows below it down.
             thumbnail: store.queuePicture(entry), thumbnailComing: store.queuePictureComing(entry),
@@ -12166,6 +12341,9 @@ function reviewScreens(React, store, bridge) {
         : h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
             description: team ? `${team}${queue.truncated && !known ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
             action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined })) : null,
+      Number.isInteger(queue.waitingOnCustomer) && queue.waitingOnCustomer > 0
+        ? Caption(`${queue.waitingOnCustomer} ${queue.waitingOnCustomer === 1 ? "decision is" : "decisions are"} waiting on the customer's approver.`)
+        : null,
       // Yours come first in what the server lists, so only a list full of yours leaves some of them out.
       queue.truncated && query
         ? Note(`Searching the first ${queue.listed} of ${queue.total} waiting decisions.`)
@@ -13013,7 +13191,17 @@ function reviewPastEntry(kind, businessId, entry) {
   const system = row.destination?.shortLabel ?? null;
   const base = { id: kind === REVIEW_DECIDED ? entry.id : entry.assetId, businessId, assetId: entry.assetId, key, title: row.title, row };
   if (kind === REVIEW_SHELVED) {
-    return { ...base, at: entry.shelved?.at, line: [system, reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null)].filter(Boolean).join(" · ") };
+    const jobName = plain(entry.job?.jobName ?? entry.job?.name ?? "", 80) || null;
+    const itemCount = Number.isInteger(entry.items) && entry.items > 1 ? `${entry.items} items` : null;
+    const versionText = Number.isInteger(entry.version) && entry.version > 1 ? `v${entry.version}` : null;
+    const takeaway = typeof entry.takeaway === "string" && entry.takeaway.trim() ? plain(entry.takeaway, 180) : null;
+    const shelfNote = reviewQuoted(entry.shelved?.note) ?? (entry.shelved?.by ? `Set aside by ${plain(entry.shelved.by, 80)}` : null);
+    return {
+      ...base,
+      at: entry.shelved?.at,
+      metaChips: [jobName ? { label: jobName, glyph: "clock" } : null, itemCount ? { label: itemCount } : null, versionText ? { label: versionText } : null].filter(Boolean),
+      line: [system, shelfNote, takeaway].filter(Boolean).join(" · "),
+    };
   }
   // Server's resultText leads on failed/unsure; otherwise what a person said, then resultText, then who it waits on, then which work it was.
   const quote = reviewQuoted(entry.feedback);
@@ -13127,7 +13315,7 @@ function reviewPastScreens(React, past, { ui, rowTile }) {
     return h(ui.Stack, { gap: 4 },
       ...groups.map((group, at) => h(ui.ListGroup, { key: `${group.label ?? "all"}-${at}`, label: group.label },
         ...group.entries.map((entry) => h(ui.SelectRow, { key: entry.id, title: entry.title, subtitle: entry.line || undefined, meta: lane === REVIEW_DECIDED ? reviewPastWhen(entry.at) : reviewPastDate(entry.at), avatar: rowTile(entry.row),
-          status: entry.state, chips: entry.test ? [{ label: "Test" }] : undefined,
+          status: entry.state, chips: [...(entry.metaChips ?? []), ...(entry.test ? [{ label: "Test" }] : [])].length ? [...(entry.metaChips ?? []), ...(entry.test ? [{ label: "Test" }] : [])] : undefined,
           selected: !!selected && selected.assetId === entry.assetId && (!entry.key || selected.itemKey === entry.key), onOpen: () => onOpen(entry) })))),
       list.error ? h(ui.Failure, { message: "Could not load more.", retry: list.next ? more : retry, retryLabel: "Try again" })
         : list.next ? h(ui.Actions, null, h(ui.Button, { variant: "outline", size: "sm", loading: list.more, onClick: more }, lane === REVIEW_DECIDED ? "Load older decisions" : "Load more")) : null);
@@ -13222,10 +13410,22 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
     const pick = chosen ?? (typing && name.trim() ? { name } : null);
     const close = () => { setChanging(false); setTarget(""); setName(""); setWhy(""); };
     const send = () => { if (pick && !saving) void carry.hand(review, pick, why).then((ok) => { if (ok) { close(); onHanded?.(); } }); };
+    const handoffs = Array.isArray(data.handoffs) ? data.handoffs : [];
+    const attempts = Array.isArray(data.attempts) ? data.attempts : [];
+    const withdrawals = Array.isArray(data.withdrawals) ? data.withdrawals : [];
+    const historyCount = handoffs.length + attempts.length + withdrawals.length;
+    const scheduleTiming = data.standingJob
+      ? [
+          data.standingJob.lastRunAt ? `Last run ${workAgo(data.standingJob.lastRunAt) || data.standingJob.lastRunAt}` : null,
+          data.standingJob.nextRunAt ? `Next run ${workAgo(data.standingJob.nextRunAt) || data.standingJob.nextRunAt}` : null,
+        ].filter(Boolean).join(" · ")
+      : "";
     return h(ui.Stack, { gap: 3 },
       h(ui.Stack, { gap: 1 },
         h(ui.Actions, null, ui.Strong(data.executor.agent || "The agent that prepared it"), h(ui.SignalPill, { tone: stands.tone }, stands.label)),
-        stands.detail ? ui.Caption(stands.detail) : null),
+        stands.detail ? ui.Caption(stands.detail) : null,
+        scheduleTiming ? ui.Caption(scheduleTiming) : null,
+        data.guidance ? ui.Caption(data.guidance) : null),
       handed && !changing ? h(ui.QuietLine, { glyph: "circleCheck" }, `Handed to ${handed}. It starts the next time it checks Black 4.`) : null,
       data.canClaim && !changing ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => setChanging(true) }, "Hand to another agent")) : null,
       problem ? ui.ErrorLine(problem) : null,
@@ -13236,8 +13436,31 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
         h(ui.TextField, { label: "Why", optional: true, rows: 2, maxLength: 1000, value: why, disabled: saving, onChange: setWhy }),
         ui.Caption("The approval stays as it is. The agent checks what was already done before it carries on."),
         h(ui.Actions, null,
-          h(ui.Button, { key: "send", variant: "prominent", disabled: !pick, loading: saving, onClick: send }, pick ? `Hand to ${pick.name.trim()}` : "Hand it over"),
-          h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null);
+          h(ui.Button, { key: "send", variant: "brand", disabled: !pick, loading: saving, onClick: send }, pick ? `Hand to ${pick.name.trim()}` : "Hand it over"),
+          h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null,
+      historyCount ? h(ui.Disclosure, {
+        title: "Follow-through history",
+        summary: [
+          handoffs.length ? `${handoffs.length} ${handoffs.length === 1 ? "handoff" : "handoffs"}` : null,
+          attempts.length ? `${attempts.length} ${attempts.length === 1 ? "attempt" : "attempts"}` : null,
+          withdrawals.length ? `${withdrawals.length} ${withdrawals.length === 1 ? "withdrawal" : "withdrawals"}` : null,
+        ].filter(Boolean).join(" · "),
+      }, h(ui.Stack, { gap: 2 },
+        handoffs.length ? h(ui.Group, null, ...handoffs.map((hRow, i) => h(ui.Row, {
+          key: `h-${hRow.revision ?? i}`,
+          title: `Handed to ${hRow.executor}`,
+          description: [hRow.reason, hRow.at ? (workAgo(hRow.at) || hRow.at) : null].filter(Boolean).join(" · "),
+        }))) : null,
+        attempts.length ? h(ui.Group, null, ...attempts.map((aRow, i) => h(ui.Row, {
+          key: `a-${aRow.decision_id ?? i}`,
+          title: `Provider attempt: ${aRow.status}`,
+          description: [aRow.provider_request_id ? `Request ${aRow.provider_request_id}` : null, aRow.completed_at ? (workAgo(aRow.completed_at) || aRow.completed_at) : null].filter(Boolean).join(" · ") || undefined,
+        }))) : null,
+        withdrawals.length ? h(ui.Group, null, ...withdrawals.map((wRow, i) => h(ui.Row, {
+          key: `w-${wRow.item_key ?? i}-${wRow.version ?? i}`,
+          title: `Withdrawn: ${wRow.item_key} (v${wRow.version})`,
+          description: [wRow.reason, wRow.withdrawn_at ? (workAgo(wRow.withdrawn_at) || wRow.withdrawn_at) : null].filter(Boolean).join(" · "),
+        }))) : null)) : null);
   }
 
   /** `stuck`: nobody is doing it, so it opens by itself, or says so on its line where opening would take the work's room (`open` false). */
@@ -13483,7 +13706,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // `focus`: with a decision open, the list hides so the work takes the whole width.
   // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
   const assigneeChoice = bridge.assignee ?? reviewAssigneeChoice(bridge.storage);
-  let view = { filter: null, entry: null, goals: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false, past: REVIEW_PAST_START };
+  let view = { filter: null, entry: null, goals: {}, areas: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false, past: REVIEW_PAST_START };
   const viewListeners = new Set();
   const setView = (patch) => {
     view = { ...view, ...patch };
@@ -13502,28 +13725,30 @@ function reviewsPart(ctx, bridge, services = {}) {
     // Of those, only the decisions the message linked (`linked`).
     if (only) {
       const scope = { only }, queue = reviewPickedQueue(store.scopedQueue(scope), linked), error = queue ? null : store.scopedError(scope);
-      return { choices: { goals: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
+      return { choices: { goals: null, areas: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, area: REVIEW_ANY, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
         order: queue ? reviewShown(queue) : [] };
     }
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
-    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
+    const all = { goals: reviewGoalChoices(base), areas: reviewAreaChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
     const goal = reviewGoalNow(all.goals, view.goals[at]);
+    const area = reviewNamedNow(all.areas, view.areas[at]);
     const job = reviewNamedNow(all.jobs, view.jobs[at]);
     const label = reviewNamedNow(all.labels, view.labels[at]);
-    const named = job !== REVIEW_ANY || label !== REVIEW_ANY;
-    const scope = { businessId, goal, job, label };
+    const named = area !== REVIEW_ANY || job !== REVIEW_ANY || label !== REVIEW_ANY;
+    const scope = { businessId, goal, area, job, label };
     const exact = !named && goal === REVIEW_ALL_GOALS ? base : store.scopedQueue(scope);
     const now = exact && exact !== base ? exact : null;
     const choices = {
       // With no goal anywhere there is nothing to choose between.
       goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
+      areas: reviewMenuChoices(all.areas, now && reviewAreaChoices(now), area),
       jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
       labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels, { none: true }), label),
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
+    return { choices, goal, area, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee, search }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
   const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null, search = "") => {
@@ -13532,15 +13757,15 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (!connected) return;
       if (only) { store.readScoped(work.scope).catch(() => {}); return; }
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
-      if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
-    }, [businessId ?? "", work.goal, work.job, work.label, connected, only?.join(",") ?? ""]);
+      if (work.goal !== REVIEW_ALL_GOALS || work.area !== REVIEW_ANY || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
+    }, [businessId ?? "", work.goal, work.area, work.job, work.label, connected, only?.join(",") ?? ""]);
     return work;
   };
-  /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
+  /** Chooses a goal, area, job or label (`kind`: "goals", "areas", "jobs" or "labels") for one business. */
   const choose = (kind, businessId, id) => setView({ [kind]: { ...view[kind], [businessId ?? ""]: id } });
   /** What the menus need, the same for the page and the side panel. `change(kind)`: the handler for one menu. */
-  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), job: work.job, jobs: work.choices.jobs, onJob: change("jobs"),
-    label: work.label, labels: work.choices.labels, onLabel: change("labels") });
+  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), area: work.area, areas: work.choices.areas, onArea: change("areas"),
+    job: work.job, jobs: work.choices.jobs, onJob: change("jobs"), label: work.label, labels: work.choices.labels, onLabel: change("labels") });
   /** Where the list goes while a job's or label's answer is on its way, or didn't arrive. */
   const narrowing = (work) => (!work.waiting ? null : work.error
     ? h(ui.Failure, { message: "Could not load decisions.", retry: () => store.readScoped(work.scope).catch(() => {}), retryLabel: "Try again" })
@@ -14448,7 +14673,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewMatchesSearch, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { reviewChecks, reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, REVIEW_SHELVED, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewAreaChoices, reviewServesArea, reviewMatchesSearch, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewHasUnassigned, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, REVIEW_ASSIGNEE_UNASSIGNED, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------

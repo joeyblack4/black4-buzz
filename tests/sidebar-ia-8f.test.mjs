@@ -36,6 +36,7 @@ function makeReact() {
       return states[idx];
     },
     useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
     useId: () => "id-" + cursor++,
     useEffect(fn) { effects.push(fn); },
     useLayoutEffect() {},
@@ -328,4 +329,80 @@ test("8f: broken tool attention badge rolls up to Admin row in the flat sidebar"
   assert.ok(!rows.some((r) => r.props.label === "Tools"));
   assert.ok(!rows.some((r) => r.props.label === "All Features"));
   scope.dispose();
+});
+
+test("chat link to /profile matches My Account and opens it both with and without an active business", async () => {
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/profile"), { tab: "you" });
+  assert.deepEqual(workspaceChatTarget("https://app.black4.ai/profile/"), { tab: "you" });
+  assert.equal(workspaceChatTarget("https://app.black4.ai/profile?ask=11111111-2222-4333-8444-555555555555#google-asks"), null);
+  assert.equal(workspaceChatTarget("https://app.black4.ai/profile?extra=1"), null);
+  assert.equal(workspaceChatTarget("https://app.black4.ai/profile#section"), null);
+
+  const bizA = { businessId: "harbor", name: "Harbor", status: "active", buzzCommunity: { communityId: "relay:wss://harbor.example.test/" } };
+  const bizB = { businessId: "alder", name: "Alder", status: "active" };
+  const runCase = async ({ businesses, origin, signedIn = true }) => {
+    const person = signedIn ? {
+      kind: "customer",
+      email: "alex@harbor.test",
+      businesses,
+      screens: Object.fromEntries(businesses.map((b) => [b.businessId, { views: ["context", "jobs", "you"], can: ["business:view"] }])),
+    } : null;
+    let panel, linkChip, linkPreview;
+    const react = makeReact();
+    const ctx = {
+      react,
+      relay: { snapshot: () => ({ origin }), subscribe: () => () => {} },
+      pages: { register() {}, snapshot: () => [], subscribe: () => () => {} },
+      panels: { register(p) { if (p.id === "workspace") panel = p; } },
+      conversation: {
+        registerLink(l) { if (l.id === "business-item") linkChip = l; },
+        registerLinkPreview(p) { if (p.id === "business-item") linkPreview = p; },
+      },
+      effect() {},
+    };
+    const scope = installWorkspace(ctx, {
+      account: () => person,
+      listen: () => () => {},
+      lookup: () => null,
+      sections: { registerCard() {} },
+      call: async (name) => name === "list_businesses" ? { businesses } : {},
+    });
+    await new Promise((r) => setImmediate(r));
+    try {
+      const url = "https://app.black4.ai/profile";
+      assert.equal(panel.matches(url), true);
+      assert.equal(linkChip.matches(url), true);
+      assert.equal(linkPreview.matches(url), true);
+      react.reset();
+      const chip = linkChip.component({ url });
+      assert.equal(chip.props.label, "My Account");
+      react.reset();
+      const previewText = textOf(renderTree(linkPreview.component({ url, open: () => true, dismiss: () => {} })));
+      assert.match(previewText, /My Account/);
+      assert.doesNotMatch(previewText, /Choose a business to open/);
+      if (signedIn) assert.match(previewText, /alex@harbor\.test/);
+      else assert.match(previewText, /Connect to Black 4 to open/);
+      react.reset();
+      const opened = panel.component({ target: { url } });
+      const view = opened.type(opened.props);
+      return { view, rendered: view.type?.name === "PersonalYou" ? textOf(renderTree(view)) : "" };
+    } finally {
+      scope.dispose();
+    }
+  };
+
+  // Signed in with an active business: opens WorkspaceContent directly to tab "you" (not blocked as cross-business).
+  const { view: withBusiness } = await runCase({ businesses: [bizA], origin: bizA.buzzCommunity.communityId });
+  assert.equal(withBusiness.type.name, "WorkspaceContent");
+  assert.equal(withBusiness.props.params.tab, "you");
+
+  // Signed in with multiple businesses and none selected: opens PersonalYou directly to My Account.
+  const { view: withoutBusiness, rendered: personalText } = await runCase({ businesses: [{ ...bizA, buzzCommunity: undefined }, bizB], origin: "relay:wss://shared.example.test/" });
+  assert.equal(withoutBusiness.type.name, "PersonalYou");
+  assert.equal(withoutBusiness.props.params.tab, "you");
+  assert.match(personalText, /My Account/);
+
+  // Signed out: shows Connect / sign-in state cleanly.
+  const { view: signedOut } = await runCase({ businesses: [], origin: "relay:wss://harbor.example.test/", signedIn: false });
+  assert.match(textOf(renderTree(signedOut)), /Black 4 isn't connected|Connect/);
 });

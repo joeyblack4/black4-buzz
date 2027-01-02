@@ -3672,12 +3672,6 @@ def run_schedule_pass(d, now=None):
             write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
-        due_sig = schedule_due_signature(due_jobs, actionable_reviews, review_businesses)
-        if state.get("lastWakeSig") == due_sig and now < (state.get("sameSigCooldownUntil") or 0):
-            next_state = {**state, "tried": now, "checkedAt": now, "due": True, "nextSlotAt": next_slot, "cooldown": True}
-            write_private(stf(d, "schedule.json"), json.dumps(next_state))
-            return next_state
-
         claim_keys = schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, scope, specialist)
         claimed, already_claimed = claim_schedule_items(d, claim_keys, now)
         if already_claimed:
@@ -3690,7 +3684,25 @@ def run_schedule_pass(d, now=None):
         # machine can hold some of a job's businesses and leave the rest: handing the whole due list
         # to the prompt told this one to claim work that is not its own (Astra Black 4 Dev Studio).
         mine_jobs = claimed_due_jobs(due_jobs, claimed)
-        merged_data = {"due": True, "dueJobs": mine_jobs, "actionableReviews": actionable_reviews, "reviewBusinessIds": review_businesses, "nextSlotAt": next_slot}
+        # The Review claim is one key for the whole bundle, so another agent on this machine can
+        # hold it while this one still takes a job. Telling this agent the Review count and the
+        # businesses it covers told it to work a Review the other agent owns; the base wake skipped
+        # that case entirely (Astra Black 4 Dev Studio).
+        review_keys = [k for k in claim_keys if k.startswith("review-")]
+        mine_reviews = actionable_reviews if review_keys and any(k in claimed for k in review_keys) else 0
+        mine_review_businesses = review_businesses if mine_reviews else []
+        # Cooldown on the work this agent was actually prompted to do, not on the server's whole
+        # offer: when another agent releases a business, the offer is unchanged while this agent's
+        # own work is new, and comparing the offer skipped it. Decided here, while holding the
+        # claims, so the skip can give them back rather than reserve work it will not do.
+        due_sig = schedule_due_signature(mine_jobs, mine_reviews, mine_review_businesses)
+        if state.get("lastWakeSig") == due_sig and now < (state.get("sameSigCooldownUntil") or 0):
+            release_schedule_claims(d, claimed)
+            next_state = {**state, "tried": now, "checkedAt": now, "due": True, "nextSlotAt": next_slot, "cooldown": True}
+            write_private(stf(d, "schedule.json"), json.dumps(next_state))
+            return next_state
+
+        merged_data = {"due": True, "dueJobs": mine_jobs, "actionableReviews": mine_reviews, "reviewBusinessIds": mine_review_businesses, "nextSlotAt": next_slot}
         schedule_log(d, f"wake due: {len(mine_jobs)} job(s) of {len(due_jobs)} offered, {actionable_reviews} review(s), scope={scope}")
         log_line("supervisor", f"schedule wake for {d.name[:8]} ({name}): {len(due_jobs)} due job(s), {actionable_reviews} review(s)")
         prompt_text = build_schedule_wake_prompt(s, picked, merged_data, spec=spec)

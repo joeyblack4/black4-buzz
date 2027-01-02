@@ -6907,6 +6907,69 @@ print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
             wake.assert_called_once()
             self.assertIn("sw_demo", wake.call_args.args[3], "an exempt job still reaches its agent")
 
+    def test_partial_job_claim_respects_shared_review_ownership(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on", "scheduleScope": "shared"})
+        reply = json.loads(json.dumps(self.DUE))
+        data = reply["result"]["structuredContent"]["data"]
+        data.update(actionableReviews=1, reviewBusinessIds=["biz-meadowlark"])
+        now = time.time()
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.install_fake_mcp(reply)
+            self.a.run_schedule_pass(one, now=now)
+            wake.assert_called_once()
+            self.assertIn("review_inbox", wake.call_args.args[3])
+            wake.reset_mock()
+            data["dueJobs"][0]["businessIds"].append("biz-willow")
+            self.install_fake_mcp(reply)
+            self.a.run_schedule_pass(two, now=now + 5)
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn("biz-willow", prompt)
+            self.assertNotIn("review_inbox", prompt, "the first agent still holds the shared Review")
+            self.assertNotIn("biz-meadowlark", prompt)
+
+    def test_released_business_is_new_work_even_if_the_server_offer_is_unchanged(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        # Hold A while the second agent is offered A+B. Its turn can only cover B.
+        job = self.DUE["result"]["structuredContent"]["data"]["dueJobs"][0]
+        now = time.time()
+        keys = self.a.schedule_claim_keys(one, {}, [job], 0, [], "shared", False)
+        held, blocked = self.a.claim_schedule_items(one, keys, now)
+        self.assertTrue(held)
+        self.assertFalse(blocked)
+        both = json.loads(json.dumps(self.DUE))
+        both["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"].append("biz-willow")
+        self.install_fake_mcp(both)
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.a.run_schedule_pass(two, now=now + 5)
+            wake.assert_called_once()
+            self.assertIn("biz-willow", wake.call_args.args[3])
+            self.assertNotIn("biz-meadowlark", wake.call_args.args[3])
+            wake.reset_mock()
+            # A failed and released its claim. B is still due. The server still offers A+B.
+            self.a.release_schedule_claims(one, held)
+            state = self.a.run_schedule_pass(two, now=now + 70)
+            self.assertFalse(state.get("cooldown"), "A has never reached this agent's prompt")
+            wake.assert_called_once()
+            self.assertIn("biz-meadowlark", wake.call_args.args[3])
+            wake.reset_mock()
+            self.assertTrue(self.a.run_schedule_pass(two, now=now + 135).get("cooldown"))
+            wake.assert_not_called()
+            # A skipped wake must not keep the work. The decision is taken while holding the claims,
+            # so it has to give them back: otherwise the turn this agent declined to run is reserved
+            # on this machine and the next agent is locked out of it.
+            offered = both["result"]["structuredContent"]["data"]["dueJobs"]
+            regained, blocked_again = self.a.claim_schedule_items(
+                one, self.a.schedule_claim_keys(two, {}, offered, 0, [], "shared", False), now + 140)
+            self.assertTrue(regained, "the cooldown skip reserved work it did not do")
+            self.assertFalse(blocked_again)
+
     def test_vm_claim_only_blocks_another_agent_for_the_same_business(self):
         one, two = self.home / "one", self.home / "two"
         now = time.time()

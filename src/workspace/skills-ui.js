@@ -22,10 +22,29 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
     const [needsText, setNeedsText] = React.useState(Array.isArray(initial?.needs) ? initial.needs.join(", ") : "");
     const [body, setBody] = React.useState(initial?.body ?? "");
     const [note, setNote] = React.useState("");
+    const [newFilePath, setNewFilePath] = React.useState("");
+    const [newFileContent, setNewFileContent] = React.useState("");
+    const [pendingFiles, setPendingFiles] = React.useState([]);
+    const [removeFiles, setRemoveFiles] = React.useState([]);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
+    const existingFiles = Array.isArray(initial?.files) ? initial.files : [];
 
     const finalName = isNew ? skillsSlugify(rawName, teamSlug) : initial.name;
+
+    const addPendingFile = () => {
+      const path = newFilePath.trim();
+      if (!path) return;
+      if (!/^(assets|examples|references|scripts|templates)\/[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(path)) {
+        setError("Skill files go under assets/, examples/, references/, scripts/, or templates/ (e.g. references/checklist.md).");
+        return;
+      }
+      setError("");
+      setPendingFiles((prev) => [...prev.filter((f) => f.path !== path), { path, content: newFileContent, encoding: "utf8" }]);
+      setRemoveFiles((prev) => prev.filter((p) => p !== path));
+      setNewFilePath("");
+      setNewFileContent("");
+    };
 
     const save = async () => {
       const problem = skillsValidateDraft({ name: finalName, description, body, isNew });
@@ -39,6 +58,8 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           description: description.trim(),
           ...(isNew || initial?.body !== undefined ? { body } : {}),
           needs: skillsParseNeeds(needsText),
+          ...(pendingFiles.length ? { files: pendingFiles } : {}),
+          ...(removeFiles.length ? { removeFiles } : {}),
           ...(initial?.version ? { expectedVersion: initial.version } : {}),
           ...(note.trim() ? { note: note.trim() } : {}),
         });
@@ -66,7 +87,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         glyph: "sparkles",
         actions: h(ui.Actions, null,
           small("Cancel", onCancel, { variant: "ghost", disabled: saving }),
-          small(saving ? "Saving…" : isNew ? "Create skill" : "Save changes", save, { variant: "prominent", loading: saving, disabled: saving })),
+          small(saving ? "Saving…" : isNew ? "Create skill" : "Save changes", save, { variant: "brand", loading: saving, disabled: saving })),
       }),
       error ? ui.ErrorLine(error) : null,
       isNew && scopeOptions.length > 1
@@ -74,36 +95,103 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
             h(ui.SectionTitle, { title: "Who gets this skill" }),
             h(ui.ChoiceCards, { label: "Skill owner", value: scope, disabled: saving, onChange: setScope, options: scopeOptions }))
         : null,
-      h(ui.Group, null,
-        h(ui.Row, {
-          title: "Name",
-          description: isNew && finalName ? `Saved as ${finalName}` : "Short kebab-case name agents use to load it.",
-          trailing: isNew
-            ? h(ui.Input, { value: rawName, placeholder: "weekly-sales-summary", maxLength: 80, disabled: saving, onChange: (e) => setRawName(e.target.value) })
-            : ui.Value(initial.name),
+      h(ui.FormSheet, {
+        title: isNew ? "Skill basics" : initial.name,
+        subtitle: isNew && finalName ? `Saved as ${finalName}` : "Lowercase kebab-case name (up to 64 chars) and clear trigger description.",
+      },
+        isNew
+          ? h(ui.TextField, {
+              label: "Name",
+              description: finalName ? `Saved as ${finalName}` : "Short kebab-case name agents use to load it.",
+              value: rawName,
+              placeholder: "weekly-sales-summary",
+              rows: 1,
+              maxLength: 64,
+              disabled: saving,
+              onChange: (v) => setRawName(typeof v === "string" ? v : v?.target?.value ?? ""),
+            })
+          : null,
+        h(ui.TextField, {
+          label: "When to use it",
+          description: "One or two sentences so agents know when to load this skill (up to 1200 chars).",
+          value: description,
+          placeholder: "Use when preparing the weekly sales recap.",
+          rows: 2,
+          maxLength: 1200,
+          disabled: saving,
+          onChange: (v) => setDescription(typeof v === "string" ? v : v?.target?.value ?? ""),
         }),
-        h(ui.Row, {
-          title: "When to use it",
-          description: "One sentence so agents know when to load this skill.",
-          trailing: h(ui.Input, { value: description, placeholder: "Use when preparing the weekly sales recap.", maxLength: 500, disabled: saving, onChange: (e) => setDescription(e.target.value) }),
-        }),
-        h(ui.Row, {
-          title: "Tools needed (optional)",
+        h(ui.TextField, {
+          label: "Tools needed",
+          optional: true,
           description: "Comma-separated tool types, e.g. shopify, google-ads.",
-          trailing: h(ui.Input, { value: needsText, placeholder: "shopify, hubspot", maxLength: 200, disabled: saving, onChange: (e) => setNeedsText(e.target.value) }),
+          value: needsText,
+          placeholder: "shopify, hubspot",
+          rows: 1,
+          maxLength: 200,
+          disabled: saving,
+          onChange: (v) => setNeedsText(typeof v === "string" ? v : v?.target?.value ?? ""),
         }),
-        !isNew ? h(ui.Row, {
-          title: "What changed (optional)",
-          trailing: h(ui.Input, { value: note, placeholder: "Updated checklist", maxLength: 500, disabled: saving, onChange: (e) => setNote(e.target.value) }),
-        }) : null),
-      h(ui.TextField, {
-        label: "Instructions (Markdown)",
-        description: "The steps, rules and checks agents follow when running this skill.",
-        value: body,
-        rows: 12,
-        disabled: saving,
-        onChange: (e) => setBody(typeof e === "string" ? e : e?.target?.value ?? ""),
-      }));
+        !isNew
+          ? h(ui.TextField, {
+              label: "What changed",
+              optional: true,
+              value: note,
+              placeholder: "Updated checklist",
+              rows: 1,
+              maxLength: 500,
+              disabled: saving,
+              onChange: (v) => setNote(typeof v === "string" ? v : v?.target?.value ?? ""),
+            })
+          : null,
+        h(ui.TextField, {
+          label: "Instructions (Markdown)",
+          description: "The steps, rules and checks agents follow when running this skill.",
+          value: body,
+          rows: 12,
+          disabled: saving,
+          onChange: (e) => setBody(typeof e === "string" ? e : e?.target?.value ?? ""),
+        }),
+        h(ui.Disclosure, { title: pendingFiles.length || removeFiles.length ? `Files (+${pendingFiles.length} / -${removeFiles.length})` : "Attach or remove files" },
+          h(ui.Stack, { gap: 3 },
+            existingFiles.length
+              ? h(ui.Group, null, ...existingFiles.map((file) => {
+                  const marked = removeFiles.includes(file.path);
+                  return h(ui.Row, {
+                    key: file.path,
+                    title: file.path,
+                    description: marked ? "Will be removed on save." : (file.sizeBytes ? `${Math.max(1, Math.round(file.sizeBytes / 1024))} KB` : undefined),
+                    trailing: small(marked ? "Keep" : "Remove", () => setRemoveFiles((prev) => marked ? prev.filter((p) => p !== file.path) : [...prev, file.path]), { variant: marked ? "ghost" : "destructive", disabled: saving }),
+                  });
+                }))
+              : null,
+            pendingFiles.length
+              ? h(ui.Group, null, ...pendingFiles.map((file) => h(ui.Row, {
+                  key: file.path,
+                  title: file.path,
+                  description: `${file.content.length} chars ready to upload`,
+                  trailing: small("Drop", () => setPendingFiles((prev) => prev.filter((f) => f.path !== file.path)), { variant: "ghost", disabled: saving }),
+                })))
+              : null,
+            h(ui.TextField, {
+              label: "New file path",
+              optional: true,
+              rows: 1,
+              value: newFilePath,
+              placeholder: "references/checklist.md",
+              disabled: saving,
+              onChange: (v) => setNewFilePath(typeof v === "string" ? v : v?.target?.value ?? ""),
+            }),
+            h(ui.TextField, {
+              label: "File content (UTF-8)",
+              optional: true,
+              rows: 4,
+              value: newFileContent,
+              placeholder: "# Checklist\n- Verify inputs",
+              disabled: saving,
+              onChange: (v) => setNewFileContent(typeof v === "string" ? v : v?.target?.value ?? ""),
+            }),
+            h(ui.Actions, null, small("Stage file", addPendingFile, { disabled: saving || !newFilePath.trim() }))))));
   }
 
   function SkillDetail({ businessId, businessName, skillsData, item, kind, jobs, onBack, onEdit, onChanged }) {
@@ -236,6 +324,10 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
     const signalTone = item.state === "on" ? "good" : item.state === "waiting" ? "attention" : "off";
     const fileState = openFile && detailStore ? detailStore.fileState(businessId, item.name, openFile) : null;
     const files = Array.isArray(loaded.data?.files) ? loaded.data.files : [];
+    const sources = Array.isArray(loaded.data?.sources) ? loaded.data.sources : [];
+    const isStaff = Boolean(helpers.staff);
+    const historyState = isStaff && detailStore?.historyState ? detailStore.historyState(item.name) : null;
+    const reachState = isStaff && detailStore?.reachState ? detailStore.reachState(item.name) : null;
 
     return h(ui.Stack, { gap: 4 },
       h(ui.PanelHeader, {
@@ -243,13 +335,17 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         title: item.name,
         glyph: "sparkles",
         actions: canEditCustom && onEdit
-          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, files, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
           : undefined,
       }),
 
       h(ui.StatusHeader, {
         mark: h(ui.GlyphTile, { glyph: "sparkles", label: item.name }),
-        detail: [item.description, item.version ? `v${item.version}` : null].filter(Boolean).join(" · ") || undefined,
+        detail: [
+          item.description,
+          item.version ? `v${item.version}` : null,
+          loaded.data?.updatedAt ? `Updated ${typeof reviewsTabFormatAge === "function" ? reviewsTabFormatAge(loaded.data.updatedAt) : String(loaded.data.updatedAt).slice(0, 10)}` : null,
+        ].filter(Boolean).join(" · ") || undefined,
         status: h(ui.SignalPill, { tone: signalTone }, chip.label),
       }),
 
@@ -312,7 +408,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                   title: "Skill updated since your note",
                   detail: `Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`,
                   action: canChange ? h(ui.Actions, null,
-                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
+                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "brand", loading: busy === "note", disabled: Boolean(busy) }),
                     small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : undefined,
                 })
               : null,
@@ -327,7 +423,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                     onChange: (e) => setNoteText(typeof e === "string" ? e : e?.target?.value ?? ""),
                   }),
                   h(ui.Actions, null,
-                    small("Save note", () => void saveNote({ text: noteText }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) || !noteText.trim() }),
+                    small("Save note", () => void saveNote({ text: noteText }), { variant: "brand", loading: busy === "note", disabled: Boolean(busy) || !noteText.trim() }),
                     item.note ? small("Clear note", () => void saveNote({ clear: true }), { variant: "destructive", disabled: Boolean(busy) }) : null,
                     small("Cancel", () => { setEditingNote(false); setNoteText(item.note?.text ?? ""); }, { variant: "ghost", disabled: Boolean(busy) })))
               : h(ui.Group, null,
@@ -357,6 +453,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               ...files.map((file) => h(ui.SelectRow, {
                 key: file.path,
                 title: file.path,
+                subtitle: file.sha256 ? `sha256: ${String(file.sha256).slice(0, 12)}` : undefined,
                 meta: file.sizeBytes ? `${Math.max(1, Math.round(file.sizeBytes / 1024))} KB` : undefined,
                 selected: openFile === file.path,
                 onOpen: () => setOpenFile(openFile === file.path ? null : file.path),
@@ -368,6 +465,64 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                   ? ui.Pre(fileState.data.content)
                   : ui.Note(`Binary file (${fileState.data.sizeBytes} bytes).`))
               : null)
+        : null,
+
+      // Sources & provenance
+      sources.length
+        ? h(ui.Disclosure, { title: `Sources (${sources.length})` },
+            h(ui.Group, null, ...sources.map((src, idx) => h(ui.Row, {
+              key: src.url || idx,
+              title: src.title || src.url,
+              description: [src.url, src.reviewedAt ? `Reviewed ${src.reviewedAt}` : null, src.watch ? "Watched" : null].filter(Boolean).join(" · "),
+              trailing: h(ui.Actions, null,
+                src.kind ? h(ui.Chip, { label: src.kind.replace(/_/g, " ") }) : null,
+                src.url && helpers.openExternal ? small("Open", () => helpers.openExternal(src.url), { variant: "ghost" }) : null),
+            }))))
+        : null,
+
+      // Skill record metadata
+      loaded.data
+        ? h(ui.Disclosure, { title: "Skill record" },
+            h(ui.Group, null,
+              h(ui.Row, { title: "Version", trailing: ui.Value(`v${loaded.data.version ?? item.version ?? 1}`) }),
+              loaded.data.updatedAt ? h(ui.Row, { title: "Updated", trailing: ui.Value(loaded.data.updatedAt) }) : null,
+              loaded.data.folder ? h(ui.Row, { title: "Folder", trailing: ui.Value(loaded.data.folder) }) : null,
+              loaded.data.delivery?.id ? h(ui.Row, { title: "Delivery receipt", description: loaded.data.delivery.at || undefined, trailing: ui.Value(loaded.data.delivery.id) }) : null))
+        : null,
+
+      // Staff-only: Version history & Business reach
+      isStaff && detailStore?.loadHistory
+        ? h(ui.Disclosure, { title: "Version history (staff)" },
+            h(ui.Stack, { gap: 2 },
+              !historyState?.data && !historyState?.loading
+                ? h(ui.Actions, null, small("Load version history", () => void detailStore.loadHistory(item.name).catch(() => {})))
+                : null,
+              historyState?.loading ? h(ui.Skeleton, { layout: "list" }) : null,
+              historyState?.error ? h(ui.Failure, { message: historyState.error, retry: () => void detailStore.loadHistory(item.name, { force: true }).catch(() => {}) }) : null,
+              historyState?.data?.versions?.length
+                ? h(ui.Group, null, ...historyState.data.versions.map((v) => h(ui.Row, {
+                    key: v.version,
+                    title: `v${v.version}${v.current ? " (current)" : ""}`,
+                    description: [v.note || v.description, v.createdBy, v.agent, v.createdAt?.slice(0, 10)].filter(Boolean).join(" · "),
+                    trailing: h(ui.Chip, { label: `${v.files ?? 0} files`, tone: v.current ? "blue" : undefined }),
+                  })))
+                : null))
+        : null,
+
+      isStaff && detailStore?.loadReach
+        ? h(ui.Disclosure, { title: "Business reach (staff)" },
+            h(ui.Stack, { gap: 2 },
+              !reachState?.data && !reachState?.loading
+                ? h(ui.Actions, null, small("Load business reach", () => void detailStore.loadReach(item.name).catch(() => {})))
+                : null,
+              reachState?.loading ? h(ui.Skeleton, { layout: "list" }) : null,
+              reachState?.error ? h(ui.Failure, { message: reachState.error, retry: () => void detailStore.loadReach(item.name, { force: true }).catch(() => {}) }) : null,
+              reachState?.data
+                ? h(ui.Group, null,
+                    h(ui.Row, { title: "Active businesses", trailing: ui.Value(String((reachState.data.businesses ?? reachState.data.active ?? []).length)) }),
+                    Array.isArray(reachState.data.waiting) ? h(ui.Row, { title: "Waiting on tools", trailing: ui.Value(String(reachState.data.waiting.length)) }) : null,
+                    Array.isArray(reachState.data.turnedOff) ? h(ui.Row, { title: "Turned off", trailing: ui.Value(String(reachState.data.turnedOff.length)) }) : null)
+                : null))
         : null,
 
       // Archive custom skill
@@ -418,7 +573,10 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           setEditing(null);
           if (saved?.name) {
             setSelected({ kind: saved.team ? "team" : "own", name: saved.name });
-            setLast({ text: `${saved.name} saved (v${saved.version}).` });
+            setLast({
+              text: `${saved.name} saved (v${saved.version}).`,
+              warnings: Array.isArray(saved.warnings) && saved.warnings.length ? saved.warnings : null,
+            });
           }
         },
         onCancel: () => setEditing(null),
@@ -537,6 +695,18 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         ? h(ui.Notice, { title: "You can see these, not change them" }, ui.Line("A business admin or Black 4 staff can turn skills on or off or edit notes."))
         : null,
 
+      data.toolsUnknown
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Tools unavailable",
+            title: "Tool status couldn't be checked",
+            detail: "Skills that require a connected tool may still show as available until tool checks recover.",
+          })
+        : null,
+      last?.warnings?.length
+        ? h(ui.Notice, { title: "Saved with warnings" },
+            h(ui.Stack, { gap: 1 }, ...last.warnings.map((w, idx) => h(React.Fragment, { key: idx }, ui.Line(w)))))
+        : null,
       last
         ? h(ui.QuietLine, { glyph: "circleCheck" }, last.text, " ",
             last.undo || last.restoreName
@@ -572,7 +742,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               onOpen: staleNoteSkills.length === 1 ? () => setSelected({ kind: "shared", name: staleNoteSkills[0].name }) : undefined,
             })
           : null,
-      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "prominent" })) : null,
+      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "brand" })) : null,
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },

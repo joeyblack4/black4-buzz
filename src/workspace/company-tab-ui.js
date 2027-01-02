@@ -10,7 +10,7 @@ function companyParts(React) {
     const busy = !!state.busy;
     return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
       h(Problem, { state }),
-      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
+      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "brand", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
   };
   const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
   return { small, Confirm, Problem };
@@ -26,7 +26,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   const face = (name) => h(ui.Avatar, { name, size: "small" });
 
   const roleChip = (slug, label) => {
-    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
+    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : undefined;
     return h(ui.Chip, { label, tone });
   };
 
@@ -39,20 +39,23 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         key: r.id,
         tone: "attention",
         mark: face(r.email),
-        eyebrow: `Asked to join · ${reviewsTabFormatAge(r.askedAt)}`,
+        eyebrow: [`Asked to join · ${reviewsTabFormatAge(r.askedAt)}`, typeof r.hasPubkey === "boolean" ? (r.hasPubkey ? "Buzz key included" : "No Buzz key") : null].filter(Boolean).join(" · "),
         title: r.email,
         detail: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline this access request.",
         onOpen: () => open({ request: r.id }),
       })));
   }
 
-  function PeopleList({ businessId, state, list, open }) {
+  function PeopleList({ businessId, state, list, open, openTab }) {
     const [query, setQuery] = React.useState("");
     const [filter, setFilter] = React.useState("all");
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
     const pendingRequests = companyPending(state.requests);
+    const pastRequests = companyPastRequests(state.requests);
+    const staffRoster = Array.isArray(state.access?.staff) ? state.access.staff : [];
+    const offboarding = state.lastOffboarding;
     const tools = companyTools(state.access);
     const teams = accessGroupsList(state.access);
     const namelessTeams = companyNamelessTeams(state.access, list.people);
@@ -65,7 +68,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     if (!list.people.length && !list.invited.length && !agents.length && !teams.length) {
       return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
         h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
-          action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
+          action: h(ui.Button, { variant: "brand", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
     }
     const showFilters = list.people.length + list.invited.length + agents.length + totalTeams > 0;
     const filterItems = [
@@ -88,6 +91,24 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         ],
       }) : null,
       h(Waiting, { businessId, state, open }),
+      offboarding
+        ? h(ui.Notice, { title: `${offboarding.personName} offboarding summary` },
+            h(ui.Stack, { gap: 2 },
+              ui.Line([
+                offboarding.agentLinksRevoked ? `${offboarding.agentLinksRevoked} agent ${offboarding.agentLinksRevoked === 1 ? "link" : "links"} revoked` : null,
+                offboarding.agentSeatEnded ? "Agent seat ended" : null,
+                offboarding.accountDeleted ? "Account removed" : null,
+              ].filter(Boolean).join(" · ") || "Access removed."),
+              offboarding.jobs?.length
+                ? h(ui.ListGroup, { label: "Jobs they owned (still running)", count: offboarding.jobs.length },
+                    ...offboarding.jobs.map((job) => h(ui.SelectRow, {
+                      key: job.jobId,
+                      title: job.name,
+                      meta: h(ui.Chip, { label: job.shared ? "Shared" : "Personal", tone: job.shared ? "blue" : undefined }),
+                      onOpen: openTab ? () => openTab("jobs", { params: { job: job.jobId } }) : undefined,
+                    })))
+                : null))
+        : null,
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
@@ -133,6 +154,42 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
       !wanted ? h(ui.Disclosure, { title: "What each role can do" }, h(Roles, { list })) : null,
+      !wanted && pastRequests.length
+        ? h(ui.Disclosure, { title: `Recent access requests (${pastRequests.length})` },
+            h(ui.Group, null, ...pastRequests.map((r) => {
+              const statusLabel = r.status === "invited" ? "Invited" : r.status === "declined" ? "Declined" : r.status === "withdrawn" ? "Withdrawn" : r.status;
+              const statusTone = r.status === "invited" ? "blue" : r.status === "declined" ? "amber" : undefined;
+              return h(ui.Row, {
+                key: r.id,
+                title: r.email,
+                description: [
+                  r.askedAt ? `Asked ${reviewsTabFormatAge(r.askedAt)}` : null,
+                  r.decidedAt ? `${statusLabel} ${reviewsTabFormatAge(r.decidedAt)}` : null,
+                  r.decidedBy ? `by ${r.decidedBy}` : null,
+                  typeof r.hasPubkey === "boolean" ? (r.hasPubkey ? "Buzz key included" : "No Buzz key") : null,
+                  r.note?.trim() ? `“${r.note.trim()}”` : null,
+                ].filter(Boolean).join(" · "),
+                trailing: h(ui.Chip, { label: statusLabel, tone: statusTone }),
+              });
+            })))
+        : null,
+      !wanted && (state.access?.binding?.organizationId || state.access?.reportingTimezone || staffRoster.length)
+        ? h(ui.Disclosure, { title: staffRoster.length ? `Organization & Black 4 staff (${staffRoster.length})` : "Organization details" },
+            h(ui.Stack, { gap: 3 },
+              h(ui.Group, null,
+                state.access?.binding?.organizationId ? h(ui.Row, { title: "Organization ID", trailing: ui.Value(state.access.binding.organizationId) }) : null,
+                state.access?.reportingTimezone ? h(ui.Row, { title: "Reporting timezone", trailing: ui.Value(state.access.reportingTimezone) }) : null),
+              staffRoster.length
+                ? h(ui.Group, null, ...staffRoster.map((member) => h(ui.Row, {
+                    key: member.workosUserId || member.email,
+                    title: member.name?.trim() || member.email,
+                    description: member.name?.trim() ? member.email : undefined,
+                    trailing: member.moneyMapAccess
+                      ? h(ui.Chip, { label: `Map: ${member.moneyMapAccess}`, tone: member.moneyMapAccess === "edit" ? "blue" : undefined })
+                      : h(ui.Chip, { label: "Black 4 staff" }),
+                  })))
+                : null))
+        : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
   }
 
@@ -240,7 +297,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                 small("Remove team", remove, { variant: "destructive", loading: state.busy === `remove-team:${team.groupId}`, disabled: busy }),
                 small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
         : h(ui.Actions, null,
-            small(isNew ? "Create team" : "Save team", save, { variant: "prominent", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
+            small(isNew ? "Create team" : "Save team", save, { variant: "brand", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
             small("Cancel", () => open(backTo), { variant: "ghost", disabled: busy }),
             !isNew ? small("Remove team", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
   }
@@ -266,7 +323,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     };
     const who = emails.valid.join(", "), chosen = companyRole(role);
     return h(ui.Stack, { gap: 4 },
-      request ? h(ui.Group, null, h(ui.Row, { icon: face(request.email), title: request.email, description: request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}` }))
+      request ? h(ui.Group, null, h(ui.Row, {
+        icon: face(request.email),
+        title: request.email,
+        description: [request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}`, typeof request.hasPubkey === "boolean" ? (request.hasPubkey ? "Buzz key included" : "No Buzz key") : null].filter(Boolean).join(" · "),
+      }))
         : h(ui.TextField, { label: "Email", rows: 2, value: text, disabled: busy, placeholder: "name@company.com", autoFocus: true, onChange: change(setText),
             description: "Add several by putting a comma between them.", error: asking || !/[\s,;]$|\.[a-z]{2,}$/i.test(text) ? undefined : problem ?? undefined }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: list.hasAdmin ? undefined : "The first person at a company should be an Admin." }),
@@ -279,7 +340,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         ? h(Confirm, { title: emails.valid.length === 1 ? `Invite ${who} as ${chosen.a}?` : `Invite ${emails.valid.length} people as ${chosen.name}s?`,
             lines: [emails.valid.length === 1 ? null : `${who}.`, chosen.summary, `Tools: ${companyToolWords(tools, known)}.`, `Black 4 emails ${emails.valid.length === 1 ? "them" : "each of them"} an invitation to ${businessName}. It works for 7 days.`],
             yes: emails.valid.length === 1 ? "Send invitation" : "Send invitations", no: "Go back", state, loading: state.busy === "invite", onYes: send, onNo: () => ask(null) })
-        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
             request ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("decline") }, "Decline") : null,
             !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
   }
@@ -336,7 +397,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                     key: screen.id,
                     title: companyScreenLabel(screen.id),
                     description: screen.why,
-                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
+                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "blue" : undefined }),
                   })))),
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
@@ -360,11 +421,30 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Data" }),
                   access.data.known
-                    ? h(ui.Group, null, h(ui.Row, {
-                        title: access.data.records ? "Records and totals" : "Totals only",
-                        description: access.data.why,
-                        trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
-                      }))
+                    ? h(ui.Group, null,
+                        h(ui.Row, {
+                          title: access.data.records ? "Records and totals" : "Totals only",
+                          description: access.data.why,
+                          trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
+                        }),
+                        access.data.areas !== undefined
+                          ? h(ui.Row, {
+                              title: "Data areas",
+                              description: access.data.areas === "all"
+                                ? "Can view every reporting area."
+                                : Array.isArray(access.data.areas) && access.data.areas.length
+                                  ? access.data.areas.join(", ")
+                                  : "No reporting areas enabled.",
+                              trailing: h(ui.Chip, {
+                                label: access.data.areas === "all"
+                                  ? "All areas"
+                                  : Array.isArray(access.data.areas) && access.data.areas.length
+                                    ? `${access.data.areas.length} ${access.data.areas.length === 1 ? "area" : "areas"}`
+                                    : "None",
+                                tone: access.data.areas === "all" ? "blue" : undefined,
+                              }),
+                            })
+                          : null)
                     : h(ui.Group, null, h(ui.Row, {
                         title: "Data access",
                         description: access.data.why,
@@ -376,15 +456,15 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                     h(ui.Row, {
                       title: "Cloud agents",
                       description: access.agents.why,
-                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "green" : undefined }),
+                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "blue" : undefined }),
                     }),
                     access.businessMap.known
                       ? h(ui.Row, {
                           title: "Business Map",
-                          description: access.businessMap.why,
+                          description: [access.businessMap.why, access.businessMap.inherited ? `Role default: ${access.businessMap.inherited}` : null].filter(Boolean).join(" · "),
                           trailing: h(ui.Chip, {
                             label: access.businessMap.level === "edit" ? "Edit" : access.businessMap.level === "view" ? "View" : "Off",
-                            tone: access.businessMap.level === "edit" ? "green" : access.businessMap.level === "view" ? "blue" : undefined,
+                            tone: access.businessMap.level === "edit" || access.businessMap.level === "view" ? "blue" : undefined,
                           }),
                         })
                       : h(ui.Row, {
@@ -626,7 +706,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: (next) => { setPresetNote(null); setTools(next); }, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
-        h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
+        h(ui.Button, { variant: "brand", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
         small("Cancel", () => { setPresetNote(null); setTools(null); }, { variant: "ghost", disabled: busy })) : null,
       agent.seated ? (removing
         ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
@@ -638,9 +718,20 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const ROLE_LOOK = {
       "business-admin": { glyph: "lock", tone: "purple", accent: "purple" },
       "business-reviewer": { glyph: "circleCheck", tone: "blue", accent: "blue" },
-      "business-teammate": { glyph: "people", tone: "green", accent: "green" },
+      "business-teammate": { glyph: "people", tone: undefined, accent: undefined },
       "business-viewer": { glyph: "search", tone: undefined, accent: undefined },
     };
+    const PERMISSION_MATRIX = [
+      { label: "View business, Context, Data & Reviews", who: "Admin · Reviewer · Teammate · Viewer" },
+      { label: "Ask agents for work & edit Context / Goals", who: "Admin · Reviewer · Teammate" },
+      { label: "Create, edit & run Jobs", who: "Admin · Reviewer · Teammate" },
+      { label: "Approve or send back own Reviews", who: "Admin · Reviewer · Teammate" },
+      { label: "Approve or send back any Review", who: "Admin · Reviewer" },
+      { label: "Invite/remove people, set roles & tool access", who: "Admin" },
+      { label: "Connect & configure Tools & Data sources", who: "Admin" },
+      { label: "Edit Business details, Brand Kit & Skills", who: "Admin" },
+      { label: "View Access log & Export business record", who: "Admin" },
+    ];
     return h(ui.Stack, { gap: 4 },
       ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
       h(ui.CardGrid, { label: "Company roles", min: "16rem", fit: true },
@@ -658,18 +749,24 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           },
             ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
         })),
+      h(ui.Disclosure, { title: "Exact role permissions" },
+        h(ui.Group, null, ...PERMISSION_MATRIX.map((row) => h(ui.Row, {
+          key: row.label,
+          title: row.label,
+          description: row.who,
+        })))),
       ui.Line("Which tools someone can use is set for each person, whatever their role."));
   }
 
-  function People({ businessId, state, place, open, openExternal, onDraft }) {
+  function People({ businessId, state, place, open, openExternal, openTab, onDraft }) {
     const list = companyPeople(state.access, viewerEmail);
     if (!list) return state.error ? null : h(ui.Skeleton, { layout: "list" });
     if (!state.access.binding) {
       return h(ui.EmptyState, { glyph: "people", title: "Company sign-in isn't set up yet", frame: "none",
         description: staff ? `Set it up, then invite ${businessName}'s first Admin. Nobody is emailed yet.` : "Ask Black 4 to turn it on, then you can invite people.",
-        action: staff ? h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
+        action: staff ? h(ui.Button, { variant: "brand", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
     }
-    const shared = { businessId, state, list, open, openExternal };
+    const shared = { businessId, state, list, open, openExternal, openTab };
     const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
     if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
     if (place.view === "new-team") return h(TeamForm, { key: "new-team", businessId, state, team: null, prefill: place.prefill ?? null, open, onDraft });
@@ -780,7 +877,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             onChange: async level => { if ((await store.setOwnStaffMapAccess(businessId, email, level)).ok) renew?.(); } }),
         })) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),
-        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
+        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, openTab, onDraft: setDraft }))));
   }
   return { CompanyView };
 }

@@ -355,12 +355,21 @@ function workSkillFolders(skillsData) {
     const locked = !canChange || required;
     const lockedReason = !canChange ? "You can't change skills for this business." : required ? "Always on for every business." : "";
     const count = Array.isArray(folder.skills) ? folder.skills.length : own.length;
+    const defaultOn = folder.defaultOn === true;
+    const customerVisible = folder.customerVisible !== false;
+    const setBy = folder.setBy === "customer" || folder.setBy === "staff" ? folder.setBy : null;
+    const setByNote = setBy ? `set by ${setBy === "customer" ? "your team" : "Black 4"}` : "";
+    const visibilityNote = customerVisible ? "" : "staff-only folder";
+    const defaultNote = defaultOn ? "default on" : "";
     const description = [
       `${count} skill${count === 1 ? "" : "s"}`,
       waitingOn.length ? `waiting on ${waitingOn.slice(0, 3).join(", ")}` : "",
+      defaultNote,
+      visibilityNote,
+      setByNote,
       lockedReason,
     ].filter(Boolean).join(" · ");
-    return { name: folder.name, on: folder.on === true, locked, required, description, waitingOn, skills: own };
+    return { name: folder.name, on: folder.on === true, locked, required, defaultOn, customerVisible, setBy, description, waitingOn, skills: own };
   });
 }
 

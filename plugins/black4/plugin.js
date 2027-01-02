@@ -20626,12 +20626,21 @@ function workSkillFolders(skillsData) {
     const locked = !canChange || required;
     const lockedReason = !canChange ? "You can't change skills for this business." : required ? "Always on for every business." : "";
     const count = Array.isArray(folder.skills) ? folder.skills.length : own.length;
+    const defaultOn = folder.defaultOn === true;
+    const customerVisible = folder.customerVisible !== false;
+    const setBy = folder.setBy === "customer" || folder.setBy === "staff" ? folder.setBy : null;
+    const setByNote = setBy ? `set by ${setBy === "customer" ? "your team" : "Black 4"}` : "";
+    const visibilityNote = customerVisible ? "" : "staff-only folder";
+    const defaultNote = defaultOn ? "default on" : "";
     const description = [
       `${count} skill${count === 1 ? "" : "s"}`,
       waitingOn.length ? `waiting on ${waitingOn.slice(0, 3).join(", ")}` : "",
+      defaultNote,
+      visibilityNote,
+      setByNote,
       lockedReason,
     ].filter(Boolean).join(" · ");
-    return { name: folder.name, on: folder.on === true, locked, required, description, waitingOn, skills: own };
+    return { name: folder.name, on: folder.on === true, locked, required, defaultOn, customerVisible, setBy, description, waitingOn, skills: own };
   });
 }
 
@@ -22415,13 +22424,13 @@ function skillsJobsUsing(jobs, skillName) {
   );
 }
 
-/** Validate a custom skill draft before saving. Returns an error string or "". */
+/** Validate a custom skill draft before saving. Matches Platform Control SKILL_LIMITS. Returns an error string or "". */
 function skillsValidateDraft({ name, description, body, isNew = true } = {}) {
   const slug = String(name ?? "").trim();
   if (!slug) return "Give the skill a short name, like weekly-sales-summary.";
-  if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(slug)) return "Use lowercase letters, numbers, and hyphens (up to 80 characters).";
+  if (slug.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return "Use lowercase letters, numbers, and single hyphens (up to 64 characters).";
   if (isNew && !String(description ?? "").trim()) return "Describe when agents should use this skill.";
-  if (String(description ?? "").trim().length > 500) return "Keep the description under 500 characters.";
+  if (String(description ?? "").trim().length > 1200) return "Keep the description under 1200 characters.";
   if (isNew && !String(body ?? "").trim()) return "Add instructions for what the skill should do.";
   return "";
 }
@@ -22454,6 +22463,8 @@ function skillsDetailStore(call, workStore, { now } = {}) {
 
   const skillsCache = new Map();
   const filesCache = new Map();
+  const historyCache = new Map();
+  const reachCache = new Map();
   const inflight = new Map();
 
   const skillKey = (businessId, name) => `${businessId}|${String(name ?? "").toLowerCase()}`;
@@ -22535,13 +22546,60 @@ function skillsDetailStore(call, workStore, { now } = {}) {
     if (input.description != null) args.description = String(input.description).trim();
     if (input.body != null) args.body = String(input.body);
     if (Array.isArray(input.needs)) args.needs = input.needs;
+    if (Array.isArray(input.files) && input.files.length) args.files = input.files;
+    if (Array.isArray(input.removeFiles) && input.removeFiles.length) args.removeFiles = input.removeFiles;
     if (Number.isInteger(input.expectedVersion)) args.expectedVersion = input.expectedVersion;
     if (input.note) args.note = String(input.note).trim();
     const result = await invoke("save_skill", args);
     skillsCache.delete(skillKey(businessId, input.name));
+    historyCache.delete(String(input.name).toLowerCase());
     await workStore.loadSkills(businessId, { force: true }).catch(() => null);
     emit();
     return result;
+  }
+
+  async function loadHistory(name, { version, force = false } = {}) {
+    if (!name) return null;
+    const key = String(name).toLowerCase();
+    const cached = historyCache.get(key);
+    if (!force && !version && cached?.data && !cached.error && age.current(`history:${key}`)) return cached.data;
+    return dedup(`history:${key}:${version ?? ""}`, async () => {
+      historyCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill_history", { name, ...(Number.isInteger(version) ? { version } : {}) });
+        age.seen(`history:${key}`);
+        historyCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        historyCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function loadReach(name, { force = false } = {}) {
+    if (!name) return null;
+    const key = String(name).toLowerCase();
+    const cached = reachCache.get(key);
+    if (!force && cached?.data && !cached.error && age.current(`reach:${key}`)) return cached.data;
+    return dedup(`reach:${key}`, async () => {
+      reachCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill_reach", { name });
+        age.seen(`reach:${key}`);
+        reachCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        reachCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
   }
 
   async function archiveSkill(businessId, { name, archived = true }) {
@@ -22558,8 +22616,12 @@ function skillsDetailStore(call, workStore, { now } = {}) {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     skillState(businessId, name) { return skillsCache.get(skillKey(businessId, name)) ?? { data: null, loading: false, error: null }; },
     fileState(businessId, name, path) { return filesCache.get(fileKey(businessId, name, path)) ?? { data: null, loading: false, error: null }; },
+    historyState(name) { return historyCache.get(String(name ?? "").toLowerCase()) ?? { data: null, loading: false, error: null }; },
+    reachState(name) { return reachCache.get(String(name ?? "").toLowerCase()) ?? { data: null, loading: false, error: null }; },
     loadSkill,
     loadSkillFile,
+    loadHistory,
+    loadReach,
     saveNote,
     saveSkill,
     archiveSkill,
@@ -22590,10 +22652,29 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
     const [needsText, setNeedsText] = React.useState(Array.isArray(initial?.needs) ? initial.needs.join(", ") : "");
     const [body, setBody] = React.useState(initial?.body ?? "");
     const [note, setNote] = React.useState("");
+    const [newFilePath, setNewFilePath] = React.useState("");
+    const [newFileContent, setNewFileContent] = React.useState("");
+    const [pendingFiles, setPendingFiles] = React.useState([]);
+    const [removeFiles, setRemoveFiles] = React.useState([]);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
+    const existingFiles = Array.isArray(initial?.files) ? initial.files : [];
 
     const finalName = isNew ? skillsSlugify(rawName, teamSlug) : initial.name;
+
+    const addPendingFile = () => {
+      const path = newFilePath.trim();
+      if (!path) return;
+      if (!/^(assets|examples|references|scripts|templates)\/[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(path)) {
+        setError("Skill files go under assets/, examples/, references/, scripts/, or templates/ (e.g. references/checklist.md).");
+        return;
+      }
+      setError("");
+      setPendingFiles((prev) => [...prev.filter((f) => f.path !== path), { path, content: newFileContent, encoding: "utf8" }]);
+      setRemoveFiles((prev) => prev.filter((p) => p !== path));
+      setNewFilePath("");
+      setNewFileContent("");
+    };
 
     const save = async () => {
       const problem = skillsValidateDraft({ name: finalName, description, body, isNew });
@@ -22607,6 +22688,8 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           description: description.trim(),
           ...(isNew || initial?.body !== undefined ? { body } : {}),
           needs: skillsParseNeeds(needsText),
+          ...(pendingFiles.length ? { files: pendingFiles } : {}),
+          ...(removeFiles.length ? { removeFiles } : {}),
           ...(initial?.version ? { expectedVersion: initial.version } : {}),
           ...(note.trim() ? { note: note.trim() } : {}),
         });
@@ -22634,7 +22717,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         glyph: "sparkles",
         actions: h(ui.Actions, null,
           small("Cancel", onCancel, { variant: "ghost", disabled: saving }),
-          small(saving ? "Saving…" : isNew ? "Create skill" : "Save changes", save, { variant: "prominent", loading: saving, disabled: saving })),
+          small(saving ? "Saving…" : isNew ? "Create skill" : "Save changes", save, { variant: "brand", loading: saving, disabled: saving })),
       }),
       error ? ui.ErrorLine(error) : null,
       isNew && scopeOptions.length > 1
@@ -22642,36 +22725,103 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
             h(ui.SectionTitle, { title: "Who gets this skill" }),
             h(ui.ChoiceCards, { label: "Skill owner", value: scope, disabled: saving, onChange: setScope, options: scopeOptions }))
         : null,
-      h(ui.Group, null,
-        h(ui.Row, {
-          title: "Name",
-          description: isNew && finalName ? `Saved as ${finalName}` : "Short kebab-case name agents use to load it.",
-          trailing: isNew
-            ? h(ui.Input, { value: rawName, placeholder: "weekly-sales-summary", maxLength: 80, disabled: saving, onChange: (e) => setRawName(e.target.value) })
-            : ui.Value(initial.name),
+      h(ui.FormSheet, {
+        title: isNew ? "Skill basics" : initial.name,
+        subtitle: isNew && finalName ? `Saved as ${finalName}` : "Lowercase kebab-case name (up to 64 chars) and clear trigger description.",
+      },
+        isNew
+          ? h(ui.TextField, {
+              label: "Name",
+              description: finalName ? `Saved as ${finalName}` : "Short kebab-case name agents use to load it.",
+              value: rawName,
+              placeholder: "weekly-sales-summary",
+              rows: 1,
+              maxLength: 64,
+              disabled: saving,
+              onChange: (v) => setRawName(typeof v === "string" ? v : v?.target?.value ?? ""),
+            })
+          : null,
+        h(ui.TextField, {
+          label: "When to use it",
+          description: "One or two sentences so agents know when to load this skill (up to 1200 chars).",
+          value: description,
+          placeholder: "Use when preparing the weekly sales recap.",
+          rows: 2,
+          maxLength: 1200,
+          disabled: saving,
+          onChange: (v) => setDescription(typeof v === "string" ? v : v?.target?.value ?? ""),
         }),
-        h(ui.Row, {
-          title: "When to use it",
-          description: "One sentence so agents know when to load this skill.",
-          trailing: h(ui.Input, { value: description, placeholder: "Use when preparing the weekly sales recap.", maxLength: 500, disabled: saving, onChange: (e) => setDescription(e.target.value) }),
-        }),
-        h(ui.Row, {
-          title: "Tools needed (optional)",
+        h(ui.TextField, {
+          label: "Tools needed",
+          optional: true,
           description: "Comma-separated tool types, e.g. shopify, google-ads.",
-          trailing: h(ui.Input, { value: needsText, placeholder: "shopify, hubspot", maxLength: 200, disabled: saving, onChange: (e) => setNeedsText(e.target.value) }),
+          value: needsText,
+          placeholder: "shopify, hubspot",
+          rows: 1,
+          maxLength: 200,
+          disabled: saving,
+          onChange: (v) => setNeedsText(typeof v === "string" ? v : v?.target?.value ?? ""),
         }),
-        !isNew ? h(ui.Row, {
-          title: "What changed (optional)",
-          trailing: h(ui.Input, { value: note, placeholder: "Updated checklist", maxLength: 500, disabled: saving, onChange: (e) => setNote(e.target.value) }),
-        }) : null),
-      h(ui.TextField, {
-        label: "Instructions (Markdown)",
-        description: "The steps, rules and checks agents follow when running this skill.",
-        value: body,
-        rows: 12,
-        disabled: saving,
-        onChange: (e) => setBody(typeof e === "string" ? e : e?.target?.value ?? ""),
-      }));
+        !isNew
+          ? h(ui.TextField, {
+              label: "What changed",
+              optional: true,
+              value: note,
+              placeholder: "Updated checklist",
+              rows: 1,
+              maxLength: 500,
+              disabled: saving,
+              onChange: (v) => setNote(typeof v === "string" ? v : v?.target?.value ?? ""),
+            })
+          : null,
+        h(ui.TextField, {
+          label: "Instructions (Markdown)",
+          description: "The steps, rules and checks agents follow when running this skill.",
+          value: body,
+          rows: 12,
+          disabled: saving,
+          onChange: (e) => setBody(typeof e === "string" ? e : e?.target?.value ?? ""),
+        }),
+        h(ui.Disclosure, { title: pendingFiles.length || removeFiles.length ? `Files (+${pendingFiles.length} / -${removeFiles.length})` : "Attach or remove files" },
+          h(ui.Stack, { gap: 3 },
+            existingFiles.length
+              ? h(ui.Group, null, ...existingFiles.map((file) => {
+                  const marked = removeFiles.includes(file.path);
+                  return h(ui.Row, {
+                    key: file.path,
+                    title: file.path,
+                    description: marked ? "Will be removed on save." : (file.sizeBytes ? `${Math.max(1, Math.round(file.sizeBytes / 1024))} KB` : undefined),
+                    trailing: small(marked ? "Keep" : "Remove", () => setRemoveFiles((prev) => marked ? prev.filter((p) => p !== file.path) : [...prev, file.path]), { variant: marked ? "ghost" : "destructive", disabled: saving }),
+                  });
+                }))
+              : null,
+            pendingFiles.length
+              ? h(ui.Group, null, ...pendingFiles.map((file) => h(ui.Row, {
+                  key: file.path,
+                  title: file.path,
+                  description: `${file.content.length} chars ready to upload`,
+                  trailing: small("Drop", () => setPendingFiles((prev) => prev.filter((f) => f.path !== file.path)), { variant: "ghost", disabled: saving }),
+                })))
+              : null,
+            h(ui.TextField, {
+              label: "New file path",
+              optional: true,
+              rows: 1,
+              value: newFilePath,
+              placeholder: "references/checklist.md",
+              disabled: saving,
+              onChange: (v) => setNewFilePath(typeof v === "string" ? v : v?.target?.value ?? ""),
+            }),
+            h(ui.TextField, {
+              label: "File content (UTF-8)",
+              optional: true,
+              rows: 4,
+              value: newFileContent,
+              placeholder: "# Checklist\n- Verify inputs",
+              disabled: saving,
+              onChange: (v) => setNewFileContent(typeof v === "string" ? v : v?.target?.value ?? ""),
+            }),
+            h(ui.Actions, null, small("Stage file", addPendingFile, { disabled: saving || !newFilePath.trim() }))))));
   }
 
   function SkillDetail({ businessId, businessName, skillsData, item, kind, jobs, onBack, onEdit, onChanged }) {
@@ -22804,6 +22954,10 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
     const signalTone = item.state === "on" ? "good" : item.state === "waiting" ? "attention" : "off";
     const fileState = openFile && detailStore ? detailStore.fileState(businessId, item.name, openFile) : null;
     const files = Array.isArray(loaded.data?.files) ? loaded.data.files : [];
+    const sources = Array.isArray(loaded.data?.sources) ? loaded.data.sources : [];
+    const isStaff = Boolean(helpers.staff);
+    const historyState = isStaff && detailStore?.historyState ? detailStore.historyState(item.name) : null;
+    const reachState = isStaff && detailStore?.reachState ? detailStore.reachState(item.name) : null;
 
     return h(ui.Stack, { gap: 4 },
       h(ui.PanelHeader, {
@@ -22811,13 +22965,17 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         title: item.name,
         glyph: "sparkles",
         actions: canEditCustom && onEdit
-          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, files, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
           : undefined,
       }),
 
       h(ui.StatusHeader, {
         mark: h(ui.GlyphTile, { glyph: "sparkles", label: item.name }),
-        detail: [item.description, item.version ? `v${item.version}` : null].filter(Boolean).join(" · ") || undefined,
+        detail: [
+          item.description,
+          item.version ? `v${item.version}` : null,
+          loaded.data?.updatedAt ? `Updated ${typeof reviewsTabFormatAge === "function" ? reviewsTabFormatAge(loaded.data.updatedAt) : String(loaded.data.updatedAt).slice(0, 10)}` : null,
+        ].filter(Boolean).join(" · ") || undefined,
         status: h(ui.SignalPill, { tone: signalTone }, chip.label),
       }),
 
@@ -22880,7 +23038,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                   title: "Skill updated since your note",
                   detail: `Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`,
                   action: canChange ? h(ui.Actions, null,
-                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
+                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "brand", loading: busy === "note", disabled: Boolean(busy) }),
                     small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : undefined,
                 })
               : null,
@@ -22895,7 +23053,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                     onChange: (e) => setNoteText(typeof e === "string" ? e : e?.target?.value ?? ""),
                   }),
                   h(ui.Actions, null,
-                    small("Save note", () => void saveNote({ text: noteText }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) || !noteText.trim() }),
+                    small("Save note", () => void saveNote({ text: noteText }), { variant: "brand", loading: busy === "note", disabled: Boolean(busy) || !noteText.trim() }),
                     item.note ? small("Clear note", () => void saveNote({ clear: true }), { variant: "destructive", disabled: Boolean(busy) }) : null,
                     small("Cancel", () => { setEditingNote(false); setNoteText(item.note?.text ?? ""); }, { variant: "ghost", disabled: Boolean(busy) })))
               : h(ui.Group, null,
@@ -22925,6 +23083,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               ...files.map((file) => h(ui.SelectRow, {
                 key: file.path,
                 title: file.path,
+                subtitle: file.sha256 ? `sha256: ${String(file.sha256).slice(0, 12)}` : undefined,
                 meta: file.sizeBytes ? `${Math.max(1, Math.round(file.sizeBytes / 1024))} KB` : undefined,
                 selected: openFile === file.path,
                 onOpen: () => setOpenFile(openFile === file.path ? null : file.path),
@@ -22936,6 +23095,64 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                   ? ui.Pre(fileState.data.content)
                   : ui.Note(`Binary file (${fileState.data.sizeBytes} bytes).`))
               : null)
+        : null,
+
+      // Sources & provenance
+      sources.length
+        ? h(ui.Disclosure, { title: `Sources (${sources.length})` },
+            h(ui.Group, null, ...sources.map((src, idx) => h(ui.Row, {
+              key: src.url || idx,
+              title: src.title || src.url,
+              description: [src.url, src.reviewedAt ? `Reviewed ${src.reviewedAt}` : null, src.watch ? "Watched" : null].filter(Boolean).join(" · "),
+              trailing: h(ui.Actions, null,
+                src.kind ? h(ui.Chip, { label: src.kind.replace(/_/g, " ") }) : null,
+                src.url && helpers.openExternal ? small("Open", () => helpers.openExternal(src.url), { variant: "ghost" }) : null),
+            }))))
+        : null,
+
+      // Skill record metadata
+      loaded.data
+        ? h(ui.Disclosure, { title: "Skill record" },
+            h(ui.Group, null,
+              h(ui.Row, { title: "Version", trailing: ui.Value(`v${loaded.data.version ?? item.version ?? 1}`) }),
+              loaded.data.updatedAt ? h(ui.Row, { title: "Updated", trailing: ui.Value(loaded.data.updatedAt) }) : null,
+              loaded.data.folder ? h(ui.Row, { title: "Folder", trailing: ui.Value(loaded.data.folder) }) : null,
+              loaded.data.delivery?.id ? h(ui.Row, { title: "Delivery receipt", description: loaded.data.delivery.at || undefined, trailing: ui.Value(loaded.data.delivery.id) }) : null))
+        : null,
+
+      // Staff-only: Version history & Business reach
+      isStaff && detailStore?.loadHistory
+        ? h(ui.Disclosure, { title: "Version history (staff)" },
+            h(ui.Stack, { gap: 2 },
+              !historyState?.data && !historyState?.loading
+                ? h(ui.Actions, null, small("Load version history", () => void detailStore.loadHistory(item.name).catch(() => {})))
+                : null,
+              historyState?.loading ? h(ui.Skeleton, { layout: "list" }) : null,
+              historyState?.error ? h(ui.Failure, { message: historyState.error, retry: () => void detailStore.loadHistory(item.name, { force: true }).catch(() => {}) }) : null,
+              historyState?.data?.versions?.length
+                ? h(ui.Group, null, ...historyState.data.versions.map((v) => h(ui.Row, {
+                    key: v.version,
+                    title: `v${v.version}${v.current ? " (current)" : ""}`,
+                    description: [v.note || v.description, v.createdBy, v.agent, v.createdAt?.slice(0, 10)].filter(Boolean).join(" · "),
+                    trailing: h(ui.Chip, { label: `${v.files ?? 0} files`, tone: v.current ? "blue" : undefined }),
+                  })))
+                : null))
+        : null,
+
+      isStaff && detailStore?.loadReach
+        ? h(ui.Disclosure, { title: "Business reach (staff)" },
+            h(ui.Stack, { gap: 2 },
+              !reachState?.data && !reachState?.loading
+                ? h(ui.Actions, null, small("Load business reach", () => void detailStore.loadReach(item.name).catch(() => {})))
+                : null,
+              reachState?.loading ? h(ui.Skeleton, { layout: "list" }) : null,
+              reachState?.error ? h(ui.Failure, { message: reachState.error, retry: () => void detailStore.loadReach(item.name, { force: true }).catch(() => {}) }) : null,
+              reachState?.data
+                ? h(ui.Group, null,
+                    h(ui.Row, { title: "Active businesses", trailing: ui.Value(String((reachState.data.businesses ?? reachState.data.active ?? []).length)) }),
+                    Array.isArray(reachState.data.waiting) ? h(ui.Row, { title: "Waiting on tools", trailing: ui.Value(String(reachState.data.waiting.length)) }) : null,
+                    Array.isArray(reachState.data.turnedOff) ? h(ui.Row, { title: "Turned off", trailing: ui.Value(String(reachState.data.turnedOff.length)) }) : null)
+                : null))
         : null,
 
       // Archive custom skill
@@ -22986,7 +23203,10 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           setEditing(null);
           if (saved?.name) {
             setSelected({ kind: saved.team ? "team" : "own", name: saved.name });
-            setLast({ text: `${saved.name} saved (v${saved.version}).` });
+            setLast({
+              text: `${saved.name} saved (v${saved.version}).`,
+              warnings: Array.isArray(saved.warnings) && saved.warnings.length ? saved.warnings : null,
+            });
           }
         },
         onCancel: () => setEditing(null),
@@ -23105,6 +23325,18 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         ? h(ui.Notice, { title: "You can see these, not change them" }, ui.Line("A business admin or Black 4 staff can turn skills on or off or edit notes."))
         : null,
 
+      data.toolsUnknown
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Tools unavailable",
+            title: "Tool status couldn't be checked",
+            detail: "Skills that require a connected tool may still show as available until tool checks recover.",
+          })
+        : null,
+      last?.warnings?.length
+        ? h(ui.Notice, { title: "Saved with warnings" },
+            h(ui.Stack, { gap: 1 }, ...last.warnings.map((w, idx) => h(React.Fragment, { key: idx }, ui.Line(w)))))
+        : null,
       last
         ? h(ui.QuietLine, { glyph: "circleCheck" }, last.text, " ",
             last.undo || last.restoreName
@@ -23140,7 +23372,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               onOpen: staleNoteSkills.length === 1 ? () => setSelected({ kind: "shared", name: staleNoteSkills[0].name }) : undefined,
             })
           : null,
-      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "prominent" })) : null,
+      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "brand" })) : null,
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },
@@ -23202,6 +23434,28 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 }
 
 // ---- Agent Activity: pure model (zero React, zero network) ------------------
+
+const ACTIVITY_RANGES = Object.freeze([
+  { value: "7d", label: "7 days", days: 7 },
+  { value: "28d", label: "28 days", days: 28 },
+  { value: "90d", label: "90 days", days: 90 },
+]);
+
+function activityRangeFrom(range, nowMs = Date.now()) {
+  const days = ACTIVITY_RANGES.find((r) => r.value === range)?.days;
+  if (!days) return null;
+  const from = new Date(nowMs - days * 86_400_000);
+  return Number.isFinite(from.getTime()) ? from.toISOString().slice(0, 10) : null;
+}
+
+function activityChangeStateLabel(state) {
+  if (state === "waiting") return { label: "Waiting", tone: "moving" };
+  if (state === "doing") return { label: "Running", tone: "moving" };
+  if (state === "done") return { label: "Done", tone: "good" };
+  if (state === "failed") return { label: "Failed", tone: "bad" };
+  if (state === "unsure") return { label: "Unsure", tone: "attention" };
+  return null;
+}
 
 const ACTIVITY_FILTER_GROUPS = Object.freeze([
   { value: "all", label: "All" },
@@ -23290,26 +23544,34 @@ function activityStore(call, { now } = {}) {
     revision++;
     for (const fn of [...listeners]) { try { fn(); } catch {} }
   };
-  const empty = () => ({ data: null, events: [], nextBefore: null, loading: false, loadingMore: false, error: null });
+  const empty = () => ({ data: null, events: [], nextBefore: null, range: "28d", from: null, to: null, loading: false, loadingMore: false, error: null });
   const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
   const patch = (businessId, next) => {
     byBusiness.set(businessId, { ...stateOf(businessId), ...next });
     emit();
   };
 
-  async function load(businessId, { force = false } = {}) {
+  async function load(businessId, { force = false, range, from, to } = {}) {
     if (!businessId) return;
     const current = stateOf(businessId);
-    if (current.loading) return;
-    if (!force && current.data && !current.error && age.current(businessId)) return;
-    patch(businessId, { loading: true, error: null });
+    const nextRange = range ?? current.range ?? "28d";
+    const nextFrom = from !== undefined ? from : (range !== undefined ? (range === "28d" ? null : activityRangeFrom(range, typeof now === "function" ? now() : Date.now())) : current.from);
+    const nextTo = to !== undefined ? to : (range !== undefined ? null : current.to);
+    const rangeChanged = nextRange !== current.range || nextFrom !== current.from || nextTo !== current.to;
+    if (current.loading && !rangeChanged) return;
+    if (!force && !rangeChanged && current.data && !current.error && age.current(businessId)) return;
+    patch(businessId, { loading: true, error: null, range: nextRange, from: nextFrom, to: nextTo });
     try {
-      const data = panelUnwrap(await call("get_agent_activity", { businessId }));
+      const args = { businessId, ...(nextFrom ? { from: nextFrom } : {}), ...(nextTo ? { to: nextTo } : {}) };
+      const data = panelUnwrap(await call("get_agent_activity", args));
       age.seen(businessId);
       patch(businessId, {
         data,
         events: Array.isArray(data?.events) ? data.events : [],
         nextBefore: data?.nextBefore ?? null,
+        range: nextRange,
+        from: nextFrom,
+        to: nextTo,
         loading: false,
         error: null,
       });
@@ -23324,7 +23586,13 @@ function activityStore(call, { now } = {}) {
     if (current.loading || current.loadingMore || !current.nextBefore) return;
     patch(businessId, { loadingMore: true, error: null });
     try {
-      const data = panelUnwrap(await call("get_agent_activity", { businessId, before: current.nextBefore }));
+      const args = {
+        businessId,
+        before: current.nextBefore,
+        ...(current.from ? { from: current.from } : {}),
+        ...(current.to ? { to: current.to } : {}),
+      };
+      const data = panelUnwrap(await call("get_agent_activity", args));
       const more = Array.isArray(data?.events) ? data.events : [];
       const seen = new Set(current.events.map((e) => e.id));
       const merged = [...current.events, ...more.filter((e) => e && !seen.has(e.id))];
@@ -23374,11 +23642,13 @@ function activityScreens(React, store, { openCoreReview } = {}) {
       if (openExternal) openExternal(link);
     };
 
+    const changeChip = activityChangeStateLabel(event.changeState);
+
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
         title: event.kindLabel || "Activity",
         navigation: onBack ? h(ui.BackButton, { label: "Activity", onClick: onBack }) : undefined,
-        actions: link ? small("Open", openLink, { variant: "prominent" }) : undefined,
+        actions: link ? small("Open", openLink, { variant: "brand" }) : undefined,
       }),
     },
       h(ui.PanelBody, { narrow: true },
@@ -23389,8 +23659,21 @@ function activityScreens(React, store, { openCoreReview } = {}) {
             detail: event.outcome || undefined,
             status: h(ui.SignalPill, { tone: kindSignal(event.kind) }, event.kindLabel || event.kind),
           }),
+          event.hasNewerVersion
+            ? h(ui.Callout, {
+                tone: "attention",
+                eyebrow: "Newer version",
+                title: "A newer version exists",
+                detail: "Open the latest version to see what changed since this event.",
+                onOpen: link ? openLink : undefined,
+              })
+            : null,
+          event.resultText
+            ? h(ui.TakeawayBox, { eyebrow: "Result" }, event.resultText)
+            : null,
           h(ui.Group, null,
             h(ui.Row, { title: "When", trailing: ui.Value(activityWhen(event.at) || event.at || "—") }),
+            changeChip ? h(ui.Row, { title: "Change state", trailing: h(ui.SignalPill, { tone: changeChip.tone }, changeChip.label) }) : null,
             event.agent ? h(ui.Row, { title: "Agent", trailing: ui.Value(event.agent) }) : null,
             event.model ? h(ui.Row, { title: "Model", trailing: ui.Value(event.model) }) : null,
             event.harness ? h(ui.Row, { title: "Harness", trailing: ui.Value(event.harness) }) : null,
@@ -23398,7 +23681,13 @@ function activityScreens(React, store, { openCoreReview } = {}) {
             event.requestedBy ? h(ui.Row, { title: "Requested by", trailing: ui.Value(event.requestedBy) }) : null,
             event.verifiedPublisher?.person
               ? h(ui.Row, { title: "Verified publisher", trailing: ui.Value(event.verifiedPublisher.person) })
-              : null))));
+              : null),
+          h(ui.Disclosure, { title: "Event record" },
+            h(ui.Group, null,
+              event.id ? h(ui.Row, { title: "Event ID", trailing: ui.Value(event.id) }) : null,
+              event.at ? h(ui.Row, { title: "Timestamp", trailing: ui.Value(event.at) }) : null,
+              event.businessName ? h(ui.Row, { title: "Business", trailing: ui.Value(event.businessName) }) : null,
+              event.verifiedPublisher?.agentKey ? h(ui.Row, { title: "Publisher agent key", trailing: ui.Value(event.verifiedPublisher.agentKey) }) : null)))));
   }
 
   function ActivityView({ businessId, compact = false, openTab, openExternal }) {
@@ -23434,33 +23723,63 @@ function activityScreens(React, store, { openCoreReview } = {}) {
       }));
 
     const directEdits = totals.contextEdits + totals.agentWrites;
+    const rangeLabel = ACTIVITY_RANGES.find((r) => r.value === state.range)?.label || "28 days";
+    const decisionDetail = (row) => {
+      const parts = [
+        `${row.published ?? 0} reviews`,
+        row.decided ? `${row.approved ?? 0} ok / ${row.changesRequested ?? 0} chg / ${row.rejected ?? 0} rej` : null,
+        row.executed ? `${row.executed} ran` : null,
+        `${row.wentLive ?? 0} live`,
+        `${row.contextEdits ?? 0} context`,
+        `${row.agentWrites ?? 0} writes`,
+      ].filter(Boolean);
+      return parts.join(" · ");
+    };
+    const decidedNote = totals.decided > 0
+      ? [
+          totals.approvalRate !== null ? `${totals.approvalRate}% approved` : null,
+          totals.changesRequested ? `${totals.changesRequested} changes` : null,
+          totals.rejected ? `${totals.rejected} rejected` : null,
+        ].filter(Boolean).join(" · ")
+      : undefined;
     const summary = state.data
       ? h(ui.Stack, { gap: 3 },
           h(ui.Section, {
-            title: "Last 28 days",
+            title: `Last ${rangeLabel}`,
             glyph: "clock",
             action: small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
           },
-          h(ui.CardGrid, { label: "Last 28 days activity", fit: true, min: "7.5rem" },
-            h(ui.StatTile, { key: "published", label: "Published", value: totals.published.toLocaleString("en-US") }),
-            h(ui.StatTile, {
-              key: "decided",
-              label: "Decided",
-              value: totals.decided.toLocaleString("en-US"),
-              note: totals.approvalRate !== null ? `${totals.approvalRate}% approved` : undefined,
+          h(ui.Stack, { gap: 2 },
+            h(ui.SegmentedField, {
+              label: "Time range",
+              value: state.range || "28d",
+              items: ACTIVITY_RANGES.map((r) => ({ value: r.value, label: r.label })),
+              onChange: (next) => void store.load(businessId, { range: next, force: true }),
             }),
-            h(ui.StatTile, {
-              key: "live",
-              label: "Went live",
-              value: totals.wentLive.toLocaleString("en-US"),
-              status: totals.wentLive > 0 ? { tone: "good", label: "Shipped" } : undefined,
-            }),
-            directEdits > 0 ? h(ui.StatTile, {
-              key: "direct",
-              label: "Direct edits",
-              value: directEdits.toLocaleString("en-US"),
-              note: `${totals.contextEdits} context · ${totals.agentWrites} writes`,
-            }) : null)),
+            state.data.from && state.data.to
+              ? ui.Caption(`${String(state.data.from).slice(0, 10)} to ${String(state.data.to).slice(0, 10)}${state.data.note ? ` · ${state.data.note}` : ""}`)
+              : null,
+            h(ui.CardGrid, { label: `Last ${rangeLabel} activity`, fit: true, min: "7.5rem" },
+              h(ui.StatTile, { key: "published", label: "Published", value: totals.published.toLocaleString("en-US") }),
+              h(ui.StatTile, {
+                key: "decided",
+                label: "Decided",
+                value: totals.decided.toLocaleString("en-US"),
+                note: decidedNote,
+              }),
+              h(ui.StatTile, {
+                key: "live",
+                label: "Went live",
+                value: totals.wentLive.toLocaleString("en-US"),
+                note: totals.executed ? `${totals.executed} executed` : undefined,
+                status: totals.wentLive > 0 ? { tone: "good", label: "Shipped" } : undefined,
+              }),
+              directEdits > 0 ? h(ui.StatTile, {
+                key: "direct",
+                label: "Direct edits",
+                value: directEdits.toLocaleString("en-US"),
+                note: `${totals.contextEdits} context · ${totals.agentWrites} writes`,
+              }) : null))),
           byAgent.length
             ? h(ui.Disclosure, { title: `By agent (${byAgent.length})`, glyph: "sparkles" },
                 h(ui.Stack, { gap: 3 },
@@ -23468,7 +23787,7 @@ function activityScreens(React, store, { openCoreReview } = {}) {
                   h(ui.Group, null, ...byAgent.map((row, idx) => h(ui.Row, {
                     key: row.agent || idx,
                     title: row.agent || "Unknown agent",
-                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    description: decisionDetail(row),
                     trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
                   })))))
             : null,
@@ -23479,7 +23798,7 @@ function activityScreens(React, store, { openCoreReview } = {}) {
                   h(ui.Group, null, ...byModel.map((row, idx) => h(ui.Row, {
                     key: row.model || idx,
                     title: row.model || "Unspecified",
-                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    description: decisionDetail(row),
                     trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
                   })))))
             : null)
@@ -23501,15 +23820,21 @@ function activityScreens(React, store, { openCoreReview } = {}) {
               frame: "none",
             })
           : h(ui.Stack, { gap: 3 },
-              h(ui.ListGroup, null, ...filtered.map((item) => h(ui.SelectRow, {
-                key: item.id,
-                title: item.subject || item.kindLabel || "Activity",
-                subtitle: activityActorLine(item) || undefined,
-                meta: activityWhen(item.at),
-                chips: [{ label: item.kindLabel || item.kind, tone: activityKindTone(item.kind) }],
-                selected: selectedId === item.id,
-                onOpen: () => setSelectedId(item.id),
-              }))),
+              h(ui.ListGroup, null, ...filtered.map((item) => {
+                const cChip = activityChangeStateLabel(item.changeState);
+                const chips = [{ label: item.kindLabel || item.kind, tone: activityKindTone(item.kind) }];
+                if (cChip) chips.push({ label: cChip.label, tone: cChip.tone });
+                if (item.hasNewerVersion) chips.push({ label: "Superseded", tone: "amber" });
+                return h(ui.SelectRow, {
+                  key: item.id,
+                  title: item.subject || item.kindLabel || "Activity",
+                  subtitle: activityActorLine(item) || undefined,
+                  meta: activityWhen(item.at),
+                  chips,
+                  selected: selectedId === item.id,
+                  onOpen: () => setSelectedId(item.id),
+                });
+              })),
               state.nextBefore
                 ? h(ui.Actions, null, small("Load older", () => void store.loadMore(businessId), { loading: state.loadingMore }))
                 : null);
@@ -39680,6 +40005,9 @@ export function companyNamelessTeams(access, people = []) {
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+const companyPastRequests = (requests) => (Array.isArray(requests) ? requests : [])
+  .filter((r) => r?.id && r.status && r.status !== "pending")
+  .sort((a, b) => String(b.decidedAt || b.askedAt || "").localeCompare(String(a.decidedAt || a.askedAt || "")));
 /** Where a link into Admin opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
   const { section, view, person, invitation, request, agent, brand, item, group, team, tool, google, key } = params;
@@ -39746,8 +40074,8 @@ export function companySidebarAccessScreens(screens) {
 
 /** Label and chip tone for a tool access level returned by `get_person_access`. */
 export function companyToolLevelChip(level) {
-  if (level === "work") return { label: "Read and edit", tone: "green" };
-  if (level === "look") return { label: "Read only", tone: "blue" };
+  if (level === "work") return { label: "Read and edit", tone: "blue" };
+  if (level === "look") return { label: "Read only", tone: undefined };
   if (level === "numbers") return { label: "Reports only", tone: undefined };
   return { label: "No access", tone: undefined };
 }
@@ -39818,7 +40146,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, reading: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, personAccess: new Map(), personAccessSeq: new Map(), personAccessEpoch: 0, lastCancelledInvite: null, lastOffboarding: null, reading: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -39888,7 +40216,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
     if (s.busy) return { ok: false };
-    s.busy = key; s.notice = null; s.lastCancelledInvite = null; emit();
+    s.busy = key; s.notice = null; s.lastCancelledInvite = null; s.lastOffboarding = null; emit();
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
@@ -39902,7 +40230,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     stateOf, load, loadPersonAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
+    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; s.lastOffboarding = null; emit(); },
     /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
      * and an address that then shows as invited did go: the answer was lost, not the invitation. */
     async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
@@ -40061,20 +40389,31 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
           ? person.memberIds.map((id) => ({ id, email: person.email }))
           : [{ id: person.id, email: person.email }];
       const targets = rawTargets.length ? rawTargets : [{ id: person.id, email: person.email }];
-      const revoked = [], failed = [], jobs = new Set();
+      const revoked = [], failed = [], jobs = new Set(), jobItems = new Map();
+      let agentLinksRevoked = 0, agentSeatEnded = false, accountDeleted = false;
+      const recordOffboarding = (off) => {
+        if (!off || typeof off !== "object") return;
+        if (Number.isFinite(off.agentLinksRevoked)) agentLinksRevoked += off.agentLinksRevoked;
+        if (off.agentSeatEnded) agentSeatEnded = true;
+        if (off.accountDeleted) accountDeleted = true;
+        for (const job of off.jobsTheyOwn ?? []) {
+          if (job?.name) jobs.add(job.name);
+          if (job?.jobId && !jobItems.has(job.jobId)) jobItems.set(job.jobId, { jobId: job.jobId, name: job.name || job.jobId, shared: Boolean(job.shared) });
+        }
+      };
       const s = stateOf(businessId);
       const result = await change(businessId, `remove:${person.id}`, async () => {
         if (targets.length === 1) {
           const done = await ask("revoke_customer_access", { businessId, membershipId: targets[0].id });
           revoked.push(targets[0]);
-          for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+          recordOffboarding(done?.offboarding);
           return;
         }
         for (const [at, target] of targets.entries()) {
           try {
             const done = await ask("revoke_customer_access", { businessId, membershipId: target.id });
             revoked.push(target);
-            for (const job of done?.offboarding?.jobsTheyOwn ?? []) if (job?.name) jobs.add(job.name);
+            recordOffboarding(done?.offboarding);
           } catch (error) {
             failed.push({ ...target, text: companyProblem(error) });
             if ((error?.serverCode ?? error?.code) === "offline") {
@@ -40137,6 +40476,15 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
         return { ok: false, retained: activeRetainedLabels, ...(unconfirmedLabels.length ? { unconfirmed: true } : {}), failed };
       }
       const owned = [...jobs];
+      if (jobItems.size || agentLinksRevoked || agentSeatEnded || accountDeleted) {
+        s.lastOffboarding = {
+          personName: person.name,
+          jobs: [...jobItems.values()],
+          agentLinksRevoked,
+          agentSeatEnded,
+          accountDeleted,
+        };
+      }
       s.notice = { tone: "done", text: `${person.name} no longer has access.${owned.length ? ` ${owned.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${owned.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
       emit();
       return { ok: true };
@@ -40318,7 +40666,7 @@ function companyPersonAccess(React, store, { staff = false, viewerEmail = null }
       beyond.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Tools they can use" }), ui.Line(`${person.name} can use tools you can't, so an Admin who has them needs to change this: ${saved.all ? "every connected tool" : beyond.map((tool) => tool.label).join(", ")}.`))
         : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy, mine, groups }),
       h(Problem, { state }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
         !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
           ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, clearDirectMembers: [person.userId], backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
           : null,
@@ -40338,7 +40686,7 @@ function companyParts(React) {
     const busy = !!state.busy;
     return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
       h(Problem, { state }),
-      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
+      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "brand", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
   };
   const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
   return { small, Confirm, Problem };
@@ -40354,7 +40702,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   const face = (name) => h(ui.Avatar, { name, size: "small" });
 
   const roleChip = (slug, label) => {
-    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
+    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : undefined;
     return h(ui.Chip, { label, tone });
   };
 
@@ -40367,20 +40715,23 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         key: r.id,
         tone: "attention",
         mark: face(r.email),
-        eyebrow: `Asked to join · ${reviewsTabFormatAge(r.askedAt)}`,
+        eyebrow: [`Asked to join · ${reviewsTabFormatAge(r.askedAt)}`, typeof r.hasPubkey === "boolean" ? (r.hasPubkey ? "Buzz key included" : "No Buzz key") : null].filter(Boolean).join(" · "),
         title: r.email,
         detail: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline this access request.",
         onOpen: () => open({ request: r.id }),
       })));
   }
 
-  function PeopleList({ businessId, state, list, open }) {
+  function PeopleList({ businessId, state, list, open, openTab }) {
     const [query, setQuery] = React.useState("");
     const [filter, setFilter] = React.useState("all");
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
     const pendingRequests = companyPending(state.requests);
+    const pastRequests = companyPastRequests(state.requests);
+    const staffRoster = Array.isArray(state.access?.staff) ? state.access.staff : [];
+    const offboarding = state.lastOffboarding;
     const tools = companyTools(state.access);
     const teams = accessGroupsList(state.access);
     const namelessTeams = companyNamelessTeams(state.access, list.people);
@@ -40393,7 +40744,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     if (!list.people.length && !list.invited.length && !agents.length && !teams.length) {
       return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
         h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
-          action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
+          action: h(ui.Button, { variant: "brand", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
     }
     const showFilters = list.people.length + list.invited.length + agents.length + totalTeams > 0;
     const filterItems = [
@@ -40416,6 +40767,24 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         ],
       }) : null,
       h(Waiting, { businessId, state, open }),
+      offboarding
+        ? h(ui.Notice, { title: `${offboarding.personName} offboarding summary` },
+            h(ui.Stack, { gap: 2 },
+              ui.Line([
+                offboarding.agentLinksRevoked ? `${offboarding.agentLinksRevoked} agent ${offboarding.agentLinksRevoked === 1 ? "link" : "links"} revoked` : null,
+                offboarding.agentSeatEnded ? "Agent seat ended" : null,
+                offboarding.accountDeleted ? "Account removed" : null,
+              ].filter(Boolean).join(" · ") || "Access removed."),
+              offboarding.jobs?.length
+                ? h(ui.ListGroup, { label: "Jobs they owned (still running)", count: offboarding.jobs.length },
+                    ...offboarding.jobs.map((job) => h(ui.SelectRow, {
+                      key: job.jobId,
+                      title: job.name,
+                      meta: h(ui.Chip, { label: job.shared ? "Shared" : "Personal", tone: job.shared ? "blue" : undefined }),
+                      onOpen: openTab ? () => openTab("jobs", { params: { job: job.jobId } }) : undefined,
+                    })))
+                : null))
+        : null,
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
@@ -40461,6 +40830,42 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
       !wanted ? h(ui.Disclosure, { title: "What each role can do" }, h(Roles, { list })) : null,
+      !wanted && pastRequests.length
+        ? h(ui.Disclosure, { title: `Recent access requests (${pastRequests.length})` },
+            h(ui.Group, null, ...pastRequests.map((r) => {
+              const statusLabel = r.status === "invited" ? "Invited" : r.status === "declined" ? "Declined" : r.status === "withdrawn" ? "Withdrawn" : r.status;
+              const statusTone = r.status === "invited" ? "blue" : r.status === "declined" ? "amber" : undefined;
+              return h(ui.Row, {
+                key: r.id,
+                title: r.email,
+                description: [
+                  r.askedAt ? `Asked ${reviewsTabFormatAge(r.askedAt)}` : null,
+                  r.decidedAt ? `${statusLabel} ${reviewsTabFormatAge(r.decidedAt)}` : null,
+                  r.decidedBy ? `by ${r.decidedBy}` : null,
+                  typeof r.hasPubkey === "boolean" ? (r.hasPubkey ? "Buzz key included" : "No Buzz key") : null,
+                  r.note?.trim() ? `“${r.note.trim()}”` : null,
+                ].filter(Boolean).join(" · "),
+                trailing: h(ui.Chip, { label: statusLabel, tone: statusTone }),
+              });
+            })))
+        : null,
+      !wanted && (state.access?.binding?.organizationId || state.access?.reportingTimezone || staffRoster.length)
+        ? h(ui.Disclosure, { title: staffRoster.length ? `Organization & Black 4 staff (${staffRoster.length})` : "Organization details" },
+            h(ui.Stack, { gap: 3 },
+              h(ui.Group, null,
+                state.access?.binding?.organizationId ? h(ui.Row, { title: "Organization ID", trailing: ui.Value(state.access.binding.organizationId) }) : null,
+                state.access?.reportingTimezone ? h(ui.Row, { title: "Reporting timezone", trailing: ui.Value(state.access.reportingTimezone) }) : null),
+              staffRoster.length
+                ? h(ui.Group, null, ...staffRoster.map((member) => h(ui.Row, {
+                    key: member.workosUserId || member.email,
+                    title: member.name?.trim() || member.email,
+                    description: member.name?.trim() ? member.email : undefined,
+                    trailing: member.moneyMapAccess
+                      ? h(ui.Chip, { label: `Map: ${member.moneyMapAccess}`, tone: member.moneyMapAccess === "edit" ? "blue" : undefined })
+                      : h(ui.Chip, { label: "Black 4 staff" }),
+                  })))
+                : null))
+        : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
   }
 
@@ -40568,7 +40973,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                 small("Remove team", remove, { variant: "destructive", loading: state.busy === `remove-team:${team.groupId}`, disabled: busy }),
                 small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
         : h(ui.Actions, null,
-            small(isNew ? "Create team" : "Save team", save, { variant: "prominent", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
+            small(isNew ? "Create team" : "Save team", save, { variant: "brand", loading: state.busy === `team:${team?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
             small("Cancel", () => open(backTo), { variant: "ghost", disabled: busy }),
             !isNew ? small("Remove team", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
   }
@@ -40594,7 +40999,11 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     };
     const who = emails.valid.join(", "), chosen = companyRole(role);
     return h(ui.Stack, { gap: 4 },
-      request ? h(ui.Group, null, h(ui.Row, { icon: face(request.email), title: request.email, description: request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}` }))
+      request ? h(ui.Group, null, h(ui.Row, {
+        icon: face(request.email),
+        title: request.email,
+        description: [request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}`, typeof request.hasPubkey === "boolean" ? (request.hasPubkey ? "Buzz key included" : "No Buzz key") : null].filter(Boolean).join(" · "),
+      }))
         : h(ui.TextField, { label: "Email", rows: 2, value: text, disabled: busy, placeholder: "name@company.com", autoFocus: true, onChange: change(setText),
             description: "Add several by putting a comma between them.", error: asking || !/[\s,;]$|\.[a-z]{2,}$/i.test(text) ? undefined : problem ?? undefined }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: list.hasAdmin ? undefined : "The first person at a company should be an Admin." }),
@@ -40607,7 +41016,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         ? h(Confirm, { title: emails.valid.length === 1 ? `Invite ${who} as ${chosen.a}?` : `Invite ${emails.valid.length} people as ${chosen.name}s?`,
             lines: [emails.valid.length === 1 ? null : `${who}.`, chosen.summary, `Tools: ${companyToolWords(tools, known)}.`, `Black 4 emails ${emails.valid.length === 1 ? "them" : "each of them"} an invitation to ${businessName}. It works for 7 days.`],
             yes: emails.valid.length === 1 ? "Send invitation" : "Send invitations", no: "Go back", state, loading: state.busy === "invite", onYes: send, onNo: () => ask(null) })
-        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
             request ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("decline") }, "Decline") : null,
             !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
   }
@@ -40664,7 +41073,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                     key: screen.id,
                     title: companyScreenLabel(screen.id),
                     description: screen.why,
-                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "green" : undefined }),
+                    trailing: h(ui.Chip, { label: screen.shown ? "Shown" : "Hidden", tone: screen.shown ? "blue" : undefined }),
                   })))),
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Tools", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
@@ -40688,11 +41097,30 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Data" }),
                   access.data.known
-                    ? h(ui.Group, null, h(ui.Row, {
-                        title: access.data.records ? "Records and totals" : "Totals only",
-                        description: access.data.why,
-                        trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
-                      }))
+                    ? h(ui.Group, null,
+                        h(ui.Row, {
+                          title: access.data.records ? "Records and totals" : "Totals only",
+                          description: access.data.why,
+                          trailing: h(ui.Chip, { label: access.data.records ? "Includes single records" : "Totals only", tone: access.data.records ? "blue" : undefined }),
+                        }),
+                        access.data.areas !== undefined
+                          ? h(ui.Row, {
+                              title: "Data areas",
+                              description: access.data.areas === "all"
+                                ? "Can view every reporting area."
+                                : Array.isArray(access.data.areas) && access.data.areas.length
+                                  ? access.data.areas.join(", ")
+                                  : "No reporting areas enabled.",
+                              trailing: h(ui.Chip, {
+                                label: access.data.areas === "all"
+                                  ? "All areas"
+                                  : Array.isArray(access.data.areas) && access.data.areas.length
+                                    ? `${access.data.areas.length} ${access.data.areas.length === 1 ? "area" : "areas"}`
+                                    : "None",
+                                tone: access.data.areas === "all" ? "blue" : undefined,
+                              }),
+                            })
+                          : null)
                     : h(ui.Group, null, h(ui.Row, {
                         title: "Data access",
                         description: access.data.why,
@@ -40704,15 +41132,15 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
                     h(ui.Row, {
                       title: "Cloud agents",
                       description: access.agents.why,
-                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "green" : undefined }),
+                      trailing: h(ui.Chip, { label: access.agents.build ? "Can build" : "Off", tone: access.agents.build ? "blue" : undefined }),
                     }),
                     access.businessMap.known
                       ? h(ui.Row, {
                           title: "Business Map",
-                          description: access.businessMap.why,
+                          description: [access.businessMap.why, access.businessMap.inherited ? `Role default: ${access.businessMap.inherited}` : null].filter(Boolean).join(" · "),
                           trailing: h(ui.Chip, {
                             label: access.businessMap.level === "edit" ? "Edit" : access.businessMap.level === "view" ? "View" : "Off",
-                            tone: access.businessMap.level === "edit" ? "green" : access.businessMap.level === "view" ? "blue" : undefined,
+                            tone: access.businessMap.level === "edit" || access.businessMap.level === "view" ? "blue" : undefined,
                           }),
                         })
                       : h(ui.Row, {
@@ -40954,7 +41382,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: (next) => { setPresetNote(null); setTools(next); }, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
-        h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
+        h(ui.Button, { variant: "brand", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
         small("Cancel", () => { setPresetNote(null); setTools(null); }, { variant: "ghost", disabled: busy })) : null,
       agent.seated ? (removing
         ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
@@ -40966,9 +41394,20 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const ROLE_LOOK = {
       "business-admin": { glyph: "lock", tone: "purple", accent: "purple" },
       "business-reviewer": { glyph: "circleCheck", tone: "blue", accent: "blue" },
-      "business-teammate": { glyph: "people", tone: "green", accent: "green" },
+      "business-teammate": { glyph: "people", tone: undefined, accent: undefined },
       "business-viewer": { glyph: "search", tone: undefined, accent: undefined },
     };
+    const PERMISSION_MATRIX = [
+      { label: "View business, Context, Data & Reviews", who: "Admin · Reviewer · Teammate · Viewer" },
+      { label: "Ask agents for work & edit Context / Goals", who: "Admin · Reviewer · Teammate" },
+      { label: "Create, edit & run Jobs", who: "Admin · Reviewer · Teammate" },
+      { label: "Approve or send back own Reviews", who: "Admin · Reviewer · Teammate" },
+      { label: "Approve or send back any Review", who: "Admin · Reviewer" },
+      { label: "Invite/remove people, set roles & tool access", who: "Admin" },
+      { label: "Connect & configure Tools & Data sources", who: "Admin" },
+      { label: "Edit Business details, Brand Kit & Skills", who: "Admin" },
+      { label: "View Access log & Export business record", who: "Admin" },
+    ];
     return h(ui.Stack, { gap: 4 },
       ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
       h(ui.CardGrid, { label: "Company roles", min: "16rem", fit: true },
@@ -40986,18 +41425,24 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           },
             ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
         })),
+      h(ui.Disclosure, { title: "Exact role permissions" },
+        h(ui.Group, null, ...PERMISSION_MATRIX.map((row) => h(ui.Row, {
+          key: row.label,
+          title: row.label,
+          description: row.who,
+        })))),
       ui.Line("Which tools someone can use is set for each person, whatever their role."));
   }
 
-  function People({ businessId, state, place, open, openExternal, onDraft }) {
+  function People({ businessId, state, place, open, openExternal, openTab, onDraft }) {
     const list = companyPeople(state.access, viewerEmail);
     if (!list) return state.error ? null : h(ui.Skeleton, { layout: "list" });
     if (!state.access.binding) {
       return h(ui.EmptyState, { glyph: "people", title: "Company sign-in isn't set up yet", frame: "none",
         description: staff ? `Set it up, then invite ${businessName}'s first Admin. Nobody is emailed yet.` : "Ask Black 4 to turn it on, then you can invite people.",
-        action: staff ? h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
+        action: staff ? h(ui.Button, { variant: "brand", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
     }
-    const shared = { businessId, state, list, open, openExternal };
+    const shared = { businessId, state, list, open, openExternal, openTab };
     const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
     if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
     if (place.view === "new-team") return h(TeamForm, { key: "new-team", businessId, state, team: null, prefill: place.prefill ?? null, open, onDraft });
@@ -41108,7 +41553,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             onChange: async level => { if ((await store.setOwnStaffMapAccess(businessId, email, level)).ok) renew?.(); } }),
         })) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),
-        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
+        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, openTab, onDraft: setDraft }))));
   }
   return { CompanyView };
 }
@@ -41508,11 +41953,18 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function AccessLogView({ businessId, state }) {
     const [outcomeFilter, setOutcomeFilter] = React.useState("all");
+    const [query, setQuery] = React.useState("");
+    const [expandedId, setExpandedId] = React.useState(null);
     const members = accessMembers(state.access);
     const memberMap = new Map(members.map((m) => [m.userId, m]));
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
-    const visible = accessLogFilter(state.log, outcomeFilter);
+    const wanted = query.trim().toLowerCase();
+    const visible = accessLogFilter(state.log, outcomeFilter).filter((entry) => {
+      if (!wanted) return true;
+      return [entry?.operation, entry?.effect, entry?.code, entry?.app, entry?.agentKey, entry?.connectionId, entry?.workosUserId, entry?.askerWorkosUserId]
+        .some((v) => String(v ?? "").toLowerCase().includes(wanted));
+    });
     const counts = { ok: 0, refused: 0, failed: 0 };
     for (const e of state.log) {
       const o = accessLogOutcome(e);
@@ -41553,6 +42005,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           onChange: setOutcomeFilter,
         }),
         small("Refresh", () => void store.loadLog(businessId, { person: state.logPerson }), { loading: state.busy === "log", disabled: busy })),
+      state.log.length ? h(ui.SearchField, { label: "Filter log entries", placeholder: "Search operation, code, app, agent or connection…", value: query, onChange: setQuery }) : null,
       state.logError ? h(ui.Failure, { message: state.logError, retry: () => void store.loadLog(businessId, { person: state.logPerson }) }) : null,
       !state.logLoaded && busy ? h(ui.Skeleton, { layout: "list" }) : null,
       state.logLoaded && !visible.length
@@ -41564,19 +42017,37 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           })
         : null,
       visible.length
-        ? h(ui.Group, null, ...visible.map((entry) => {
-            const row = accessLogRow(entry, memberMap);
-            return h(ui.Row, {
-              key: row.id,
-              title: row.title,
-              description: row.subtitle,
-              trailing: h(ui.Actions, null,
-                row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
-                  : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
-                  : h(ui.SignalPill, { tone: "good" }, "OK"),
-                row.meta ? ui.Caption(row.meta) : null),
-            });
-          }))
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.ListGroup, { label: "Tool calls", count: visible.length }, ...visible.map((entry) => {
+              const row = accessLogRow(entry, memberMap);
+              const isOpen = expandedId === row.id;
+              return h(React.Fragment, { key: row.id },
+                h(ui.SelectRow, {
+                  title: row.title,
+                  subtitle: row.subtitle,
+                  selected: isOpen,
+                  meta: h(ui.Actions, null,
+                    row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
+                      : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
+                      : h(ui.SignalPill, { tone: "good" }, "OK"),
+                    row.meta ? ui.Caption(row.meta) : null),
+                  onOpen: () => setExpandedId(isOpen ? null : row.id),
+                }),
+                isOpen
+                  ? h(ui.Group, null,
+                      h(ui.Row, { title: "Operation", trailing: ui.Value(`${entry.operation || "—"} (${entry.effect || "—"})`) }),
+                      h(ui.Row, { title: "Timestamp", trailing: ui.Value(entry.at || "—") }),
+                      h(ui.Row, { title: "Caller kind", trailing: ui.Value(entry.kind || "—") }),
+                      entry.workosUserId ? h(ui.Row, { title: "Caller", trailing: ui.Value(memberMap.get(entry.workosUserId)?.email || entry.workosUserId) }) : null,
+                      entry.askerWorkosUserId ? h(ui.Row, { title: "Requested by", trailing: ui.Value(memberMap.get(entry.askerWorkosUserId)?.name || entry.askerWorkosUserId) }) : null,
+                      entry.agentKey ? h(ui.Row, { title: "Agent key", trailing: ui.Value(entry.agentKey) }) : null,
+                      entry.app ? h(ui.Row, { title: "App / client", trailing: ui.Value(entry.app) }) : null,
+                      entry.connectionId ? h(ui.Row, { title: "Connection ID", trailing: ui.Value(entry.connectionId) }) : null,
+                      entry.code ? h(ui.Row, { title: "Error code", trailing: ui.Value(entry.code) }) : null,
+                      Number.isFinite(entry.ms) ? h(ui.Row, { title: "Duration", trailing: ui.Value(`${entry.ms} ms`) }) : null,
+                      entry.id ? h(ui.Row, { title: "Entry ID", trailing: ui.Value(entry.id) }) : null)
+                  : null);
+            })))
         : null,
       state.logNextBefore
         ? h(ui.Actions, null, small("Load older", () => void store.loadLog(businessId, { append: true }), { loading: state.busy === "log:more", disabled: busy }))
@@ -41634,7 +42105,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       problem ? ui.ErrorLine(problem) : null,
       state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
       h(ui.Actions, null,
-        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "brand", loading: busy, disabled: busy || Boolean(problem) }),
         formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
         // A plugin can't save a file in Buzz, so the file itself comes from the web app.
         openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
@@ -41695,7 +42166,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
-        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
+        small("Save timezone", save, { variant: "brand", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
         small("Cancel", () => open({ section: backSection }), { variant: "ghost", disabled: busy })));
   }
 
@@ -42552,7 +43023,7 @@ function companyDetailsScreens(React, store, { manage = false, accessStore = nul
           description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
           onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
       dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
         dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
   }
 
@@ -42583,6 +43054,9 @@ function companyDetailsScreens(React, store, { manage = false, accessStore = nul
                 subtitle: accessState.timezone ? `Current: ${accessState.timezone}` : "Set the timezone used for daily warehouse rollups.",
                 onOpen: () => open({ section: "details", view: "timezone" }),
               })))
+        : null,
+      details.updatedAt
+        ? ui.Caption(`Last updated ${typeof reviewsTabFormatAge === "function" ? reviewsTabFormatAge(details.updatedAt) : details.updatedAt.slice(0, 10)}.`)
         : null,
       ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }
@@ -44856,6 +45330,8 @@ export function workspaceCall(scope, current, invoke) {
       if (args.folder || (!ownBiz && !ownTeam)) throw stale();
     } else if (name === "archive_skill") {
       if (!knownOwnedSkills.has(args.name)) throw stale();
+    } else if (name === "get_skill_history" || name === "get_skill_reach") {
+      if (!current.staff || typeof args.name !== "string" || !args.name.trim()) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     if (name === "set_money_map_access" && (!current.staff || !email || args.email !== email || args.workosUserId !== undefined)) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
@@ -45478,7 +45954,7 @@ export function installWorkspace(ctx, options) {
             if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });
             threads.keepPanel(url);
           },
-          skillsStore: skills, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+          skillsStore: skills, staff: s.staff, contextStore: context, peopleStore: tools, access: jobAccess, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

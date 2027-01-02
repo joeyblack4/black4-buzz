@@ -10,26 +10,34 @@ function activityStore(call, { now } = {}) {
     revision++;
     for (const fn of [...listeners]) { try { fn(); } catch {} }
   };
-  const empty = () => ({ data: null, events: [], nextBefore: null, loading: false, loadingMore: false, error: null });
+  const empty = () => ({ data: null, events: [], nextBefore: null, range: "28d", from: null, to: null, loading: false, loadingMore: false, error: null });
   const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
   const patch = (businessId, next) => {
     byBusiness.set(businessId, { ...stateOf(businessId), ...next });
     emit();
   };
 
-  async function load(businessId, { force = false } = {}) {
+  async function load(businessId, { force = false, range, from, to } = {}) {
     if (!businessId) return;
     const current = stateOf(businessId);
-    if (current.loading) return;
-    if (!force && current.data && !current.error && age.current(businessId)) return;
-    patch(businessId, { loading: true, error: null });
+    const nextRange = range ?? current.range ?? "28d";
+    const nextFrom = from !== undefined ? from : (range !== undefined ? (range === "28d" ? null : activityRangeFrom(range, typeof now === "function" ? now() : Date.now())) : current.from);
+    const nextTo = to !== undefined ? to : (range !== undefined ? null : current.to);
+    const rangeChanged = nextRange !== current.range || nextFrom !== current.from || nextTo !== current.to;
+    if (current.loading && !rangeChanged) return;
+    if (!force && !rangeChanged && current.data && !current.error && age.current(businessId)) return;
+    patch(businessId, { loading: true, error: null, range: nextRange, from: nextFrom, to: nextTo });
     try {
-      const data = panelUnwrap(await call("get_agent_activity", { businessId }));
+      const args = { businessId, ...(nextFrom ? { from: nextFrom } : {}), ...(nextTo ? { to: nextTo } : {}) };
+      const data = panelUnwrap(await call("get_agent_activity", args));
       age.seen(businessId);
       patch(businessId, {
         data,
         events: Array.isArray(data?.events) ? data.events : [],
         nextBefore: data?.nextBefore ?? null,
+        range: nextRange,
+        from: nextFrom,
+        to: nextTo,
         loading: false,
         error: null,
       });
@@ -44,7 +52,13 @@ function activityStore(call, { now } = {}) {
     if (current.loading || current.loadingMore || !current.nextBefore) return;
     patch(businessId, { loadingMore: true, error: null });
     try {
-      const data = panelUnwrap(await call("get_agent_activity", { businessId, before: current.nextBefore }));
+      const args = {
+        businessId,
+        before: current.nextBefore,
+        ...(current.from ? { from: current.from } : {}),
+        ...(current.to ? { to: current.to } : {}),
+      };
+      const data = panelUnwrap(await call("get_agent_activity", args));
       const more = Array.isArray(data?.events) ? data.events : [];
       const seen = new Set(current.events.map((e) => e.id));
       const merged = [...current.events, ...more.filter((e) => e && !seen.has(e.id))];

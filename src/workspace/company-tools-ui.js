@@ -49,7 +49,7 @@ function companyPersonAccess(React, store, { staff = false, viewerEmail = null }
       beyond.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Tools they can use" }), ui.Line(`${person.name} can use tools you can't, so an Admin who has them needs to change this: ${saved.all ? "every connected tool" : beyond.map((tool) => tool.label).join(", ")}.`))
         : h(ToolPicker, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : undefined, tools, value: chosen, onChange: setTools, disabled: busy, mine, groups }),
       h(Problem, { state }),
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", disabled: busy || !changed, loading: state.busy === `access:${person.id}`, onClick: save }, "Save"),
         !beyond.length && person.userId && chosen.all === false && chosen.allowed.length > 0
           ? small("Name this team", () => open({ view: "new-team", prefill: { members: [person.userId], tools: chosen, clearDirectMembers: [person.userId], backTo: { person: person.id, view: "tools" } } }), { disabled: busy })
           : null,

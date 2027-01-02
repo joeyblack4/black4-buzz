@@ -72,7 +72,7 @@ function companyDetailsScreens(React, store, { manage = false, accessStore = nul
           description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name." : undefined,
           onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
       dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "brand", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
         dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
   }
 
@@ -103,6 +103,9 @@ function companyDetailsScreens(React, store, { manage = false, accessStore = nul
                 subtitle: accessState.timezone ? `Current: ${accessState.timezone}` : "Set the timezone used for daily warehouse rollups.",
                 onOpen: () => open({ section: "details", view: "timezone" }),
               })))
+        : null,
+      details.updatedAt
+        ? ui.Caption(`Last updated ${typeof reviewsTabFormatAge === "function" ? reviewsTabFormatAge(details.updatedAt) : details.updatedAt.slice(0, 10)}.`)
         : null,
       ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }

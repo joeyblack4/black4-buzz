@@ -81,13 +81,13 @@ function skillsJobsUsing(jobs, skillName) {
   );
 }
 
-/** Validate a custom skill draft before saving. Returns an error string or "". */
+/** Validate a custom skill draft before saving. Matches Platform Control SKILL_LIMITS. Returns an error string or "". */
 function skillsValidateDraft({ name, description, body, isNew = true } = {}) {
   const slug = String(name ?? "").trim();
   if (!slug) return "Give the skill a short name, like weekly-sales-summary.";
-  if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(slug)) return "Use lowercase letters, numbers, and hyphens (up to 80 characters).";
+  if (slug.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return "Use lowercase letters, numbers, and single hyphens (up to 64 characters).";
   if (isNew && !String(description ?? "").trim()) return "Describe when agents should use this skill.";
-  if (String(description ?? "").trim().length > 500) return "Keep the description under 500 characters.";
+  if (String(description ?? "").trim().length > 1200) return "Keep the description under 1200 characters.";
   if (isNew && !String(body ?? "").trim()) return "Add instructions for what the skill should do.";
   return "";
 }

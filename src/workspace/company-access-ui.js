@@ -9,11 +9,18 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function AccessLogView({ businessId, state }) {
     const [outcomeFilter, setOutcomeFilter] = React.useState("all");
+    const [query, setQuery] = React.useState("");
+    const [expandedId, setExpandedId] = React.useState(null);
     const members = accessMembers(state.access);
     const memberMap = new Map(members.map((m) => [m.userId, m]));
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
-    const visible = accessLogFilter(state.log, outcomeFilter);
+    const wanted = query.trim().toLowerCase();
+    const visible = accessLogFilter(state.log, outcomeFilter).filter((entry) => {
+      if (!wanted) return true;
+      return [entry?.operation, entry?.effect, entry?.code, entry?.app, entry?.agentKey, entry?.connectionId, entry?.workosUserId, entry?.askerWorkosUserId]
+        .some((v) => String(v ?? "").toLowerCase().includes(wanted));
+    });
     const counts = { ok: 0, refused: 0, failed: 0 };
     for (const e of state.log) {
       const o = accessLogOutcome(e);
@@ -54,6 +61,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           onChange: setOutcomeFilter,
         }),
         small("Refresh", () => void store.loadLog(businessId, { person: state.logPerson }), { loading: state.busy === "log", disabled: busy })),
+      state.log.length ? h(ui.SearchField, { label: "Filter log entries", placeholder: "Search operation, code, app, agent or connection…", value: query, onChange: setQuery }) : null,
       state.logError ? h(ui.Failure, { message: state.logError, retry: () => void store.loadLog(businessId, { person: state.logPerson }) }) : null,
       !state.logLoaded && busy ? h(ui.Skeleton, { layout: "list" }) : null,
       state.logLoaded && !visible.length
@@ -65,19 +73,37 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           })
         : null,
       visible.length
-        ? h(ui.Group, null, ...visible.map((entry) => {
-            const row = accessLogRow(entry, memberMap);
-            return h(ui.Row, {
-              key: row.id,
-              title: row.title,
-              description: row.subtitle,
-              trailing: h(ui.Actions, null,
-                row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
-                  : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
-                  : h(ui.SignalPill, { tone: "good" }, "OK"),
-                row.meta ? ui.Caption(row.meta) : null),
-            });
-          }))
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.ListGroup, { label: "Tool calls", count: visible.length }, ...visible.map((entry) => {
+              const row = accessLogRow(entry, memberMap);
+              const isOpen = expandedId === row.id;
+              return h(React.Fragment, { key: row.id },
+                h(ui.SelectRow, {
+                  title: row.title,
+                  subtitle: row.subtitle,
+                  selected: isOpen,
+                  meta: h(ui.Actions, null,
+                    row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
+                      : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
+                      : h(ui.SignalPill, { tone: "good" }, "OK"),
+                    row.meta ? ui.Caption(row.meta) : null),
+                  onOpen: () => setExpandedId(isOpen ? null : row.id),
+                }),
+                isOpen
+                  ? h(ui.Group, null,
+                      h(ui.Row, { title: "Operation", trailing: ui.Value(`${entry.operation || "—"} (${entry.effect || "—"})`) }),
+                      h(ui.Row, { title: "Timestamp", trailing: ui.Value(entry.at || "—") }),
+                      h(ui.Row, { title: "Caller kind", trailing: ui.Value(entry.kind || "—") }),
+                      entry.workosUserId ? h(ui.Row, { title: "Caller", trailing: ui.Value(memberMap.get(entry.workosUserId)?.email || entry.workosUserId) }) : null,
+                      entry.askerWorkosUserId ? h(ui.Row, { title: "Requested by", trailing: ui.Value(memberMap.get(entry.askerWorkosUserId)?.name || entry.askerWorkosUserId) }) : null,
+                      entry.agentKey ? h(ui.Row, { title: "Agent key", trailing: ui.Value(entry.agentKey) }) : null,
+                      entry.app ? h(ui.Row, { title: "App / client", trailing: ui.Value(entry.app) }) : null,
+                      entry.connectionId ? h(ui.Row, { title: "Connection ID", trailing: ui.Value(entry.connectionId) }) : null,
+                      entry.code ? h(ui.Row, { title: "Error code", trailing: ui.Value(entry.code) }) : null,
+                      Number.isFinite(entry.ms) ? h(ui.Row, { title: "Duration", trailing: ui.Value(`${entry.ms} ms`) }) : null,
+                      entry.id ? h(ui.Row, { title: "Entry ID", trailing: ui.Value(entry.id) }) : null)
+                  : null);
+            })))
         : null,
       state.logNextBefore
         ? h(ui.Actions, null, small("Load older", () => void store.loadLog(businessId, { append: true }), { loading: state.busy === "log:more", disabled: busy }))
@@ -135,7 +161,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       problem ? ui.ErrorLine(problem) : null,
       state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
       h(ui.Actions, null,
-        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "brand", loading: busy, disabled: busy || Boolean(problem) }),
         formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
         // A plugin can't save a file in Buzz, so the file itself comes from the web app.
         openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
@@ -196,7 +222,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         })),
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
-        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
+        small("Save timezone", save, { variant: "brand", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
         small("Cancel", () => open({ section: backSection }), { variant: "ghost", disabled: busy })));
   }
 

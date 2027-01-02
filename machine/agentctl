@@ -11155,6 +11155,11 @@ def isolate_agent(pubkey):
                 raise
             probe_failures = [f"unexpected {type(exc).__name__}: {exc}"]
         if probe_failures:
+            # Why the rollback's own failures are caught and then told, rather than raised: the
+            # journal slot below must be popped whatever happens, or the next isolate finds a
+            # half-made room and resumes into it. But a rollback runs only because something has
+            # already gone wrong, so a silent second failure here is the one nobody hears about.
+            release_failed = None
             if not resuming:
                 for empty_sub in (d / "home" / "work", d / "home", d / "state"):
                     try:
@@ -11163,8 +11168,10 @@ def isolate_agent(pubkey):
                         pass
                 try:
                     helper_exec("release", pubkey)
-                except Exception:
-                    pass
+                except Exception as problem:
+                    # The OS user and group are still there, and this message is the only record:
+                    # the journal slot goes, so nothing else will ever mention this pubkey again.
+                    release_failed = str(problem) or type(problem).__name__
                 journal["agents"].pop(pubkey, None)
                 _save_isolate_journal(journal)
                 if was_running:
@@ -11172,7 +11179,8 @@ def isolate_agent(pubkey):
                         _start(d)
                     except Exception:
                         pass
-            fail(f"cannot isolate {pubkey[:12]}: room program launch check failed — " + "; ".join(probe_failures))
+            fail(f"cannot isolate {pubkey[:12]}: room program launch check failed — " + "; ".join(probe_failures)
+                 + (f". Rolling back left the OS user behind: {release_failed}" if release_failed else ""))
 
         # Move work/ contents into home/work/ (resumable across mid-move interrupts).
         if old_work.is_dir() and not old_work.is_symlink():

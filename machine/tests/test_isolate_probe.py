@@ -90,6 +90,44 @@ print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush
         self.assertFalse(self.a.agent_is_isolated(d))
         self.assertTrue(self.wait_running(d), "previously running agent must be restarted after rollback")
 
+    def test_rollback_says_when_releasing_the_os_user_also_fails(self):
+        self.sign_in()
+        self._install_fake_helper_sudo()
+        d = self.make_agent("claude")
+        (d / "work").mkdir(exist_ok=True)
+        (d / "work" / "keep.txt").write_text("untouched")
+        self.a._start(d)
+        self.assertTrue(self.wait_running(d), "agent must be running before isolate")
+        self._enable_isolation()
+        self._crash_probe(RuntimeError("injected probe crash"))
+
+        # The rollback's own release refuses, which is the case nobody heard about: a
+        # rollback runs only because something already went wrong, so this second failure
+        # used to be swallowed whole while the journal slot that names the pubkey was popped.
+        real = self.a.helper_exec
+
+        def release_refuses(verb, *args, **kw):
+            if verb == "release":
+                self.a.fail("b4-agent-run release failed: userdel: user b4a-abc is currently used by process 41")
+            return real(verb, *args, **kw)
+
+        self.a.helper_exec = release_refuses
+        self.addCleanup(setattr, self.a, "helper_exec", real)
+
+        with self.assertRaises(self.a.Fail) as cm:
+            self.a.isolate_agent(d.name)
+        msg = str(cm.exception)
+        # The probe failure still leads, and the leftover account is named after it.
+        self.assertIn("injected probe crash", msg)
+        self.assertIn("Rolling back left the OS user behind", msg)
+        self.assertIn("currently used by process 41", msg)
+        # And the rest of the rollback still ran: popping the slot is not optional, or the
+        # next isolate resumes into a half-made room.
+        self.assertNotIn(d.name, self.a._load_isolate_journal()["agents"])
+        self.assertTrue((d / "work" / "keep.txt").is_file(), "failed probe must leave work/ un-moved")
+        self.assertFalse(self.a.agent_is_isolated(d))
+        self.assertTrue(self.wait_running(d), "previously running agent must be restarted after rollback")
+
     def test_resuming_isolate_keeps_journal_and_reraises_probe_error(self):
         self.sign_in()
         self._install_fake_helper_sudo()

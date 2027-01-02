@@ -466,7 +466,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "set_access_group", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand"]);
 // What the You screen asks for belongs to the person, not to a business.
-const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
+const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();

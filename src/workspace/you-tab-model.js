@@ -83,10 +83,34 @@ function youQuestion(ask, reads) {
   const beside = reads ? others.filter((choice) => choice.value === "ALLOW_ONCE") : [];
   return lead && no ? { lines: youPlainLines(ask.message), question: ask.question || "Allow this?", lead, beside, more: others.filter((choice) => !beside.includes(choice)), no, reads } : null;
 }
+/** Human countdown for a Google ask's `expiresAt` timestamp. */
+export function youAskExpiryLabel(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return null;
+  const end = Date.parse(expiresAt);
+  if (!Number.isFinite(end)) return null;
+  const mins = Math.round((end - nowMs) / 60_000);
+  if (mins <= 0) return "Expired";
+  if (mins < 60) return `Expires in ${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `Expires in ${hrs}h`;
+  return `Expires in ${Math.round(hrs / 24)}d`;
+}
 /** What Google asks the person about before an agent does it. */
 export function youAsks(profile) {
   return (Array.isArray(profile?.googleAsks) ? profile.googleAsks : []).filter((ask) => ask?.id && ask.app && ask.wants)
-    .map((ask) => { const question = youQuestion(ask, ask.change === false); return question && { ...question, id: ask.id, title: `${ask.app} wants to ${ask.wants}` }; }).filter(Boolean);
+    .map((ask) => {
+      const question = youQuestion(ask, ask.change === false);
+      return question && {
+        ...question,
+        id: ask.id,
+        title: `${ask.app} wants to ${ask.wants}`,
+        service: typeof ask.service === "string" ? ask.service : null,
+        tool: typeof ask.tool === "string" ? ask.tool : null,
+        change: typeof ask.change === "boolean" ? ask.change : null,
+        askedAt: typeof ask.askedAt === "string" ? ask.askedAt : null,
+        expiresAt: typeof ask.expiresAt === "string" ? ask.expiresAt : null,
+      };
+    }).filter(Boolean);
 }
 /** The last step of a company Google sign-in, while it is still ahead: the questions about reading, answered now rather than one by one later. */
 export function youLastStep(profile) {
@@ -141,10 +165,12 @@ export function youAccounts(profile) {
       tools: account.provider === "google" ? youGoogleTools(serviceAccess) : null,
       writes: !!held?.writesEnabled,
       canWrite: !!held?.writeScopesGranted,
+      verifiedAt: typeof held?.verifiedAt === "string" ? held.verifiedAt : null,
       access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites, googleTools: Array.isArray(unfinished.googleTools) ? unfinished.googleTools : null } : null,
       leftover: !!of(profile?.pendingCleanupProviders, account.provider),
       lastStep: account.provider === "google" && ["active", "partial"].includes(status) ? youLastStep(profile) : null,
+      googleReadingAnsweredAt: account.provider === "google" && typeof profile?.googleReading?.answeredAt === "string" ? profile.googleReading.answeredAt : null,
       approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
       connectionView,
       reasonMessage: connectionView?.reasonMessage ?? null,

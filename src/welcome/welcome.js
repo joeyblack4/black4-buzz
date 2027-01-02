@@ -187,8 +187,8 @@ function welcomeContent(React) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const {
-    Stack, Column, Header, SectionTitle, Columns, InfoCard, Chip, ChipRow,
-    Button, Actions, Line, Caption, Strong, Group, Row, ErrorLine,
+    Stack, Column, Header, SectionTitle, Columns, InfoCard, Chip, ChipRow, Callout,
+    Button, Actions, Line, Caption, Strong, Group, Row, ErrorLine, BrandWordmark,
   } = ui;
 
   return function WelcomeContent({
@@ -199,6 +199,8 @@ function welcomeContent(React) {
     platform,
     subscription = { status: "available" },
     subscriptionSkipped = false,
+    buzzSetup = null,
+    onJoinCommunity,
     onOpenReviews,
     onConnectSubscription,
     onManageSubscription,
@@ -266,9 +268,11 @@ function welcomeContent(React) {
 
     return h("section", { "aria-label": "Welcome to Black 4" },
       h(Stack, { gap: "section" },
-        // Hero / Header
+        // Hero / Header (Official 2027 Black 4 script wordmark belongs on Welcome)
         h(Column, { gap: 2 },
-          h(Chip, { label: heroBadge, glyph: "circleCheck", tone: "blue" }),
+          h(Actions, null,
+            BrandWordmark ? h(BrandWordmark, { height: 26, label: "Black 4" }) : null,
+            h(Chip, { label: heroBadge, glyph: "circleCheck", tone: "blue" })),
           h(Header, {
             level: 2,
             title: heroTitle,
@@ -277,6 +281,24 @@ function welcomeContent(React) {
               ? h(Button, { size: "sm", variant: "outline", onClick: onOpenFullPage }, "Open full view")
               : undefined,
           })),
+
+        // Pending Buzz community setup (get_buzz_setup / finish_buzz_setup)
+        buzzSetup
+          ? h(Callout, {
+              tone: "attention",
+              eyebrow: "Pending community setup",
+              title: `Join ${buzzSetup.communityName || buzzSetup.businessName || "your team's community"} in Buzz`,
+              detail: buzzSetup.inviteUrl
+                ? [
+                    buzzSetup.businessName ? `Connects ${buzzSetup.businessName} right in Buzz.` : null,
+                    buzzSetup.expiresAt ? `Invite expires ${String(buzzSetup.expiresAt).slice(0, 10)}.` : null,
+                  ].filter(Boolean).join(" · ") || "Open the invite to join your team's channels."
+                : "This community invite has expired. Ask an admin to send a fresh Join in Buzz link.",
+              action: buzzSetup.inviteUrl && typeof onJoinCommunity === "function"
+                ? h(Button, { size: "sm", variant: "brand", onClick: () => onJoinCommunity(buzzSetup) }, "Join community →")
+                : undefined,
+            })
+          : null,
 
         // Section 1: What just turned on
         h("section", { "aria-label": "What just turned on" },
@@ -322,7 +344,7 @@ function welcomeContent(React) {
                     : null)
                 : h(Actions, null,
                   typeof onConnectSubscription === "function"
-                    ? h(Button, { variant: "prominent", disabled: subBusy, loading: subBusy, onClick: onConnectSubscription }, subBusy ? "Connecting…" : "Connect your AI subscription")
+                    ? h(Button, { variant: "brand", disabled: subBusy, loading: subBusy, onClick: onConnectSubscription }, subBusy ? "Connecting…" : "Connect your AI subscription")
                     : null,
                   typeof onSkipSubscription === "function"
                     ? h(Button, { variant: "ghost", disabled: subBusy, onClick: onSkipSubscription }, "Skip for now")
@@ -352,7 +374,7 @@ function welcomeContent(React) {
           h(Row, {
             title: "Ready when you are",
             description: "You can come back to this anytime in Black 4 → Settings.",
-            trailing: h(Button, { variant: "prominent", onClick: handleFinish }, finishLabel),
+            trailing: h(Button, { variant: "brand", onClick: handleFinish }, finishLabel),
           }))));
   };
 }
@@ -401,6 +423,8 @@ function welcomePage(React, {
         platform: view.platform,
         subscription: view.subscription,
         subscriptionSkipped: view.subscriptionSkipped,
+        buzzSetup: view.buzzSetup ?? null,
+        onJoinCommunity: view.onJoinCommunity,
         onOpenReviews: openReviews,
         onConnectSubscription: connectSubscription,
         onManageSubscription: manageSubscription,

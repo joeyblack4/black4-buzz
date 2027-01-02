@@ -74,6 +74,7 @@
     "change_my_work": { "tabs": ["work"], "sends": ["businessId", "change"] },
     "save_my_work_settings": { "tabs": ["work"], "sends": ["businessId", "settings"] },
     "get_my_profile": { "tabs": ["you"], "sends": [] },
+    "list_personal_connections": { "tabs": ["you"], "sends": [] },
     "get_agent_connection_status": { "tabs": ["you"], "sends": ["businessId"] },
     "change_my_profile": { "tabs": ["you"], "sends": ["action", "provider", "email", "requestWrites", "id", "writesEnabled", "clientId", "allow", "jobTitle", "businessId"] },
     "set_agent_binding": { "tabs": ["you", "company"], "sends": ["agentKey", "worksFor", "businessId", "personEmail", "label", "tools", "accept", "revision", "agent", "model", "requestedBy"] },

@@ -148,7 +148,9 @@ test("Data Sources walkthrough: renders per-resource firstLoadProgress bars, Pau
   assert.ok(pauseBtn, "Pause nightly refresh button rendered on loaded source for managers");
   await pauseBtn.props.onClick();
   await settle();
-  assert.ok(calls.some(([n, a]) => n === "manage_warehouse_ingestion" && a.sourceKey === "shopify" && a.operation === "pause"));
+  // `action` is the field Platform Control takes. `operation` is only what it sends back, and a call
+  // carrying that instead is refused for a missing action. The stub answers anything, so name the field.
+  assert.ok(calls.some(([n, a]) => n === "manage_warehouse_ingestion" && a.sourceKey === "shopify" && a.action === "pause"));
   shopView.close();
 
   const linkView = stage((React) => dataTabScreens(React, store, { permissions: { loading: true, places: true, manage: true, staff: false } }).DataView, {

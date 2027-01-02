@@ -705,7 +705,20 @@ function contextScreens(React, store, helpers = {}) {
                 meta: `v${rel.revision}`,
                 onOpen: () => onOpenDoc?.(rel.path),
               })))
-          : null);
+          : null,
+        h(ui.Disclosure, { title: "Document details", glyph: "settings" },
+          h(ui.FactList, { items: [
+            doc.path ? { label: "Path", value: doc.path } : null,
+            doc.maintainedBy ? { label: "Maintained by", value: doc.maintainedBy === "black4" ? "Black 4" : "Your team" } : null,
+            doc.audience ? { label: "Audience", value: doc.audience === "internal" ? "Staff only" : "Business & staff" } : null,
+            Number.isFinite(doc.revision) ? { label: "Revision", value: `v${doc.revision}` } : null,
+            Number.isFinite(doc.bodyBytes) ? { label: "Size", value: contextFormatBytes(doc.bodyBytes) } : null,
+            doc.createdBy || doc.createdAt ? { label: "Created", value: [doc.createdBy, doc.createdAt ? contextFormatAge(doc.createdAt) : null].filter(Boolean).join(" · ") } : null,
+            doc.updatedBy || doc.updatedAt ? { label: "Updated", value: [doc.updatedBy, doc.updatedAt ? contextFormatAge(doc.updatedAt) : null].filter(Boolean).join(" · ") } : null,
+            doc.file?.name ? { label: "Original file", value: [doc.file.name, doc.file.contentType, doc.file.sizeBytes ? contextFormatBytes(doc.file.sizeBytes) : null].filter(Boolean).join(" · ") } : null,
+            doc.file?.sha256 ? { label: "File SHA-256", value: String(doc.file.sha256).slice(0, 16) } : null,
+            doc.id ? { label: "Document ID", value: doc.id } : null,
+          ].filter(Boolean) })));
     } else if (tab === "history" && version) {
       const opened = store.versionState(businessId, doc.path, version), then = opened?.data, text = contextStripLeadingTitle(then?.body, then?.title);
       tabBody = opened?.error ? h(ui.Failure, { message: opened.error, retry: () => void store.loadVersion(businessId, doc.path, version).catch(() => {}) })
@@ -734,7 +747,7 @@ function contextScreens(React, store, helpers = {}) {
                     subtitle: [by.detail, Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null, rev.origin?.provider ? `Synced (${rev.origin.provider})` : null, rev.changeNote].filter(Boolean).join(" · ") || undefined,
                     meta: now ? "Now" : contextFormatAge(rev.changedAt),
                     chips: [
-                      { label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" },
+                      { label: by.badge, tone: by.badge === "Agent" ? "blue" : "neutral" },
                       ...(rev.audience === "internal" ? [{ label: "Staff only" }] : []),
                     ],
                     onOpen: () => (now ? setTab("document") : setVersion(rev.revision)),
@@ -796,11 +809,30 @@ function contextScreens(React, store, helpers = {}) {
           : null);
     } else {
       const loadingMeta = bizState?.referencesLoading || bizState?.deliveriesLoading;
+      const unresolvedRefs = (Array.isArray(refData?.unresolved) ? refData.unresolved : []).filter((r) => !r.sourceDocumentId || r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+      const ambiguousRefs = (Array.isArray(refData?.ambiguous) ? refData.ambiguous : []).filter((r) => !r.sourceDocumentId || r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+      const coverage = refData?.coverage ?? null;
       tabBody = h(ui.Stack, { gap: 4 },
         h(ui.Actions, null,
           h(ui.Button, { size: "sm", variant: "outline", onClick: () => setTab("preview") }, "Preview what agents receive")),
         metaError ? h(ui.Failure, { message: metaError }) : null,
         loadingMeta && !refData && !bizState?.deliveries ? ui.Status("Loading references and delivery receipts") : null,
+        unresolvedRefs.length || ambiguousRefs.length
+          ? h(ui.Callout, {
+              tone: "attention",
+              title: "Reference warnings",
+              detail: [
+                unresolvedRefs.length ? `${unresolvedRefs.length} unresolved (${unresolvedRefs.slice(0, 3).map((r) => r.raw || r.targetPath || r.label || "link").join(", ")})` : null,
+                ambiguousRefs.length ? `${ambiguousRefs.length} ambiguous (${ambiguousRefs.slice(0, 3).map((r) => r.raw || r.label || "link").join(", ")})` : null,
+              ].filter(Boolean).join(" · "),
+            })
+          : null,
+        coverage
+          ? ui.Caption([
+              Number.isFinite(coverage.linkedDocuments) && Number.isFinite(coverage.totalDocuments) ? `${coverage.linkedDocuments} of ${coverage.totalDocuments} docs linked` : null,
+              Number.isFinite(coverage.resolvedReferences) ? `${coverage.resolvedReferences} resolved references` : null,
+            ].filter(Boolean).join(" · "))
+          : null,
         deliveries.latest ? h(ui.Disclosure, { title: "Delivery history", defaultOpen: false },
           h(ui.Stack, { gap: 2 },
             deliveries.latest.status !== "unchanged" ? ui.Note("This document changed after the last delivery.") : null,

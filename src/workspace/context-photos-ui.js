@@ -117,7 +117,7 @@ function contextPhotosScreens(React, store) {
   const h = React.createElement;
   const ui = buzzUi(React);
 
-  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
+  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal, embedded = false, topBar = null }) {
     const [query, setQuery] = React.useState("");
     const [submittedQuery, setSubmittedQuery] = React.useState("");
     const [kind, setKind] = React.useState("image");
@@ -408,8 +408,7 @@ function contextPhotosScreens(React, store) {
                     }, `Load more (${assets.length} of ${total})`))
                 : null);
 
-    return h(ui.Subview, { header },
-      h(ui.PanelBody, { narrow: true },
+    const content = h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
           h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
             h(ui.SearchField, {
@@ -422,6 +421,9 @@ function contextPhotosScreens(React, store) {
               h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
               query.trim() || submittedQuery.trim()
                 ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
+                : null,
+              embedded
+                ? h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(submittedQuery, kind) }, "Refresh")
                 : null)),
           h(ui.Tabs, {
             variant: "segmented",
@@ -435,7 +437,10 @@ function contextPhotosScreens(React, store) {
             ],
             onChange: setKind,
           }),
-          listBody)));
+          listBody));
+
+    if (embedded) return h(React.Fragment, null, topBar, content);
+    return h(ui.Subview, { header }, content);
   }
 
   return { ContextPhotosView };

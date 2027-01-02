@@ -18,7 +18,7 @@ function companyParts(React) {
 
 /** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
  * `load(businessId, place)` and `dismiss(businessId)`. */
-function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, renew, viewerEmail = null, businessName = "the company" } = {}) {
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, renew = null, viewerEmail = null, businessName = "the company" } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
@@ -132,6 +132,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         onOpen: () => open({ agent: a.agentKey }) }))) : null,
       wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
+      !wanted ? h(ui.Disclosure, { title: "What each role can do" }, h(Roles, { list })) : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
   }
 
@@ -331,7 +332,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             : h(ui.Stack, { gap: 3 },
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Screens" }),
-                  h(ui.Group, null, ...access.screens.map((screen) => h(ui.Row, {
+                  h(ui.Group, null, ...companySidebarAccessScreens(access.screens).map((screen) => h(ui.Row, {
                     key: screen.id,
                     title: companyScreenLabel(screen.id),
                     description: screen.why,
@@ -702,26 +703,27 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     return h(PeopleList, shared);
   }
 
-  function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+  function CompanyView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
     const [place, setPlace] = React.useState(() => {
       const initial = companyPlace(params, manage);
-      return initial.section && initial.section !== "roles" && !parts[initial.section]
+      const section = "section" in initial ? initial.section : null;
+      return section && section !== "roles" && !parts[section]
         ? (manage ? {} : { section: "roles" })
         : initial;
     });
     const [draft, setDraft] = React.useState(false);
     const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
-    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
+    React.useEffect(() => { void part?.load?.(businessId, place); }, [businessId, section, place.brand]);
     React.useEffect(() => {
-      if (!registerCommands) return undefined;
+      if (!registerCommands || section === "tools") return undefined;
       registerCommands({ editing: draft, getParams: () => place });
       return () => registerCommands(null);
-    }, [registerCommands, place, draft]);
-    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
-    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
+    }, [registerCommands, place, draft, section]);
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss?.(businessId); setPlace(next); };
+    const inside = part?.head ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
       ? {
           title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
           ...(place.person && place.view === "tools"
@@ -736,12 +738,35 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const myAccess = staff && manage && email && !state.error && !inside && section === "people"
       ? state.access?.staff?.find(p => companyEmail(p.email) === email)?.moneyMapAccess : null;
     // Someone who can't manage people gets no empty People tab.
-    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : Boolean(parts[s.id])));
+    const tabsBar = inside || tabs.length < 2
+      ? null
+      : h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
+          label: "Admin",
+          value: section,
+          items: tabs.map((s) => ({ value: s.id, label: s.label })),
+          onChange: (id) => open(id === "people" ? {} : { section: id }),
+        }));
+    if (section === "tools" && part?.ToolsView) {
+      return h(part.ToolsView, {
+        businessId,
+        params: place,
+        compact,
+        openExternal,
+        openTab,
+        copyText,
+        embeddedHeader: (actions) => h(React.Fragment, null,
+          h(ui.PanelHeader, { title: "Admin", glyph: "settings", actions }),
+          tabsBar),
+        registerCommands: registerCommands
+          ? (cmd) => registerCommands(cmd ? { ...cmd, getParams: () => ({ section: "tools", ...(cmd.getParams?.() ?? {}) }) } : null)
+          : undefined,
+      });
+    }
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
-        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
-      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
-        onChange: (id) => open(id === "people" ? {} : { section: id }) })),
+        : { title: "Admin", glyph: "settings", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      tabsBar,
       // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
       h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, copyText, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
         !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })

@@ -12,7 +12,8 @@ const JOB_LOOKS = Object.freeze({
 export function jobLook(job) {
   if (job?.status === "idea") return JOB_LOOKS.idea;
   const is = (state) => job?.status === state || job?.health === state;
-  if (workMissingAgent(job)) return { tone: "attention", label: "Needs an agent" };
+  const agentNeed = workAgentNeed(job);
+  if (agentNeed) return { tone: "attention", label: agentNeed };
   if (is("blocked")) return JOB_LOOKS.blocked;
   if (is("done")) {
     if (job?.ending === "not_doing") return JOB_LOOKS.not_doing;

@@ -1367,7 +1367,7 @@ test("Team Agents: stays out of the dock (no second Agents icon), opens via side
   t.after(unmount);
   const page = pages["black4-agents"];
   // Keep one Agents icon in the dock (Buzz's native Agents); Team Agents is reached from the Channels sidebar or deep link.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Team Agents", false, "dock", buzzUi(React).glyphImage("robot")]);
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Agents", false, "dock", buzzUi(React).glyphImage("robot")]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const tree = await settle(React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");

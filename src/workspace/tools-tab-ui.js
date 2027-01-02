@@ -47,8 +47,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           handoff.savedTarget ? ui.Caption(`Target: ${handoff.savedTarget}`) : null,
           ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null);
   }
-  /** Folders are picked, linked and unlinked on one screen, in Context. */
-  const chooseFolders = (openTab, businessId) => openTab?.("context", { businessId, params: { mode: "source" } });
+  /** Folders are connected, chosen, and shared on one screen, in Context. */
+  const chooseFolders = (openTab, businessId, product) => openTab?.("context", {
+    businessId,
+    params: { mode: "source", ...(product ? { product } : {}) },
+  });
   function ExplanationNote({ explanation, title = "Why" }) {
     if (!explanation) return null;
     return h(ui.Disclosure, { title },
@@ -314,7 +317,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
       const folders = toolsFolderProduct(picked);
       const ready = !question || (!!answer.value && (!ways || !!worksAs));
-      const start = () => folders ? chooseFolders(openTab, businessId) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
+      const start = () => folders ? chooseFolders(openTab, businessId, folders) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : picked.provider ? connectGoogle(picked) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       const caps = picked.capabilities ?? catalogEntryCapabilities(picked);
       const capabilityLine = [caps.draftLabel, caps.spendLabel].filter(Boolean).join(" · ");
       const guide = picked.setupSpec?.setupGuide ?? null;
@@ -355,7 +358,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders === "sharepoint" ? "Connect SharePoint" : folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -546,7 +549,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
         description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
-        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId), { variant: "prominent" }) : undefined,
+        trailing: permissions.manage ? small("Choose folders", () => chooseFolders(openTab, businessId, folders), { variant: "prominent" }) : undefined,
       })) : null,
       // Folders cost nothing to read, and each one says who can use it, so the rest of this screen would only mislead.
       !folders && (view?.usage || fundingExplanation)
@@ -693,10 +696,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       })) : null);
   }
 
-  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands, embeddedHeader = null }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const p = /** @type {any} */ (params);
+    const start = () => p.tool ? { tool: p.tool, ...(p.key ? { key: true } : {}) } : p.google ? { google: p.google } : p.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     const seenBusinessRef = React.useRef(businessId);
     React.useEffect(() => {
@@ -711,15 +715,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       registerCommands({ editing: false, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place]);
-    // The sidebar row is the same for everyone; non-admins can still connect their own accounts under You.
     if (!permissions.view) {
-      return h(ui.PanelBody, null, h(ui.EmptyState, {
-        glyph: "key",
-        title: "Your role doesn't include business tools",
-        description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in You.",
-        frame: "none",
-        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
-      }));
+      return h(React.Fragment, null,
+        embeddedHeader ? embeddedHeader(undefined) : null,
+        h(ui.PanelBody, null, h(ui.EmptyState, {
+          glyph: "key",
+          title: "Your role doesn't include business tools",
+          description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in My Account.",
+          frame: "none",
+          action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
+        })));
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
@@ -728,7 +733,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName), folders = toolsFolderProduct(c);
-      if (folders) return chooseFolders(openTab, businessId);
+      if (folders) return chooseFolders(openTab, businessId, folders);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
       if (store.canTakeKeys && toolsTakesKey(entry)) return open({ tool: c.id, key: true });
@@ -758,7 +763,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
+        embeddedHeader ? embeddedHeader(headerActions) : h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
@@ -788,8 +793,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
 
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
+      inside ? h(ui.PanelHeader, { title, navigation: back("Tools", () => open({})) })
+        : embeddedHeader ? embeddedHeader(none ? (personalAction || undefined) : headerActions)
+        : h(ui.PanelHeader, { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,

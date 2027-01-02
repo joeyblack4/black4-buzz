@@ -23,6 +23,10 @@ test("a job's state: what is wrong wins, and an unknown state is never drawn as 
   assert.deepEqual(look({ kind: "project", health: "never_run" }), ["moving", "Active"]);
   assert.deepEqual(look({ kind: "project", status: "blocked" }), ["attention", "Stuck"]);
   assert.deepEqual(look({ kind: "project", status: "done" }), ["good", "Done"]);
+  assert.deepEqual(look({ health: "on_time", agent: { name: "Black 4 Ops", needs: "Needs Black 4's OK" } }), ["attention", "Needs Black 4's OK"]);
+  assert.deepEqual(look({ health: "on_time", agent: { name: "Black 4 Ops", needs: "Needs help" } }), ["attention", "Needs help"]);
+  assert.deepEqual(look({ status: "paused", health: "paused", agent: { needs: "Needs Black 4's OK" } }), ["off", "Paused"]);
+  assert.deepEqual(look({ status: "done", health: "done", agent: { needs: "Needs Black 4's OK" } }), ["good", "Done"]);
 });
 
 test("a list's counts: each job under way once, what needs a person first, nothing for what's at rest", () => {

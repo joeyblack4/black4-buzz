@@ -1325,23 +1325,41 @@ function contextScreens(React, store, helpers = {}) {
     initialPath = null,
     initialDocRef = null,
     initialMode = null,
+    params = {},
+    initialSource = null,
     communityOrigin = null,
     compact = false,
     embedded = false,
     openTab,
     onOpenFull,
     onCopyLink,
+    copyText,
     openExternal,
     session,
     registerCommands,
   }) {
     useStoreTick();
+    const brandPart = helpers.brand ?? null;
+    const rawParams = /** @type {any} */ (params);
+    const brandPlaceFrom = (raw = {}) => ({
+      section: "brand",
+      ...(raw.brand ? { brand: raw.brand } : {}),
+      ...(raw.item ? { item: raw.item } : ["website", "brands", "signin"].includes(raw.view) ? { view: raw.view } : {}),
+    });
+    const initialSection = rawParams?.section === "brand" && brandPart
+      ? "brand"
+      : (rawParams?.section === "photos" || initialMode === "photos") && ContextPhotosView
+        ? "photos"
+        : "documents";
     const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
+    const [activeSection, setActiveSection] = React.useState(initialSection);
+    const [brandPlace, setBrandPlace] = React.useState(() => brandPlaceFrom(params));
+    const [brandDraft, setBrandDraft] = React.useState(false);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
+    const [sourceProduct, setSourceProduct] = React.useState(initialMode === "source" ? initialSource : null);
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
-    const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -1364,14 +1382,14 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); setPhotosOpen(false); }
+      if (initialPath) { setActiveSection("documents"); setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setSourceOpen(true); setCreating(false); setPhotosOpen(false); }
-      else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
-      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
-    }, [initialMode, canEdit]);
+      if (initialMode === "source") { setActiveSection("documents"); setSourceOpen(true); setSourceProduct(initialSource ?? null); setCreating(false); }
+      else if (initialMode === "photos" && ContextPhotosView) { setActiveSection("photos"); setSourceOpen(false); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setActiveSection("documents"); setCreating(true); setSourceOpen(false); }
+    }, [initialMode, initialSource, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
       requestedId: selectedBusinessId,
@@ -1380,6 +1398,12 @@ function contextScreens(React, store, helpers = {}) {
     });
     const businessId = embedded && requestedBusinessId ? requestedBusinessId : activeBusiness?.businessId ?? selectedBusinessId ?? null;
     const bizState = store.businessState(businessId);
+
+    React.useEffect(() => {
+      if (activeSection === "brand" && brandPart && businessId) {
+        void brandPart.load(businessId, brandPlace);
+      }
+    }, [activeSection, businessId, brandPlace.brand]);
 
     // Resolve a chat link once against a fresh, visible index. Never pass
     // a pasted path directly to the document API or reopen on Back.
@@ -1393,9 +1417,9 @@ function contextScreens(React, store, helpers = {}) {
         if (!active || !initialDocRef) return;
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
+        setActiveSection("documents");
         setSourceOpen(false);
         setCreating(false);
-        setPhotosOpen(false);
         setSelectedPath(found.path);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
@@ -1420,7 +1444,7 @@ function contextScreens(React, store, helpers = {}) {
     }, [businessId], () => store.changed?.(businessId));
 
     const guardUnsaved = (actionLabel, proceed) => {
-      if (editingDoc) {
+      if (editingDoc || brandDraft) {
         setLeaveWarning(`Save or cancel your draft before ${actionLabel}.`);
         return;
       }
@@ -1436,37 +1460,48 @@ function contextScreens(React, store, helpers = {}) {
         setSelectedPath(null);
         setSourceOpen(false);
         setCreating(false);
-        setPhotosOpen(false);
+        setBrandPlace({ section: "brand" });
+      });
+    };
+
+    const openBrand = (next, { keepNotice = false } = {}) => {
+      if (!keepNotice && businessId) brandPart?.dismiss?.(businessId);
+      setBrandPlace({ section: "brand", ...(next ?? {}) });
+    };
+
+    const switchSection = (nextSection) => {
+      if (nextSection === activeSection) return;
+      guardUnsaved(`opening ${nextSection === "brand" ? "Brand" : nextSection === "photos" ? "Photos" : "Documents"}`, () => {
+        if (businessId) brandPart?.dismiss?.(businessId);
+        setSourceOpen(false);
+        setCreating(false);
+        if (nextSection !== "documents") setSelectedPath(null);
+        if (nextSection === "brand") setBrandPlace({ section: "brand" });
+        setActiveSection(nextSection);
       });
     };
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
-      guardUnsaved("linking a folder", () => {
+      guardUnsaved("connecting a folder", () => {
+        setActiveSection("documents");
         setCreating(false);
-        setPhotosOpen(false);
+        setSourceProduct(null);
         setSourceOpen(true);
-      });
-    };
-    const openPhotos = () => {
-      guardUnsaved("opening Photos", () => {
-        setCreating(false);
-        setSourceOpen(false);
-        setPhotosOpen(true);
       });
     };
     const openCreate = () => {
       if (!canEdit) return;
       guardUnsaved("starting a new document", () => {
+        setActiveSection("documents");
         setSourceOpen(false);
-        setPhotosOpen(false);
         setCreating(true);
       });
     };
     const handleDocSaved = (saved) => {
       const savedPath = saved?.path ?? null;
+      setActiveSection("documents");
       setCreating(false);
-      setPhotosOpen(false);
       setEditingDoc(false);
       setLeaveWarning(null);
       if (savedPath) {
@@ -1489,14 +1524,18 @@ function contextScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({
-        editing: editingDoc || creating,
-        getParams: () => selectedPath ? { path: selectedPath } : {},
-        edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
+        editing: editingDoc || creating || brandDraft,
+        getParams: () => activeSection === "brand"
+          ? { section: "brand", ...(brandPlace.brand ? { brand: brandPlace.brand } : {}), ...(brandPlace.item ? { item: brandPlace.item } : {}), ...(brandPlace.view ? { view: brandPlace.view } : {}) }
+          : activeSection === "photos"
+            ? { section: "photos" }
+            : selectedPath ? { path: selectedPath } : {},
+        edit: () => { if (activeSection === "documents" && selectedPath) setEditRequestTick((n) => n + 1); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
       return () => registerCommands(null);
-    }, [selectedPath, businessId, registerCommands, editingDoc, creating]);
+    }, [selectedPath, businessId, registerCommands, editingDoc, creating, brandDraft, activeSection, brandPlace]);
 
     const businessOptions = store.businesses.map((b) => ({
       id: b.businessId,
@@ -1520,9 +1559,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setPhotosOpen(false); setSelectedPath(docPath); }),
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setActiveSection("documents"); setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && !creating && !photosOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: activeSection === "documents" && !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -1568,21 +1607,14 @@ function contextScreens(React, store, helpers = {}) {
           leaveWarning,
           onDismissLeaveWarning: () => setLeaveWarning(null),
         })
-      : photosOpen && ContextPhotosView
-      ? h(ContextPhotosView, {
-          key: `photos:${businessId}`,
-          businessId,
-          businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          onBack: () => setPhotosOpen(false),
-          openExternal,
-        })
       : sourceOpen && ContextSourceView
         ? h(ContextSourceView, {
-            key: `source:${businessId}`,
+            key: `source:${businessId}:${sourceProduct ?? ""}`,
             businessId,
             businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+            initialSource: sourceProduct,
             permissions: sourcePermissions,
-            onBack: () => setSourceOpen(false),
+            onBack: () => { setSourceOpen(false); setSourceProduct(null); },
             openExternal,
             onCopyLink,
           })
@@ -1619,43 +1651,98 @@ function contextScreens(React, store, helpers = {}) {
               frame: "none",
             }));
 
+    const sectionTabItems = [
+      { value: "documents", label: "Documents" },
+      ...(brandPart ? [{ value: "brand", label: "Brand" }] : []),
+      ...(ContextPhotosView ? [{ value: "photos", label: "Photos" }] : []),
+    ];
+    const sectionTabsBar = sectionTabItems.length > 1
+      ? h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
+          label: "Context",
+          value: activeSection,
+          items: sectionTabItems,
+          onChange: switchSection,
+        }))
+      : null;
+
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
-        ...(sourcePermissions.connect ? [{ label: "Link a folder", onSelect: openSource }] : []),
+        ...(sourcePermissions.connect ? [{ label: "Connect a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
-        ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
+        ...(!brandPart && openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
       ] }));
+
+    if (activeSection === "brand" && brandPart) {
+      const brandHead = brandPart.head(brandPlace);
+      const brandHeader = brandHead
+        ? h(ui.PanelHeader, {
+            title: brandHead.title,
+            hideTrailing: brandDraft,
+            navigation: h(ui.BackButton, { label: brandHead.back, onClick: () => openBrand(brandHead.to) }),
+          })
+        : h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const brandBody = h(ui.PanelBody, { key: JSON.stringify(brandPlace), narrow: true },
+        h(brandPart.View, {
+          businessId,
+          place: brandPlace,
+          open: openBrand,
+          openTab,
+          openExternal,
+          copyText: copyText ?? onCopyLink,
+          onDraft: setBrandDraft,
+        }));
+      return embedded
+        ? h(React.Fragment, null, brandHeader, brandHead ? null : sectionTabsBar, brandBody)
+        : h(ui.Page, { label: "Black 4 Context", header: brandHeader }, brandHead ? null : sectionTabsBar, brandBody);
+    }
+
+    if (activeSection === "photos" && ContextPhotosView) {
+      const photosHeader = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const photosView = h(ContextPhotosView, {
+        key: `photos:${businessId}`,
+        businessId,
+        businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+        onBack: () => switchSection("documents"),
+        openExternal,
+        embedded: true,
+        topBar: h(React.Fragment, null, photosHeader, sectionTabsBar),
+      });
+      return embedded ? photosView : h(ui.Page, { label: "Black 4 Context", fill: true }, photosView);
+    }
+
     if (compact) {
-      if (creating || photosOpen || sourceOpen || selectedPath) return detailNode(true);
-      return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
+      if (creating || sourceOpen || selectedPath) return detailNode(true);
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }),
+        listNavigation ? null : sectionTabsBar,
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
 
     // Full Dock Workspace mode: Split list + live reader/editor.
     const pageHeader = h(ui.PanelHeader, {
       title: CONTEXT_TITLE,
-      meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
+      glyph: "bulb",
+      meta: !embedded && activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
       actions: h(ui.Actions, null, businessPicker, listActions),
     });
 
     const split = h(ui.Split, {
       label: "Context documents",
-      listHeader: embedded ? h(ui.Stack, { gap: 2 }, listActions, headerControls) : headerControls,
+      listHeader: headerControls,
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || photosOpen || sourceOpen || selectedPath),
+      showing: Boolean(creating || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
-    if (embedded) return listCollapsed
-      ? h(ui.Subview, { header: h(ui.PanelHeader, { actions: listActions }) }, split)
-      : split;
+    if (embedded) {
+      return h(React.Fragment, null, pageHeader, sectionTabsBar, h(ui.PanelFrame, null, split));
+    }
 
-    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, split);
+    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, sectionTabsBar, split);
   }
 
   // ---- Save Message to Context Dialog (Message Action) ------------------------

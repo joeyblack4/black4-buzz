@@ -40,6 +40,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const skills = new Map();
   const jobs = new Map();
   const ideas = new Map();
+  let assignment = 0;
   const inflight = new Map();
   const blank = () => ({ data: null, loading: false, error: null, errorCode: null, loadedAt: 0 });
   const entry = (map, key) => {
@@ -86,6 +87,12 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       let changed = !silent;
       try {
         const answer = (await invoke(name, args)) ?? null, data = kind === "goals" ? workGoalsWhole(answer) : answer;
+        // The Jobs API reports the agent ID, without an assignment revision.
+        // Remember changes across detail visits and refreshes, even when the original agent is picked again.
+        if (kind === "job" && (!state.assignment ||
+          jobAgentState(data?.job, args.businessId)?.id !== jobAgentState(state.data?.job, args.businessId)?.id)) {
+          state.assignment = ++assignment;
+        }
         if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
@@ -501,6 +508,32 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
   const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
+  /** Black 4 staff confirm they read a customer's job words, pinned to the version on screen.
+   * If someone edited the job since, nothing is saved and the fresh text is read so nobody allows unseen words. */
+  async function allowCustomerWords(businessId, jobId, version) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const reread = () => Promise.all([
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+    ]);
+    let answer;
+    try {
+      answer = await invoke("update_standing_work", {
+        standingWorkId: jobId,
+        expectedVersion: version,
+        clearCustomerWords: true,
+      });
+    } catch (err) {
+      await reread();
+      if (/changed elsewhere/i.test(String(err?.message ?? err))) {
+        throw new Error("Someone else just changed this job. Read the latest instructions before allowing it.");
+      }
+      throw err;
+    }
+    await reread();
+    return answer?.job ?? null;
+  }
+
   /** Who approves this job's Reviews for `businessId`: "anyone", a team, or a person. */
   async function setJobApprover(businessId, jobId, approver) {
     const value = String(approver ?? "").trim();
@@ -616,7 +649,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     setJobStatus,
     setJobAgent,
     graduateJob,
-    setJobSendTo, setJobPrivate, setJobApprover,
+    setJobSendTo, setJobPrivate, setJobApprover, allowCustomerWords,
     recordActivity,
     changeSkills,
     invalidate,

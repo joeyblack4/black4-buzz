@@ -5,8 +5,18 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
+  ["data", "Data", "database"],
+  ["admin", "Admin", "settings"], ["you", "My Account", "user"],
 ];
+/** Sidebar sections in display order. Tools lives inside Admin › Tools. */
+const SIDEBAR_DAILY_IDS = new Set(["work", "context", "home", "jobs", "reviews", "reports", "data"]);
+/** Whether this person has Admin-level controls for `businessId` (People, Tools, Details, Buzz, Audit). */
+export function workspaceAdminVisible(account, businessId) {
+  if (!account || !businessId) return false;
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return workspaceCanSee(account, businessId, "admin")
+    && (has("users:manage") || has("business:manage") || has("connections:manage"));
+}
 /** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
 const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
@@ -55,7 +65,13 @@ export function workspaceChatTarget(value) {
       rest = brand[2] == null ? "" : decodeURIComponent(brand[2]);
     } catch { return null; }
     return !url.search && validBiz(business) && (!rest || valid(rest))
-      ? { tab: "company", business, section: "brand" } : null;
+      ? { tab: "context", business, section: "brand" } : null;
+  }
+  const photos = /^\/businesses\/([^/]+)\/context\/photos$/.exec(path);
+  if (photos) {
+    let business;
+    try { business = decodeURIComponent(photos[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "context", business, section: "photos" } : null;
   }
   const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
@@ -70,7 +86,7 @@ export function workspaceChatTarget(value) {
   if (settings) {
     let business;
     try { business = decodeURIComponent(settings[1]); } catch { return null; }
-    return !url.search && validBiz(business) ? { tab: "company", business, section: "details" } : null;
+    return !url.search && validBiz(business) ? { tab: "admin", business, section: "details" } : null;
   }
   const bareBusiness = /^\/businesses\/([^/]+)$/.exec(path);
   if (bareBusiness && !url.search) {
@@ -83,10 +99,10 @@ export function workspaceChatTarget(value) {
     if (!bizKey) return null;
     const business = url.searchParams.get(bizKey);
     if (!validBiz(business)) return null;
-    if (keys === bizKey) return { tab: "tools", business };
+    if (keys === bizKey) return { tab: "admin", business, section: "tools" };
     const tool = url.searchParams.get("connection");
     const expected = [bizKey, "connection"].sort().join(",");
-    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+    return keys === expected && valid(tool) ? { tab: "admin", business, section: "tools", tool } : null;
   }
   if (path === "/data" || path === "/data/sources") {
     const business = singleBizQuery();
@@ -294,9 +310,11 @@ function requireMoneyMapAccess(account, businessId, name) {
   }
 }
 
-/** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
+/** Where Team Agents' Business tools button goes: Admin › Tools for Admins, or the web page otherwise. */
 export function openBusinessTools(account, businessId, { openPage, openWeb }) {
-  return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
+  return workspaceAdminVisible(account, businessId)
+    ? openPage({ tab: "admin", section: "tools", business: businessId })
+    : openWeb(toolsWebUrl(businessId));
 }
 
 /** These screens opened in a browser tab, without Buzz (browser/README.md): Black 4's own address stands where a community's would. */
@@ -915,27 +933,29 @@ export function installWorkspace(ctx, options) {
         }
       } });
   }
-  const shortcuts = workspacePins();
-  function Shortcuts({ s, conversation, open, showRoster, choices }) {
-    const readPins = () => shortcuts.snapshot(s.account);
-    const pins = React.useSyncExternalStore(shortcuts.subscribe, readPins, readPins);
+  function SidebarList({ s, Row, conversation, open, showRoster, choices, selected }) {
     const destination = id => pageFor(id) ?? (["reviews", "reports"].includes(id)
       ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id));
-    const row = ({ id, label, glyph, ...props }) => ({
-      ...props, id, label, icon: h(ui.Glyph, { name: glyph }),
-      onClick: () => {
+    const renderItem = ({ id, label, glyph, trailing, title }) => {
+      const click = () => {
         if (!scope.valid(s)) return;
         if (s.current && (!pageFor(id) || (nav && ctx.panels?.register))) return launch(s, id, conversation, open);
         return (open ?? navigate)(destination(id));
-      },
-    });
-    const available = choices.map(row);
-    if (showRoster) available.push(row({ id: "agents", label: "Team Agents", glyph: "robot" }));
-    const { pinned, rows, change } = workspaceShortcuts(available, pins, shortcuts.save);
+      };
+      if (s.current || !Row) {
+        return h(ui.NavItem, { key: id, label, icon: h(ui.Glyph, { name: glyph }), trailing, title, selected: id === selected, onClick: click });
+      }
+      return h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }), trailing, destination: destination(id) });
+    };
+    const daily = choices.filter(row => SIDEBAR_DAILY_IDS.has(row.id));
+    const setup = [
+      ...(showRoster ? [{ id: "agents", label: "Agents", glyph: "robot" }] : []),
+      ...choices.filter(row => row.id === "admin" || row.id === "you"),
+    ];
     return h(React.Fragment, null,
-      ...pinned.map(({ id, ...props }) => h(ui.NavItem, { key: id, ...props })),
-      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Features", rows, onChange: change,
-        footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
+      ...daily.map(renderItem),
+      daily.length && setup.length ? h(ui.Divider, { key: "sidebar-divider" }) : null,
+      ...setup.map(renderItem));
   }
   /** Keeps Work's list fed while the sidebar or the panel draws it. A community's mentions go to the business it belongs
    * to; Black 4's own shared community has none mapped, so there they go to Black 4's own list. */
@@ -961,7 +981,7 @@ export function installWorkspace(ctx, options) {
     }, [businessId, sees, s]);
     return { myWork, version, sees };
   }
-  function BusinessRows({ s, conversation, open, showRoster, selected }) {
+  function BusinessRows({ s, Row, conversation, open, showRoster, selected }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const { myWork, sees: seesWork } = useMyWork(s);
     const reviewQueue = options.getReviews?.()?.store;
@@ -998,9 +1018,12 @@ export function installWorkspace(ctx, options) {
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
-      tools: toolsAttention || undefined,
+      admin: toolsAttention || undefined,
       data: dataAttention || undefined };
-    const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+    const choices = WORKSPACE_ROWS.filter(([id]) => {
+      if (id === "admin") return workspaceAdminVisible(s.account, businessId);
+      return workspaceCanSee(s.account, businessId, id);
+    }).map(([id, label, glyph]) => {
       const count = id === "reviews" ? waiting : counts[id];
       const title = id === "reports" && reportState?.truncated
         ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
@@ -1008,9 +1031,7 @@ export function installWorkspace(ctx, options) {
     });
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s, selected })] : []),
-      ...(ui.ShortcutMenu ? [h(Shortcuts, { s, conversation, open, showRoster, choices })]
-        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }), selected: id === selected,
-          onClick: () => launch(s, id, conversation, open) }))));
+      h(SidebarList, { s, Row, conversation, open, showRoster, choices, selected }));
   }
   // Reuse the registered, guarded Core pages for the roster and the guide.
   // Only these two fixed page IDs may be embedded from a panel URL.
@@ -1032,7 +1053,7 @@ export function installWorkspace(ctx, options) {
     return () => { pagesOff?.(); relayOff?.(); };
   };
   /** `selected` is the screen that's open, where the card is the page's own menu (browser/README.md). Buzz never says. */
-  function Card({ Row, target: conversation, open, selected }) {
+  function Card({ Row, target: conversation, open, selected, setMenuActions }) {
     const s = useScope();
     const rosterReady = () => {
       if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
@@ -1044,10 +1065,27 @@ export function installWorkspace(ctx, options) {
       return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    const openGuide = () => {
+      const current = scope.snapshot();
+      if (!scope.valid(current)) return;
+      if (current.current && nav && ctx.panels?.register) return launch(current, "guide", conversation, open);
+      return (open ?? navigate)(pageFor("guide"));
+    };
+    const hasCardMenu = typeof setMenuActions === "function";
+    React.useEffect?.(() => {
+      if (!hasCardMenu) return undefined;
+      setMenuActions([{ id: "how-it-works", label: "How it works", onSelect: openGuide }]);
+      return () => setMenuActions([]);
+    }, [hasCardMenu, setMenuActions]);
     const limitedRows = () => {
       if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
+      if (!union) return [];
+      const anyAdmin = Object.keys(s.account.screens ?? {}).some((id) => workspaceAdminVisible(s.account, id));
+      return WORKSPACE_ROWS.filter(([id]) => {
+        if (id === "admin") return anyAdmin;
+        return union.has(id);
+      });
     };
     const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), selected: id === selected, onClick: () => launch(s, id, conversation, open) })
@@ -1057,22 +1095,18 @@ export function installWorkspace(ctx, options) {
     if (s.missingScreens) {
       return h(React.Fragment, null,
         h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
-        pageRow("guide", "How it works", "list"));
+        hasCardMenu ? null : pageRow("guide", "How it works", "list"));
     }
-    // Older hosts without a popup keep the complete, directly reachable list.
-    if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
-    if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
-      choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
     return h(React.Fragment, null,
-      limited(s) ? limitedRows().map(([id, label, glyph]) =>
-        h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
-          destination: ["reviews", "reports"].includes(id)
-            ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id) }))
-      : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open, selected })
-        : s.choices.length ? h(BusinessPicker, { s, selected })
-        : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
-      showRoster ? pageRow("agents", "Team Agents", "robot") : null,
-      pageRow("guide", "How it works", "list"));
+      limited(s)
+        ? h(SidebarList, { key: s.id, s, Row, conversation, open, showRoster, selected,
+            choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) })
+        : s.current
+          ? h(BusinessRows, { key: s.id, s, Row, conversation, open, showRoster, selected })
+          : s.choices.length
+            ? h(BusinessPicker, { s, selected })
+            : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
+      hasCardMenu ? null : pageRow("guide", "How it works", "list"));
   }
 
   /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
@@ -1102,13 +1136,18 @@ export function installWorkspace(ctx, options) {
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
-    const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
+    const canOpen = (tab) => (tab === "admin" || tab === "company" || tab === "tools" || tab === "team")
+      ? workspaceAdminVisible(s.account, businessId)
+      : workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
-      if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      const raw = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
+      const targetTab = (tab === "company" || tab === "admin") && raw.section === "brand" ? "context"
+        : (tab === "company" || tab === "tools" || tab === "team") ? "admin" : tab;
+      const clean = (tab === "tools" || tab === "team") ? { ...raw, section: "tools" } : raw;
+      if (!scope.valid(s) || !canOpen(targetTab) || (opts.businessId && opts.businessId !== businessId)) return;
       // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
-      if (tab === "context" && editing(s)) return;
-      const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
-      const dest = target(tab, { ...clean, business: businessId });
+      if (targetTab === "context" && editing(s)) return;
+      const dest = target(targetTab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
@@ -1130,11 +1169,28 @@ export function installWorkspace(ctx, options) {
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewQueue: options.getReviews?.()?.store, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
+      const tellAgent = inBrowserTab(s.origin) ? null : jobAgentMessenger({
+        messages: resources(s).myWork,
+        here: () => {
+          const relay = ctx.relay?.snapshot?.();
+          return workspaceHost(relay?.origin) === workspaceHost(s.origin) ? relay : null;
+        },
+        roster: () => ctx.agents?.snapshot?.(),
+        valid: () => scope.valid(s),
+        originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s),
+        openThread: ({ channelId, rootId }) => workThreads.openChannelBesidePanel({
+          channelId, messageId: rootId === channelId ? undefined : rootId, jobThread: true,
+        }),
+      });
       const jobAccess = jobsAccess(s.account, businessId);
       const canEditContext = workspaceCan(s.account, businessId, "context:edit");
+      const toolsPerms = toolsPermissions(s.account, businessId);
+      const brandPart = brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name });
+      const accessPart = toolsPerms.people ? companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPerms.manage }) : null;
+      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,
           keepPanel: (url, list) => {
             const target = nav?.snapshot?.()?.entry?.target;
             if (target?.kind === "conversation") replacingJob.set(s, { businessId, channelId: target.channelId, url, list });
@@ -1148,6 +1204,7 @@ export function installWorkspace(ctx, options) {
           canEdit: canEditContext,
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
+          brand: brandPart,
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
@@ -1164,17 +1221,18 @@ export function installWorkspace(ctx, options) {
             }
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        tools: toolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
-          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
-          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand }) } : {}),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
-          ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
+        admin: companyTabScreens(React, company, { manage: toolsPerms.people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          ...(toolsPerms.manage ? { tools: { ToolsView: toolsView, head: () => null, dismiss: tools.dismiss, load: () => undefined } } : {}),
+          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand, accessStore: toolsPerms.manage ? companyAccess : null, TimezoneView: accessPart?.TimezoneView ?? null, canTimezone: toolsPerms.manage && Boolean(accessPart) }) } : {}),
+          ...(toolsPerms.people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}),
+          ...(accessPart ? { audit: accessPart } : {}),
+        } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -1209,8 +1267,9 @@ export function installWorkspace(ctx, options) {
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item, version: reviewLinkedAt(args.v).version }) } : {}),
       initialPath: args.path, initialDocRef: args.doc,
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
+      initialSource: args.product === "sharepoint" || args.product === "google-drive" ? args.product : undefined,
       workspaceBusiness: business };
-    const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Team Agents" : tab === "guide" ? "How it works" : "Business tools");
+    const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Agents" : tab === "guide" ? "How it works" : "Business tools");
     const bar = trailing => h(ui.PanelHeader, { title: section, glyph: WORKSPACE_ROWS.find(([id]) => id === tab)?.[2] ?? "key",
       // One business needs no reminder of its name.
       meta: s.choices.length > 1 ? ui.Caption(workspaceHeading(s)) : null,
@@ -1224,8 +1283,8 @@ export function installWorkspace(ctx, options) {
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
-      // Goals and Jobs draw their own bar here too. The others keep theirs inside their panes.
-      return ["work", "home", "jobs", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+      // Screens that draw their own PanelHeader/Tabs bar live directly inside PanelFrame.
+      return ["work", "context", "home", "jobs", "data", "admin", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
@@ -1333,8 +1392,15 @@ export function installWorkspace(ctx, options) {
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
-    const params = asked.tab === "team" ? { ...asked, tab: "tools" }
-      : asked.tab === "roadmap" ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) } : asked;
+    const params = (asked.tab === "company" || asked.tab === "admin") && asked.section === "brand"
+      ? { ...asked, tab: "context", section: "brand" }
+      : asked.tab === "company"
+        ? { ...asked, tab: "admin" }
+        : asked.tab === "tools" || asked.tab === "team"
+          ? { ...asked, tab: "admin", section: "tools" }
+          : asked.tab === "roadmap"
+            ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) }
+            : asked;
     const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
@@ -1362,16 +1428,24 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      const choiceAllowed = choice && (params.tab === "admin"
+        ? workspaceAdminVisible(s.account, choice.businessId)
+        : workspaceCanSee(s.account, choice.businessId, params.tab));
+      return choiceAllowed
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
-      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
-        // An old tab or link can still ask for a screen that isn't listed for them (Data is for a company's Admins).
-        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+      // Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      const allowedHere = pageFor(params.tab)
+        ? workspaceCanSee(s.account, s.current.businessId)
+        : params.tab === "admin"
+          ? workspaceAdminVisible(s.account, s.current.businessId)
+          : workspaceCanSee(s.account, s.current.businessId, params.tab);
+      if (!allowedHere) {
+        // An old tab or link can still ask for a screen that isn't listed for them (Admin and Data are for a company's Admins).
+        const knownView = params.tab !== "money-map" && (WORKSPACE_ROWS.some(([id]) => id === params.tab) || ["company", "tools", "team"].includes(params.tab));
         const theirs = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, theirs
           ? { title: "This screen is for your company's Admins", description: "Ask one of them for what you need from here.", frame: "none" }
@@ -1429,7 +1503,7 @@ export function installWorkspace(ctx, options) {
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
   // "money-map" is gone, so its old links still open and say so.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "company", "tools", "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"
@@ -1474,11 +1548,12 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Admin", admin: "Admin", you: "My Account" };
     const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "context" ? (ref.section === "brand" ? "Brand" : ref.section === "photos" ? "Photos" : "Context")
       : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
       : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
-      : ref.tab === "company" ? (ref.section === "brand" ? "Brand" : "Company")
+      : ref.tab === "admin" || ref.tab === "company" ? (ref.section === "brand" ? "Brand" : ref.section === "tools" ? "Tools" : "Admin")
       : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
@@ -1586,7 +1661,7 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      const hasRichCard = (ref.tab === "context" && !ref.section) || ref.tab === "home" || ref.tab === "jobs";
       if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }

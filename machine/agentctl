@@ -3160,6 +3160,30 @@ def schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, s
     return keys
 
 
+def claimed_due_jobs(due_jobs, claimed):
+    """The due jobs this agent actually holds, narrowed to the businesses it claimed.
+
+    `schedule_claim_keys` keys a job per business, so two agents on one machine can split one job's
+    businesses between them. The wake used to pass the server's whole due list on regardless, which
+    told the second agent to claim a business the first was already doing. `competingRuns` jobs are
+    exempt from the claim entirely, so they are never narrowed.
+    """
+    taken = set(claimed)
+    mine = []
+    for j in due_jobs:
+        if not isinstance(j, dict) or not j.get("id") or j.get("competingRuns"):
+            mine.append(j)
+            continue
+        slot = j.get("slotAt") or ""
+        businesses = [str(b) for b in (j.get("businessIds") or []) if b]
+        if not businesses:
+            if f"job:{j['id']}:{slot}" in taken: mine.append(j)
+            continue
+        ours = [b for b in businesses if f"job:{j['id']}:{slot}:{b}" in taken]
+        if ours: mine.append({**j, "businessIds": ours})
+    return mine
+
+
 def claim_schedule_items(d, keys, now):
     """Atomically claim unclaimed keys in RUN/schedule-claims.json.
     Returns (claimed_keys, all_already_claimed_by_others)."""
@@ -3276,7 +3300,10 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
             # This line is ours, not theirs, so saying it here changes no operator instruction.
             named = [business_id] if business_id else due_businesses(due_jobs)
             if named:
-                summary_bits.append("businessId " + ", ".join(str(b) for b in named))
+                # Name the argument the claim actually takes. `review_inbox` takes `businessId`, but
+                # this list is what `start_next_standing_run` wants, and that one is `onlyBusinessId`
+                # (Astra Black 4 Dev Studio).
+                summary_bits.append("onlyBusinessId " + ", ".join(str(b) for b in named))
         if actionable_reviews > 0:
             summary_bits.append(f"{actionable_reviews} open review decision(s)")
         parts.append(f"Scheduled wake trigger (zero-token host check): {'; '.join(summary_bits) or 'work due now'}.")
@@ -3302,10 +3329,12 @@ def build_schedule_wake_prompt(s, picked, check_data, spec=None):
         each_biz = ", ".join(f'"{b}"' for b in target_bizes)
         lines.append(
             f"2. Run due standing jobs ({job_lines}): call start_next_standing_run with agent \"{name}\", model {model_str}, scope \"{scope}\"{biz_arg} "
-            "(via tool_search or call_tool if deferred). If due is false (another agent already claimed the slot), end cleanly and post nothing."
+            "(via tool_search or call_tool if deferred)."
             + (f" Work has come due at more than one business ({each_biz}): the server hands out one business at a time, so make this call once per business, "
-               f"passing onlyBusinessId for each in turn. A business another agent has already claimed answers due false; go on to the next one."
-               if len(target_bizes) > 1 else "")
+               f"passing onlyBusinessId for each in turn. A business that answers due false is already taken — go straight on to the next one, and end only "
+               f"once every one of them has answered due false, or at the time limit below."
+               if len(target_bizes) > 1 else
+               " If due is false (another agent already claimed the slot), end cleanly and post nothing.")
         )
         lines.append(
             "3. Otherwise do the run completely, exactly as its instructions say, for every business marked run: read its skills and goals, do the work, and publish what it asks for. "
@@ -3651,8 +3680,12 @@ def run_schedule_pass(d, now=None):
             write_private(stf(d, "schedule.json"), json.dumps(next_state))
             return next_state
 
-        merged_data = {"due": True, "dueJobs": due_jobs, "actionableReviews": actionable_reviews, "reviewBusinessIds": review_businesses, "nextSlotAt": next_slot}
-        schedule_log(d, f"wake due: {len(due_jobs)} job(s), {actionable_reviews} review(s), scope={scope}")
+        # Only what this agent actually took. Claims are per business now, so another agent on this
+        # machine can hold some of a job's businesses and leave the rest: handing the whole due list
+        # to the prompt told this one to claim work that is not its own (Astra Black 4 Dev Studio).
+        mine_jobs = claimed_due_jobs(due_jobs, claimed)
+        merged_data = {"due": True, "dueJobs": mine_jobs, "actionableReviews": actionable_reviews, "reviewBusinessIds": review_businesses, "nextSlotAt": next_slot}
+        schedule_log(d, f"wake due: {len(mine_jobs)} job(s) of {len(due_jobs)} offered, {actionable_reviews} review(s), scope={scope}")
         log_line("supervisor", f"schedule wake for {d.name[:8]} ({name}): {len(due_jobs)} due job(s), {actionable_reviews} review(s)")
         prompt_text = build_schedule_wake_prompt(s, picked, merged_data, spec=spec)
         outcome = run_acp_oneshot(d, s, picked, prompt_text)

@@ -6849,6 +6849,44 @@ print(json.dumps({{"ok": True, "result": {{"structuredContent": {{"data": {{
             self.assertIn("biz-meadowlark", prompt, "the custom path must name the due business")
             self.assertIn(operator_text, prompt, "the operator's own prompt stays verbatim")
 
+    def test_vm_partial_claim_wakes_only_for_the_business_acquired(self):
+        self.sign_in()
+        one, two = self.make_agent(), self.make_agent()
+        for d in (one, two):
+            self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        first, second = "biz-meadowlark", "biz-willow"
+        t0 = time.time()
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            # Agent one has A. The next server check still offers A, plus B, for the same slot.
+            self.install_fake_mcp(self.DUE)
+            self.a.run_schedule_pass(one, now=t0)
+            wake.assert_called_once()
+            self.assertIn(first, wake.call_args.args[3])
+            wake.reset_mock()
+            both = json.loads(json.dumps(self.DUE))
+            both["result"]["structuredContent"]["data"]["dueJobs"][0]["businessIds"].append(second)
+            self.install_fake_mcp(both)
+            self.a.run_schedule_pass(two, now=t0 + 5)
+            wake.assert_called_once()
+            prompt = wake.call_args.args[3]
+            self.assertIn(second, prompt)
+            self.assertNotIn(first, prompt, "another agent on this machine holds that business")
+
+    def test_competing_runs_job_is_never_narrowed_away(self):
+        """`schedule_claim_keys` exempts `competingRuns` jobs, so no claim key exists for one.
+        Narrowing the due list to claimed keys must leave them alone rather than drop them for
+        having nothing to match — several agents are meant to run these at once."""
+        self.sign_in()
+        d = self.make_agent()
+        self.a.write_settings(d, {**self.a.read_settings(d), "scheduleWake": "on"})
+        shared = json.loads(json.dumps(self.DUE))
+        shared["result"]["structuredContent"]["data"]["dueJobs"][0]["competingRuns"] = True
+        self.install_fake_mcp(shared)
+        with mock.patch.object(self.a, "run_acp_oneshot", return_value={"ok": True}) as wake:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            wake.assert_called_once()
+            self.assertIn("sw_demo", wake.call_args.args[3], "an exempt job still reaches its agent")
+
     def test_vm_claim_only_blocks_another_agent_for_the_same_business(self):
         one, two = self.home / "one", self.home / "two"
         now = time.time()

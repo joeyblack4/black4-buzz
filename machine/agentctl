@@ -10810,9 +10810,13 @@ def isolate_check(pubkey=None):
     }
 
 
+# The handshake half of HARNESS: the same binary, with only the flags the
+# probe needs. One row per harness in HARNESS, checked by test_agentctl.py, so
+# a new harness can never reach isolate without a probe command.
 ISOLATE_PROBE_HARNESS_CMD = {
     "claude": ("claude-agent-acp", ()),
     "codex": ("codex-acp", ()),
+    "goose": ("goose", ("acp",)),
     "grok": ("grok", ("agent", "stdio")),
     "qwen": ("qwen", ("--acp",)),
     "antigravity": ("agy", ("acp",)),
@@ -11033,13 +11037,7 @@ def _probe_isolated_room_programs(d, s):
         if not ok_mcp:
             failures.append(err_mcp)
 
-        if harness in ISOLATE_PROBE_HARNESS_CMD:
-            bin_name, cmd_args = ISOLATE_PROBE_HARNESS_CMD[harness]
-        elif harness in ADAPTERS:
-            bin_name, raw_args = ADAPTERS[harness]
-            cmd_args = tuple(a for a in raw_args.split(",") if a)
-        else:
-            bin_name, cmd_args = None, ()
+        bin_name, cmd_args = ISOLATE_PROBE_HARNESS_CMD.get(harness, (None, ()))
         if bin_name:
             bin_path = BIN / bin_name
             arg_suffix = f" {' '.join(cmd_args)}" if cmd_args else ""
@@ -11131,7 +11129,14 @@ def isolate_agent(pubkey):
 
         # Verify both the Black 4 connector and this agent's harness program actually
         # start and answer initialize as the agent's OS user before moving any files.
-        probe_failures = _probe_isolated_room_programs(d, s)
+        # An unexpected probe error rolls back a fresh isolation just like a failed
+        # check; a resume keeps its journal record and re-raises as before.
+        try:
+            probe_failures = _probe_isolated_room_programs(d, s)
+        except Exception as exc:
+            if resuming:
+                raise
+            probe_failures = [f"unexpected {type(exc).__name__}: {exc}"]
         if probe_failures:
             if not resuming:
                 for empty_sub in (d / "home" / "work", d / "home", d / "state"):

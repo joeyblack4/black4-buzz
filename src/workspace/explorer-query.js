@@ -21,11 +21,11 @@ export function explorerSheet({ columns = [], rows = [] } = {}) {
   return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join("\t")).join("\n");
 }
 
-/** The rows as RFC-4180 CSV text. Text that a spreadsheet would run as a formula stays text. */
+/** The displayed rows as CSV for the clipboard. Text that a spreadsheet would run as a formula stays text. */
 export function explorerCsv({ columns = [], rows = [] } = {}) {
   const cell = (value) => {
     let text = explorerCell(value);
-    if (/^[\t\r\n ]*[=+@-]/.test(text) && !/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(text.trim())) text = `'${text}`;
+    if (typeof value === "string" && /^(?:[=+@\t\r\n-]|\s+[=+@-])/.test(text)) text = `'${text}`;
     return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, "\"\"")}"` : text;
   };
   return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join(",")).join("\n");

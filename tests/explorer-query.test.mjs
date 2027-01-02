@@ -33,6 +33,8 @@ test("copied rows paste as cells, and never as formulas", () => {
     "name\ttotal\n'=HYPERLINK(\"x\")\t-4.5\ntwo parts here\t\n'@sam\t1e3\n'-\t{\"a\":1}");
   assert.equal(explorerCsv({ columns: ["name", "total"], rows: [{ name: "=HYPERLINK(\"x\")", total: -4.5 }, { name: "a, \"b\"\nc", total: null }, { name: "@sam", total: 0 }, { name: "-", total: false }] }),
     "name,total\n\"'=HYPERLINK(\"\"x\"\")\",-4.5\n\"a, \"\"b\"\"\nc\",\n'@sam,0\n'-,false");
+  assert.equal(explorerCsv({ columns: ["note"], rows: [{ note: "\uFEFF=1" }, { note: "\ttext" }, { note: "+001" }, { note: -42 }] }),
+    "note\n'\uFEFF=1\n'\ttext\n'+001\n-42");
   assert.equal(explorerCell(0), "0");
   assert.equal(explorerCell(false), "false");
   assert.equal(explorerCell(null), "");

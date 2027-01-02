@@ -21487,14 +21487,31 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return { job: started, agentResult };
   }
 
-  /** Close an idea as "Not doing" without starting it. */
-  async function dismissIdea(businessId, ideaId) {
+  /** Close an idea as "Not doing" without starting it.
+   * Requires the version shown at confirmation and verifies the job is still an
+   * unchanged idea before writing, so a newly started/paused/blocked/edited job
+   * can never be silently marked done. */
+  async function dismissIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before closing it.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before closing it.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "done",
     });
     await Promise.all([
@@ -21504,14 +21521,29 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
-  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea"). */
-  async function restoreIdea(businessId, ideaId) {
+  /** Return an idea closed as "Not doing" back to the ideas backlog (status: "idea").
+   * Requires the version shown and verifies status is still "done" with ending "not_doing". */
+  async function restoreIdea(businessId, ideaId, expectedVersion) {
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this job before returning it to Ideas.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (job.status !== "done" || job.ending !== "not_doing") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("This job is no longer closed as Not doing. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadGoals(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This job changed while you had it open. Review the latest version before returning it to Ideas.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "idea",
     });
     await Promise.all([
@@ -21522,15 +21554,30 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
     return answer?.job ?? null;
   }
 
-  /** Close an idea and link it into an existing job (`joinJobId`). */
-  async function joinIdea(businessId, ideaId, joinJobId) {
+  /** Close an idea and link it into an existing job (`joinJobId`).
+   * Requires the version shown and verifies the job is still an unchanged idea before writing. */
+  async function joinIdea(businessId, ideaId, joinJobId, expectedVersion) {
     if (!joinJobId) throw new Error("Choose a job to join this idea into.");
+    if (typeof expectedVersion !== "number") {
+      throw new Error("Reload this idea before joining it to another job.");
+    }
     const fresh = await loadJob(businessId, ideaId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this idea's version.");
+    if (job.status !== "idea") {
+      await Promise.all([
+        loadIdeas(businessId, { force: true, after: true }).catch(() => {}),
+        loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      ]);
+      throw new Error("Someone else already started or closed this idea. Refresh to see its current status.");
+    }
+    if (job.version !== expectedVersion) {
+      await loadIdeas(businessId, { force: true, after: true }).catch(() => {});
+      throw new Error("This idea changed while you had it open. Review the latest version before joining it.");
+    }
     const answer = await invoke("update_standing_work", {
       standingWorkId: ideaId,
-      expectedVersion: job.version,
+      expectedVersion,
       status: "done",
       joinJobId,
     });
@@ -24630,6 +24677,10 @@ export function ideasScreens(React, store, helpers = {}) {
   }
 
   function IdeaJoinPicker({ businessId, idea, goalsData, onCancel, onJoined }) {
+    const openedVersionRef = React.useRef(typeof idea?.version === "number" && idea?.status === "idea" ? idea.version : null);
+    if (openedVersionRef.current === null && typeof idea?.version === "number" && idea?.status === "idea") {
+      openedVersionRef.current = idea.version;
+    }
     const [search, setSearch] = React.useState("");
     const [busyId, setBusyId] = React.useState(null);
     const [error, setError] = React.useState("");
@@ -24640,7 +24691,7 @@ export function ideasScreens(React, store, helpers = {}) {
       setBusyId(targetJob.id);
       setError("");
       try {
-        await store.joinIdea(businessId, idea.id, targetJob.id);
+        await store.joinIdea(businessId, idea.id, targetJob.id, openedVersionRef.current);
         onJoined?.(targetJob);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't join this idea into that job."));
@@ -24696,13 +24747,31 @@ export function ideasScreens(React, store, helpers = {}) {
     const [mode, setMode] = React.useState(initialMode); // null | "start" | "join" | "dismiss"
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState("");
+    const fullState = store.job(businessId, idea.id);
+    const full = fullState.data?.job ?? idea;
+    // Lock the version shown when dismissal confirmation is opened so a concurrent
+    // Start, pause, block, or edit can never be silently overwritten with "done".
+    const dismissVersionRef = React.useRef(
+      initialMode === "dismiss" && typeof full?.version === "number" && full?.status === "idea" ? full.version : null,
+    );
+    if (mode === "dismiss" && dismissVersionRef.current === null && typeof full?.version === "number" && full?.status === "idea") {
+      dismissVersionRef.current = full.version;
+    }
+    const openMode = (next) => {
+      if (next === "dismiss") {
+        dismissVersionRef.current = typeof full?.version === "number" && full?.status === "idea" ? full.version : null;
+      } else {
+        dismissVersionRef.current = null;
+      }
+      setError("");
+      setMode(next);
+    };
     React.useEffect(() => {
+      dismissVersionRef.current = initialMode === "dismiss" && typeof idea?.version === "number" && idea?.status === "idea" ? idea.version : null;
       setMode(initialMode ?? null);
       setError("");
     }, [idea?.id, initialMode]);
 
-    const fullState = store.job(businessId, idea.id);
-    const full = fullState.data?.job ?? idea;
     const canAct = ideasMayAct(full, businessId, helpers.access);
     const goalLabels = ideasGoalLabels(full, goalsData);
     const assigned = jobAgentState(full, businessId);
@@ -24740,7 +24809,8 @@ export function ideasScreens(React, store, helpers = {}) {
       setBusy(true);
       setError("");
       try {
-        await store.dismissIdea(businessId, idea.id);
+        await store.dismissIdea(businessId, idea.id, dismissVersionRef.current);
+        dismissVersionRef.current = null;
         setMode(null);
         onRemoved?.({ kind: "dismissed", ideaName: full.name });
       } catch (err) {
@@ -24751,13 +24821,13 @@ export function ideasScreens(React, store, helpers = {}) {
     };
 
     const moreMenu = canAct ? [
-      { label: "Join another job…", onSelect: () => setMode("join") },
-      { label: "Not doing", tone: "danger", onSelect: () => setMode("dismiss") },
+      { label: "Join another job…", onSelect: () => openMode("join") },
+      { label: "Not doing", tone: "danger", onSelect: () => openMode("dismiss") },
     ] : [];
 
     const actions = canAct ? h(ui.Actions, null,
-      h(ui.Button, { size: "sm", variant: "prominent", disabled: busy, onClick: () => setMode("start") }, "Start"),
-      !compact ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setMode("join") }, "Join another job") : null,
+      h(ui.Button, { size: "sm", variant: "prominent", disabled: busy, onClick: () => openMode("start") }, "Start"),
+      !compact ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => openMode("join") }, "Join another job") : null,
       moreMenu.length ? h(ui.Menu, { label: "More idea actions", items: moreMenu, variant: "ghost" }) : null) : undefined;
 
     const header = h(ui.PanelHeader, {
@@ -24782,7 +24852,7 @@ export function ideasScreens(React, store, helpers = {}) {
             ui.Line("This takes the idea out of the backlog without starting it."),
             h(ui.Actions, null,
               h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => void confirmDismiss() }, "Confirm not doing"),
-              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setMode(null) }, "Cancel"))) : null,
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => openMode(null) }, "Cancel"))) : null,
           whyText ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Why" }), ui.Paragraph(whyText)) : null,
           summaryText ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Summary" }), ui.Paragraph(summaryText)) : null,
           instructionsText && instructionsText !== full.name
@@ -25949,7 +26019,8 @@ function jobsScreens(React, store, helpers = {}) {
       setBusy(true);
       setError("");
       try {
-        await store.restoreIdea(businessId, jobId);
+        const version = typeof full?.version === "number" ? full.version : (typeof job?.version === "number" ? job.version : null);
+        await store.restoreIdea(businessId, jobId, version);
         onRestoredIdea?.(jobId);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't return this to Ideas."));

@@ -227,13 +227,13 @@ test("workStore executes exact 696 calls for list, create, reorder, start, dismi
 
   // Not doing
   calls.length = 0;
-  await store.dismissIdea(BIZ, "sw_idea01");
+  await store.dismissIdea(BIZ, "sw_idea01", 3);
   const dismissCall = calls.find((c) => c.name === "update_standing_work");
   assert.deepEqual(dismissCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done" });
 
   // Join another job
   calls.length = 0;
-  await store.joinIdea(BIZ, "sw_idea01", "sw_job01");
+  await store.joinIdea(BIZ, "sw_idea01", "sw_job01", 3);
   const joinCall = calls.find((c) => c.name === "update_standing_work");
   assert.deepEqual(joinCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "done", joinJobId: "sw_job01" });
 });
@@ -623,4 +623,103 @@ test("opening an idea via a Jobs link offers Start, Join another job, and Not do
     assert.doesNotMatch(text, /Mark as stuck/);
     assert.doesNotMatch(text, /Repeat on a schedule/);
   }
+});
+
+test("dismissIdea, joinIdea, and restoreIdea require matching version, status, and ending with zero writes on refusal", async () => {
+  const calls = [];
+  let currentJob = sampleIdea({ id: "sw_idea01", status: "idea", version: 3 });
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "get_standing_work") return { job: currentJob };
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 1, jobs: currentJob.status === "idea" ? [currentJob] : [] };
+    if (name === "get_goals_and_jobs") return sampleGoalsData();
+    if (name === "update_standing_work") return { job: { ...currentJob, status: args.status, version: (args.expectedVersion ?? currentJob.version) + 1 } };
+    return {};
+  });
+
+  // dismissIdea refuses missing version, newly started active v4, blocked, paused, and edited idea v4 — zero writes.
+  for (const [label, nextJob, version, pattern] of [
+    ["missing version", sampleIdea({ id: "sw_idea01", status: "idea", version: 3 }), null, /Reload this idea/i],
+    ["started active v4", sampleIdea({ id: "sw_idea01", status: "active", version: 4 }), 3, /already started or closed/i],
+    ["blocked v3", sampleIdea({ id: "sw_idea01", status: "blocked", version: 3 }), 3, /already started or closed/i],
+    ["paused v3", sampleIdea({ id: "sw_idea01", status: "paused", version: 3 }), 3, /already started or closed/i],
+    ["edited idea v4", sampleIdea({ id: "sw_idea01", status: "idea", version: 4 }), 3, /changed while you had it open/i],
+  ]) {
+    calls.length = 0;
+    currentJob = nextJob;
+    await assert.rejects(() => store.dismissIdea(BIZ, "sw_idea01", version), pattern, `dismissIdea: ${label}`);
+    assert.equal(calls.some((c) => c.name === "update_standing_work"), false, `dismissIdea zero writes on ${label}`);
+  }
+
+  // joinIdea refuses the exact same cases — zero writes.
+  for (const [label, nextJob, version, pattern] of [
+    ["missing version", sampleIdea({ id: "sw_idea01", status: "idea", version: 3 }), null, /Reload this idea/i],
+    ["started active v4", sampleIdea({ id: "sw_idea01", status: "active", version: 4 }), 3, /already started or closed/i],
+    ["blocked v3", sampleIdea({ id: "sw_idea01", status: "blocked", version: 3 }), 3, /already started or closed/i],
+    ["paused v3", sampleIdea({ id: "sw_idea01", status: "paused", version: 3 }), 3, /already started or closed/i],
+    ["edited idea v4", sampleIdea({ id: "sw_idea01", status: "idea", version: 4 }), 3, /changed while you had it open/i],
+  ]) {
+    calls.length = 0;
+    currentJob = nextJob;
+    await assert.rejects(() => store.joinIdea(BIZ, "sw_idea01", "sw_job01", version), pattern, `joinIdea: ${label}`);
+    assert.equal(calls.some((c) => c.name === "update_standing_work"), false, `joinIdea zero writes on ${label}`);
+  }
+
+  // restoreIdea requires status === "done", ending === "not_doing", and exact matching version — zero writes on any mismatch.
+  for (const [label, nextJob, version, pattern] of [
+    ["missing version", sampleIdea({ id: "sw_idea01", status: "done", ending: "not_doing", version: 3 }), null, /Reload this job/i],
+    ["completed ending", sampleIdea({ id: "sw_idea01", status: "done", ending: "completed", version: 3 }), 3, /no longer closed as Not doing/i],
+    ["joined ending", sampleIdea({ id: "sw_idea01", status: "done", ending: "joined", version: 3 }), 3, /no longer closed as Not doing/i],
+    ["missing ending", sampleIdea({ id: "sw_idea01", status: "done", version: 3 }), 3, /no longer closed as Not doing/i],
+    ["restarted active v4", sampleIdea({ id: "sw_idea01", status: "active", version: 4 }), 3, /no longer closed as Not doing/i],
+    ["version mismatch v4", sampleIdea({ id: "sw_idea01", status: "done", ending: "not_doing", version: 4 }), 3, /changed while you had it open/i],
+  ]) {
+    calls.length = 0;
+    currentJob = nextJob;
+    await assert.rejects(() => store.restoreIdea(BIZ, "sw_idea01", version), pattern, `restoreIdea: ${label}`);
+    assert.equal(calls.some((c) => c.name === "update_standing_work"), false, `restoreIdea zero writes on ${label}`);
+  }
+
+  // restoreIdea happy path: status "done", ending "not_doing", matching version 3 -> writes expectedVersion 3.
+  calls.length = 0;
+  currentJob = sampleIdea({ id: "sw_idea01", status: "done", ending: "not_doing", version: 3 });
+  await store.restoreIdea(BIZ, "sw_idea01", 3);
+  const restoreCall = calls.find((c) => c.name === "update_standing_work");
+  assert.deepEqual(restoreCall.args, { standingWorkId: "sw_idea01", expectedVersion: 3, status: "idea" });
+});
+
+test("IdeaDetail Not doing confirmation locks v3 and refuses with zero writes if the idea becomes active v4", async () => {
+  const calls = [];
+  let serverJob = sampleIdea({ id: "sw_idea01", name: "Test offer", status: "idea", version: 3 });
+  const store = workStore(async (name, args) => {
+    calls.push({ name, args });
+    if (name === "get_standing_work") return { job: serverJob };
+    if (name === "list_standing_work") return { businessId: BIZ, ideaCount: 1, jobs: [serverJob] };
+    if (name === "get_goals_and_jobs") return sampleGoalsData();
+    if (name === "update_standing_work") return { job: { ...serverJob, status: args.status, version: (args.expectedVersion ?? 3) + 1 } };
+    return {};
+  });
+  await store.loadJob(BIZ, "sw_idea01");
+  const access = { staff: false, manage: true, create: true, run: true, people: true, email: "alex@example.com" };
+  let removed = false;
+  const view = drawn(
+    (React) => ideasScreens(React, store, { access }).IdeaDetail,
+    {
+      businessId: BIZ,
+      idea: serverJob,
+      rank: 1,
+      goalsData: sampleGoalsData(),
+      initialMode: "dismiss",
+      onRemoved: () => { removed = true; },
+    },
+  );
+  assert.match(await view.text(), /Confirm not doing/);
+
+  // Someone else starts the idea (v3 -> active v4) before the user clicks Confirm not doing.
+  serverJob = sampleIdea({ id: "sw_idea01", name: "Test offer", status: "active", version: 4 });
+  calls.length = 0;
+  await view.click("Confirm not doing");
+  assert.equal(calls.some((c) => c.name === "update_standing_work"), false, "no write when active v4 arrives on refresh");
+  assert.equal(removed, false);
+  assert.match(await view.text(), /already started or closed/i);
 });

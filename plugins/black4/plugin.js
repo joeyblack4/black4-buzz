@@ -33120,6 +33120,7 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
   const unproven = raw.unproven === true;
   const grouped = { look: [], draft: [], publish: [] };
   let hasMoney = false;
+  let hasBlocked = false;
   for (const item of raw.actions) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id ?? "").trim();
@@ -33127,8 +33128,10 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
     if (!name) continue;
     const kind = item.kind === "look" || item.kind === "draft" || item.kind === "publish" ? item.kind : "publish";
     const money = item.money === true;
+    const blocked = item.blocked === true;
     if (money) hasMoney = true;
-    grouped[kind].push({ id: id || name, name, kind, money });
+    if (blocked) hasBlocked = true;
+    grouped[kind].push({ id: id || name, name, kind, money, blocked });
   }
   const counts = { look: grouped.look.length, draft: grouped.draft.length, publish: grouped.publish.length, total: grouped.look.length + grouped.draft.length + grouped.publish.length };
   if (!counts.total && !what) return null;
@@ -33151,6 +33154,7 @@ export function toolsCardSummary(record, { catalog = null } = {}) {
     unproven,
     readOnly,
     hasMoney,
+    hasBlocked,
     counts,
     buckets,
     summaryLine: summaryParts.join(" · "),
@@ -33632,7 +33636,12 @@ export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domai
 export function toolsGoogleCards(answer) {
   return TOOLS_GOOGLE.map((product) => {
     const card = (state, who, selected, more = {}) => {
-      const chosen = (Array.isArray(selected) ? selected : []).map((item) => ({ id: item.id, name: toolsResourceName(item.name || item.id) }));
+      const chosen = (Array.isArray(selected) ? selected : []).map((item) => ({
+        id: item.id,
+        name: toolsResourceName(item.name || item.id),
+        reachable: typeof item.reachable === "boolean" ? item.reachable : null,
+        route: item.route ?? null,
+      }));
       const status = state === "working" ? "active" : state === "broken" || chosen.length ? "attention" : "none";
       return { ...product, status, who, broken: state === "broken", chosen, own: false, connectionId: answer?.google?.connectionId ?? null, ...more,
         summary: status === "none" ? null : status === "attention" || !chosen.length ? who : `${toolsPlural(chosen.length, product.unit, product.units)}: ${chosen.map((item) => item.name).join(", ")}` };
@@ -33640,19 +33649,241 @@ export function toolsGoogleCards(answer) {
     if (product.tool === "ads") {
       const ads = (answer?.networks ?? []).find((network) => network?.network === "google-ads"), selected = ads?.selected ?? [];
       const linked = selected.filter((account) => account.route === "agency").length;
-      if (ads?.state === "removed") return card("broken", "Black 4's link was removed in Google Ads", selected);
-      if (selected.length && linked === selected.length) return card("working", "Linked to Black 4", selected);
-      if (linked) return card("waiting", `${linked} of ${selected.length} accounts linked to Black 4`, selected);
-      if (ads?.route === "link_pending") return card("waiting", "Waiting for your OK in Google Ads", selected);
-      if (ads?.route === "own_sign_in") return card("working", "On an earlier sign-in", selected);
-      return card("waiting", "Not linked to Black 4 yet", selected);
+      const meta = {
+        access: ads?.access ?? null,
+        summaryText: ads?.summary ?? null,
+        steps: Array.isArray(ads?.steps) ? ads.steps.filter(Boolean) : [],
+        identity: ads?.identity ?? null,
+        accountLabel: ads?.accountLabel ?? null,
+        checkedAt: ads?.checkedAt ?? null,
+        detail: ads?.detail ?? null,
+        allowance: ads?.allowance ?? null,
+        lookup: ads?.lookup ?? null,
+        reachable: Array.isArray(ads?.reachable) ? ads.reachable : null,
+        newlyReachable: Array.isArray(ads?.newlyReachable) ? ads.newlyReachable : null,
+        connectionId: ads?.connectionId ?? answer?.google?.connectionId ?? null,
+      };
+      if (ads?.state === "removed") return card("broken", "Black 4's link was removed in Google Ads", selected, meta);
+      if (selected.length && linked === selected.length) return card("working", "Linked to Black 4", selected, meta);
+      if (linked) return card("waiting", `${linked} of ${selected.length} accounts linked to Black 4`, selected, meta);
+      if (ads?.route === "link_pending") return card("waiting", "Waiting for your OK in Google Ads", selected, meta);
+      if (ads?.route === "own_sign_in") return card("working", "On an earlier sign-in", selected, meta);
+      return card("waiting", "Not linked to Black 4 yet", selected, meta);
     }
     const tool = (answer?.google?.products ?? []).find((item) => item?.kind === product.kind), selected = tool?.selected;
-    if (tool?.access === "access_removed") return card("broken", "Black 4's access was removed in Google", selected);
-    if (tool?.route === "own") return card("working", tool.signedInAs ? `Signed in as ${tool.signedInAs}` : "Signed in", selected, { own: true });
-    if (tool?.route === "agency") return card("working", "Read with Black 4's Google account", selected);
-    return card("waiting", "Nobody has signed in yet", selected);
+    const meta = {
+      access: tool?.access ?? null,
+      summaryText: tool?.summary ?? null,
+      steps: Array.isArray(tool?.steps) ? tool.steps.filter(Boolean) : [],
+      agencyAccount: answer?.google?.agencyAccount ?? null,
+      transport: answer?.google?.transport ?? null,
+      checkedAt: answer?.google?.checkedAt ?? null,
+      detail: answer?.google?.detail ?? null,
+    };
+    if (tool?.access === "access_removed") return card("broken", "Black 4's access was removed in Google", selected, meta);
+    if (tool?.route === "own") return card("working", tool.signedInAs ? `Signed in as ${tool.signedInAs}` : "Signed in", selected, { ...meta, own: true });
+    if (tool?.route === "agency") return card("working", "Read with Black 4's Google account", selected, meta);
+    return card("waiting", "Nobody has signed in yet", selected, meta);
   });
+}
+
+const TOOLS_AD_NETWORK_BY_CONNECTOR = Object.freeze({
+  "google-marketing": "google-ads",
+  "google-ads": "google-ads",
+  "meta-ads": "meta-ads",
+  "meta-ads-mcp": "meta-ads",
+  "linkedin-ads": "linkedin-ads",
+  "reddit-ads": "reddit-ads",
+  "x-ads": "x-ads",
+  "microsoft-ads": "microsoft-ads",
+});
+
+/** Ad-network key for a connection when it participates in `adAccess` / `check_ad_access`. */
+export function toolsAdNetworkFor(connection) {
+  const key = String(connection?.connectorName ?? "").trim().toLowerCase();
+  return TOOLS_AD_NETWORK_BY_CONNECTOR[key] ?? null;
+}
+
+/** Normalized Google Ads daily allowance meter from `get_business_connections.adAccess` or `check_ad_access`. */
+export function toolsAllowanceSummary(allowance) {
+  if (!allowance || typeof allowance !== "object") return null;
+  const limit = Number.isFinite(allowance.limit) && allowance.limit > 0 ? allowance.limit : null;
+  const used = Number.isFinite(allowance.usedLast24h) ? allowance.usedLast24h : 0;
+  const thisBusiness = Number.isFinite(allowance.thisBusiness) ? allowance.thisBusiness : null;
+  const percent = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const state = allowance.state === "refused" || allowance.state === "near_limit" ? allowance.state : "ok";
+  const tone = state === "refused" ? "bad" : state === "near_limit" ? "warn" : "brand";
+  const pillTone = state === "refused" || state === "near_limit" ? "attention" : "good";
+  const stateLabel = state === "refused" ? "Limit reached" : state === "near_limit" ? "Near daily limit" : "Healthy";
+  return {
+    name: allowance.name ?? null,
+    label: String(allowance.label ?? "Google Ads daily allowance"),
+    limit,
+    usedLast24h: used,
+    thisBusiness,
+    percent,
+    shared: allowance.shared === true,
+    state,
+    stateLabel,
+    tone,
+    pillTone,
+    summary: String(allowance.summary ?? "").trim() || null,
+    refusedAt: allowance.refusedAt ?? null,
+    asOf: allowance.asOf ?? null,
+  };
+}
+
+/** Active Google Ads allowance from either `check_ad_access` or `get_business_connections.adAccess`. */
+export function toolsGoogleAdsAllowance(adAccess = [], googleAnswer = null) {
+  const fromGoogle = (Array.isArray(googleAnswer?.networks) ? googleAnswer.networks : []).find((n) => n?.network === "google-ads")?.allowance;
+  const fromList = (Array.isArray(adAccess) ? adAccess : []).find((n) => n?.network === "google-ads")?.allowance;
+  return toolsAllowanceSummary(fromGoogle ?? fromList ?? null);
+}
+
+/** Matching ad-access summary (from `get_business_connections.adAccess` merged with live `check_ad_access`) for one connection. */
+export function toolsConnectionAdAccess(connection, adAccess = [], adNetworks = null) {
+  const network = toolsAdNetworkFor(connection);
+  if (!network) return null;
+  const base = (Array.isArray(adAccess) ? adAccess : []).find((entry) => entry?.network === network || (connection?.id && entry?.connectionId === connection.id)) ?? null;
+  const live = adNetworks?.get?.(network)?.value ?? null;
+  if (!base && !live) return null;
+  const routeLabels = { agency: "Linked to Black 4", link_pending: "Waiting for your OK", treg: "Treg sign-in", own_sign_in: "Your own sign-in", none: "Not linked" };
+  const route = live?.route ?? base?.route ?? "none";
+  const accounts = (Array.isArray(live?.selected) ? live.selected : Array.isArray(base?.accounts) ? base.accounts : []).map((acct) => ({
+    id: acct.id,
+    name: toolsResourceName(acct.name || acct.id),
+    route: acct.route ?? route,
+    routeLabel: routeLabels[acct.route ?? route] ?? String(acct.route ?? route),
+    reachable: typeof acct.reachable === "boolean" ? acct.reachable : null,
+  }));
+  return {
+    network,
+    label: live?.label ?? base?.label ?? toolsName(connection?.displayName),
+    access: live?.access ?? base?.access ?? "not_granted",
+    state: live?.state ?? null,
+    route,
+    routeLabel: routeLabels[route] ?? String(route),
+    summary: live?.summary ?? null,
+    identity: live?.identity ?? null,
+    steps: Array.isArray(live?.steps) ? live.steps.filter(Boolean) : [],
+    accountLabel: live?.accountLabel ?? "Account ID",
+    accounts,
+    lookup: live?.lookup ?? null,
+    checkedAt: live?.checkedAt ?? null,
+    detail: live?.detail ?? null,
+    allowance: toolsAllowanceSummary(live?.allowance ?? base?.allowance ?? null),
+  };
+}
+
+/** Normalized `selectedResources` from `get_business_connections` so every resource boundary is visible. */
+export function toolsSelectedResources(connection) {
+  const raw = Array.isArray(connection?.selectedResources) ? connection.selectedResources : [];
+  const kindLabels = {
+    google_ads_customer: "Google Ads account",
+    ga4_property: "Google Analytics property",
+    gsc_site: "Search Console site",
+    gtm_container: "Tag Manager container",
+    meta_ad_account: "Meta ad account",
+    linkedin_ad_account: "LinkedIn ad account",
+    reddit_ad_account: "Reddit ad account",
+    x_ad_account: "X ad account",
+    ahrefs_site: "Website",
+    shopify_store: "Shopify store",
+  };
+  return raw
+    .filter((item) => item && typeof item === "object" && item.id)
+    .map((item) => ({
+      kind: String(item.kind ?? ""),
+      kindLabel: kindLabels[item.kind] ?? String(item.kind ?? "Resource").replace(/_/g, " "),
+      id: String(item.id),
+      displayId: toolsResourceName(item.id),
+      verifiedAt: item.verifiedAt ?? null,
+      evidence: String(item.evidence ?? "").trim() || null,
+    }));
+}
+
+/** Normalized scope & verification record from `verify_connection` or `connection.scopeStatus`. */
+export function toolsScopeSummary(connection, verification = null) {
+  const scope = verification?.scopeStatus ?? connection?.scopeStatus ?? null;
+  const granted = Array.isArray(scope?.grantedScopes)
+    ? scope.grantedScopes
+    : Array.isArray(verification?.grantedScopes)
+      ? verification.grantedScopes
+      : [];
+  const missing = Array.isArray(scope?.missingScopes) ? scope.missingScopes : [];
+  const desired = Array.isArray(scope?.desiredScopes) ? scope.desiredScopes : [];
+  if (!scope && !granted.length && !verification?.detail) return null;
+  return {
+    status: scope?.status ?? (missing.length ? "missing_scope" : granted.length ? "complete" : null),
+    profileId: scope?.profileId ?? null,
+    grantedScopes: granted,
+    missingScopes: missing,
+    desiredScopes: desired,
+    verifiedAt: scope?.verifiedAt ?? verification?.verifiedAt ?? null,
+    detail: scope?.detail ?? verification?.detail ?? null,
+  };
+}
+
+/** Plain-English label for `connection.transport`. */
+export function toolsTransportLabel(transport) {
+  if (transport === "nango") return "Standard OAuth (Nango)";
+  if (transport === "treg") return "Dedicated project (Treg)";
+  if (transport === "agency") return "Black 4 agency sign-in";
+  if (transport === "own") return "Your company's own sign-in";
+  return transport ? String(transport) : null;
+}
+
+/** Monthly provider cost summary for one connection from staff `get_tool_costs` (unknown/pending never shown as $0). */
+export function toolsConnectionCostSummary(connection, toolCosts) {
+  if (!connection || !Array.isArray(toolCosts?.costs)) return null;
+  const name = String(connection.connectorName ?? "").trim().toLowerCase();
+  const candidates = new Set([name]);
+  if (name === "google-marketing" || connection.transport === "treg") candidates.add("treg");
+  const rows = toolCosts.costs.filter((row) => row && candidates.has(String(row.connector ?? "").trim().toLowerCase()));
+  if (!rows.length) return null;
+  const usdMicro = rows.reduce((sum, r) => sum + (Number.isFinite(r.usdMicro) ? r.usdMicro : 0), 0);
+  const calls = rows.reduce((sum, r) => sum + (Number.isFinite(r.costs) ? r.costs : 0), 0);
+  const unpricedCosts = rows.reduce((sum, r) => sum + (Number.isFinite(r.unpricedCosts) ? r.unpricedCosts : 0), 0);
+  const pendingCosts = rows.reduce((sum, r) => sum + (Number.isFinite(r.pendingCosts) ? r.pendingCosts : 0), 0);
+  const creditsRows = rows.filter((r) => typeof r.credits === "number" && Number.isFinite(r.credits));
+  const credits = creditsRows.length ? creditsRows.reduce((sum, r) => sum + r.credits, 0) : null;
+  const breakdown = rows.flatMap((r) => (Array.isArray(r.breakdown) ? r.breakdown : []));
+  const googleAds = rows.find((r) => r.googleAds)?.googleAds ?? null;
+  const asOf = rows.map((r) => r.asOf).filter(Boolean).sort().at(-1) ?? toolCosts.asOf ?? null;
+  const usdText = calls > 0 && unpricedCosts === 0 && pendingCosts === 0
+    ? connectionFormatUsdMicro(usdMicro) ?? "Spend unknown"
+    : calls > 0 && usdMicro > 0
+      ? `${connectionFormatUsdMicro(usdMicro)} confirmed (partial)`
+      : pendingCosts > 0
+        ? "Cost pending"
+        : unpricedCosts > 0
+          ? "Credits unpriced"
+          : "Spend unknown";
+  const tone = unpricedCosts > 0 || pendingCosts > 0 ? "attention" : calls > 0 ? "good" : "off";
+  return {
+    month: toolCosts.month ?? null,
+    usdText,
+    tone,
+    calls,
+    credits,
+    unpricedCosts,
+    pendingCosts,
+    asOf,
+    breakdown,
+    googleAds,
+  };
+}
+
+/** Catalog connectors that cannot be connected right now, kept visible with their exact `connectUnavailableReason`. */
+export function toolsUnavailableCatalog(catalog) {
+  return (Array.isArray(catalog) ? catalog : [])
+    .filter((c) => c?.catalogId && c.status !== "planned" && c.catalogId !== TOOLS_GOOGLE_ID && !c.credentialEntry && (!c.providerConfigured || Boolean(c.connectUnavailableReason)))
+    .map((c) => ({
+      ...c,
+      label: toolsName(c.displayName),
+      reason: String(c.connectUnavailableReason ?? "").trim() || "Not configured on this Black 4 server yet.",
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /** Whether a connector holds one connection per account (preferring server `setupSpec.capacity.kind`). */
@@ -33819,8 +34050,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
-      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
+      businesses.set(businessId, { connections: null, adAccess: [], loading: false, error: null, google: null, googleError: null,
+        adNetworks: new Map(), catalog: null, catalogMeta: null, catalogError: null, people: null, peopleError: null,
+        toolCosts: null, toolCostsError: null, verifications: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -33843,7 +34075,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
       try {
         const data = await ask("get_business_connections", { businessId });
         if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
-        s.connections = data.connections; s.error = null; age.seen(`connections:${businessId}`);
+        s.connections = data.connections;
+        s.adAccess = Array.isArray(data.adAccess) ? data.adAccess : [];
+        s.error = null; age.seen(`connections:${businessId}`);
       } catch (error) { s.error = toolsProblem(error); }
       finally { s.loading = false; }
     });
@@ -33882,6 +34116,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
         const data = await ask("list_integration_catalog", { businessId });
         if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
         s.catalog = data.connectors;
+        s.catalogMeta = { nangoReachable: data.nangoReachable !== false, error: typeof data.error === "string" && data.error.trim() ? data.error.trim() : null };
       } catch (error) { s.catalogError = toolsProblem(error); }
     });
   };
@@ -33892,6 +34127,50 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
       s.peopleError = null;
       try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
       catch (error) { s.peopleError = toolsProblem(error); }
+    });
+  };
+  /** Monthly paid-tool provider costs for this business (staff only: `get_tool_costs`). */
+  const loadToolCosts = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.toolCosts && !force && age.current(`costs:${businessId}`)) return Promise.resolve();
+    return once(`costs:${businessId}`, force, async () => {
+      s.toolCostsError = null;
+      try {
+        const data = await ask("get_tool_costs", { businessId });
+        if (!Array.isArray(data?.costs)) throw new Error("Black 4 couldn't read monthly tool costs.");
+        s.toolCosts = data; age.seen(`costs:${businessId}`);
+      } catch (error) { s.toolCostsError = toolsProblem(error); }
+    });
+  };
+  /** Live or cached ad-network access check and optional account ID binding (`check_ad_access`). */
+  const loadAdNetwork = (businessId, network, { check = false, accountId, customerNumber, force = false } = {}) => {
+    const s = stateOf(businessId);
+    const key = `ad:${businessId}:${network}`;
+    const trimmedId = typeof accountId === "string" && accountId.trim() ? accountId.trim() : undefined;
+    const trimmedCustomer = typeof customerNumber === "string" && customerNumber.trim() ? customerNumber.trim() : undefined;
+    const isLive = Boolean(check || trimmedId);
+    if (!isLive && !force && s.adNetworks.get(network)?.value && age.current(key)) return Promise.resolve();
+    return once(key, isLive || force, async () => {
+      const held = s.adNetworks.get(network)?.value ?? null;
+      s.adNetworks.set(network, { value: held, loading: true, error: null }); emit();
+      try {
+        const data = await ask("check_ad_access", {
+          businessId,
+          network,
+          ...(isLive ? { check: true } : {}),
+          ...(trimmedId ? { accountId: trimmedId } : {}),
+          ...(trimmedId && trimmedCustomer ? { customerNumber: trimmedCustomer } : {}),
+        });
+        const entry = (Array.isArray(data?.networks) ? data.networks : []).find((n) => n?.network === network) ?? data?.networks?.[0] ?? null;
+        s.adNetworks.set(network, { value: entry, loading: false, error: null });
+        if (network === "google-ads" && Array.isArray(data?.google?.products)) {
+          s.google = data; s.googleError = null; age.seen(`google:${businessId}`);
+        }
+        if (entry?.lookup?.binding === "bound_now") {
+          await loadConnections(businessId, { force: true });
+        }
+        age.seen(key);
+      } catch (error) { s.adNetworks.set(network, { value: held, loading: false, error: toolsProblem(error) }); }
     });
   };
 
@@ -34027,7 +34306,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
   };
 
   return {
-    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadKeyForm, loadSettings, check,
+    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadToolCosts, loadAdNetwork, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -34074,6 +34353,17 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
       const result = await ask("verify_connection", { businessId, connectionId: connection.id });
+      if (result && typeof result === "object") {
+        s.verifications.set(connection.id, {
+          verifiedAt: result.verifiedAt ?? null,
+          status: result.status ?? null,
+          detail: result.detail ?? null,
+          grantedScopes: Array.isArray(result.grantedScopes) ? result.grantedScopes : null,
+          scopeStatus: result.scopeStatus ?? null,
+          personStep: result.personStep ?? null,
+          next: result.next ?? null,
+        });
+      }
       // A check is also what finds new accounts and lets an ad account spend.
       await Promise.all([loadConnections(businessId, { force: true }), s.settings.has(connection.id) ? loadSettings(businessId, connection.id, { force: true }) : null]);
       const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";
@@ -34327,7 +34617,7 @@ function toolsSettingsParts(React, ui, store) {
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false }, staff = false } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label, provider) => {
@@ -34391,18 +34681,28 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function ToolCardPanel({ record, catalog = null, defaultOpen = false }) {
     const card = toolsCardSummary(record, { catalog });
     if (!card) return null;
-    const actionDescription = (item) => (item.money ? "Spends credits or money" : undefined);
+    const actionDescription = (item) => [
+      item.money ? "Spends credits or money" : null,
+      item.blocked ? "Blocked on this tool" : null,
+    ].filter(Boolean).join(" · ") || undefined;
     const kindPill = (bucket) => h(ui.SignalPill, {
       tone: bucket.kind === "look" ? "good" : bucket.kind === "draft" ? "moving" : "attention",
     }, bucket.title);
+    const capItems = [
+      card.counts.look ? { label: `Look (${card.counts.look})`, tone: "on" } : null,
+      card.counts.draft ? { label: `Draft (${card.counts.draft})`, tone: "on" } : null,
+      card.counts.publish ? { label: `Publish (${card.counts.publish})`, tone: "gate" } : null,
+    ].filter(Boolean);
     return h(ui.Disclosure, {
       title: "Look, Draft, and Publish",
       summary: card.summaryLine || undefined,
       defaultOpen,
     }, h(ui.Stack, { gap: 3 },
+      capItems.length ? h(ui.CapPills, { items: capItems }) : null,
       card.what ? ui.Paragraph(card.what) : null,
       card.unproven ? ui.Caption("Default card — Black 4 hasn't read this tool's action list yet.") : null,
       card.hasMoney ? ui.Caption("Actions marked “Spends credits or money” use your provider balance when they run.") : null,
+      card.hasBlocked ? ui.Caption("Actions marked “Blocked on this tool” cannot run through this integration.") : null,
       ...card.buckets.map((bucket) => h(ui.Stack, { key: bucket.kind, gap: 1 },
         h(ui.SectionTitle, { title: bucket.title, subtitle: bucket.subtitle }),
         h(ui.Group, null, ...bucket.items.map((item) => h(ui.Row, {
@@ -34411,6 +34711,144 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           description: actionDescription(item),
           trailing: kindPill(bucket),
         })))))));
+  }
+  /** Google Ads rolling 24-hour API allowance meter from `get_business_connections.adAccess` or `check_ad_access`. */
+  function AllowanceCard({ allowance }) {
+    if (!allowance) return null;
+    const usageText = allowance.limit
+      ? `${allowance.usedLast24h.toLocaleString()} / ${allowance.limit.toLocaleString()} ops`
+      : `${allowance.usedLast24h.toLocaleString()} ops`;
+    const metaParts = [
+      allowance.thisBusiness != null ? `This business: ${allowance.thisBusiness.toLocaleString()}` : null,
+      allowance.shared ? "Shared allowance" : null,
+      allowance.refusedAt ? `Refused ${reviewsTabFormatAge(allowance.refusedAt)}` : null,
+      allowance.asOf ? `As of ${reviewsTabFormatAge(allowance.asOf)}` : null,
+    ].filter(Boolean).join(" · ");
+    return h(ui.StudioCard, { padded: true },
+      h(ui.Stack, { gap: 2 },
+        h(ui.Row, {
+          title: allowance.label,
+          description: allowance.summary || undefined,
+          trailing: h(ui.SignalPill, { tone: allowance.pillTone }, allowance.stateLabel),
+        }),
+        h(ui.ProgressBar, {
+          percent: allowance.percent,
+          value: `${allowance.percent}%`,
+          label: usageText,
+          tone: allowance.tone,
+        }),
+        metaParts ? ui.Caption(metaParts) : null));
+  }
+  /** Ad-network access details & optional live account check/binding (`check_ad_access`). */
+  function AdAccessPanel({ businessId, state, adInfo, allowBind = false, copyText }) {
+    const [accountId, setAccountId] = React.useState("");
+    const [customerNumber, setCustomerNumber] = React.useState("");
+    if (!adInfo) return null;
+    const liveState = state.adNetworks?.get(adInfo.network) ?? null;
+    const checking = Boolean(liveState?.loading);
+    const isMicrosoft = adInfo.network === "microsoft-ads";
+    const runCheck = () => void store.loadAdNetwork(businessId, adInfo.network, { check: true, force: true });
+    const runBind = () => {
+      if (!accountId.trim() || checking) return;
+      void store.loadAdNetwork(businessId, adInfo.network, {
+        check: true,
+        accountId: accountId.trim(),
+        ...(isMicrosoft && customerNumber.trim() ? { customerNumber: customerNumber.trim() } : {}),
+      });
+    };
+    const lookup = adInfo.lookup;
+    return h(ui.Disclosure, {
+      title: `${adInfo.label} access`,
+      summary: adInfo.accounts.length
+        ? `${toolsPlural(adInfo.accounts.length, "account", "accounts")} · ${adInfo.routeLabel}`
+        : adInfo.routeLabel,
+      defaultOpen: adInfo.access === "access_removed" || Boolean(lookup),
+    }, h(ui.Stack, { gap: 3 },
+      adInfo.summary ? ui.Paragraph(adInfo.summary) : null,
+      adInfo.detail ? ui.ErrorLine(adInfo.detail) : null,
+      liveState?.error ? h(ui.Failure, { message: liveState.error, retry: runCheck }) : null,
+      adInfo.identity?.value ? h(ui.Group, null, h(ui.Row, {
+        title: adInfo.identity.label,
+        description: adInfo.identity.value,
+        trailing: h(CopyNoteButton, { text: adInfo.identity.value, label: "Copy ID", copyText, variant: "outline" }),
+      })) : null,
+      adInfo.accounts.length ? h(ui.Group, null, ...adInfo.accounts.map((acct) => h(ui.Row, {
+        key: acct.id,
+        title: acct.name,
+        description: [acct.id !== acct.name ? acct.id : null, acct.routeLabel].filter(Boolean).join(" · "),
+        trailing: acct.reachable === true
+          ? h(ui.SignalPill, { tone: "good" }, "Reachable")
+          : acct.reachable === false
+            ? h(ui.SignalPill, { tone: "attention" }, "Not reachable")
+            : h(ui.SignalPill, { tone: "off" }, "Unchecked"),
+      }))) : ui.Caption("No ad accounts are selected for this business yet."),
+      adInfo.steps.length ? h(ui.Stack, { gap: 1 },
+        h(ui.SectionTitle, { title: "How to grant access" }),
+        ...adInfo.steps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null,
+      lookup ? h(ui.Callout, {
+        tone: lookup.found || lookup.binding === "bound_now" || lookup.binding === "already_selected" ? "good" : "attention",
+        title: lookup.name ? `${lookup.name} (${lookup.id})` : lookup.id,
+        detail: [
+          lookup.message,
+          lookup.linkRequest ? `Link request: ${lookup.linkRequest.status}${lookup.linkRequest.detail ? ` — ${lookup.linkRequest.detail}` : ""}` : null,
+          Array.isArray(lookup.causes) && lookup.causes.length ? `Possible causes: ${lookup.causes.join("; ")}` : null,
+        ].filter(Boolean).join(" "),
+      }) : null,
+      adInfo.checkedAt ? ui.Caption(`Last checked ${reviewsTabFormatAge(adInfo.checkedAt)}`) : null,
+      h(ui.Actions, null,
+        small("Check live", runCheck, { disabled: checking || !!state.busy, loading: checking })),
+      allowBind ? h(ui.FormSheet, {
+        title: "Check or link an account ID",
+        subtitle: `Ask Black 4 to verify and link one ${adInfo.label} account for this business.`,
+        onSubmit: runBind,
+        actions: h(ui.Button, { type: "submit", size: "sm", variant: "brand", disabled: !accountId.trim() || checking || !!state.busy, loading: checking }, "Check & link"),
+      },
+        h(ui.TextField, { label: adInfo.accountLabel || "Account ID", rows: 1, placeholder: "e.g. 123-456-7890", value: accountId, disabled: checking, onChange: setAccountId }),
+        isMicrosoft ? h(ui.TextField, { label: "Customer number", optional: true, rows: 1, placeholder: "Microsoft Ads customer number", value: customerNumber, disabled: checking, onChange: setCustomerNumber }) : null) : null));
+  }
+  /** Monthly paid-tool provider costs from `get_tool_costs` (staff only). */
+  function StaffCostsPanel({ cost, error, onRetry }) {
+    if (!cost && !error) return null;
+    if (error) return h(ui.Failure, { message: error, retry: onRetry });
+    const summaryParts = [
+      cost.month ? `${cost.month}` : null,
+      cost.usdText,
+      cost.calls ? toolsPlural(cost.calls, "call", "calls") : null,
+      cost.credits != null ? `${cost.credits.toLocaleString()} credits` : null,
+    ].filter(Boolean).join(" · ");
+    return h(ui.Disclosure, {
+      title: "Provider costs (staff)",
+      summary: summaryParts || undefined,
+    }, h(ui.Stack, { gap: 2 },
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: cost.month ? `Month ${cost.month}` : "Current month",
+          description: [
+            cost.calls ? toolsPlural(cost.calls, "recorded call", "recorded calls") : null,
+            cost.credits != null ? `${cost.credits.toLocaleString()} credits` : null,
+            cost.unpricedCosts ? `${cost.unpricedCosts} unpriced` : null,
+            cost.pendingCosts ? `${cost.pendingCosts} pending` : null,
+            cost.asOf ? `As of ${reviewsTabFormatAge(cost.asOf)}` : null,
+          ].filter(Boolean).join(" · ") || undefined,
+          trailing: h(ui.SignalPill, { tone: cost.tone }, cost.usdText),
+        }),
+        cost.googleAds ? h(ui.Row, {
+          title: "Google Ads calls",
+          description: [
+            toolsPlural(cost.googleAds.costs, "call", "calls"),
+            cost.googleAds.pendingCosts ? `${cost.googleAds.pendingCosts} pending` : null,
+            cost.googleAds.unnamedCosts ? `${cost.googleAds.unnamedCosts} unnamed` : null,
+          ].filter(Boolean).join(" · "),
+          trailing: h(ui.SignalPill, { tone: "off" }, connectionFormatUsdMicro(cost.googleAds.usdMicro) ?? "Unknown"),
+        }) : null),
+      cost.breakdown.length ? h(ui.Stack, { gap: 1 },
+        h(ui.SectionTitle, { title: "Breakdown by target" }),
+        h(ui.Group, null, ...cost.breakdown.slice(0, 10).map((row, i) => h(ui.Row, {
+          key: `${row.target ?? "other"}-${row.agent ?? i}`,
+          title: row.target || "Unattributed call",
+          description: [row.agent ? `Agent: ${row.agent}` : null, toolsPlural(row.costs, "call", "calls"), row.pendingCosts ? `${row.pendingCosts} pending` : null].filter(Boolean).join(" · "),
+          trailing: h(ui.SignalPill, { tone: row.pendingCosts ? "attention" : "off" }, connectionFormatUsdMicro(row.usdMicro) ?? "Pending"),
+        })))) : null));
   }
   /** 5-bucket effects matrix from `connectionView.allowedEffects` — shows destructive and paid actions honestly. */
   function EffectsPanel({ effects }) {
@@ -34557,10 +34995,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const offCount = groups.off.length;
     const total = attentionCount + connectedCount + pausedCount + offCount;
     const attentionBanner = toolsAttentionSummary(groups, google);
+    const adsAllowance = toolsGoogleAdsAllowance(state.adAccess, state.google);
     if (!total) {
       return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
         description: "Connect your store, ads, email or CRM so your agents can work with your real numbers.",
-        action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
+        action: permissions.manage ? h(ui.Button, { variant: "brand", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
       !wanted ? h(ui.SignalSummary, {
@@ -34578,6 +35017,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         title: attentionBanner.title,
         detail: attentionBanner.detail,
       }) : null,
+      !wanted && adsAllowance && adsAllowance.state !== "ok" ? h(AllowanceCard, { allowance: adsAllowance }) : null,
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google couldn't be read. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
@@ -34591,8 +35031,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   function Steps({ setup }) {
     const steps = Array.isArray(setup?.steps) ? setup.steps : [];
     return h(React.Fragment, null,
-      setup?.whoCanCreate ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who can do this" }), ui.Paragraph(setup.whoCanCreate)) : null,
-      steps.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What to do" }), ...steps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null);
+      setup?.keyName ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Credential needed" }), ui.Paragraph(setup.keyName)) : null,
+      setup?.whoCanCreate ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Who can do this" }), ui.Paragraph(setup.whoCanCreate)) : null,
+      setup?.settings ? h(ui.Stack, { gap: 1 }, h(ui.SectionTitle, { title: "Permissions & expiry" }), ui.Paragraph(setup.settings)) : null,
+      steps.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What to do" }), ...steps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null,
+      setup?.checkedAt ? ui.Caption(`Setup guide verified ${reviewsTabFormatAge(setup.checkedAt)}`) : null);
   }
   /** The key, typed here. What is typed lives in this form alone and goes when it closes. */
   function KeyForm({ businessId, state, tool, connectionId, onDone, openExternal, other = null }) {
@@ -34603,7 +35046,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     if (form?.fields) shown.current = form.fields;
     const fields = form?.fields ?? shown.current;
     if (!fields && form?.error) {
-      return form.browser ? h(ui.Actions, null, ui.Line(form.error), h(ui.Button, { variant: "prominent", onClick: () => openExternal(toolsWebUrl(businessId, tool.catalogId, connectionId)) }, "Continue in browser"), other)
+      return form.browser ? h(ui.Actions, null, ui.Line(form.error), h(ui.Button, { variant: "brand", onClick: () => openExternal(toolsWebUrl(businessId, tool.catalogId, connectionId)) }, "Continue in browser"), other)
         : h(ui.Failure, { message: form.error, retry: () => store.loadKeyForm(businessId, tool.catalogId, connectionId, { force: true }) });
     }
     if (!fields) return h(ui.Skeleton, { layout: "list" });
@@ -34616,15 +35059,21 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const result = await store.saveKey(businessId, { catalogId: tool.catalogId, connectionId, label: tool.label, setup: tool.setup }, known);
       if (result.ok) onDone(result.connectionId); else setProblem(result.problem);
     };
-    return h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+    return h(ui.Stack, { gap: 4 },
       h(Steps, { setup: tool.setup }),
       page ? h(ui.Actions, null, small("Open that page", () => openExternal(page))) : null,
-      ...fields.map((field) => field.value ? h(React.Fragment, { key: field.key }, ui.Line(`${field.label}: ${toolsResourceName(field.value)}`))
-        : h(ui.TextField, { key: field.key, label: field.label, rows: 1, secret: field.secret === true, placeholder: field.placeholder, description: field.help, value: values[field.key] ?? "", disabled: saving,
-            onChange: (value) => setValues((held) => ({ ...held, [field.key]: value })) })),
-      ui.Caption("Black 4 keeps this encrypted. Agents can use the tool, but they never see what you type here."),
-      problem ? ui.ErrorLine(problem) : null,
-      h(ui.Actions, null, h(ui.Button, { type: "submit", variant: "prominent", disabled: !ready || !!state.busy, loading: saving }, connectionId ? "Save the new key" : `Connect ${tool.label}`), other));
+      h(ui.FormSheet, {
+        title: connectionId ? `Replace ${tool.label} key` : `Enter ${tool.label} key`,
+        subtitle: "Black 4 keeps this encrypted. Agents can use the tool, but they never see what you type here.",
+        error: problem || undefined,
+        onSubmit: save,
+        actions: h(React.Fragment, null,
+          h(ui.Button, { type: "submit", variant: "brand", disabled: !ready || !!state.busy, loading: saving }, connectionId ? "Save the new key" : `Connect ${tool.label}`),
+          other),
+      },
+        ...fields.map((field) => field.value ? h(React.Fragment, { key: field.key }, ui.Line(`${field.label}: ${toolsResourceName(field.value)}`))
+          : h(ui.TextField, { key: field.key, label: field.label, rows: 1, secret: field.secret === true, placeholder: field.placeholder, description: field.help, value: values[field.key] ?? "", disabled: saving,
+              onChange: (value) => setValues((held) => ({ ...held, [field.key]: value })) }))));
   }
 
   function AddTool({ businessId, state, open, show, connect, connectGoogle, openExternal, openTab }) {
@@ -34656,6 +35105,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? "Shared with authorized agents for this business. Separate from your personal Microsoft 365 account (Outlook, Calendar, OneDrive) in You."
           : "Shared with authorized agents for this business.";
       const fallbackSetup = !picked.setup && guideSteps.length ? { whoCanCreate: guide.whoCanCreate, steps: guideSteps } : picked.setup;
+      const warehouseSources = Array.isArray(picked.warehouseSources) ? picked.warehouseSources.filter(Boolean) : [];
+      const toolTypes = Array.isArray(picked.toolTypes) ? picked.toolTypes.filter(Boolean) : [];
+      const preConnectPills = [
+        caps.draftLabel ? { label: caps.draftLabel, tone: caps.draftStatus === "verified_drafts" ? "on" : "off" } : null,
+        caps.spendLabel ? { label: caps.spendLabel, tone: "gate" } : null,
+        caps.supportsMultiInstance ? { label: "Multiple accounts", tone: "off" } : null,
+        warehouseSources.length ? { label: `Feeds ${toolsPlural(warehouseSources.length, "data source", "data sources")}`, tone: "on" } : null,
+      ].filter(Boolean);
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
           description: folders ? `Files stay in ${folders === "sharepoint" ? "SharePoint" : "Google Drive"}. Agents read only the folders you choose, for the people you let in.` : picked.toolCard?.what ?? caps.plainSummary ?? picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") }),
@@ -34665,7 +35122,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             trailing: personalEcosystem && openTab ? small("Open your accounts", () => openTab("you", { businessId })) : undefined,
           }),
           !folders && (capabilityLine || caps.publishBoundary) ? h(ui.Row, { title: "Before you connect", description: caps.publishBoundary || undefined, trailing: capabilityLine ? h(ui.SignalPill, { tone: caps.draftStatus === "verified_drafts" ? "good" : "off" }, capabilityLine) : undefined }) : null,
+          !folders && warehouseSources.length ? h(ui.Row, { title: "Data warehouse sources", description: warehouseSources.join(", ") }) : null,
+          !folders && toolTypes.length ? h(ui.Row, { title: "Tool types", description: toolTypes.join(", ") }) : null,
           guide?.whoCanCreate && !folders ? h(ui.Row, { title: "Who can set this up", description: guide.whoCanCreate }) : null),
+        !folders && preConnectPills.length ? h(ui.CapPills, { items: preConnectPills }) : null,
         !folders && picked.toolCard ? h(ToolCardPanel, { record: picked }) : null,
         folders ? null : h(React.Fragment, null,
           h(ExplanationNote, { explanation: caps.draftExplanation, title: "Why draft access works this way" }),
@@ -34684,18 +35144,32 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders === "sharepoint" ? "Connect SharePoint" : folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "brand", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, folders === "sharepoint" ? "Connect SharePoint" : folders ? "Choose folders" : picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
+    const unavailable = toolsUnavailableCatalog(state.catalog).filter((tool) => !wanted || [tool.label, tool.name, tool.reason].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
     return h(ui.Stack, { gap: 4 },
+      state.catalogMeta && state.catalogMeta.nangoReachable === false ? h(ui.Callout, {
+        tone: "attention",
+        title: "Some sign-in integrations are temporarily unavailable",
+        detail: state.catalogMeta.error || "Black 4 couldn't reach its OAuth service just now. API-key tools still work.",
+      }) : null,
       h(ui.SearchField, { label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
-          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
+          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))),
+      unavailable.length ? h(ui.Disclosure, { title: `Unavailable right now (${unavailable.length})` },
+        h(ui.Group, null, ...unavailable.map((tool) => h(ui.Row, {
+          key: tool.catalogId,
+          icon: mark(tool.catalogId, tool.label, tool.name),
+          title: tool.label,
+          description: tool.reason,
+          trailing: h(ui.SignalPill, { tone: "off" }, "Unavailable"),
+        })))) : null);
   }
 
   function People({ businessId, state, connection, openTab, canWrite = true }) {
@@ -34783,6 +35257,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       ? `${businessId}:${connection.id}:${connection.access?.updatedAt ?? ""}:${verifiedDraftValue?.toolAccess?.updatedAt ?? ""}`
       : null;
     React.useEffect(() => { if (permissions.manage) void store.loadCatalog(businessId); }, [businessId]);
+    React.useEffect(() => { if (staff) void store.loadToolCosts(businessId); }, [businessId, staff]);
     React.useEffect(() => {
       if (!mismatchKey || draftInspection?.loading || refreshedMismatchRef.current === mismatchKey) return;
       refreshedMismatchRef.current = mismatchKey;
@@ -34814,6 +35289,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const readOnlyNote = toolsReadOnlyExplanation(connection, state.catalog);
     const facts = toolsConnectionFacts(connection, { catalog: state.catalog, canWrite, standing });
     const hasToolCard = Boolean(toolsCardSummary(connection, { catalog: state.catalog }));
+    const verification = state.verifications?.get(connection.id) ?? null;
+    const scopeInfo = toolsScopeSummary(connection, verification);
+    const selectedResources = toolsSelectedResources(connection);
+    const transportLabel = toolsTransportLabel(connection.transport);
+    const adInfo = toolsConnectionAdAccess(connection, state.adAccess, state.adNetworks);
+    const staffCost = staff ? toolsConnectionCostSummary(connection, state.toolCosts) : null;
     const cleanupPending = toolsIsCleanupPending(connection);
     const disconnectedPause = toolsIsDisconnectedPause(connection);
     const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
@@ -34829,14 +35310,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       : nextIntent?.kind === "open_secure_web"
         ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
       : nextIntent?.kind === "open_setup" || disconnectedPause
-        ? small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` })
+        ? small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "brand", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` })
       : nextIntent?.kind === "run_verify" || standing.reason === "verification_failed"
-        ? small(nextIntent?.label || "Check again", () => store.verify(businessId, connection), { variant: "prominent", disabled: busy, loading: state.busy === `verify:${connection.id}` })
+        ? small(nextIntent?.label || "Check again", () => store.verify(businessId, connection), { variant: "brand", disabled: busy, loading: state.busy === `verify:${connection.id}` })
       : policyIssue
         ? undefined
       : (status === "active" || standing.standing === "unknown")
-        ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "prominent" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
-      : small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` });
+        ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "brand" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
+      : small(nextIntent?.label || "Reconnect", () => reconnect(connection), { variant: "brand", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` });
     const detailLine = managedInternal
       ? (summaryLine && !/^check this sign-in\b/i.test(summaryLine) ? summaryLine : "Managed by Black 4.")
       : (summaryLine
@@ -34864,14 +35345,26 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 : verifyIssue
                   ? (standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} check didn't pass`)
                   : `${label} needs to be reconnected`,
-            detail: summaryLine || (cleanupPending
-              ? `Black 4 is finishing removing ${label}. Check removal again in a moment before reconnecting.`
-              : policyIssue
-                ? `Adjust what agents can do in ${label} below.`
-                : verifyIssue
-                  ? `Run a check to confirm ${label} is working before reconnecting.`
-                  : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
+            detail: [
+              summaryLine || (cleanupPending
+                ? `Black 4 is finishing removing ${label}. Check removal again in a moment before reconnecting.`
+                : policyIssue
+                  ? `Adjust what agents can do in ${label} below.`
+                  : verifyIssue
+                    ? `Run a check to confirm ${label} is working before reconnecting.`
+                    : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
+              connection.authFailure?.detail && !String(summaryLine ?? "").includes(connection.authFailure.detail)
+                ? `Provider error: ${connection.authFailure.detail}`
+                : null,
+            ].filter(Boolean).join(" "),
           }) : null,
+      scopeInfo?.missingScopes?.length ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Permissions",
+        title: `${toolsPlural(scopeInfo.missingScopes.length, "permission is", "permissions are")} missing on ${label}`,
+        detail: `Missing: ${scopeInfo.missingScopes.join(", ")}. Reconnect ${label} to grant them.`,
+      }) : null,
+      adInfo?.allowance ? h(AllowanceCard, { allowance: adInfo.allowance }) : null,
       folders && status !== "off" && !cleanupPending ? h(ui.Group, null, h(ui.Row, {
         title: "Folders",
         description: "Read only. Agents read just the folders chosen here, for the people let into each one.",
@@ -34894,7 +35387,6 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Row, { title: "Verified", description: facts.verified, trailing: h(ui.SignalPill, { tone: facts.isVerified ? "good" : "attention" }, facts.isVerified ? "Verified" : "Unverified") }),
         h(ui.Row, { title: "Permitted", description: facts.permitted })) : null,
       !folders && hasToolCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog, defaultOpen: false }) : null,
-      effects && !folders && !hasToolCard ? h(EffectsPanel, { effects }) : null,
       !accessEditable
         ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
@@ -34943,8 +35435,24 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
               ...verifiedDraftValue.verifiedDraftActions.map((item) => h(ui.Row, {
                 key: item.id,
                 title: item.label,
-                description: `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
+                description: [
+                  `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
+                  item.kind ? `Type: ${item.kind}` : null,
+                  item.verifiesReadback ? "Verifies readback" : null,
+                ].filter(Boolean).join(" · "),
               }))) : null,
+            verifiedDraftValue.liveWriteActions.some((item) => item && item.switchable !== true) ? h(ui.Disclosure, {
+              title: "Review-gated live actions",
+              summary: toolsPlural(verifiedDraftValue.liveWriteActions.filter((item) => item && item.switchable !== true).length, "action", "actions"),
+            }, h(ui.Group, null,
+              ...verifiedDraftValue.liveWriteActions
+                .filter((item) => item && item.switchable !== true)
+                .map((item) => h(ui.Row, {
+                  key: item.name ?? item.id ?? item.label,
+                  title: item.name ?? item.label ?? item.id,
+                  description: item.description || item.reason || "Requires an approved Review before running live.",
+                  trailing: h(ui.SignalPill, { tone: "attention" }, "Ask first"),
+                })))) : null,
             switchableTools.length ? h(ui.Stack, { gap: 1 },
               ui.Caption(`Runs without a Review (${enabledSwitchableCount} of ${switchableTools.length})`),
               ui.Caption("Turn a tool on to let agents run it directly. Publishing, sending, deleting, ads and billing always need a Review."),
@@ -34969,8 +35477,46 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                   title: item.name,
                   description: item.evidence,
                 })))) : null,
+            verifiedDraftValue.inspectedSource || verifiedDraftValue.inspectedAt
+              ? ui.Caption([
+                  verifiedDraftValue.inspectedSource ? `Inspected via ${verifiedDraftValue.inspectedSource}` : null,
+                  verifiedDraftValue.inspectedAt ? reviewsTabFormatAge(verifiedDraftValue.inspectedAt) : null,
+                ].filter(Boolean).join(" · "))
+              : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
+      effects && !folders ? h(EffectsPanel, { effects }) : null,
+      !folders && adInfo ? h(AdAccessPanel, { businessId, state, adInfo, allowBind: permissions.manage, copyText }) : null,
+      !folders && staff ? h(StaffCostsPanel, { cost: staffCost, error: state.toolCostsError, onRetry: () => store.loadToolCosts(businessId, { force: true }) }) : null,
+      !folders ? h(ui.Disclosure, {
+        title: "Connection details",
+        summary: [
+          selectedResources.length ? toolsPlural(selectedResources.length, "resource", "resources") : null,
+          connection.siteBaseUrl ? toolsResourceName(connection.siteBaseUrl) : null,
+          transportLabel,
+        ].filter(Boolean).join(" · ") || connection.id,
+      }, h(ui.Stack, { gap: 3 },
+        h(ui.Group, null,
+          connection.siteBaseUrl ? h(ui.Row, { title: "Site address", description: connection.siteBaseUrl }) : null,
+          transportLabel ? h(ui.Row, { title: "Connection transport", description: transportLabel }) : null,
+          connection.authFailure ? h(ui.Row, {
+            title: "Last sign-in error",
+            description: [connection.authFailure.detail, connection.authFailure.detectedAt ? reviewsTabFormatAge(connection.authFailure.detectedAt) : null].filter(Boolean).join(" · "),
+          }) : null,
+          h(ui.Row, { title: "Connector", description: `${connection.connectorName} · ${connection.id}` })),
+        selectedResources.length ? h(ui.Stack, { gap: 1 },
+          h(ui.SectionTitle, { title: "Verified resources", subtitle: "Agents can only work inside these selected resources." }),
+          h(ui.Group, null, ...selectedResources.map((res) => h(ui.Row, {
+            key: `${res.kind}:${res.id}`,
+            title: res.displayId,
+            description: [res.kindLabel, res.evidence, res.verifiedAt ? `Verified ${reviewsTabFormatAge(res.verifiedAt)}` : null].filter(Boolean).join(" · "),
+          })))) : null,
+        scopeInfo ? h(ui.Stack, { gap: 1 },
+          h(ui.SectionTitle, { title: "Granted & required permissions", subtitle: scopeInfo.profileId ? `Profile: ${scopeInfo.profileId}` : undefined }),
+          h(ui.Group, null,
+            scopeInfo.missingScopes.length ? h(ui.Row, { title: "Missing scopes", description: scopeInfo.missingScopes.join(", "), trailing: h(ui.SignalPill, { tone: "attention" }, `${scopeInfo.missingScopes.length} missing`) }) : null,
+            scopeInfo.grantedScopes.length ? h(ui.Row, { title: "Granted scopes", description: scopeInfo.grantedScopes.join(", "), trailing: h(ui.SignalPill, { tone: "good" }, `${scopeInfo.grantedScopes.length} granted`) }) : null,
+            scopeInfo.detail ? h(ui.Row, { title: "Verification note", description: scopeInfo.detail }) : null)) : null)) : null,
       folders || status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       folders || status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab, canWrite }),
       !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
@@ -34988,32 +35534,88 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   }
 
   /** One Google tool: whose access reads it, what is chosen in it, and the sign-in that is its own. */
-  function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal }) {
+  function GoogleDetail({ businessId, state, card, connectGoogle, open, openExternal, copyText }) {
+    const [accountId, setAccountId] = React.useState("");
     const ads = card.tool === "ads", tone = card.status === "active" ? "good" : card.status === "attention" ? "attention" : "off";
     const connection = state.connections?.find((c) => c.id === card.connectionId) ?? null;
     React.useEffect(() => { if (permissions.manage && !state.catalog && !state.catalogError) void store.loadCatalog(businessId); }, [businessId, permissions.manage, state.catalog, state.catalogError]);
     const googleCard = toolsCatalogCard(connection, state.catalog);
+    const allowance = ads ? toolsAllowanceSummary(card.allowance ?? toolsGoogleAdsAllowance(state.adAccess, state.google)) : null;
+    const liveAdState = ads ? state.adNetworks?.get("google-ads") ?? null : null;
+    const checkingAds = Boolean(liveAdState?.loading);
+    const serverSteps = Array.isArray(card.steps) && card.steps.length ? card.steps : null;
+    const transportLabel = toolsTransportLabel(card.transport);
     // While its sign-in is open, the card above is what to do next.
     const action = state.signIn?.googleTool === card.tool ? undefined : ads
-      ? card.status === "active" ? undefined : small("Check again", () => store.load(businessId, { manage: permissions.manage, force: true }), { variant: "prominent", disabled: !!state.busy || state.loading, loading: state.loading })
+      ? card.status === "active" ? undefined : small("Check again", () => store.load(businessId, { manage: permissions.manage, force: true }), { variant: "brand", disabled: !!state.busy || state.loading, loading: state.loading })
       : small(card.own ? "Sign in again" : card.status === "active" ? "Sign in instead" : "Sign in", () => connectGoogle(card),
-          { variant: card.status === "active" ? "outline" : "prominent", disabled: !!state.busy, loading: state.busy === `google:${card.tool}` });
+          { variant: card.status === "active" ? "outline" : "brand", disabled: !!state.busy, loading: state.busy === `google:${card.tool}` });
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone, label: googleLabel(card) }, mark(card.provider, card.label, card.provider)),
         title: card.label,
         status: h(ui.SignalPill, { tone }, googleLabel(card)),
-        detail: card.who,
+        detail: card.summaryText || card.who,
         action,
       }),
+      card.detail ? ui.ErrorLine(card.detail) : null,
+      allowance ? h(AllowanceCard, { allowance }) : null,
+      card.agencyAccount ? h(ui.Group, null, h(ui.Row, {
+        title: "Black 4 Google account",
+        description: card.agencyAccount,
+        trailing: h(CopyNoteButton, { text: card.agencyAccount, label: "Copy email", copyText, variant: "outline" }),
+      })) : null,
+      ads && card.identity?.value ? h(ui.Group, null, h(ui.Row, {
+        title: card.identity.label,
+        description: card.identity.value,
+        trailing: h(CopyNoteButton, { text: card.identity.value, label: "Copy ID", copyText, variant: "outline" }),
+      })) : null,
       card.chosen.length ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents use", subtitle: card.what }),
-        h(ui.Group, null, ...card.chosen.map((item) => h(ui.Row, { key: item.id, title: item.name })))) : ui.Paragraph(card.what),
+        h(ui.Group, null, ...card.chosen.map((item) => h(ui.Row, {
+          key: item.id,
+          title: item.name,
+          description: [item.id !== item.name ? item.id : null, item.route ? `Route: ${item.route}` : null].filter(Boolean).join(" · ") || undefined,
+          trailing: item.reachable === true
+            ? h(ui.SignalPill, { tone: "good" }, "Reachable")
+            : item.reachable === false
+              ? h(ui.SignalPill, { tone: "attention" }, "Not reachable")
+              : undefined,
+        })))) : ui.Paragraph(card.what),
+      ads && card.lookup ? h(ui.Callout, {
+        tone: card.lookup.found || card.lookup.binding === "bound_now" || card.lookup.binding === "already_selected" ? "good" : "attention",
+        title: card.lookup.name ? `${card.lookup.name} (${card.lookup.id})` : card.lookup.id,
+        detail: [
+          card.lookup.message,
+          card.lookup.linkRequest ? `Link request: ${card.lookup.linkRequest.status}${card.lookup.linkRequest.detail ? ` — ${card.lookup.linkRequest.detail}` : ""}` : null,
+          Array.isArray(card.lookup.causes) && card.lookup.causes.length ? `Possible causes: ${card.lookup.causes.join("; ")}` : null,
+        ].filter(Boolean).join(" "),
+      }) : null,
       ads && card.status !== "active" ? h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "How to link Google Ads" }),
-        ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
-        ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
-        ui.Paragraph("3. Return here and press Check again.")) : null,
+        ...(serverSteps
+          ? serverSteps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))
+          : [
+              ui.Paragraph("1. Find your 10-digit Google Ads Customer ID (top right in Google Ads) and share it with Black 4 so we can send a manager link request."),
+              ui.Paragraph("2. In Google Ads, open Admin → Access and security → Managers and accept Black 4's link request."),
+              ui.Paragraph("3. Return here and press Check again."),
+            ])) : serverSteps && card.status !== "active" ? h(ui.Stack, { gap: 2 },
+              h(ui.SectionTitle, { title: `How to connect ${card.label}` }),
+              ...serverSteps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null,
+      ads && permissions.manage ? h(ui.FormSheet, {
+        title: "Link or check a Google Ads account",
+        subtitle: "Enter your 10-digit Google Ads Customer ID to check access or send Black 4's manager link request.",
+        error: liveAdState?.error || undefined,
+        onSubmit: () => {
+          if (!accountId.trim() || checkingAds) return;
+          void store.loadAdNetwork(businessId, "google-ads", { check: true, accountId: accountId.trim() });
+        },
+        actions: h(ui.Button, { type: "submit", size: "sm", variant: "brand", disabled: !accountId.trim() || checkingAds || !!state.busy, loading: checkingAds }, "Check & link"),
+      }, h(ui.TextField, { label: card.accountLabel || "Google Ads Customer ID", rows: 1, placeholder: "123-456-7890", value: accountId, disabled: checkingAds, onChange: setAccountId })) : null,
+      (transportLabel || card.checkedAt) ? ui.Caption([
+        transportLabel ? `Transport: ${transportLabel}` : null,
+        card.checkedAt ? `Checked ${reviewsTabFormatAge(card.checkedAt)}` : null,
+      ].filter(Boolean).join(" · ")) : null,
       googleCard ? h(ToolCardPanel, { record: connection, catalog: state.catalog }) : null,
       connection ? h(ui.Group, null, h(ui.Row, {
         title: "What agents can do",
@@ -43816,7 +44418,7 @@ export function installWorkspace(ctx, options) {
       const toolsPerms = toolsPermissions(s.account, businessId);
       const brandPart = brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name });
       const accessPart = toolsPerms.people ? companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPerms.manage }) : null;
-      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
+      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms, staff: Boolean(s.staff) }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,

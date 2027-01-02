@@ -12,8 +12,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
-      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
+      businesses.set(businessId, { connections: null, adAccess: [], loading: false, error: null, google: null, googleError: null,
+        adNetworks: new Map(), catalog: null, catalogMeta: null, catalogError: null, people: null, peopleError: null,
+        toolCosts: null, toolCostsError: null, verifications: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -36,7 +37,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
       try {
         const data = await ask("get_business_connections", { businessId });
         if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
-        s.connections = data.connections; s.error = null; age.seen(`connections:${businessId}`);
+        s.connections = data.connections;
+        s.adAccess = Array.isArray(data.adAccess) ? data.adAccess : [];
+        s.error = null; age.seen(`connections:${businessId}`);
       } catch (error) { s.error = toolsProblem(error); }
       finally { s.loading = false; }
     });
@@ -75,6 +78,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
         const data = await ask("list_integration_catalog", { businessId });
         if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
         s.catalog = data.connectors;
+        s.catalogMeta = { nangoReachable: data.nangoReachable !== false, error: typeof data.error === "string" && data.error.trim() ? data.error.trim() : null };
       } catch (error) { s.catalogError = toolsProblem(error); }
     });
   };
@@ -85,6 +89,50 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
       s.peopleError = null;
       try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
       catch (error) { s.peopleError = toolsProblem(error); }
+    });
+  };
+  /** Monthly paid-tool provider costs for this business (staff only: `get_tool_costs`). */
+  const loadToolCosts = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.toolCosts && !force && age.current(`costs:${businessId}`)) return Promise.resolve();
+    return once(`costs:${businessId}`, force, async () => {
+      s.toolCostsError = null;
+      try {
+        const data = await ask("get_tool_costs", { businessId });
+        if (!Array.isArray(data?.costs)) throw new Error("Black 4 couldn't read monthly tool costs.");
+        s.toolCosts = data; age.seen(`costs:${businessId}`);
+      } catch (error) { s.toolCostsError = toolsProblem(error); }
+    });
+  };
+  /** Live or cached ad-network access check and optional account ID binding (`check_ad_access`). */
+  const loadAdNetwork = (businessId, network, { check = false, accountId, customerNumber, force = false } = {}) => {
+    const s = stateOf(businessId);
+    const key = `ad:${businessId}:${network}`;
+    const trimmedId = typeof accountId === "string" && accountId.trim() ? accountId.trim() : undefined;
+    const trimmedCustomer = typeof customerNumber === "string" && customerNumber.trim() ? customerNumber.trim() : undefined;
+    const isLive = Boolean(check || trimmedId);
+    if (!isLive && !force && s.adNetworks.get(network)?.value && age.current(key)) return Promise.resolve();
+    return once(key, isLive || force, async () => {
+      const held = s.adNetworks.get(network)?.value ?? null;
+      s.adNetworks.set(network, { value: held, loading: true, error: null }); emit();
+      try {
+        const data = await ask("check_ad_access", {
+          businessId,
+          network,
+          ...(isLive ? { check: true } : {}),
+          ...(trimmedId ? { accountId: trimmedId } : {}),
+          ...(trimmedId && trimmedCustomer ? { customerNumber: trimmedCustomer } : {}),
+        });
+        const entry = (Array.isArray(data?.networks) ? data.networks : []).find((n) => n?.network === network) ?? data?.networks?.[0] ?? null;
+        s.adNetworks.set(network, { value: entry, loading: false, error: null });
+        if (network === "google-ads" && Array.isArray(data?.google?.products)) {
+          s.google = data; s.googleError = null; age.seen(`google:${businessId}`);
+        }
+        if (entry?.lookup?.binding === "bound_now") {
+          await loadConnections(businessId, { force: true });
+        }
+        age.seen(key);
+      } catch (error) { s.adNetworks.set(network, { value: held, loading: false, error: toolsProblem(error) }); }
     });
   };
 
@@ -220,7 +268,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
   };
 
   return {
-    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadKeyForm, loadSettings, check,
+    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadToolCosts, loadAdNetwork, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -267,6 +315,17 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, onPeopleChan
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
       const result = await ask("verify_connection", { businessId, connectionId: connection.id });
+      if (result && typeof result === "object") {
+        s.verifications.set(connection.id, {
+          verifiedAt: result.verifiedAt ?? null,
+          status: result.status ?? null,
+          detail: result.detail ?? null,
+          grantedScopes: Array.isArray(result.grantedScopes) ? result.grantedScopes : null,
+          scopeStatus: result.scopeStatus ?? null,
+          personStep: result.personStep ?? null,
+          next: result.next ?? null,
+        });
+      }
       // A check is also what finds new accounts and lets an ad account spend.
       await Promise.all([loadConnections(businessId, { force: true }), s.settings.has(connection.id) ? loadSettings(businessId, connection.id, { force: true }) : null]);
       const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";

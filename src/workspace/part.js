@@ -1171,7 +1171,7 @@ export function installWorkspace(ctx, options) {
       const toolsPerms = toolsPermissions(s.account, businessId);
       const brandPart = brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name });
       const accessPart = toolsPerms.people ? companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPerms.manage }) : null;
-      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
+      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms, staff: Boolean(s.staff) }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,

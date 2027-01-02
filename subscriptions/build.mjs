@@ -120,7 +120,7 @@ const plugin = [
   conversations.trimEnd(),
   "switch (spec.provider) {",
   ...combinedProviders.map(({ spec, source }) => `case "${spec.provider}": {\n${source}\nbreak;\n}`),
-  "}\nreturn { providerName, provider: spec.provider, SignInRow, refreshQuota, quota: () => observedQuota };\n}",
+  "}\nreturn { providerName, provider: spec.provider, SignInRow, refreshQuota, quota: () => primary.quota };\n}",
   read("src/unified.js").trimEnd() + "\n",
 ].join("\n");
 const manifest = {

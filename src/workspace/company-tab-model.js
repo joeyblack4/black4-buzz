@@ -2,8 +2,14 @@
 // Zero React, zero network. Platform Control decides who may change people; this
 // only chooses what to show and checks what is typed before anything is sent.
 
-/** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "buzz", label: "Buzz" }]);
+/** The parts of Admin, in order. People is in company-tab-ui.js; each later part brings its own screens. */
+const COMPANY_SECTIONS = Object.freeze([
+  { id: "people", label: "People" },
+  { id: "tools", label: "Tools" },
+  { id: "details", label: "Details" },
+  { id: "buzz", label: "Buzz" },
+  { id: "audit", label: "Audit" },
+]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -294,18 +300,28 @@ export function companyNamelessTeams(access, people = []) {
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
-/** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
+/** Where a link into Admin opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, agent, brand, item, group, team } = params;
-  if (section === "access") {
+  const { section, view, person, invitation, request, agent, brand, item, group, team, tool, google, key } = params;
+  if (section === "tools") {
+    return {
+      section: "tools",
+      ...(tool ? { tool } : {}),
+      ...(google ? { google } : {}),
+      ...(view === "add" ? { view } : {}),
+      ...(key === true || key === "true" || key === "1" ? { key: true } : {}),
+    };
+  }
+  if (section === "access" || section === "audit") {
     if (!manage) return { section: "roles" };
     if (group) return { team: group };
     if (view === "new-group") return { view: "new-team" };
-    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
+    if (view === "timezone") return { section: "details", view: "timezone" };
+    return { section: "audit", ...(["log", "export"].includes(view) ? { view } : {}) };
   }
   if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
-  if (section === "details") return { section };
+  if (section === "details") return { section, ...(view === "timezone" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
   return team ? { team } : view === "new-team" ? { view } : person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
@@ -329,14 +345,23 @@ const COMPANY_SCREEN_LABELS = Object.freeze({
   tools: "Tools",
   data: "Data",
   company: "Company",
+  admin: "Admin",
   team: "Team",
   roadmap: "Roadmap",
-  you: "You",
+  you: "My Account",
 });
+
+/** Older-Core screen ids still returned by the server for backwards compatibility, not listed as sidebar screens here. */
+const COMPANY_LEGACY_SCREEN_IDS = new Set(["tools", "company", "team", "roadmap"]);
 
 /** Human label for a screen id returned by `get_person_access`. */
 export function companyScreenLabel(id) {
   return COMPANY_SCREEN_LABELS[id] ?? String(id ?? "");
+}
+
+/** Current sidebar screens from `get_person_access`, keeping menu order and omitting older-Core legacy ids. */
+export function companySidebarAccessScreens(screens) {
+  return (Array.isArray(screens) ? screens : []).filter((screen) => screen && !COMPANY_LEGACY_SCREEN_IDS.has(screen.id));
 }
 
 /** Label and chip tone for a tool access level returned by `get_person_access`. */

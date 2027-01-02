@@ -450,7 +450,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
     const businessName = business?.name || businesses.find((b) => (b.businessId ?? b.id) === businessId)?.name || null;
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
+      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "My Account"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "My Account", onClick: () => open({}) }) } : { title: "My Account", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
         waiting ? h(ui.Skeleton, { layout: "list" })
           : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
@@ -460,7 +460,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : app ? h(AppDetail, { key: app.id, app })
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
-          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
+          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to My Account", () => setPlace({})) })
           : h(Overview, { businessId, businessName, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView, AskInChat };

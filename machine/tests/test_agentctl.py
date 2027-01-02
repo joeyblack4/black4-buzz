@@ -508,6 +508,21 @@ class Base(unittest.TestCase):
                 if time.time() > deadline: raise
                 time.sleep(0.05)
 
+    def wait_agent_log(self, d, marker="buzz-acp starting", *, count=1, seconds=10):
+        """The filter writes the visible log independently of the agent and its env file."""
+        log = d / "agent.log"
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                contents = log.read_text()
+            except FileNotFoundError:
+                contents = ""
+            if contents.count(marker) >= count:
+                return contents
+            if time.monotonic() >= deadline:
+                self.fail(f"{log} did not record {count} occurrence(s) of {marker!r}")
+            time.sleep(0.05)
+
     def wait_running(self, d, seconds=15):
         """A sign-in's helper restarts the agents after login.finish has replied."""
         for _ in range(int(seconds * 10)):
@@ -729,7 +744,7 @@ class Definitions(Base):
         (self.home / "turn.txt").write_text("x")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        time.sleep(0.5)
+        self.wait_agent_log(agent, "agentctl: turn opened")
         spawned = []
         self.a.spawn_apply = lambda d: spawned.append(d.name)
         r = self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp-orders", "revision": 2}, instructions="Be brief.")
@@ -814,7 +829,7 @@ class Start(Base):
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], FAKE_TOKEN)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "claude-agent-acp")
         self.assertTrue(env["PATH"].startswith(str(self.a.BIN)))
-        self.assertNotIn(FAKE_TOKEN, (d / "agent.log").read_text())
+        self.assertNotIn(FAKE_TOKEN, self.wait_agent_log(d))
 
     def test_claude_runs_with_full_access(self):
         self.sign_in()
@@ -1108,6 +1123,7 @@ class SelfChange(Base):
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
         env = self.wait_env(agent)
+        self.wait_agent_log(agent, "agentctl: turn opened")
         self.assertEqual(env.get("RUST_LOG"), self.a.TURN_LOG["RUST_LOG"], "started so buzz-acp logs its turns' end")
         self.as_agent(pid)
         self.a.spawn_apply = lambda d: None
@@ -1185,8 +1201,7 @@ class SelfChange(Base):
         agent = self.make_agent("claude")
         (self.home / "turn.txt").write_text("x"); (self.home / "finish.txt").write_text("x")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        time.sleep(0.8)
-        log = (agent / "agent.log").read_text()
+        log = self.wait_agent_log(agent, "agentctl: turn closed")
         key = (agent / "key").read_text().strip()
         self.assertNotIn(key, log, "the key buzz-acp hands the MCP server is filtered out")
         self.assertNotIn("acp::wire", log)
@@ -1203,8 +1218,8 @@ class SelfChange(Base):
         time.sleep(self.a.SIEVE_ASK + 1.0)
         self.assertEqual(self.a.process_command(sieve), "", "the filter ends with buzz-acp")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        time.sleep(0.8)
-        self.assertEqual((agent / "agent.log").read_text().count("buzz-acp starting"), 2, "each start once, from one filter")
+        log = self.wait_agent_log(agent, count=2)
+        self.assertEqual(log.count("buzz-acp starting"), 2, "each start once, from one filter")
 
     def test_the_restart_waits_until_no_turn_is_in_flight_not_just_the_first_to_end(self):
         agent = self.make_agent("claude", activate=False)
@@ -1262,7 +1277,7 @@ class SelfChange(Base):
         (self.home / "turn.txt").write_text("x")  # a mention being answered
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        time.sleep(0.5)
+        self.wait_agent_log(agent, "agentctl: turn opened")
         self.assertEqual(self.a.turns_in_flight(agent), 1)
         spawned = []
         self.a.spawn_apply = lambda d: spawned.append(d.name)
@@ -3226,6 +3241,7 @@ class Restarts(Base):
             self.assertEqual(self.a.restarts(d)["count"], len(delays))
             t += r["delay"]
         self.assertEqual(delays, [5, 10, 20, 40])
+        self.wait_agent_log(d, "relay refused the connection")
         status = self.req(op="status", pubkey=d.name)
         self.assertEqual((status["running"], status["keepsStopping"], status["restarts"]), (False, True, 4))
         self.assertEqual(status["nextRestart"], int(t))
@@ -4818,6 +4834,7 @@ class DroppedMentions(Base):
         self.d = self.make_agent()
         self.started(self.d)
         self.log = self.d / "agent.log"
+        self.wait_agent_log(self.d)
 
     def buzz_calls(self):
         p = self.home / "buzz-calls.txt"

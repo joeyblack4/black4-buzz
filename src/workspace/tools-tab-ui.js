@@ -696,10 +696,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       })) : null);
   }
 
-  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands, embeddedHeader = null }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const p = /** @type {any} */ (params);
+    const start = () => p.tool ? { tool: p.tool, ...(p.key ? { key: true } : {}) } : p.google ? { google: p.google } : p.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     const seenBusinessRef = React.useRef(businessId);
     React.useEffect(() => {
@@ -714,15 +715,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       registerCommands({ editing: false, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place]);
-    // The sidebar row is the same for everyone; non-admins can still connect their own accounts under You.
     if (!permissions.view) {
-      return h(ui.PanelBody, null, h(ui.EmptyState, {
-        glyph: "key",
-        title: "Your role doesn't include business tools",
-        description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in You.",
-        frame: "none",
-        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
-      }));
+      return h(React.Fragment, null,
+        embeddedHeader ? embeddedHeader(undefined) : null,
+        h(ui.PanelBody, null, h(ui.EmptyState, {
+          glyph: "key",
+          title: "Your role doesn't include business tools",
+          description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in My Account.",
+          frame: "none",
+          action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
+        })));
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
@@ -761,7 +763,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
+        embeddedHeader ? embeddedHeader(headerActions) : h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
@@ -791,8 +793,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
 
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
+      inside ? h(ui.PanelHeader, { title, navigation: back("Tools", () => open({})) })
+        : embeddedHeader ? embeddedHeader(none ? (personalAction || undefined) : headerActions)
+        : h(ui.PanelHeader, { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,

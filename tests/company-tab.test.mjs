@@ -650,12 +650,13 @@ const samplePersonAccess = (over = {}) => {
       { id: "jobs", shown: true, why: "Reviewers can view shared jobs." },
       { id: "reviews", shown: true, why: "Reviewers can decide items they are eligible for." },
       { id: "reports", shown: true, why: "Reviewers can read shared Reports." },
-      { id: "tools", shown: true, why: "Reviewers can inspect connected Tools." },
-      { id: "data", shown: true, why: "Reviewers can inspect Data." },
-      { id: "company", shown: false, why: "Only Admins manage Company settings." },
-      { id: "team", shown: false, why: "Agent building isn't switched on for them." },
-      { id: "roadmap", shown: true, why: "Roadmap is shown to every active member." },
-      { id: "you", shown: true, why: "You is shown to every signed-in person." },
+      { id: "tools", shown: true, why: "The company's tools and what agents may do in each, without changing them." },
+      { id: "data", shown: false, why: "Only the company's Admins see Data for now." },
+      { id: "company", shown: true, why: "Roles, Details and Brand; People and Access are for Admins." },
+      { id: "admin", shown: false, why: "Only the company's Admins see Admin." },
+      { id: "team", shown: true, why: "An older address; it opens Tools." },
+      { id: "roadmap", shown: true, why: "An older address; it opens Jobs." },
+      { id: "you", shown: true, why: "Their own profile: job titles, their own accounts and the AI apps that may use them." },
     ],
     tools: {
       known: true,
@@ -702,16 +703,22 @@ test("Person shows server get_person_access in menu order with tools, data, agen
   );
   assert.equal(screen.calls.some(([name]) => name === "get_data_access"), false, "never calls get_data_access");
   assert.match(text, /What they see in Black 4/);
-  // Screens stay in server menu order.
-  const order = ["Work", "Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Team", "Roadmap", "You"];
-  let cursor = text.indexOf("Screens");
-  assert.ok(cursor >= 0);
+  // Screens stay in server menu order and omit older-Core legacy ids (company, tools, team, roadmap).
+  const screensStart = text.indexOf("Screens");
+  const toolsStart = text.indexOf("Tools", screensStart);
+  assert.ok(screensStart >= 0 && toolsStart > screensStart);
+  const screensSlice = text.slice(screensStart, toolsStart);
+  const order = ["Work", "Context", "Goals", "Jobs", "Reviews", "Reports", "Data", "Admin", "My Account"];
+  let cursor = 0;
   for (const label of order) {
-    const next = text.indexOf(label, cursor);
-    assert.ok(next > cursor, `expected screen ${label} after offset ${cursor}`);
+    const next = screensSlice.indexOf(label, cursor);
+    assert.ok(next >= cursor, `expected screen ${label} after offset ${cursor}`);
     cursor = next + label.length;
   }
-  assert.match(text, /Only Admins manage Company settings\./);
+  assert.doesNotMatch(screensSlice, /Roles, Details and Brand/);
+  assert.doesNotMatch(screensSlice, /An older address/);
+  assert.doesNotMatch(screensSlice, /The company's tools and what agents may do/);
+  assert.match(screensSlice, /Only the company's Admins see Admin\./);
   assert.match(text, /Shopify.*Granted read and edit by the Store team\..*Read and edit/);
   assert.match(text, /Meta Ads.*Granted read only personally\..*Read only/);
   assert.match(text, /GA4.*Limited to reports only\..*Reports only/);
@@ -743,6 +750,61 @@ test("Person shows server get_person_access in menu order with tools, data, agen
   assert.match(adminText, /Records and totals.*Includes single records/);
   assert.match(adminText, /Cloud agents.*Admins can always build agents\..*Can build/);
   assert.match(adminText, /Business Map.*Their role, Admin, includes editing Business Map\..*Edit/);
+});
+
+test("What they see in Black 4 hides legacy older-Core screen ids for Viewer, Reviewer, and Teammate while keeping tool grants", async () => {
+  // Exact 13-screen server list from additive client-screens.ts (#2659): company/tools/team/roadmap stay shown:true for older Core, while data and admin are hidden for non-Admins.
+  const serverScreensFor = (role) => [
+    { id: "work", shown: true, why: "Their own Work list: what waits on them, and nobody else's." },
+    { id: "context", shown: true, why: role === "business-viewer" ? "The business's context, read only." : "The business's context; they can read and edit it." },
+    { id: "home", shown: true, why: "The business's goals, with the jobs and skills behind them." },
+    { id: "jobs", shown: true, why: role === "business-viewer" ? "The business's jobs, read only; they can't add or run one." : "The business's jobs; they can add and run them, and change their own." },
+    { id: "reviews", shown: true, why: "The company's Reviews that reach their teams and tools." },
+    { id: "reports", shown: true, why: "Reports from the business's jobs, with what is new to them." },
+    { id: "tools", shown: true, why: role === "business-viewer" ? "Only a note that an admin at the company manages business tools, and their own accounts in You." : "The company's tools and what agents may do in each, without changing them." },
+    { id: "data", shown: false, why: "Only the company's Admins see Data for now." },
+    { id: "company", shown: true, why: "Roles, Details and Brand; People and Access are for Admins." },
+    { id: "admin", shown: false, why: "Only the company's Admins see Admin." },
+    { id: "team", shown: true, why: "An older address; it opens Tools." },
+    { id: "roadmap", shown: true, why: "An older address; it opens Jobs." },
+    { id: "you", shown: true, why: "Their own profile: job titles, their own accounts and the AI apps that may use them." },
+  ];
+  for (const [slug, name] of [
+    ["business-viewer", "Viewer"],
+    ["business-reviewer", "Reviewer"],
+    ["business-teammate", "Teammate"],
+  ]) {
+    const screen = draw(
+      { manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" },
+      {
+        list_customer_access: access({
+          memberships: [member("pat", { roleSlug: "business-admin", name: "Pat Doe" }), member("sam", { roleSlug: slug, name: "Sam Lee" })],
+          toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
+        }),
+        get_person_access: () => samplePersonAccess({
+          person: { id: "user_sam", name: "Sam Lee", email: "sam@larkfield.example", status: "active", role: { slug, name } },
+          access: { screens: serverScreensFor(slug) },
+        }),
+      },
+      { person: "om_sam" },
+    );
+    const text = await screen.text();
+    const screensStart = text.indexOf("Screens");
+    const toolsStart = text.indexOf("Tools", screensStart);
+    assert.ok(screensStart >= 0 && toolsStart > screensStart, `${slug}: Screens and Tools sections rendered`);
+    const screensSlice = text.slice(screensStart, toolsStart);
+    for (const shownLabel of ["Work", "Context", "Goals", "Jobs", "Reviews", "Reports", "My Account"]) {
+      assert.match(screensSlice, new RegExp(`${shownLabel}[\\s\\S]*?Shown`), `${slug}: ${shownLabel} is Shown`);
+    }
+    assert.match(screensSlice, /Data[\s\S]*?Only the company's Admins see Data for now\.[\s\S]*?Hidden/, `${slug}: Data is Hidden`);
+    assert.match(screensSlice, /Admin[\s\S]*?Only the company's Admins see Admin\.[\s\S]*?Hidden/, `${slug}: Admin is Hidden`);
+    for (const legacy of [/\bCompany\b/, /\bTools\b/, /\bTeam\b/, /\bRoadmap\b/]) {
+      assert.doesNotMatch(screensSlice, legacy, `${slug}: legacy screen ${legacy} omitted from Screens`);
+    }
+    // Separate tool grants section remains intact below Screens.
+    const toolsSlice = text.slice(toolsStart);
+    assert.match(toolsSlice, /Shopify.*Granted read and edit by the Store team\..*Read and edit/, `${slug}: tool grants preserved`);
+  }
 });
 
 test("Person shows only the server sentence when membership access is inactive, with no screens or rights", async () => {

@@ -385,12 +385,11 @@ test("6d.3: opening Photos while editing a Context draft warns instead of discar
   titleInput.props.onChange({ target: { value: "Unsaved launch brief" } });
   await view.settle();
 
-  // Trigger Photos from the Context actions menu: draft guard must block it.
-  await view.click("Context actions");
-  const menuNodes = await view.settle();
-  const photosItem = menuNodes.find((n) => n.props?.role === "menuitem" && JSON.stringify(n.props.children).includes("Photos"));
-  assert.ok(photosItem, "Photos menuitem rendered");
-  photosItem.props.onClick({ stopPropagation() {} });
+  // Trigger Photos from the Context section tabs: draft guard must block it.
+  const tabNodes = await view.settle();
+  const photosTab = tabNodes.find((n) => n.props?.role === "tab" && JSON.stringify(n.props.children).includes("Photos"));
+  assert.ok(photosTab, "Photos tab rendered");
+  photosTab.props.onClick({ stopPropagation() {} });
   const warned = await view.text();
   assert.match(warned, /Save or cancel your draft before opening Photos\./);
   assert.doesNotMatch(warned, /Evening storefront hero/);

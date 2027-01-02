@@ -6320,6 +6320,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
+  /** A quiet hairline rule separating sidebar or list groups. */
+  const Divider = () =>
+    h("hr", { "data-buzz-ui": "", style: { border: 0, borderTop: "1px solid var(--border-standard)", margin: "var(--space-1) var(--space-2)" } });
+
   // Buzz exposes Popover, NavigationItem and IconButton, but not AllPlugins.
   // Keep focus on the same control when moving its row in the keyed list.
   const ShortcutMenu = ({ label, rows, onChange, footer }) => {
@@ -8738,7 +8742,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   };
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Divider, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
@@ -16776,7 +16780,7 @@ function agentBuilderScreens(React, sourceInput) {
       : h(DecisionBar, { status: state === "accepted"
         ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
             Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Saved, but not in effect yet."))
-        : Caption("Hidden for now. It stays in Team Agents until you accept.") });
+        : Caption("Hidden for now. It stays in Agents until you accept.") });
     return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
       h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
       h(Stack, { gap: 2 },
@@ -17375,7 +17379,7 @@ function personalAssignmentScreens(React) {
       fill: true,
       header: h(PanelHeader, {
         title: "New personal assistant",
-        navigation: h(IconButton, { glyph: "back", label: "Back to Team Agents", onClick: () => onClose?.(null) }),
+        navigation: h(IconButton, { glyph: "back", label: "Back to Agents", onClick: () => onClose?.(null) }),
       }),
     },
       h(PanelBody, null,
@@ -19776,7 +19780,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
     ? cloudHosts[0].label
-    : "Team Agents";
+    : "Agents";
   const TEAM_AGENTS_ROUTE = Object.freeze({
     version: 1,
     validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
@@ -28874,7 +28878,7 @@ function contextPhotosScreens(React, store) {
   const h = React.createElement;
   const ui = buzzUi(React);
 
-  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal }) {
+  function ContextPhotosView({ businessId, businessName = "this business", onBack, openExternal, embedded = false, topBar = null }) {
     const [query, setQuery] = React.useState("");
     const [submittedQuery, setSubmittedQuery] = React.useState("");
     const [kind, setKind] = React.useState("image");
@@ -29165,8 +29169,7 @@ function contextPhotosScreens(React, store) {
                     }, `Load more (${assets.length} of ${total})`))
                 : null);
 
-    return h(ui.Subview, { header },
-      h(ui.PanelBody, { narrow: true },
+    const content = h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
           h(ui.Stack, { as: "form", gap: 2, onSubmit: submitSearch },
             h(ui.SearchField, {
@@ -29179,6 +29182,9 @@ function contextPhotosScreens(React, store) {
               h(ui.Button, { type: "submit", size: "sm", variant: "prominent", disabled: loading }, "Search"),
               query.trim() || submittedQuery.trim()
                 ? h(ui.Button, { size: "sm", variant: "ghost", disabled: loading, onClick: () => { setQuery(""); setSubmittedQuery(""); void runSearch("", kind); } }, "Clear")
+                : null,
+              embedded
+                ? h(ui.Button, { size: "sm", variant: "outline", disabled: loading, onClick: () => void runSearch(submittedQuery, kind) }, "Refresh")
                 : null)),
           h(ui.Tabs, {
             variant: "segmented",
@@ -29192,7 +29198,10 @@ function contextPhotosScreens(React, store) {
             ],
             onChange: setKind,
           }),
-          listBody)));
+          listBody));
+
+    if (embedded) return h(React.Fragment, null, topBar, content);
+    return h(ui.Subview, { header }, content);
   }
 
   return { ContextPhotosView };
@@ -30525,6 +30534,7 @@ function contextScreens(React, store, helpers = {}) {
     initialPath = null,
     initialDocRef = null,
     initialMode = null,
+    params = {},
     initialSource = null,
     communityOrigin = null,
     compact = false,
@@ -30532,18 +30542,33 @@ function contextScreens(React, store, helpers = {}) {
     openTab,
     onOpenFull,
     onCopyLink,
+    copyText,
     openExternal,
     session,
     registerCommands,
   }) {
     useStoreTick();
+    const brandPart = helpers.brand ?? null;
+    const rawParams = /** @type {any} */ (params);
+    const brandPlaceFrom = (raw = {}) => ({
+      section: "brand",
+      ...(raw.brand ? { brand: raw.brand } : {}),
+      ...(raw.item ? { item: raw.item } : ["website", "brands", "signin"].includes(raw.view) ? { view: raw.view } : {}),
+    });
+    const initialSection = rawParams?.section === "brand" && brandPart
+      ? "brand"
+      : (rawParams?.section === "photos" || initialMode === "photos") && ContextPhotosView
+        ? "photos"
+        : "documents";
     const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
+    const [activeSection, setActiveSection] = React.useState(initialSection);
+    const [brandPlace, setBrandPlace] = React.useState(() => brandPlaceFrom(params));
+    const [brandDraft, setBrandDraft] = React.useState(false);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     const [sourceProduct, setSourceProduct] = React.useState(initialMode === "source" ? initialSource : null);
     const [creating, setCreating] = React.useState(Boolean(canEdit && initialMode === "new"));
-    const [photosOpen, setPhotosOpen] = React.useState(initialMode === "photos");
     React.useEffect(() => {
       if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
     }, [lastSave, selectedPath]);
@@ -30566,13 +30591,13 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); setPhotosOpen(false); }
+      if (initialPath) { setActiveSection("documents"); setSelectedPath(initialPath); setSourceOpen(false); setCreating(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "source") { setSourceOpen(true); setSourceProduct(initialSource ?? null); setCreating(false); setPhotosOpen(false); }
-      else if (initialMode === "photos") { setPhotosOpen(true); setSourceOpen(false); setCreating(false); }
-      else if (initialMode === "new" && canEdit) { setCreating(true); setSourceOpen(false); setPhotosOpen(false); }
+      if (initialMode === "source") { setActiveSection("documents"); setSourceOpen(true); setSourceProduct(initialSource ?? null); setCreating(false); }
+      else if (initialMode === "photos" && ContextPhotosView) { setActiveSection("photos"); setSourceOpen(false); setCreating(false); }
+      else if (initialMode === "new" && canEdit) { setActiveSection("documents"); setCreating(true); setSourceOpen(false); }
     }, [initialMode, initialSource, canEdit]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -30582,6 +30607,12 @@ function contextScreens(React, store, helpers = {}) {
     });
     const businessId = embedded && requestedBusinessId ? requestedBusinessId : activeBusiness?.businessId ?? selectedBusinessId ?? null;
     const bizState = store.businessState(businessId);
+
+    React.useEffect(() => {
+      if (activeSection === "brand" && brandPart && businessId) {
+        void brandPart.load(businessId, brandPlace);
+      }
+    }, [activeSection, businessId, brandPlace.brand]);
 
     // Resolve a chat link once against a fresh, visible index. Never pass
     // a pasted path directly to the document API or reopen on Back.
@@ -30595,9 +30626,9 @@ function contextScreens(React, store, helpers = {}) {
         if (!active || !initialDocRef) return;
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
+        setActiveSection("documents");
         setSourceOpen(false);
         setCreating(false);
-        setPhotosOpen(false);
         setSelectedPath(found.path);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
@@ -30622,7 +30653,7 @@ function contextScreens(React, store, helpers = {}) {
     }, [businessId], () => store.changed?.(businessId));
 
     const guardUnsaved = (actionLabel, proceed) => {
-      if (editingDoc) {
+      if (editingDoc || brandDraft) {
         setLeaveWarning(`Save or cancel your draft before ${actionLabel}.`);
         return;
       }
@@ -30638,38 +30669,48 @@ function contextScreens(React, store, helpers = {}) {
         setSelectedPath(null);
         setSourceOpen(false);
         setCreating(false);
-        setPhotosOpen(false);
+        setBrandPlace({ section: "brand" });
+      });
+    };
+
+    const openBrand = (next, { keepNotice = false } = {}) => {
+      if (!keepNotice && businessId) brandPart?.dismiss?.(businessId);
+      setBrandPlace({ section: "brand", ...(next ?? {}) });
+    };
+
+    const switchSection = (nextSection) => {
+      if (nextSection === activeSection) return;
+      guardUnsaved(`opening ${nextSection === "brand" ? "Brand" : nextSection === "photos" ? "Photos" : "Documents"}`, () => {
+        if (businessId) brandPart?.dismiss?.(businessId);
+        setSourceOpen(false);
+        setCreating(false);
+        if (nextSection !== "documents") setSelectedPath(null);
+        if (nextSection === "brand") setBrandPlace({ section: "brand" });
+        setActiveSection(nextSection);
       });
     };
 
     const sourcePermissions = helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff) };
     const openSource = () => {
       guardUnsaved("connecting a folder", () => {
+        setActiveSection("documents");
         setCreating(false);
-        setPhotosOpen(false);
         setSourceProduct(null);
         setSourceOpen(true);
-      });
-    };
-    const openPhotos = () => {
-      guardUnsaved("opening Photos", () => {
-        setCreating(false);
-        setSourceOpen(false);
-        setPhotosOpen(true);
       });
     };
     const openCreate = () => {
       if (!canEdit) return;
       guardUnsaved("starting a new document", () => {
+        setActiveSection("documents");
         setSourceOpen(false);
-        setPhotosOpen(false);
         setCreating(true);
       });
     };
     const handleDocSaved = (saved) => {
       const savedPath = saved?.path ?? null;
+      setActiveSection("documents");
       setCreating(false);
-      setPhotosOpen(false);
       setEditingDoc(false);
       setLeaveWarning(null);
       if (savedPath) {
@@ -30692,14 +30733,18 @@ function contextScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({
-        editing: editingDoc || creating,
-        getParams: () => selectedPath ? { path: selectedPath } : {},
-        edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
+        editing: editingDoc || creating || brandDraft,
+        getParams: () => activeSection === "brand"
+          ? { section: "brand", ...(brandPlace.brand ? { brand: brandPlace.brand } : {}), ...(brandPlace.item ? { item: brandPlace.item } : {}), ...(brandPlace.view ? { view: brandPlace.view } : {}) }
+          : activeSection === "photos"
+            ? { section: "photos" }
+            : selectedPath ? { path: selectedPath } : {},
+        edit: () => { if (activeSection === "documents" && selectedPath) setEditRequestTick((n) => n + 1); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
       return () => registerCommands(null);
-    }, [selectedPath, businessId, registerCommands, editingDoc, creating]);
+    }, [selectedPath, businessId, registerCommands, editingDoc, creating, brandDraft, activeSection, brandPlace]);
 
     const businessOptions = store.businesses.map((b) => ({
       id: b.businessId,
@@ -30723,9 +30768,9 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setSourceOpen(false); setCreating(false); setPhotosOpen(false); setSelectedPath(docPath); }),
+      onSelectDoc: (docPath) => guardUnsaved("opening another document", () => { setActiveSection("documents"); setSourceOpen(false); setCreating(false); setSelectedPath(docPath); }),
       openTab,
-      showRecent: !sourceOpen && !creating && !photosOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: activeSection === "documents" && !sourceOpen && !creating && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -30771,14 +30816,6 @@ function contextScreens(React, store, helpers = {}) {
           leaveWarning,
           onDismissLeaveWarning: () => setLeaveWarning(null),
         })
-      : photosOpen && ContextPhotosView
-      ? h(ContextPhotosView, {
-          key: `photos:${businessId}`,
-          businessId,
-          businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
-          onBack: () => setPhotosOpen(false),
-          openExternal,
-        })
       : sourceOpen && ContextSourceView
         ? h(ContextSourceView, {
             key: `source:${businessId}:${sourceProduct ?? ""}`,
@@ -30823,43 +30860,98 @@ function contextScreens(React, store, helpers = {}) {
               frame: "none",
             }));
 
+    const sectionTabItems = [
+      { value: "documents", label: "Documents" },
+      ...(brandPart ? [{ value: "brand", label: "Brand" }] : []),
+      ...(ContextPhotosView ? [{ value: "photos", label: "Photos" }] : []),
+    ];
+    const sectionTabsBar = sectionTabItems.length > 1
+      ? h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
+          label: "Context",
+          value: activeSection,
+          items: sectionTabItems,
+          onChange: switchSection,
+        }))
+      : null;
+
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
       canEdit && !creating ? h(ui.Button, { size: "sm", variant: "outline", onClick: openCreate }, "New document") : null,
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Refresh", onSelect: refreshAll },
-        ...(ContextPhotosView ? [{ label: "Photos", onSelect: openPhotos }] : []),
         ...(sourcePermissions.connect ? [{ label: "Connect a folder", onSelect: openSource }] : []),
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
-        ...(openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
+        ...(!brandPart && openTab ? [{ label: "Brand Kit", onSelect: () => openTab("company", { businessId, params: { section: "brand" } }) }] : []),
       ] }));
+
+    if (activeSection === "brand" && brandPart) {
+      const brandHead = brandPart.head(brandPlace);
+      const brandHeader = brandHead
+        ? h(ui.PanelHeader, {
+            title: brandHead.title,
+            hideTrailing: brandDraft,
+            navigation: h(ui.BackButton, { label: brandHead.back, onClick: () => openBrand(brandHead.to) }),
+          })
+        : h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const brandBody = h(ui.PanelBody, { key: JSON.stringify(brandPlace), narrow: true },
+        h(brandPart.View, {
+          businessId,
+          place: brandPlace,
+          open: openBrand,
+          openTab,
+          openExternal,
+          copyText: copyText ?? onCopyLink,
+          onDraft: setBrandDraft,
+        }));
+      return embedded
+        ? h(React.Fragment, null, brandHeader, brandHead ? null : sectionTabsBar, brandBody)
+        : h(ui.Page, { label: "Black 4 Context", header: brandHeader }, brandHead ? null : sectionTabsBar, brandBody);
+    }
+
+    if (activeSection === "photos" && ContextPhotosView) {
+      const photosHeader = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const photosView = h(ContextPhotosView, {
+        key: `photos:${businessId}`,
+        businessId,
+        businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+        onBack: () => switchSection("documents"),
+        openExternal,
+        embedded: true,
+        topBar: h(React.Fragment, null, photosHeader, sectionTabsBar),
+      });
+      return embedded ? photosView : h(ui.Page, { label: "Black 4 Context", fill: true }, photosView);
+    }
+
     if (compact) {
-      if (creating || photosOpen || sourceOpen || selectedPath) return detailNode(true);
-      return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
+      if (creating || sourceOpen || selectedPath) return detailNode(true);
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }),
+        listNavigation ? null : sectionTabsBar,
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
 
     // Full Dock Workspace mode: Split list + live reader/editor.
     const pageHeader = h(ui.PanelHeader, {
       title: CONTEXT_TITLE,
-      meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
+      glyph: "bulb",
+      meta: !embedded && activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
       actions: h(ui.Actions, null, businessPicker, listActions),
     });
 
     const split = h(ui.Split, {
       label: "Context documents",
-      listHeader: embedded ? h(ui.Stack, { gap: 2 }, listActions, headerControls) : headerControls,
+      listHeader: headerControls,
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || photosOpen || sourceOpen || selectedPath),
+      showing: Boolean(creating || sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
-    if (embedded) return listCollapsed
-      ? h(ui.Subview, { header: h(ui.PanelHeader, { actions: listActions }) }, split)
-      : split;
+    if (embedded) {
+      return h(React.Fragment, null, pageHeader, sectionTabsBar, h(ui.PanelFrame, null, split));
+    }
 
-    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, split);
+    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, sectionTabsBar, split);
   }
 
   // ---- Save Message to Context Dialog (Message Action) ------------------------
@@ -34834,10 +34926,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       })) : null);
   }
 
-  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands, embeddedHeader = null }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const p = /** @type {any} */ (params);
+    const start = () => p.tool ? { tool: p.tool, ...(p.key ? { key: true } : {}) } : p.google ? { google: p.google } : p.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     const seenBusinessRef = React.useRef(businessId);
     React.useEffect(() => {
@@ -34852,15 +34945,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       registerCommands({ editing: false, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place]);
-    // The sidebar row is the same for everyone; non-admins can still connect their own accounts under You.
     if (!permissions.view) {
-      return h(ui.PanelBody, null, h(ui.EmptyState, {
-        glyph: "key",
-        title: "Your role doesn't include business tools",
-        description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in You.",
-        frame: "none",
-        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
-      }));
+      return h(React.Fragment, null,
+        embeddedHeader ? embeddedHeader(undefined) : null,
+        h(ui.PanelBody, null, h(ui.EmptyState, {
+          glyph: "key",
+          title: "Your role doesn't include business tools",
+          description: "An admin at your company manages business tools. You can still connect your own Google or Microsoft 365 account in My Account.",
+          frame: "none",
+          action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("you", { businessId }) }, "Open your accounts") : undefined,
+        })));
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
@@ -34899,7 +34993,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
+        embeddedHeader ? embeddedHeader(headerActions) : h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
@@ -34929,8 +35023,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
 
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
+      inside ? h(ui.PanelHeader, { title, navigation: back("Tools", () => open({})) })
+        : embeddedHeader ? embeddedHeader(none ? (personalAction || undefined) : headerActions)
+        : h(ui.PanelHeader, { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
@@ -37587,7 +37682,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
     const businessName = business?.name || businesses.find((b) => (b.businessId ?? b.id) === businessId)?.name || null;
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
+      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? setup?.name ?? (place.title ? "Job title" : "My Account"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "My Account", onClick: () => open({}) }) } : { title: "My Account", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
         waiting ? h(ui.Skeleton, { layout: "list" })
           : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
@@ -37597,7 +37692,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           : app ? h(AppDetail, { key: app.id, app })
           : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
-          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
+          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to My Account", () => setPlace({})) })
           : h(Overview, { businessId, businessName, agents, keys, accounts, apps, asks: youAsks(state.profile), setups, open })));
   }
   return { YouView, AskInChat };
@@ -37689,8 +37784,14 @@ function installGoogleAsks(ctx, { useScope, storeFor, waker }) {
 // Zero React, zero network. Platform Control decides who may change people; this
 // only chooses what to show and checks what is typed before anything is sent.
 
-/** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "buzz", label: "Buzz" }]);
+/** The parts of Admin, in order. People is in company-tab-ui.js; each later part brings its own screens. */
+const COMPANY_SECTIONS = Object.freeze([
+  { id: "people", label: "People" },
+  { id: "tools", label: "Tools" },
+  { id: "details", label: "Details" },
+  { id: "buzz", label: "Buzz" },
+  { id: "audit", label: "Audit" },
+]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -37981,18 +38082,28 @@ export function companyNamelessTeams(access, people = []) {
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
-/** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
+/** Where a link into Admin opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, agent, brand, item, group, team } = params;
-  if (section === "access") {
+  const { section, view, person, invitation, request, agent, brand, item, group, team, tool, google, key } = params;
+  if (section === "tools") {
+    return {
+      section: "tools",
+      ...(tool ? { tool } : {}),
+      ...(google ? { google } : {}),
+      ...(view === "add" ? { view } : {}),
+      ...(key === true || key === "true" || key === "1" ? { key: true } : {}),
+    };
+  }
+  if (section === "access" || section === "audit") {
     if (!manage) return { section: "roles" };
     if (group) return { team: group };
     if (view === "new-group") return { view: "new-team" };
-    return { section, ...(["log", "timezone", "export"].includes(view) ? { view } : {}) };
+    if (view === "timezone") return { section: "details", view: "timezone" };
+    return { section: "audit", ...(["log", "export"].includes(view) ? { view } : {}) };
   }
   if (section === "buzz") return manage ? { section } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
-  if (section === "details") return { section };
+  if (section === "details") return { section, ...(view === "timezone" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
   return team ? { team } : view === "new-team" ? { view } : person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
@@ -38016,14 +38127,23 @@ const COMPANY_SCREEN_LABELS = Object.freeze({
   tools: "Tools",
   data: "Data",
   company: "Company",
+  admin: "Admin",
   team: "Team",
   roadmap: "Roadmap",
-  you: "You",
+  you: "My Account",
 });
+
+/** Older-Core screen ids still returned by the server for backwards compatibility, not listed as sidebar screens here. */
+const COMPANY_LEGACY_SCREEN_IDS = new Set(["tools", "company", "team", "roadmap"]);
 
 /** Human label for a screen id returned by `get_person_access`. */
 export function companyScreenLabel(id) {
   return COMPANY_SCREEN_LABELS[id] ?? String(id ?? "");
+}
+
+/** Current sidebar screens from `get_person_access`, keeping menu order and omitting older-Core legacy ids. */
+export function companySidebarAccessScreens(screens) {
+  return (Array.isArray(screens) ? screens : []).filter((screen) => screen && !COMPANY_LEGACY_SCREEN_IDS.has(screen.id));
 }
 
 /** Label and chip tone for a tool access level returned by `get_person_access`. */
@@ -38628,7 +38748,7 @@ function companyParts(React) {
 
 /** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
  * `load(businessId, place)` and `dismiss(businessId)`. */
-function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, renew, viewerEmail = null, businessName = "the company" } = {}) {
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, renew = null, viewerEmail = null, businessName = "the company" } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
@@ -38742,6 +38862,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         onOpen: () => open({ agent: a.agentKey }) }))) : null,
       wanted && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length && !shownTeams.length && !shownNameless.length ? ui.Caption("Nothing in this view.") : null,
+      !wanted ? h(ui.Disclosure, { title: "What each role can do" }, h(Roles, { list })) : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
   }
 
@@ -38941,7 +39062,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             : h(ui.Stack, { gap: 3 },
                 h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Screens" }),
-                  h(ui.Group, null, ...access.screens.map((screen) => h(ui.Row, {
+                  h(ui.Group, null, ...companySidebarAccessScreens(access.screens).map((screen) => h(ui.Row, {
                     key: screen.id,
                     title: companyScreenLabel(screen.id),
                     description: screen.why,
@@ -39312,26 +39433,27 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     return h(PeopleList, shared);
   }
 
-  function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+  function CompanyView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
     const [place, setPlace] = React.useState(() => {
       const initial = companyPlace(params, manage);
-      return initial.section && initial.section !== "roles" && !parts[initial.section]
+      const section = "section" in initial ? initial.section : null;
+      return section && section !== "roles" && !parts[section]
         ? (manage ? {} : { section: "roles" })
         : initial;
     });
     const [draft, setDraft] = React.useState(false);
     const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
-    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
+    React.useEffect(() => { void part?.load?.(businessId, place); }, [businessId, section, place.brand]);
     React.useEffect(() => {
-      if (!registerCommands) return undefined;
+      if (!registerCommands || section === "tools") return undefined;
       registerCommands({ editing: draft, getParams: () => place });
       return () => registerCommands(null);
-    }, [registerCommands, place, draft]);
-    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
-    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
+    }, [registerCommands, place, draft, section]);
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss?.(businessId); setPlace(next); };
+    const inside = part?.head ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent || place.team
       ? {
           title: place.team ? "Edit team" : place.view === "new-team" ? "New team" : place.person ? (place.view === "tools" ? "Tools" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite",
           ...(place.person && place.view === "tools"
@@ -39346,12 +39468,35 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const myAccess = staff && manage && email && !state.error && !inside && section === "people"
       ? state.access?.staff?.find(p => companyEmail(p.email) === email)?.moneyMapAccess : null;
     // Someone who can't manage people gets no empty People tab.
-    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : Boolean(parts[s.id])));
+    const tabsBar = inside || tabs.length < 2
+      ? null
+      : h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
+          label: "Admin",
+          value: section,
+          items: tabs.map((s) => ({ value: s.id, label: s.label })),
+          onChange: (id) => open(id === "people" ? {} : { section: id }),
+        }));
+    if (section === "tools" && part?.ToolsView) {
+      return h(part.ToolsView, {
+        businessId,
+        params: place,
+        compact,
+        openExternal,
+        openTab,
+        copyText,
+        embeddedHeader: (actions) => h(React.Fragment, null,
+          h(ui.PanelHeader, { title: "Admin", glyph: "settings", actions }),
+          tabsBar),
+        registerCommands: registerCommands
+          ? (cmd) => registerCommands(cmd ? { ...cmd, getParams: () => ({ section: "tools", ...(cmd.getParams?.() ?? {}) }) } : null)
+          : undefined,
+      });
+    }
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
-        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
-      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
-        onChange: (id) => open(id === "people" ? {} : { section: id }) })),
+        : { title: "Admin", glyph: "settings", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      tabsBar,
       // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
       h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, copyText, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
         !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
@@ -39905,7 +40050,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         : null);
   }
 
-  function TimezoneView({ businessId, state, open }) {
+  function TimezoneView({ businessId, state, open, backSection = "details" }) {
     const zoneId = React.useId();
     const [zone, setZone] = React.useState(state.timezone || "");
     const [dirty, setDirty] = React.useState(false);
@@ -39923,7 +40068,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       const res = await store.saveTimezone(businessId, trimmed);
       if (res.ok) {
         setDirty(false);
-        open({ section: "access" }, { keepNotice: true });
+        open({ section: backSection }, { keepNotice: true });
       }
     };
 
@@ -39953,86 +40098,39 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       problem ? ui.ErrorLine(problem) : null,
       h(ui.Actions, null,
         small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || !trimmed || Boolean(problem) }),
-        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
+        small("Cancel", () => open({ section: backSection }), { variant: "ghost", disabled: busy })));
   }
 
   function Overview({ businessId, state, open }) {
-    const groups = accessGroupsList(state.access);
-    const nameless = companyNamelessTeams(state.access, companyPeople(state.access)?.people ?? []);
-    const totalTeams = groups.length + nameless.length;
-    const teamNote = !totalTeams
-      ? "None yet"
-      : groups.length && nameless.length
-        ? `${groups.length} named · ${nameless.length} unnamed`
-        : nameless.length
-          ? `${nameless.length} without a name`
-          : "Managed on People";
-    const teamStatus = groups.length
-      ? { tone: "good", label: "Configured" }
-      : nameless.length
-        ? { tone: "attention", label: "Needs naming" }
-        : { tone: "off", label: "No teams" };
-
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
-
-      // Access overview stat tiles
-      h(ui.CardGrid, { label: "Access overview", min: "10rem", fit: true },
-        h(ui.StatTile, {
-          key: "groups",
-          label: "Teams",
-          value: String(totalTeams),
-          note: teamNote,
-          status: teamStatus,
-          onOpen: () => open({}),
-        })),
-
-      // Link to Teams on People
       h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Teams", subtitle: "Teams live alongside people on Company › People." }),
-        h(ui.ListGroup, null,
-          h(ui.SelectRow, {
-            avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: "Teams" }),
-            title: totalTeams ? `Manage ${toolsPlural(totalTeams, "team", "teams")}` : "Set up teams",
-            subtitle: "Create teams, pick their tools, and add people on the People tab.",
-            onOpen: () => open({}),
-          }))),
-
-      // Audit log & reporting timezone
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Audit & reporting" }),
+        h(ui.SectionTitle, { title: "Audit & export" }),
         h(ui.ListGroup, null,
           h(ui.SelectRow, {
             title: "Access log",
             subtitle: "See every tool call made by people and agents in this company.",
-            onOpen: () => open({ section: "access", view: "log" }),
+            onOpen: () => open({ section: "audit", view: "log" }),
           }),
           h(ui.SelectRow, {
             title: "Export business record",
             subtitle: "Copy or download goals, jobs, skills and Reviews in JSON, Markdown or CSV.",
-            onOpen: () => open({ section: "access", view: "export" }),
-          }),
-          canTimezone
-            ? h(ui.SelectRow, {
-                title: "Reporting timezone",
-                subtitle: state.timezone ? `Current: ${state.timezone}` : "Set the timezone used for daily warehouse rollups.",
-                onOpen: () => open({ section: "access", view: "timezone" }),
-              })
-            : null)));
+            onOpen: () => open({ section: "audit", view: "export" }),
+          }))));
   }
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft, copyText, openExternal } = props;
+    const { businessId, place, open, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
-      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about teams or the access log." });
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage audit controls", frame: "none", description: "Ask an admin at your company about the access log or exports." });
     }
     if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
 
     if (place.view === "log") return h(AccessLogView, { businessId, state });
     if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
-    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { key: businessId, businessId, state, open, backSection: place.section === "details" ? "details" : "audit" });
 
     return h(ui.Stack, { gap: 4 },
       state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
@@ -40041,14 +40139,15 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   const head = (place) => {
     if (!manage) return null;
-    if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
-    if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
-    if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
+    if (place.view === "log") return { title: "Access log", back: "Audit", to: { section: "audit" } };
+    if (place.view === "export") return { title: "Export record", back: "Audit", to: { section: "audit" } };
+    if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Details", to: { section: "details" } };
     return null;
   };
 
   return {
     View,
+    TimezoneView,
     head,
     dismiss: store.dismiss,
     load: (businessId) => (manage ? store.load(businessId) : undefined),
@@ -40807,7 +40906,7 @@ function companyDetailsStore(call) {
   };
 }
 
-function companyDetailsScreens(React, store, { manage = false } = {}) {
+function companyDetailsScreens(React, store, { manage = false, accessStore = null, TimezoneView = null, canTimezone = false } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
   /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
@@ -40827,17 +40926,43 @@ function companyDetailsScreens(React, store, { manage = false } = {}) {
         dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
   }
 
-  function View({ businessId, onDraft }) {
+  function View({ businessId, place = {}, open, onDraft }) {
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    React.useSyncExternalStore(
+      accessStore ? accessStore.subscribe : () => () => {},
+      () => (accessStore ? accessStore.revision : 0),
+      () => (accessStore ? accessStore.revision : 0),
+    );
     const state = store.stateOf(businessId), { details, error, notice } = state;
+    const accessState = accessStore ? accessStore.stateOf(businessId) : null;
+    if (canTimezone && /** @type {any} */ (place)?.view === "timezone" && TimezoneView && accessState) {
+      return h(TimezoneView, { key: businessId, businessId, state: accessState, open, backSection: "details" });
+    }
     if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 4 },
       notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
+      accessState?.notice?.tone === "done" ? ui.Line(accessState.notice.text, { role: "status" }) : null,
       manage ? h(Form, { key: businessId, businessId, state, onDraft })
         : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
+      canTimezone && accessState && open
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Reporting" }),
+            h(ui.ListGroup, null,
+              h(ui.SelectRow, {
+                title: "Reporting timezone",
+                subtitle: accessState.timezone ? `Current: ${accessState.timezone}` : "Set the timezone used for daily warehouse rollups.",
+                onOpen: () => open({ section: "details", view: "timezone" }),
+              })))
+        : null,
       ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
   }
-  return { View, head: () => null, dismiss: store.dismiss, load: store.load };
+  const head = (place) => (canTimezone && place?.view === "timezone" ? { title: "Reporting timezone", back: "Details", to: { section: "details" } } : null);
+  const dismiss = (businessId) => { store.dismiss(businessId); accessStore?.dismiss?.(businessId); };
+  const load = (businessId) => {
+    void store.load(businessId);
+    if (canTimezone && accessStore) void accessStore.load(businessId);
+  };
+  return { View, head, dismiss, load };
 }
 
 // ---- Black 4 Company, Buzz: saved community invite health and replacement ----
@@ -42429,8 +42554,18 @@ const WORKSPACE_ROWS = [
   ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["you", "You", "user"],
+  ["data", "Data", "database"],
+  ["admin", "Admin", "settings"], ["you", "My Account", "user"],
 ];
+/** Sidebar sections in display order. Tools lives inside Admin › Tools. */
+const SIDEBAR_DAILY_IDS = new Set(["work", "context", "home", "jobs", "reviews", "reports", "data"]);
+/** Whether this person has Admin-level controls for `businessId` (People, Tools, Details, Buzz, Audit). */
+export function workspaceAdminVisible(account, businessId) {
+  if (!account || !businessId) return false;
+  const has = (permission) => workspaceCan(account, businessId, permission);
+  return workspaceCanSee(account, businessId, "admin")
+    && (has("users:manage") || has("business:manage") || has("connections:manage"));
+}
 /** Entry links shown on the sidebar card while signed out (clicking any opens sign-in). */
 const SIGNED_OUT_ROWS = new Set(["context", "home", "jobs", "reviews", "reports", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
@@ -42479,7 +42614,13 @@ export function workspaceChatTarget(value) {
       rest = brand[2] == null ? "" : decodeURIComponent(brand[2]);
     } catch { return null; }
     return !url.search && validBiz(business) && (!rest || valid(rest))
-      ? { tab: "company", business, section: "brand" } : null;
+      ? { tab: "context", business, section: "brand" } : null;
+  }
+  const photos = /^\/businesses\/([^/]+)\/context\/photos$/.exec(path);
+  if (photos) {
+    let business;
+    try { business = decodeURIComponent(photos[1]); } catch { return null; }
+    return !url.search && validBiz(business) ? { tab: "context", business, section: "photos" } : null;
   }
   const retiredRoadmap = /^\/businesses\/([^/]+)\/roadmap$/.exec(path);
   if (retiredRoadmap) {
@@ -42494,7 +42635,7 @@ export function workspaceChatTarget(value) {
   if (settings) {
     let business;
     try { business = decodeURIComponent(settings[1]); } catch { return null; }
-    return !url.search && validBiz(business) ? { tab: "company", business, section: "details" } : null;
+    return !url.search && validBiz(business) ? { tab: "admin", business, section: "details" } : null;
   }
   const bareBusiness = /^\/businesses\/([^/]+)$/.exec(path);
   if (bareBusiness && !url.search) {
@@ -42507,10 +42648,10 @@ export function workspaceChatTarget(value) {
     if (!bizKey) return null;
     const business = url.searchParams.get(bizKey);
     if (!validBiz(business)) return null;
-    if (keys === bizKey) return { tab: "tools", business };
+    if (keys === bizKey) return { tab: "admin", business, section: "tools" };
     const tool = url.searchParams.get("connection");
     const expected = [bizKey, "connection"].sort().join(",");
-    return keys === expected && valid(tool) ? { tab: "tools", business, tool } : null;
+    return keys === expected && valid(tool) ? { tab: "admin", business, section: "tools", tool } : null;
   }
   if (path === "/data" || path === "/data/sources") {
     const business = singleBizQuery();
@@ -42718,9 +42859,11 @@ function requireMoneyMapAccess(account, businessId, name) {
   }
 }
 
-/** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
+/** Where Team Agents' Business tools button goes: Admin › Tools for Admins, or the web page otherwise. */
 export function openBusinessTools(account, businessId, { openPage, openWeb }) {
-  return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
+  return workspaceAdminVisible(account, businessId)
+    ? openPage({ tab: "admin", section: "tools", business: businessId })
+    : openWeb(toolsWebUrl(businessId));
 }
 
 /** These screens opened in a browser tab, without Buzz (browser/README.md): Black 4's own address stands where a community's would. */
@@ -43323,27 +43466,29 @@ export function installWorkspace(ctx, options) {
         }
       } });
   }
-  const shortcuts = workspacePins();
-  function Shortcuts({ s, conversation, open, showRoster, choices }) {
-    const readPins = () => shortcuts.snapshot(s.account);
-    const pins = React.useSyncExternalStore(shortcuts.subscribe, readPins, readPins);
+  function SidebarList({ s, Row, conversation, open, showRoster, choices, selected }) {
     const destination = id => pageFor(id) ?? (["reviews", "reports"].includes(id)
       ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id));
-    const row = ({ id, label, glyph, ...props }) => ({
-      ...props, id, label, icon: h(ui.Glyph, { name: glyph }),
-      onClick: () => {
+    const renderItem = ({ id, label, glyph, trailing, title }) => {
+      const click = () => {
         if (!scope.valid(s)) return;
         if (s.current && (!pageFor(id) || (nav && ctx.panels?.register))) return launch(s, id, conversation, open);
         return (open ?? navigate)(destination(id));
-      },
-    });
-    const available = choices.map(row);
-    if (showRoster) available.push(row({ id: "agents", label: "Team Agents", glyph: "robot" }));
-    const { pinned, rows, change } = workspaceShortcuts(available, pins, shortcuts.save);
+      };
+      if (s.current || !Row) {
+        return h(ui.NavItem, { key: id, label, icon: h(ui.Glyph, { name: glyph }), trailing, title, selected: id === selected, onClick: click });
+      }
+      return h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }), trailing, destination: destination(id) });
+    };
+    const daily = choices.filter(row => SIDEBAR_DAILY_IDS.has(row.id));
+    const setup = [
+      ...(showRoster ? [{ id: "agents", label: "Agents", glyph: "robot" }] : []),
+      ...choices.filter(row => row.id === "admin" || row.id === "you"),
+    ];
     return h(React.Fragment, null,
-      ...pinned.map(({ id, ...props }) => h(ui.NavItem, { key: id, ...props })),
-      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Features", rows, onChange: change,
-        footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
+      ...daily.map(renderItem),
+      daily.length && setup.length ? h(ui.Divider, { key: "sidebar-divider" }) : null,
+      ...setup.map(renderItem));
   }
   /** Keeps Work's list fed while the sidebar or the panel draws it. A community's mentions go to the business it belongs
    * to; Black 4's own shared community has none mapped, so there they go to Black 4's own list. */
@@ -43369,7 +43514,7 @@ export function installWorkspace(ctx, options) {
     }, [businessId, sees, s]);
     return { myWork, version, sees };
   }
-  function BusinessRows({ s, conversation, open, showRoster, selected }) {
+  function BusinessRows({ s, Row, conversation, open, showRoster, selected }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const { myWork, sees: seesWork } = useMyWork(s);
     const reviewQueue = options.getReviews?.()?.store;
@@ -43406,9 +43551,12 @@ export function installWorkspace(ctx, options) {
       work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: workspaceCan(s.account, businessId, "work:request") ? reports.unreadCount(businessId) : 0,
-      tools: toolsAttention || undefined,
+      admin: toolsAttention || undefined,
       data: dataAttention || undefined };
-    const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+    const choices = WORKSPACE_ROWS.filter(([id]) => {
+      if (id === "admin") return workspaceAdminVisible(s.account, businessId);
+      return workspaceCanSee(s.account, businessId, id);
+    }).map(([id, label, glyph]) => {
       const count = id === "reviews" ? waiting : counts[id];
       const title = id === "reports" && reportState?.truncated
         ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
@@ -43416,9 +43564,7 @@ export function installWorkspace(ctx, options) {
     });
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s, selected })] : []),
-      ...(ui.ShortcutMenu ? [h(Shortcuts, { s, conversation, open, showRoster, choices })]
-        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }), selected: id === selected,
-          onClick: () => launch(s, id, conversation, open) }))));
+      h(SidebarList, { s, Row, conversation, open, showRoster, choices, selected }));
   }
   // Reuse the registered, guarded Core pages for the roster and the guide.
   // Only these two fixed page IDs may be embedded from a panel URL.
@@ -43440,7 +43586,7 @@ export function installWorkspace(ctx, options) {
     return () => { pagesOff?.(); relayOff?.(); };
   };
   /** `selected` is the screen that's open, where the card is the page's own menu (browser/README.md). Buzz never says. */
-  function Card({ Row, target: conversation, open, selected }) {
+  function Card({ Row, target: conversation, open, selected, setMenuActions }) {
     const s = useScope();
     const rosterReady = () => {
       if (!s.account || s.missingScreens || (!s.current && !limited(s))) return false;
@@ -43452,10 +43598,27 @@ export function installWorkspace(ctx, options) {
       return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    const openGuide = () => {
+      const current = scope.snapshot();
+      if (!scope.valid(current)) return;
+      if (current.current && nav && ctx.panels?.register) return launch(current, "guide", conversation, open);
+      return (open ?? navigate)(pageFor("guide"));
+    };
+    const hasCardMenu = typeof setMenuActions === "function";
+    React.useEffect?.(() => {
+      if (!hasCardMenu) return undefined;
+      setMenuActions([{ id: "how-it-works", label: "How it works", onSelect: openGuide }]);
+      return () => setMenuActions([]);
+    }, [hasCardMenu, setMenuActions]);
     const limitedRows = () => {
       if (!s.account) return WORKSPACE_ROWS.filter(([id]) => SIGNED_OUT_ROWS.has(id));
       const union = screenUnionViews(s.account);
-      return union ? WORKSPACE_ROWS.filter(([id]) => union.has(id)) : [];
+      if (!union) return [];
+      const anyAdmin = Object.keys(s.account.screens ?? {}).some((id) => workspaceAdminVisible(s.account, id));
+      return WORKSPACE_ROWS.filter(([id]) => {
+        if (id === "admin") return anyAdmin;
+        return union.has(id);
+      });
     };
     const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), selected: id === selected, onClick: () => launch(s, id, conversation, open) })
@@ -43465,22 +43628,18 @@ export function installWorkspace(ctx, options) {
     if (s.missingScreens) {
       return h(React.Fragment, null,
         h(Row, { label: s.retrying ? "Loading screens…" : "Screens unavailable", icon: h(ui.Glyph, { name: "columns" }), navigation: true, destination: target("jobs") }),
-        pageRow("guide", "How it works", "list"));
+        hasCardMenu ? null : pageRow("guide", "How it works", "list"));
     }
-    // Older hosts without a popup keep the complete, directly reachable list.
-    if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
-    if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
-      choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) });
     return h(React.Fragment, null,
-      limited(s) ? limitedRows().map(([id, label, glyph]) =>
-        h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
-          destination: ["reviews", "reports"].includes(id)
-            ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id } : target(id) }))
-      : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open, selected })
-        : s.choices.length ? h(BusinessPicker, { s, selected })
-        : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
-      showRoster ? pageRow("agents", "Team Agents", "robot") : null,
-      pageRow("guide", "How it works", "list"));
+      limited(s)
+        ? h(SidebarList, { key: s.id, s, Row, conversation, open, showRoster, selected,
+            choices: limitedRows().map(([id, label, glyph]) => ({ id, label, glyph })) })
+        : s.current
+          ? h(BusinessRows, { key: s.id, s, Row, conversation, open, showRoster, selected })
+          : s.choices.length
+            ? h(BusinessPicker, { s, selected })
+            : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
+      hasCardMenu ? null : pageRow("guide", "How it works", "list"));
   }
 
   /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
@@ -43510,13 +43669,18 @@ export function installWorkspace(ctx, options) {
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, data, numbers, explorer, company, companyAccess, brand, details, buzz, you, sidebar } = resources(s);
-    const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
+    const canOpen = (tab) => (tab === "admin" || tab === "company" || tab === "tools" || tab === "team")
+      ? workspaceAdminVisible(s.account, businessId)
+      : workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
-      if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
+      const raw = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
+      const targetTab = (tab === "company" || tab === "admin") && raw.section === "brand" ? "context"
+        : (tab === "company" || tab === "tools" || tab === "team") ? "admin" : tab;
+      const clean = (tab === "tools" || tab === "team") ? { ...raw, section: "tools" } : raw;
+      if (!scope.valid(s) || !canOpen(targetTab) || (opts.businessId && opts.businessId !== businessId)) return;
       // Buzz may reuse the Context surface that holds an unsaved document, so that draft asks first, as in the sidebar.
-      if (tab === "context" && editing(s)) return;
-      const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
-      const dest = target(tab, { ...clean, business: businessId });
+      if (targetTab === "context" && editing(s)) return;
+      const dest = target(targetTab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
@@ -43553,6 +43717,10 @@ export function installWorkspace(ctx, options) {
       });
       const jobAccess = jobsAccess(s.account, businessId);
       const canEditContext = workspaceCan(s.account, businessId, "context:edit");
+      const toolsPerms = toolsPermissions(s.account, businessId);
+      const brandPart = brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name });
+      const accessPart = toolsPerms.people ? companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPerms.manage }) : null;
+      const toolsView = toolsTabScreens(React, tools, { permissions: toolsPerms }).ToolsView;
       return {
         home: homeScreens(React, work, { canOpen, canEditGoals: canEditContext, canCreateJobs: jobAccess.create }).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, tellAgent,
@@ -43569,6 +43737,7 @@ export function installWorkspace(ctx, options) {
           canEdit: canEditContext,
           businessName: business.name,
           sourcePermissions: contextSourcePermissions(s.account, businessId),
+          brand: brandPart,
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel, canMark: jobAccess.run }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
@@ -43585,17 +43754,18 @@ export function installWorkspace(ctx, options) {
             }
             return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        tools: toolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: inBrowserTab(s.origin) ? null : () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
-          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
-          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand }) } : {}),
-          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
-          ...(toolsPermissions(s.account, businessId).people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}) } }).CompanyView,
+        admin: companyTabScreens(React, company, { manage: toolsPerms.people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          ...(toolsPerms.manage ? { tools: { ToolsView: toolsView, head: () => null, dismiss: tools.dismiss, load: () => undefined } } : {}),
+          ...(workspaceCan(s.account, businessId, "business:view") ? { details: companyDetailsScreens(React, details, { manage: may.brand, accessStore: toolsPerms.manage ? companyAccess : null, TimezoneView: accessPart?.TimezoneView ?? null, canTimezone: toolsPerms.manage && Boolean(accessPart) }) } : {}),
+          ...(toolsPerms.people ? { buzz: companyBuzzScreens(React, buzz, { manage: true }) } : {}),
+          ...(accessPart ? { audit: accessPart } : {}),
+        } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -43632,7 +43802,7 @@ export function installWorkspace(ctx, options) {
       initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       initialSource: args.product === "sharepoint" || args.product === "google-drive" ? args.product : undefined,
       workspaceBusiness: business };
-    const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Team Agents" : tab === "guide" ? "How it works" : "Business tools");
+    const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? (tab === "agents" ? "Agents" : tab === "guide" ? "How it works" : "Business tools");
     const bar = trailing => h(ui.PanelHeader, { title: section, glyph: WORKSPACE_ROWS.find(([id]) => id === tab)?.[2] ?? "key",
       // One business needs no reminder of its name.
       meta: s.choices.length > 1 ? ui.Caption(workspaceHeading(s)) : null,
@@ -43646,8 +43816,8 @@ export function installWorkspace(ctx, options) {
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
-      // Goals and Jobs draw their own bar here too. The others keep theirs inside their panes.
-      return ["work", "home", "jobs", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+      // Screens that draw their own PanelHeader/Tabs bar live directly inside PanelFrame.
+      return ["work", "context", "home", "jobs", "data", "admin", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
@@ -43755,8 +43925,15 @@ export function installWorkspace(ctx, options) {
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
     const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
-    const params = asked.tab === "team" ? { ...asked, tab: "tools" }
-      : asked.tab === "roadmap" ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) } : asked;
+    const params = (asked.tab === "company" || asked.tab === "admin") && asked.section === "brand"
+      ? { ...asked, tab: "context", section: "brand" }
+      : asked.tab === "company"
+        ? { ...asked, tab: "admin" }
+        : asked.tab === "tools" || asked.tab === "team"
+          ? { ...asked, tab: "admin", section: "tools" }
+          : asked.tab === "roadmap"
+            ? { ...asked, tab: "jobs", ...(asked.view ? {} : { view: "list" }) }
+            : asked;
     const needsBusiness = !params.business && !!params.job && params.tab === "jobs";
     // In a browser tab there is no community to say which business this is: the address does.
     const named = inBrowserTab(s.origin) && params.business !== s.current?.businessId ? s.choices.find(b => b.businessId === params.business) : undefined;
@@ -43784,16 +43961,24 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && !s.missingScreens && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      const choiceAllowed = choice && (params.tab === "admin"
+        ? workspaceAdminVisible(s.account, choice.businessId)
+        : workspaceCanSee(s.account, choice.businessId, params.tab));
+      return choiceAllowed
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      // Team Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
-      if (!workspaceCanSee(s.account, s.current.businessId, pageFor(params.tab) ? undefined : params.tab)) {
-        // An old tab or link can still ask for a screen that isn't listed for them (Data is for a company's Admins).
-        const knownView = params.tab !== "money-map" && WORKSPACE_ROWS.some(([id]) => id === params.tab);
+      // Agents and How it works are Core's own pages, not screens Black 4 lists, so being in the business is enough.
+      const allowedHere = pageFor(params.tab)
+        ? workspaceCanSee(s.account, s.current.businessId)
+        : params.tab === "admin"
+          ? workspaceAdminVisible(s.account, s.current.businessId)
+          : workspaceCanSee(s.account, s.current.businessId, params.tab);
+      if (!allowedHere) {
+        // An old tab or link can still ask for a screen that isn't listed for them (Admin and Data are for a company's Admins).
+        const knownView = params.tab !== "money-map" && (WORKSPACE_ROWS.some(([id]) => id === params.tab) || ["company", "tools", "team"].includes(params.tab));
         const theirs = knownView && workspaceCanSee(s.account, s.current.businessId);
         return h(ui.EmptyState, theirs
           ? { title: "This screen is for your company's Admins", description: "Ask one of them for what you need from here.", frame: "none" }
@@ -43851,7 +44036,7 @@ export function installWorkspace(ctx, options) {
   // "team" (Tools) and "roadmap" (retired → Jobs) stay openable so Buzz Back, saved tabs, old links,
   // and servers still listing roadmap land cleanly.
   // "money-map" is gone, so its old links still open and say so.
-  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "roadmap", "agents", "guide", "money-map"]);
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "company", "tools", "team", "roadmap", "agents", "guide", "money-map"]);
   const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   // Retired Roadmap bookmark compatibility: old Buzz routes to page "board"
@@ -43896,11 +44081,12 @@ export function installWorkspace(ctx, options) {
       navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
   if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
-    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Company" };
+    const labels = { work: "Work", context: "Context", home: "Goal", jobs: "Job", tools: "Tools", data: "Data", company: "Admin", admin: "Admin", you: "My Account" };
     const linkLabel = ref => !ref ? "Black 4"
+      : ref.tab === "context" ? (ref.section === "brand" ? "Brand" : ref.section === "photos" ? "Photos" : "Context")
       : ref.tab === "jobs" ? (ref.view === "skills" ? "Skills" : ref.view === "activity" ? "Activity" : ref.job ? "Job" : "Jobs")
       : ref.tab === "home" ? (ref.goal ? "Goal" : "Goals")
-      : ref.tab === "company" ? (ref.section === "brand" ? "Brand" : "Company")
+      : ref.tab === "admin" || ref.tab === "company" ? (ref.section === "brand" ? "Brand" : ref.section === "tools" ? "Tools" : "Admin")
       : labels[ref.tab] ?? "Black 4";
     const reference = { id: "business-item", title: "Black 4 workspace", order: -10,
       matches: url => !!workspaceChatTarget(url) };
@@ -44008,7 +44194,7 @@ export function installWorkspace(ctx, options) {
       if (!ref) return null;
       const visit = () => openCard(url, open);
       const preview = smallPreview(url, visit, dismiss);
-      const hasRichCard = ref.tab === "context" || ref.tab === "home" || ref.tab === "jobs";
+      const hasRichCard = (ref.tab === "context" && !ref.section) || ref.tab === "home" || ref.tab === "jobs";
       if (hasRichCard && ref.business && s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }

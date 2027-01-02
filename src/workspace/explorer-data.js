@@ -93,10 +93,7 @@ function explorerStore(call, { now } = {}) {
   /** A short-lived signed link that downloads a table as CSV in the person's browser. */
   async function tableCsvLink(businessId, table, { limit = 500 } = {}) {
     const link = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
-    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
-      throw new Error("Black 4 didn't send a link for this file. Try again.");
-    }
-    return link.url;
+    return workspaceDownloadUrl(link);
   }
 
   return {

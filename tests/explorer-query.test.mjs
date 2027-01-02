@@ -10,8 +10,8 @@ import { settle } from "./fakes.mjs";
 import { explorerTableSql, explorerCell, explorerSheet, explorerCsv, explorerSummary } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "query-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind };`);
-const { explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { companyAccessStore, explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind };`);
+const { companyAccessStore, explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind } = await import(pathToFileURL(copy));
 const ago = (hours) => new Date(Date.now() - hours * 36e5).toISOString();
 const answer = (over = {}) => ({ result: { sql: "", columns: ["channel", "orders"], rows: [{ channel: "Walk-in", orders: 12 }, { channel: null, orders: 0 }], row_count: 2, truncated: false, datasets: [{ view: "raw_orders", freshness_as_of: ago(3) }], freshness_warnings: [], bytes_billed: 1024, ...over } });
 
@@ -104,7 +104,7 @@ function warehouse(options = { query: true }, describe = null) {
   const store = explorerStore(async (name, args) => {
     asked.push({ name, ...args });
     if (name === "query_warehouse") return answer();
-    if (name === "get_warehouse_table_csv_link") return { name: "larkfield-raw-ga4-daily-traffic-2027-01-01.csv", url: "https://api.black4.ai/api/v1/client/downloads/csv_tok.sig", expiresAt: "2027-01-01T12:05:00Z" };
+    if (name === "get_warehouse_table_csv_link") return { name: "larkfield-raw-ga4-daily-traffic-2027-01-01.csv", url: "https://app.black4.ai/api/v1/client/downloads/csv_tok.sig", expiresAt: "2027-01-01T12:05:00Z" };
     if (args.operation === "describe") return describe ? describe(args) : { result: { table: args.table, description: "", row_count: 63, schema: [{ name: "day", type: "DATE" }, { name: "new_users", type: "INT64" }, { name: "_loaded_at", type: "TIMESTAMP" }], sample: { columns: ["day", "new_users", "_loaded_at"], rows: [["2026-12-15", 41, "2026-12-16T00:00:00Z"], ["2026-12-14", null, "2026-12-16T00:00:00Z"]] } } };
     if (args.layer) return { result: { datasets: [{ ...VISITS, description: SAID }] } };
     if (args.keys) return { result: { datasets: [{ ...TRAFFIC, columns: { newUsers: "int64" } }] } };
@@ -155,7 +155,7 @@ test("a table opens on some of its rows, and its query uses the names the wareho
   assert.match(await page.text(), /Copied CSV/);
   await page.click("Download CSV"); await settle();
   assert.deepEqual(asked.filter((call) => call.name === "get_warehouse_table_csv_link"), [{ name: "get_warehouse_table_csv_link", businessId: "larkfield", table: "raw_ga4_daily_traffic", limit: 500 }]);
-  assert.deepEqual(opened, ["https://api.black4.ai/api/v1/client/downloads/csv_tok.sig"]);
+  assert.deepEqual(opened, ["https://app.black4.ai/api/v1/client/downloads/csv_tok.sig"]);
   await page.click("Query this table");
   assert.equal(store.query.stateOf("larkfield").sql, "SELECT * FROM raw_ga4_daily_traffic LIMIT 50", "its other name isn't a table the warehouse has");
 });
@@ -181,4 +181,21 @@ test("with many tables each tool is one line, and coming back finds it still ope
     await openRow(b4.page, "Traffic by day"); await b4.page.click("Explorer");
     assert.match(await b4.page.text(), /raw_ga4_daily_traffic/);
   } finally { TABLES.splice(-more.length); }
+});
+
+test("both downloads pass only the exact app attachment URL to the browser", async () => {
+  const prefix = "https://app.black4.ai/api/v1/client/downloads/";
+  const url = prefix + "b_0-d.Yz_1-a";
+  for (const bad of [
+    url.replace("app.", "api."), url.replace("https:", "http:"), url.replace(".ai/", ".ai.example/"),
+    url.replace(".ai/", ".ai@example.org/"), url + "?x=1", url + "#target", url + "/next",
+    prefix + "..", prefix + "one", prefix + "one.two.three", prefix + "a.%2Fb", [url], null,
+  ]) {
+    const call = async () => ({ data: { url: bad } });
+    await assert.rejects(explorerStore(call).tableCsvLink("larkfield", "orders"), /didn't send a link/);
+    await assert.rejects(companyAccessStore(call).downloadLink("larkfield"), /didn't send a link/);
+  }
+  const call = async () => ({ ok: true, data: { url } });
+  assert.equal(await explorerStore(call).tableCsvLink("larkfield", "orders"), url);
+  assert.equal(await companyAccessStore(call).downloadLink("larkfield"), url);
 });

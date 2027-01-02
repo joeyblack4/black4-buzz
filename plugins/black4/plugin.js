@@ -27857,6 +27857,16 @@ function contextUnwrap(result) {
   return parsed;
 }
 
+/** Business records and table CSVs need the requesting person's browser session on the app host. */
+function workspaceDownloadUrl(link) {
+  const prefix = `${CONTEXT_ORIGIN}/api/v1/client/downloads/`;
+  const url = link?.url;
+  if (typeof url !== "string" || !url.startsWith(prefix) || !/^[\w-]+\.[\w-]+$/.test(url.slice(prefix.length))) {
+    throw new Error("Black 4 didn't send a link for this file. Try again.");
+  }
+  return url;
+}
+
 /** Parse a Platform Control Context URL or internal Context panel target.
  * Brand Kit URLs (/context/brand) open Company > Brand and return null here. */
 function contextUrlParse(target) {
@@ -37482,10 +37492,7 @@ function explorerStore(call, { now } = {}) {
   /** A short-lived signed link that downloads a table as CSV in the person's browser. */
   async function tableCsvLink(businessId, table, { limit = 500 } = {}) {
     const link = panelUnwrap(await call("get_warehouse_table_csv_link", { businessId, table, limit }));
-    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
-      throw new Error("Black 4 didn't send a link for this file. Try again.");
-    }
-    return link.url;
+    return workspaceDownloadUrl(link);
   }
 
   return {
@@ -41303,10 +41310,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     if (String(from ?? "").trim()) args.from = String(from).trim();
     if (String(to ?? "").trim()) args.to = String(to).trim();
     const link = await ask("get_business_record_link", args);
-    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
-      throw new Error("Black 4 didn't send a link for this file. Try again.");
-    }
-    return link.url;
+    return workspaceDownloadUrl(link);
   }
 
   function dismiss(businessId) {

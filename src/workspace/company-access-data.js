@@ -189,10 +189,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
     if (String(from ?? "").trim()) args.from = String(from).trim();
     if (String(to ?? "").trim()) args.to = String(to).trim();
     const link = await ask("get_business_record_link", args);
-    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/downloads\/[\w.-]+$/.test(link?.url ?? "")) {
-      throw new Error("Black 4 didn't send a link for this file. Try again.");
-    }
-    return link.url;
+    return workspaceDownloadUrl(link);
   }
 
   function dismiss(businessId) {

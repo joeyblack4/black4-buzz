@@ -18,7 +18,7 @@ function loadWorkspaceHelpers() {
     read("src/workspace/explorer-query.js").replace(/^export /gm, ""),
     read("src/workspace/explorer-data.js"),
     read("src/workspace/explorer-ui.js"),
-    "return { activityFilterEvents, activityTotals, activityStore, activityScreens, explorerGroups, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens };",
+    "return { ACTIVITY_FILTER_GROUPS, activityFilterEvents, activityTotals, activityStore, activityScreens, explorerGroups, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens };",
   ].join("\n\n");
   return new Function(code)();
 }
@@ -121,6 +121,7 @@ test("activity and explorer views render cleanly with shared visual kit componen
   assert.match(actText, /Went live/);
   assert.match(actText, /Direct edits/);
   assert.match(actText, /Updated homepage copy/);
+  assert.equal(W.ACTIVITY_FILTER_GROUPS.find((g) => g.value === "published")?.label, "Live");
 
   const expStore = W.explorerStore(async (name, args) => {
     if (args.compact) {

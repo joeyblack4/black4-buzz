@@ -8972,16 +8972,23 @@ def move_root_check():
 
 def _restart_agents_best_effort(keys):
     """Restart each previously-running agent via `start_unless_running` so a
-    single failing agent never stops the rest or blocks final verification."""
+    single failing agent never stops the rest or blocks final verification.
+    An agent whose directory is gone, or that is not running after the start
+    call (skipped as running, or exited immediately), is reported in failed:
+    it never silently disappears from both lists or is claimed as restarted."""
     restarted = []
     failed = []
     for key in keys:
         d = AGENTS / key
         if not d.is_dir():
+            failed.append({"pubkey": key, "error": f"agent directory is missing: {d}"})
             continue
         try:
             start_unless_running(d)
-            restarted.append(key)
+            if running(d):
+                restarted.append(key)
+            else:
+                failed.append({"pubkey": key, "error": "agent is not running after start_unless_running"})
         except Exception as exc:
             failed.append({"pubkey": key, "error": str(exc)})
     return restarted, failed
@@ -9421,15 +9428,19 @@ def _unmove_root_locked(journal, old_root, new_root, new_runtime, helper_cfg_pat
     restarted_agents, failed_agents = _restart_agents_best_effort(to_restart)
 
     door_restored = None
+    door_detail = None
     if manage_services and (old_root / "door.json").is_file() and (
         "black4-door.service" in (journal.get("activeUnits") or [])
         or "black4-door.service" in (journal.get("previousUnits") or {})
     ):
-        door_restored, _ = _wait_door_health(old_root / "door.json", timeout=5.0)
+        door_restored, door_detail = _wait_door_health(old_root / "door.json", timeout=5.0)
 
-    return {"ok": True, "restoredRoot": str(old_root), "restored": restored,
-            "restartedAgents": restarted_agents, "failedAgents": failed_agents,
-            **({} if door_restored is None else {"doorHealthy": door_restored})}
+    res = {"ok": door_restored is not False, "restoredRoot": str(old_root), "restored": restored,
+           "restartedAgents": restarted_agents, "failedAgents": failed_agents,
+           **({} if door_restored is None else {"doorHealthy": door_restored})}
+    if door_restored is False:
+        res["error"] = f"move-root --undo restored the files but the door is not healthy: {door_detail}"
+    return res
 
 
 def _parse_move_root_argv(args):
@@ -12295,8 +12306,14 @@ def main(argv=None):
         try: return print(json.dumps(note_manual(argv[2])))
         except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["move-root"]:
-        try: return print(json.dumps(_parse_move_root_argv(argv[1:])))
-        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
+        try:
+            res = _parse_move_root_argv(argv[1:])
+            print(json.dumps(res))
+            if not res.get("ok", True):
+                sys.exit(1)
+            return
+        except Fail as e:
+            print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["isolate"]:
         try:
             res = _parse_isolate_argv(argv[1:])

@@ -20286,7 +20286,7 @@ const WORK_UPDATE_LABELS = Object.freeze({
 
 const WORK_UPDATE_TONES = Object.freeze({
   moving: "blue",
-  decision: "green",
+  decision: "blue",
   shipped: "good",
   question: "amber",
   blocker: "amber",
@@ -21484,7 +21484,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
   async function createJob(businessId, { kind = "recurring", name, summary = null, why = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
-    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
+    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null, dueAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
@@ -21501,6 +21501,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       approval: "review",
       ...(!isProject && schedule ? { schedule } : {}),
       ...(endsAt ? { endsAt } : {}),
+      ...(dueAt ? { dueAt } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
     let job = answer?.job ?? null;
@@ -23756,6 +23757,7 @@ export function jobDraft(job, businessId) {
   return {
     name: job.name ?? "", summary: job.summary ?? "", why: job.why ?? "", instructions: job.instructions ?? "",
     schedule: jobScheduleDraft(job.schedule ?? null, job.endsAt),
+    due: jobEndsDay(job.dueAt),
     asks: job.approval !== "auto",
     reviewer: job.businessAssignees?.[businessId]?.userId || job.assigneeUserId || "",
     goals: [...(job.goalPaths ?? [])], skills: (job.skills ?? []).map((skill) => skill?.name ?? skill),
@@ -23792,6 +23794,9 @@ export function jobChanges(job, draft, businessId) {
     if (own || several) changes.businessAssignees = { [businessId]: draft.reviewer };
     if (!several && (!own || !draft.reviewer)) changes.assigneeUserId = draft.reviewer || null;
   }
+  if (job.kind === "project" && (draft.due ?? "") !== (from.due ?? "")) {
+    changes.dueAt = jobEndsAt(draft.due);
+  }
   if (job.kind !== "project" && !jobSame(draft.schedule, from.schedule)) {
     const { schedule } = jobScheduleFrom(draft.schedule);
     const { ends, ...shape } = draft.schedule, { ends: hadEnds, ...hadShape } = from.schedule;
@@ -23801,7 +23806,7 @@ export function jobChanges(job, draft, businessId) {
   return changes;
 }
 
-const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
+const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", dueAt: "the due date", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
   contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
 
 const jobFieldList = (fields) => jobList([...new Set(fields.map((field) => JOB_FIELD_WORDS[field] ?? field))]);
@@ -23833,6 +23838,7 @@ function jobNewFields(draft, businessId, { kind = "recurring" } = {}) {
   return { kind, name: draft.name, summary: draft.summary, why: draft.why, instructions: draft.instructions, goalPaths: draft.goals, approval: draft.asks ? "review" : "auto",
     schedule: recurring ? jobScheduleFrom(draft.schedule).schedule ?? null : null,
     ...(recurring && draft.schedule.ends ? { endsAt: jobEndsAt(draft.schedule.ends) } : {}),
+    ...(!recurring && draft.due ? { dueAt: jobEndsAt(draft.due) } : {}),
     ...(draft.skills.length ? { skills: draft.skills } : {}), ...(files.length ? { contextPaths: files } : {}),
     ...(draft.reviewer ? { assigneeUserId: draft.reviewer } : {}),
     ...(draft.note.trim() ? { businessNotes: { [businessId]: draft.note.trim() } } : {}) };
@@ -23956,7 +23962,7 @@ function jobEditScreens(React, store, helpers = {}) {
         content: h(ui.TextField, { label: "Note", rows: 3, maxLength: JOB_LIMITS.note, value: draft.note, disabled: saving, onChange: (note) => set({ note }), description: "Anything the agent should know that isn't in the instructions." }) },
     ];
     const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption(copy ? jobSetupSaid(draft, { recurring }) : jobChangedSaid([...Object.keys(changes), ...(unread ? ["schedule"] : [])])) },
-      h(ui.Button, { key: "save", variant: "prominent", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
+      h(ui.Button, { key: "save", variant: "brand", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
 
     return h(ui.Subview, { footer, header: h(ui.PanelHeader, { navigation: h(ui.BackButton, { label: copy ? "Back to the job" : "Back without saving", onClick: onCancel }), hideTrailing: true }) },
@@ -23969,7 +23975,14 @@ function jobEditScreens(React, store, helpers = {}) {
             h(ui.TextField, { label: "What it delivers", optional: true, rows: 2, maxLength: JOB_LIMITS.summary, value: draft.summary, disabled: saving, onChange: (summary) => set({ summary }), placeholder: "A price list on the site that's right every Monday." }),
             h(ui.TextField, { label: "Why it exists", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: draft.why, disabled: saving, onChange: (why) => set({ why }), placeholder: "Regulars kept calling to ask about prices.", description: "So anyone who opens this job knows what led to it." }),
             h(ui.TextField, { label: recurring ? "What should the agent do each time?" : "What needs to get done?", rows: 8, maxLength: JOB_LIMITS.instructions, value: draft.instructions, disabled: saving, onChange: (instructions) => set({ instructions }) })),
-          recurring ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) }) : null,
+          recurring
+            ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) })
+            : h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Due date",
+                  description: draft.due ? "Target completion date for this job." : "Optional target completion date.",
+                  trailing: h(ui.Input, { type: "date", controlSize: "sm", width: "10rem", value: draft.due ?? "", disabled: saving, "aria-label": "Due date", onChange: (event) => set({ due: event.target.value }) }),
+                })),
           h(ui.Stack, { gap: 2 },
             h(ui.SectionTitle, { title: "Who signs off" }),
             h(ui.Group, null,
@@ -24966,6 +24979,9 @@ function jobsScreens(React, store, helpers = {}) {
     const [logging, setLogging] = React.useState(false);
     const [logKind, setLogKind] = React.useState("note");
     const [logBody, setLogBody] = React.useState("");
+    const [logNextStep, setLogNextStep] = React.useState("");
+    const [logWaitingOn, setLogWaitingOn] = React.useState("");
+    const [resolvingId, setResolvingId] = React.useState(null);
     const [pendingThread, setPendingThread] = React.useState(null);
     const [logLinkUrl, setLogLinkUrl] = React.useState("");
     const talked = jobState?.talk?.jobId === jobId ? jobState.talk : null;
@@ -25024,6 +25040,9 @@ function jobsScreens(React, store, helpers = {}) {
       // Words meant for one job never turn up on another.
       setLogBody("");
       setLogLinkUrl("");
+      setLogNextStep("");
+      setLogWaitingOn("");
+      setResolvingId(null);
       setAdding("");
       setApproverTyping(false);
       setApproverDraft("");
@@ -25181,8 +25200,10 @@ function jobsScreens(React, store, helpers = {}) {
       if (!canLog) return;
       const link = logLinkUrl.trim();
       const thread = /^buzz:/i.test(link);
-      if (!logBody.trim() && !link) {
-        setError("Say what happened, or add a link.");
+      const nextStep = logNextStep.trim();
+      const waitingOn = logWaitingOn.trim();
+      if (!logBody.trim() && !link && !nextStep) {
+        setError("Say what happened, add a next step, or add a link.");
         return;
       }
       if (link && !thread && !/^https?:\/\/[^\s/]+/i.test(link)) {
@@ -25194,17 +25215,33 @@ function jobsScreens(React, store, helpers = {}) {
       try {
         await store.recordActivity(businessId, jobId, {
           ...(logBody.trim() ? { updateKind: logKind, body: logBody.trim() } : {}),
+          ...(nextStep ? { nextStep } : {}),
+          ...(waitingOn ? { waitingOn } : {}),
           ...(thread ? { threadUrl: link } : {}),
           ...(link && !thread ? { linkUrl: link, linkLabel: link.replace(/^https?:\/\/(?:www\.)?/i, "").replace(/[?#].*$/, "").replace(/\/$/, "").slice(0, 200),
             linkKind: /\/pull\/|\/merge_requests\//i.test(link) ? "pr" : "link" } : {}),
         });
         setLogBody("");
         setLogLinkUrl("");
+        setLogNextStep("");
+        setLogWaitingOn("");
         setLogging(false);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't save that update."));
       } finally {
         setBusy(false);
+      }
+    };
+    const resolveUpdate = async (updateId) => {
+      if (!canLog || !updateId || resolvingId) return;
+      setResolvingId(updateId);
+      setError("");
+      try {
+        await store.recordActivity(businessId, jobId, { resolveUpdateId: updateId });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't mark that resolved."));
+      } finally {
+        setResolvingId(null);
       }
     };
     const attachIncomingThread = async () => {
@@ -25401,7 +25438,8 @@ function jobsScreens(React, store, helpers = {}) {
         : (uLink && openExternal ? () => openExternal(uLink.url) : undefined);
       const note = { ...jobsNoteLine(u.body, 90), line: jobsSanitizeLine(u.body, 90) };
       const open = openNote === u.id;
-      // Ordinary progress is the norm: only a decision or a release is worth a chip.
+      const resolvable = Boolean(canLog && ["question", "blocker"].includes(u.kind) && !u.resolvedAt);
+      // Ordinary progress is the norm: only a decision, release, question, or blocker is worth a chip.
       const marked = u.kind !== "moving" && WORK_UPDATE_TONES[u.kind];
       // A note longer than its line opens in place; a short one goes where it points.
       return h(React.Fragment, { key: u.id },
@@ -25409,12 +25447,16 @@ function jobsScreens(React, store, helpers = {}) {
           title: note.line || WORK_UPDATE_LABELS[u.kind] || "Update",
           subtitle: [u.agent, workAgo(u.createdAt, now())].filter(Boolean).join(" · ") || undefined,
           selected: open,
-          chips: [marked ? { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] } : null,
+          chips: [
+            marked ? { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] } : null,
+            u.resolvedAt ? { label: "Resolved", tone: "good" } : null,
           ].filter(Boolean),
-          onOpen: note.more ? () => setOpenNote(open ? null : u.id) : openAction,
+          onOpen: note.more || resolvable ? () => setOpenNote(open ? null : u.id) : openAction,
         }),
         open ? h(ui.ContextBox, { label: "Full update" }, h(ui.Stack, { gap: 2 }, fullNote(jobsWithoutIds(u.body), session),
-          openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open the conversation" : "Open link")) : null)) : null);
+          openAction || resolvable ? h(ui.Actions, null,
+            resolvable ? h(ui.Button, { size: "sm", variant: "brand", loading: resolvingId === u.id, disabled: busy, onClick: () => void resolveUpdate(u.id) }, "Mark resolved") : null,
+            openAction ? h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open the conversation" : "Open link") : null) : null)) : null);
     };
     const brief = jobsWithoutIds(workBriefSummary(full ?? job)).trim();
     const briefLine = workUpdateHeadline(brief, 240);
@@ -25445,6 +25487,17 @@ function jobsScreens(React, store, helpers = {}) {
         expanded ? h(ui.ContextBox, { label: "What happened" },
           h(ui.Stack, { gap: 2 },
             h(ui.QuietLine, { glyph: info.outcome.succeeded ? "circleCheck" : info.outcome.failed ? "alert" : "clock" }, info.detailTiming),
+            (() => {
+              const scoped = (Array.isArray(run.businesses) ? run.businesses : []).find((entry) => entry.businessId === businessId);
+              const metaBits = [
+                run.model ? `Model: ${run.model}` : null,
+                run.harness ? `App: ${run.harness}` : null,
+                run.actor && run.actor !== run.agent ? `Actor: ${run.actor}` : null,
+                typeof run.costUsd === "number" ? `Cost: $${run.costUsd.toFixed(run.costUsd < 0.01 ? 4 : 2)}` : null,
+                scoped?.decision === "skip" && scoped?.skipReason ? `Skipped: ${WORK_SKIP[scoped.skipReason] || scoped.skipReason}` : null,
+              ].filter(Boolean);
+              return metaBits.length ? ui.Caption(metaBits.join(" · ")) : null;
+            })(),
             run.summary ? fullNote(jobsWithoutIds(run.summary), session) : ui.Paragraph("No note was left."),
             ...run.threads.map((ref) => h(ui.SelectRow, {
               key: ref.key,
@@ -25850,9 +25903,13 @@ function jobsScreens(React, store, helpers = {}) {
         title: job.name,
         status: pill(statusLook),
         detail: [isProject ? "On-demand" : "Recurring",
+          job.dueAt ? `Due ${jobEndsDay(job.dueAt) || job.dueAt.slice(0, 10)}` : "",
           job.approval === "auto" ? "Acts without asking" : "",
           !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(", ") : ""].filter(Boolean).join(" · "),
       }),
+      Array.isArray(full?.labels) && full.labels.length
+        ? h(ui.ChipRow, null, ...full.labels.filter((l) => l?.name && !l.archivedAt).map((l) => h(ui.Chip, { key: l.id ?? l.name, label: l.name })))
+        : null,
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
@@ -25874,6 +25931,17 @@ function jobsScreens(React, store, helpers = {}) {
         })) }),
         runBars.length > 1 ? h(ui.RunStrip, { label: jobRunsLine(runBars), items: runBars, value: pickedRun?.id ?? null,
           onChange: (id) => setPicked(pickedRun?.id === id ? null : id) }) : null) : null,
+      full?.week && (full.week.runs > 0 || full.week.reviews > 0)
+        ? h(ui.StudioCard, { padded: true },
+            h(ui.Stack, { gap: 2 },
+              ui.Caption("Last 7 days"),
+              h(ui.CardGrid, { label: "Last 7 days", min: "5.5rem", fit: true },
+                h(ui.StatTile, { label: "Runs", value: String(full.week.runs) }),
+                full.week.failed > 0 ? h(ui.StatTile, { label: "Failed", value: String(full.week.failed), tone: "bad" }) : null,
+                h(ui.StatTile, { label: "Reviews", value: String(full.week.reviews) }),
+                typeof full.week.costUsd === "number" ? h(ui.StatTile, { label: "Cost", value: `$${full.week.costUsd.toFixed(2)}` }) : null),
+              full.week.costUnreported > 0 ? ui.Caption(`${full.week.costUnreported} ${full.week.costUnreported === 1 ? "run" : "runs"} without reported cost`) : null))
+        : null,
       shownRun ? h(ui.Section, { title: pickedRun && pickedRun !== newestRun ? "This run" : "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       // What it delivers is the first fact; without it, the start of the instructions stands in.
@@ -25890,10 +25958,17 @@ function jobsScreens(React, store, helpers = {}) {
                 { id: "moving", label: "Progress" },
                 { id: "decision", label: "A decision" },
                 { id: "shipped", label: "Finished work" },
+                { id: "question", label: "Question" },
+                { id: "blocker", label: "Problem" },
+                { id: "note", label: "Update" },
               ],
             }) }),
+            h(ui.Disclosure, { title: "Next step & waiting on (optional)", summary: [logNextStep.trim() ? "Next step set" : null, logWaitingOn.trim() ? `Waiting on ${logWaitingOn.trim()}` : null].filter(Boolean).join(" · ") || undefined },
+              h(ui.Stack, { gap: 2 },
+                h(ui.TextField, { label: "Next step", optional: true, rows: 1, maxLength: 500, value: logNextStep, onChange: setLogNextStep, disabled: busy, placeholder: "Publish updated pricing sheet" }),
+                h(ui.TextField, { label: "Waiting on", optional: true, rows: 1, maxLength: 200, value: logWaitingOn, onChange: setLogWaitingOn, disabled: busy, placeholder: "Name of person or team" }))),
             h(ui.Actions, null,
-              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, disabled: !canLog, onClick: submitActivity }, "Save"),
+              h(ui.Button, { size: "sm", variant: "brand", loading: busy, disabled: !canLog, onClick: submitActivity }, "Save"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(false) }, "Cancel")))
         : null,
       missing.length
@@ -25957,10 +26032,15 @@ function jobsScreens(React, store, helpers = {}) {
         ? (() => {
             const renderRefRow = (item) => {
               const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
+              const subBits = [
+                ctxParsed ? "Context document" : null,
+                item.mergeCommitSha ? `Commit ${String(item.mergeCommitSha).slice(0, 7)}` : null,
+                item.deploymentEvidence?.ref ? `Ref ${item.deploymentEvidence.ref}` : null,
+              ].filter(Boolean);
               return h(ui.SelectRow, {
                 key: item.id,
                 title: item.label,
-                subtitle: ctxParsed ? "Context document" : undefined,
+                subtitle: subBits.join(" · ") || undefined,
                 meta: workAgo(item.updatedAt, now()) ?? undefined,
                 chips: [
                   ctxParsed ? { label: "Context", tone: "blue" } : (item.kind ? { label: item.kind.toUpperCase() } : null),
@@ -25978,11 +26058,33 @@ function jobsScreens(React, store, helpers = {}) {
       suggestions.length && openTab
         ? h(ui.Disclosure, { title: `Related jobs (${suggestions.length})`, glyph: "sparkles" }, h(ui.ListGroup, null,
             ...suggestions.map(other => h(ui.SelectRow, {
-              key: other.id, title: other.name, subtitle: "Works on the same thing",
+              key: other.id, title: other.name, subtitle: other.repo ? `Shares ${other.repo}` : "Works on the same thing",
               onOpen: () => openTab("jobs", { businessId, params: { job: other.id } }),
             }))))
         : null,
-      full && (sendToSection || runner || skills.length || full.instructions || customerNote || showSettingsCustomerWords)
+      Array.isArray(fullState.data?.models) && fullState.data.models.length > 0
+        ? h(ui.Disclosure, { title: `Model performance (${fullState.data.models.length})`, glyph: "sparkles" },
+            h(ui.StudioCard, null,
+              ...fullState.data.models.map((entry, idx) => {
+                const successPct = typeof entry.successRate === "number" ? `${Math.round(entry.successRate * 100)}% ok` : "No finished runs";
+                const metaBits = [
+                  `${entry.runs} ${entry.runs === 1 ? "run" : "runs"}`,
+                  entry.failed ? `${entry.failed} failed` : null,
+                  entry.stopped ? `${entry.stopped} stopped` : null,
+                  typeof entry.averageMinutes === "number" ? `${entry.averageMinutes.toFixed(1)}m avg` : null,
+                  typeof entry.averageCostUsd === "number" ? `$${entry.averageCostUsd.toFixed(2)} avg` : null,
+                  entry.reviews ? `${entry.reviews} reviews${typeof entry.approvalRate === "number" ? ` (${Math.round(entry.approvalRate * 100)}% approved)` : ""}` : null,
+                ].filter(Boolean);
+                return h(ui.StackedRow, {
+                  key: entry.model || idx,
+                  title: entry.model || "Unknown model",
+                  subtitle: metaBits.join(" · "),
+                  status: h(ui.SignalPill, { tone: typeof entry.successRate === "number" ? (entry.successRate >= 0.85 ? "good" : entry.successRate >= 0.5 ? "attention" : "bad") : "off" }, successPct),
+                  divider: idx < fullState.data.models.length - 1,
+                });
+              })))
+        : null,
+      full && (sendToSection || runner || skills.length || full.tools?.length || full.contextPaths?.length || full.businessContextPaths?.[businessId]?.length || fullState.data?.reach?.length || full.instructions || customerNote || showSettingsCustomerWords)
         ? h(ui.Disclosure, { title: "Settings", glyph: "settings" },
             h(ui.Stack, { gap: 4 },
               runner ? h(ui.ListGroup, { label: "Who does it" },
@@ -25995,12 +26097,48 @@ function jobsScreens(React, store, helpers = {}) {
                   title: skill.name,
                   trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
                 })))) : null,
+              Array.isArray(full.tools) && full.tools.length ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Tools it uses" }),
+                h(ui.CapPills, { items: full.tools.map((name) => ({ label: name, tone: "on" })) })) : null,
+              (() => {
+                const ctxFiles = [...new Set([...(Array.isArray(full.contextPaths) ? full.contextPaths : []), ...(Array.isArray(full.businessContextPaths?.[businessId]) ? full.businessContextPaths[businessId] : [])])];
+                return ctxFiles.length ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Context files it reads" }),
+                  h(ui.ListGroup, null, ...ctxFiles.map((path) => h(ui.SelectRow, {
+                    key: path,
+                    title: path,
+                    onOpen: openTab ? () => openTab("context", { businessId, params: { path } }) : undefined,
+                  })))) : null;
+              })(),
+              Array.isArray(fullState.data?.reach) && fullState.data.reach.length > 0 ? h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: `Business reach (${fullState.data.reach.length})` }),
+                h(ui.Group, null, ...fullState.data.reach.map((entry) => h(ui.Row, {
+                  key: entry.businessId,
+                  title: entry.name || entry.businessId,
+                  description: [
+                    entry.goals?.length ? `${entry.goals.length} ${entry.goals.length === 1 ? "goal" : "goals"}` : null,
+                    entry.skillsUnknown ? "Skills unreadable" : entry.missingSkills?.length ? `Missing skills: ${entry.missingSkills.join(", ")}` : "Ready",
+                  ].filter(Boolean).join(" · "),
+                })))) : null,
               full.instructions && (!nothingYet || showSettingsCustomerWords) && !showTopCustomerWords
                 ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions))
                 : null,
               customerNote && !showTopCustomerWords
                 ? h(ui.ContextBox, { label: "Note for this business" }, ui.Paragraph(customerNote))
                 : null,
+              h(ui.FactList, {
+                label: "Job record",
+                items: [
+                  full.maintainedBy ? { label: "Maintained by", value: full.maintainedBy === "black4" ? "Black 4" : "Your team" } : null,
+                  full.isStandard ? { label: "Standard job", value: "Yes" } : null,
+                  full.competingRuns && full.competingRuns > 1 ? { label: "Agents per slot", value: String(full.competingRuns) } : null,
+                  full.dueAt ? { label: "Due date", value: jobEndsDay(full.dueAt) || full.dueAt } : null,
+                  full.endsAt ? { label: "Ends after", value: jobEndsDay(full.endsAt) || full.endsAt } : null,
+                  Number.isFinite(full.version) ? { label: "Version", value: `v${full.version}` } : null,
+                  full.updatedAt ? { label: "Last updated", value: [workAgo(full.updatedAt, now()), full.updatedBy].filter(Boolean).join(" · ") } : null,
+                  full.id ? { label: "Job ID", value: full.id } : null,
+                ].filter(Boolean),
+              }),
               showSettingsCustomerWords
                 ? h(ui.Stack, { gap: 2 },
                     ui.Caption(customerNote && full.instructions
@@ -26026,12 +26164,13 @@ function jobsScreens(React, store, helpers = {}) {
     const [why, setWhy] = React.useState("");
     const [delivers, setDelivers] = React.useState("");
     const [goal, setGoal] = React.useState(goalPath ?? "");
+    const [due, setDue] = React.useState("");
     const [schedule, setSchedule] = React.useState(() => ({ ...jobScheduleDraft(null), way: "times", days: [1] }));
     const [asks, setAsks] = React.useState(true);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [startName] = React.useState(name);
-    useUnsavedText(React, onUnsaved, Boolean(instructions.trim() || why.trim() || delivers.trim()) || name !== startName);
+    useUnsavedText(React, onUnsaved, Boolean(instructions.trim() || why.trim() || delivers.trim() || due) || name !== startName);
 
     const save = async (event) => {
       event?.preventDefault?.();
@@ -26050,6 +26189,7 @@ function jobsScreens(React, store, helpers = {}) {
           goalPaths: goal ? [goal] : [],
           schedule: kind === "recurring" ? jobScheduleFrom(schedule).schedule : null,
           ...(kind === "recurring" && schedule.way !== "none" && schedule.ends ? { endsAt: jobEndsAt(schedule.ends) } : {}),
+          ...(kind === "project" && due ? { dueAt: jobEndsAt(due) } : {}),
           approval: asks ? "review" : "auto",
           sourceThreadUrl: initialThread?.url ?? null,
         });
@@ -26065,7 +26205,7 @@ function jobsScreens(React, store, helpers = {}) {
     const header = h(ui.PanelHeader, { navigation: back(onCancel), hideTrailing: true });
     const recurring = kind === "recurring", said = jobSetupSaid({ schedule, asks }, { recurring });
     const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : said ? ui.Caption(said) : null },
-      h(ui.Button, { key: "save", variant: "prominent", loading: saving, onClick: save }, "Create job"),
+      h(ui.Button, { key: "save", variant: "brand", loading: saving, onClick: save }, "Create job"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
     return h(ui.Subview, { header, footer },
       h(ui.PanelBody, { narrow: true },
@@ -26101,7 +26241,16 @@ function jobsScreens(React, store, helpers = {}) {
             }) }),
             recurring && helpers.access?.manage
               ? h(ui.SwitchRow, { label: "Ask before acting", description: asks ? "Nothing goes out until you approve it in Reviews." : "It makes changes by itself. You can look back at them in Reviews.", checked: asks, disabled: saving, onCheckedChange: setAsks })
-              : null))));
+              : null),
+          !recurring
+            ? h(ui.Disclosure, { title: "Due date (optional)", summary: due || undefined },
+                h(ui.Group, null,
+                  h(ui.Row, {
+                    title: "Due date",
+                    description: due ? "Target completion date." : "Optional target completion date.",
+                    trailing: h(ui.Input, { type: "date", controlSize: "sm", width: "10rem", value: due, disabled: saving, "aria-label": "Due date", onChange: (event) => setDue(event.target.value) }),
+                  })))
+            : null)));
   }
 
   // ---- Skills -------------------------------------------------------------------
@@ -26481,8 +26630,8 @@ function jobsScreens(React, store, helpers = {}) {
     const running = goalJobs.filter((job) => workNeedsAttention(job) || !["paused", "done"].includes(job.status)), ofType = (jobs, type) => jobs.filter((job) => type === "all" || (type === "projects") === workIsProject(job));
     const mineCount = running.filter((job) => job.mine === true).length;
     const standing = ofType(goalJobs.filter(job => matchesWhose(job) && matchesStatus(job)), filter.type);
-    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: standing.length <= 24 }) : null;
-    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: startJob }, "New job");
+    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing) }) : null;
+    const newJob = creating || !canCreate ? null : h(ui.Button, { size: "sm", variant: "brand", onClick: startJob }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
       key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",

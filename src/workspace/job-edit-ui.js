@@ -116,7 +116,7 @@ function jobEditScreens(React, store, helpers = {}) {
         content: h(ui.TextField, { label: "Note", rows: 3, maxLength: JOB_LIMITS.note, value: draft.note, disabled: saving, onChange: (note) => set({ note }), description: "Anything the agent should know that isn't in the instructions." }) },
     ];
     const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption(copy ? jobSetupSaid(draft, { recurring }) : jobChangedSaid([...Object.keys(changes), ...(unread ? ["schedule"] : [])])) },
-      h(ui.Button, { key: "save", variant: "prominent", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
+      h(ui.Button, { key: "save", variant: "brand", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
       h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
 
     return h(ui.Subview, { footer, header: h(ui.PanelHeader, { navigation: h(ui.BackButton, { label: copy ? "Back to the job" : "Back without saving", onClick: onCancel }), hideTrailing: true }) },
@@ -129,7 +129,14 @@ function jobEditScreens(React, store, helpers = {}) {
             h(ui.TextField, { label: "What it delivers", optional: true, rows: 2, maxLength: JOB_LIMITS.summary, value: draft.summary, disabled: saving, onChange: (summary) => set({ summary }), placeholder: "A price list on the site that's right every Monday." }),
             h(ui.TextField, { label: "Why it exists", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: draft.why, disabled: saving, onChange: (why) => set({ why }), placeholder: "Regulars kept calling to ask about prices.", description: "So anyone who opens this job knows what led to it." }),
             h(ui.TextField, { label: recurring ? "What should the agent do each time?" : "What needs to get done?", rows: 8, maxLength: JOB_LIMITS.instructions, value: draft.instructions, disabled: saving, onChange: (instructions) => set({ instructions }) })),
-          recurring ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) }) : null,
+          recurring
+            ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) })
+            : h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Due date",
+                  description: draft.due ? "Target completion date for this job." : "Optional target completion date.",
+                  trailing: h(ui.Input, { type: "date", controlSize: "sm", width: "10rem", value: draft.due ?? "", disabled: saving, "aria-label": "Due date", onChange: (event) => set({ due: event.target.value }) }),
+                })),
           h(ui.Stack, { gap: 2 },
             h(ui.SectionTitle, { title: "Who signs off" }),
             h(ui.Group, null,

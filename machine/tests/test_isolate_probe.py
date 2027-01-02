@@ -1,8 +1,9 @@
-"""Isolate room-program probe: harnesses outside ISOLATE_PROBE_HARNESS_CMD
-(goose) resolve through HARNESS, and an unexpected probe error rolls back a
-fresh isolation exactly like a failed check. Kept apart from test_agentctl.py
-so the room work in #546/#547 merges without conflicts. Run from the repo
-root: python3 -m unittest discover -s machine/tests -p test_isolate_probe.py
+"""Isolate room-program probe, end to end: a goose agent isolates through
+ISOLATE_PROBE_HARNESS_CMD["goose"], and an unexpected probe error rolls back a
+fresh isolation exactly like a failed check. Complements the static table test
+in test_agentctl.py with real isolate_agent coverage; kept in its own file so
+the room work in #546/#547 merges without conflicts. Run from the repo root:
+python3 -m unittest discover -s machine/tests -p test_isolate_probe.py
 """
 import json
 
@@ -32,7 +33,7 @@ print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush
         self.a._probe_isolated_room_programs = boom
         self.addCleanup(setattr, self.a, "_probe_isolated_room_programs", orig)
 
-    def test_goose_isolate_probes_harness_entry_and_succeeds(self):
+    def test_goose_isolate_probes_goose_acp_and_succeeds(self):
         self.sign_in()
         calls_file = self._install_fake_helper_sudo()
         argv_file = self._fake_goose()
@@ -43,8 +44,8 @@ print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"ok": True}}}}), flush
 
         iso = self.a.isolate_agent(d.name)
         self.assertTrue(iso["ok"], iso)
-        # goose is not in ISOLATE_PROBE_HARNESS_CMD: the probe must resolve
-        # HARNESS["goose"] = ("goose", "acp") and launch exactly that.
+        # The probe must resolve ISOLATE_PROBE_HARNESS_CMD["goose"] =
+        # ("goose", ("acp",)) and launch exactly that.
         launches = [json.loads(l) for l in argv_file.read_text().splitlines() if l.strip()]
         self.assertEqual(len(launches), 1, launches)
         self.assertEqual(launches[0][0], str(self.a.BIN / "goose"))

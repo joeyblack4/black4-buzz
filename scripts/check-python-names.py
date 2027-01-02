@@ -43,6 +43,8 @@ def targets():
 
 
 def has_python_shebang(path):
+    if not path.is_file():
+        return False
     with path.open(encoding="utf-8", errors="replace") as handle:
         return bool(re.match(r"^#!.*\bpython", handle.readline()))
 
@@ -95,6 +97,8 @@ def main():
     problems = []
     checked = 0
     for path in targets():
+        if not path.is_file():
+            continue
         rel = path.relative_to(ROOT)
         source = path.read_text(encoding="utf-8")
         try:
